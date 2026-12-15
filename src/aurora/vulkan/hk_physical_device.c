@@ -2623,6 +2623,41 @@ hk_heap_usage_put(struct hk_heap_usage *usage)
    simple_mtx_unlock(&hk_heap_usage_lock);
 }
 
+/* Whether the running kernel accepts DRM_ASAHI_BIND_CACHED on this VM.
+ * The flag is refused with EOPNOTSUPP on firmware without a qualified
+ * cached-mapping teardown (everything but T8152/module 1134's is_no_peer).
+ * On drm/aurora (aurora_v2), cached private allocations use AGX_BO_GPU_CACHED
+ * via hk_init_memory_types() instead. Probe once at device init with a scratch
+ * VA on a scratch BO.
+ */
+static bool
+hk_cached_binds_supported(struct agx_device *dev)
+{
+   if (dev->is_virtio || dev->aurora_v2)
+      return false;
+
+   struct agx_va *va = agx_va_alloc(dev, 16384, 16384, 0, 0);
+   if (!va)
+      return false;
+
+   struct agx_bo *bo =
+      agx_bo_create(dev, 16384, 0, AGX_BO_READONLY, "cached-bind probe");
+   if (!bo) {
+      agx_va_free(dev, va, false);
+      return false;
+   }
+
+   dev->quiet_vm_bind_errors = true;
+   bool supported =
+      agx_bo_bind(dev, bo, va->addr, 16384, 0,
+                  DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_CACHED) == 0;
+   dev->quiet_vm_bind_errors = false;
+
+   agx_bo_unreference(dev, bo);
+   agx_va_free(dev, va, supported);
+   return supported;
+}
+
 void
 hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
 {
@@ -2669,7 +2704,8 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
          .heapIndex = sysmem_heap_idx,
       };
 
-      if (instance->drirc.misc.device_local_only_memory_type) {
+      if (instance->drirc.misc.device_local_only_memory_type &&
+          !pdev->has_cached_weights_type) {
          pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
             .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             .heapIndex = sysmem_heap_idx,
@@ -2945,6 +2981,26 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    sysmem.cached = &pdev->heap_usage->cached[sysmem_heap_idx];
    sysmem.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
    pdev->mem_heaps[sysmem_heap_idx] = sysmem;
+
+   /* A pure DEVICE_LOCAL type (not host-visible): BOs bound from it carry
+    * cacheable GPU translations (DRM_ASAHI_BIND_CACHED). Uncached user
+    * mappings cap the GPU's DRAM read rate far below the SoC's bandwidth;
+    * cached mappings only lose coherence with CPU writes, which a
+    * non-host-visible type never sees — the GPU populates them itself.
+    * Its flags are a strict subset of the host-visible types below, so it
+    * precedes them in the table (VkPhysicalDeviceMemoryProperties ordering
+    * rule: a subset must have a lower memory-type index than its
+    * supersets). */
+   pdev->has_cached_weights_type = false;
+   pdev->cached_weights_type = UINT8_MAX;
+   if (hk_cached_binds_supported(&pdev->dev)) {
+      pdev->has_cached_weights_type = true;
+      pdev->cached_weights_type = pdev->mem_type_count;
+      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = sysmem_heap_idx,
+      };
+   }
 
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
    hk_init_memory_types(pdev, sysmem_heap_idx);

@@ -271,6 +271,11 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
 
    uint32_t type_bits = 0;
    for (unsigned t = 0; t < pdev->mem_type_count; t++) {
+      /* Cached weights / GPU-cached types refuse or exclude external handles;
+       * advertising them here would send device-local-first allocators into
+       * VK_ERROR_INVALID_EXTERNAL_HANDLE on a legal path. */
+      if (hk_is_cached_weights_type(pdev, t))
+         continue;
       if (pdev->dev.aurora_v2 &&
           !(pdev->mem_types[t].propertyFlags &
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
@@ -568,6 +573,16 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    const unsigned flags = hk_memory_type_flags(type, handle_types);
 
+   /* The cached DEVICE_LOCAL type binds with DRM_ASAHI_BIND_CACHED: its
+    * pages may live in the GPU-side cache where CPU stores do not snoop.
+    * External handles let another client CPU-write them, so they are
+    * refused on this type. */
+   const bool cached_binds =
+      hk_is_cached_weights_type(pdev, pAllocateInfo->memoryTypeIndex);
+   if (cached_binds && handle_types)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "cached DEVICE_LOCAL memory is not exportable");
+
    uint32_t alignment = 16384; /* Apple page size */
 
    struct hk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
@@ -700,6 +715,13 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       /* A fresh kernel BO is zeroed; a BO from the cache is cleared. */
       if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
          flags |= AGX_BO_ZERO_ON_REUSE;
+      if (cached_binds)
+         flags |= AGX_BO_CACHED;
+      /* Clearing a reused BO is a CPU memset that cached GPU mappings do
+       * not snoop: a zero-initialized cached allocation needs fresh
+       * kernel-zeroed pages, never a cache-reused BO. */
+      if ((flags & AGX_BO_CACHED) && (flags & AGX_BO_ZERO_ON_REUSE))
+         flags |= AGX_BO_NO_CACHE;
 
       /* App VkDeviceMemory allocations are tracked in heap->used; exclude them
        * from dev->live_bo_size_counter so that counter isolates driver-internal
@@ -893,8 +915,9 @@ fail_alloc:
 void *
 hk_device_memory_copy_map(struct hk_device_memory *mem)
 {
-   /* GPU-cached (PTE_ATTR_CACHED) memory is non-coherent with CPU access. */
-   if (mem->bo && (mem->bo->flags & AGX_BO_GPU_CACHED))
+   /* GPU-cached (PTE_ATTR_CACHED / DRM_ASAHI_BIND_CACHED) memory is
+    * non-coherent with CPU access. */
+   if (mem->bo && (mem->bo->flags & (AGX_BO_GPU_CACHED | AGX_BO_CACHED)))
       return NULL;
 
    void *map = p_atomic_read(&mem->copy_map);
@@ -1053,7 +1076,7 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
 
    /* Non-HOST_VISIBLE and GPU-cached private memory cannot be host-mapped. */
    const struct hk_physical_device *pdev = hk_device_physical(dev);
-   if ((mem->bo->flags & AGX_BO_GPU_CACHED) ||
+   if ((mem->bo && (mem->bo->flags & (AGX_BO_GPU_CACHED | AGX_BO_CACHED))) ||
        (pdev && mem->vk.memory_type_index < pdev->mem_type_count &&
         !(pdev->mem_types[mem->vk.memory_type_index].propertyFlags &
           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) {
