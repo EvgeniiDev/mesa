@@ -92,6 +92,11 @@ struct hk_physical_device {
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
 
+   /* Index into mem_types of the pure DEVICE_LOCAL type whose BOs bind with
+    * DRM_ASAHI_BIND_CACHED when has_cached_weights_type is true. */
+   bool has_cached_weights_type;
+   uint8_t cached_weights_type;
+
    struct {
       simple_mtx_t lock;
       int64_t when_ns;
@@ -299,6 +304,12 @@ hk_resolve_uma_sysmem_heap(uint64_t total_ram_B, float driconf_pct,
    }
 
    return heap_B;
+}
+
+static inline bool
+hk_is_cached_weights_type(const struct hk_physical_device *pdev, uint32_t idx)
+{
+   return pdev->has_cached_weights_type && idx == pdev->cached_weights_type;
 }
 
 #if defined(VK_USE_PLATFORM_WAYLAND_KHR) ||                                    \

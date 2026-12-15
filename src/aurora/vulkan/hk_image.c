@@ -2264,6 +2264,12 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
 {
    struct hk_physical_device *pdev = hk_device_physical(dev);
    uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
+   /* Images never take the cached weights type: host image copies reach
+    * planes[].map with the CPU, which the cached GPU mappings do not
+    * snoop. Weights are buffers, so excluding it here covers every host
+    * access path with one mask. */
+   if (pdev->has_cached_weights_type)
+      memory_types &= ~(1u << pdev->cached_weights_type);
    /* Host image copies map the image memory on the CPU, and external/WSI
     * scanout images must remain uncached. Exclude non-HOST_VISIBLE
     * (GPU-cached) memory types for both. */

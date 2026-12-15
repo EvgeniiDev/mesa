@@ -1933,7 +1933,8 @@ hk_flush_bind(struct hk_bind_builder *b)
    } else {
       const uint32_t bind_flags =
          DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
-         agx_aurora_bind_cache_flags(&b->dev->dev, b->mem->bo);
+         agx_aurora_bind_cache_flags(&b->dev->dev, b->mem->bo) |
+         ((b->mem->bo->flags & AGX_BO_CACHED) ? DRM_ASAHI_BIND_CACHED : 0);
       op = (struct drm_asahi_gem_bind_op){
          .handle = b->mem->bo->uapi_handle,
          .flags = bind_flags,
