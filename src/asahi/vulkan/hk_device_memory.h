@@ -57,6 +57,23 @@ struct hk_device_memory {
     * placed images in image-only heaps do not force HK_SYNC_GFX_MEM. */
    bool has_image_binding;
    bool has_buffer_binding;
+
+#ifdef _WIN32
+   /* Large private dedicated pure-upload WC buffer allocations use a
+    * MEM_WRITE_WATCH shadow CPU buffer so persistently-mapped upload buffers
+    * copy and mark only dirty 4 KiB pages on submit instead of forcing full-BO
+    * ambient shadow copies in KMD. Protected by dev->ww_memories.lock. */
+   void *ww_ptr;
+   void *wc_ptr;
+   size_t ww_size;
+   struct list_head ww_link;
+   bool ww_eligible;
+   bool ww_active;
+   bool ww_in_list;
+   bool ww_no_ambient_set;
+   bool ww_no_cons_write_set;
+   bool is_imported;
+#endif
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_device_memory, vk.base, VkDeviceMemory,
@@ -80,4 +97,6 @@ extern const VkExternalMemoryProperties hk_host_ptr_mem_props;
 #ifdef _WIN32
 extern const VkExternalMemoryProperties hk_opaque_win32_mem_props;
 extern const VkExternalMemoryProperties hk_opaque_win32_kmt_mem_props;
+
+void hk_device_flush_ww_memories(struct hk_device *dev);
 #endif

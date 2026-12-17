@@ -567,6 +567,15 @@ struct hk_device {
       struct util_dynarray list;
       struct util_dynarray counts;
    } external_bos;
+
+#ifdef _WIN32
+   struct {
+      simple_mtx_t lock;
+      struct list_head list;
+      void **addrs;
+      uint32_t active_count;
+   } ww_memories;
+#endif
 };
 
 void hk_g17p_compute_program_cache_finish(struct hk_device *dev);

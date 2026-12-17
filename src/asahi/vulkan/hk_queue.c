@@ -773,6 +773,20 @@ hk_primary_write_pages(const struct agx_primary_write_set *s)
 
 /* Merge primary write sets writes[0..count-1] into *out. Returns false if
  * merging overflows the v6 range/page cap so the caller can split chunks. */
+static inline bool
+hk_primary_write_try_merge(struct agx_primary_write_set *dst,
+                           const struct agx_primary_write_set *src)
+{
+   struct agx_primary_write_set trial = *dst;
+   agx_primary_write_merge(&trial, src);
+   if (trial.incomplete ||
+       (!trial.conservative_primaries &&
+        hk_primary_write_pages(&trial) > HK_V6_MAX_PRIMARY_WRITE_PAGES))
+      return false;
+   *dst = trial;
+   return true;
+}
+
 static bool
 hk_merge_primary_writes_bounded(const struct agx_primary_write_set *writes,
                                 unsigned count,
@@ -781,13 +795,8 @@ hk_merge_primary_writes_bounded(const struct agx_primary_write_set *writes,
    assert(count > 0);
    *out = writes[0];
    for (unsigned i = 1; i < count; ++i) {
-      struct agx_primary_write_set trial = *out;
-      agx_primary_write_merge(&trial, &writes[i]);
-      if (trial.incomplete ||
-          (!trial.conservative_primaries &&
-           hk_primary_write_pages(&trial) > HK_V6_MAX_PRIMARY_WRITE_PAGES))
+      if (!hk_primary_write_try_merge(out, &writes[i]))
          return false;
-      *out = trial;
    }
    return true;
 }
@@ -805,6 +814,63 @@ max_commands_per_submit(struct hk_device *dev)
       dev->dev.chip != AGX_CHIP_G13X && !HK_PERF(dev, NOBATCH),
       dev->dev.params.max_commands_per_submission);
    return dev->submit_batch_size ? MIN2(limit, dev->submit_batch_size) : limit;
+}
+
+/* Count the exact number of ioctl chunks queue_submit_looped() will emit when
+ * splitting on both max_commands_per_submit() and primary-write bounds so
+ * hk_cmd_pending_begin() reserves one completion syncobj per chunk. */
+static unsigned
+hk_count_primary_write_chunks(struct hk_device *dev,
+                              const struct vk_queue_submit *submit,
+                              bool prepend_cdm, bool host_flush)
+{
+   const unsigned max_batch = max_commands_per_submit(dev);
+   const struct agx_primary_write_set empty = {.observed = true};
+   struct agx_primary_write_set chunk_writes = {0};
+   unsigned chunks = 0;
+   unsigned in_chunk = 0;
+
+   if (prepend_cdm) {
+      chunk_writes = empty;
+      in_chunk = 1;
+      chunks = 1;
+   }
+
+   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+      const struct hk_cmd_buffer *cmdbuf =
+         (const struct hk_cmd_buffer *)submit->command_buffers[i];
+      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         struct agx_primary_write_set cur;
+         if (!cs->primary_writes.observed || cs->primary_writes.incomplete) {
+            cur = (struct agx_primary_write_set){
+               .observed = true,
+               .incomplete = false,
+               .conservative_primaries = true,
+               .causes = cs->primary_writes.causes,
+            };
+         } else {
+            cur = cs->primary_writes;
+         }
+
+         if (in_chunk == 0 || in_chunk >= max_batch ||
+             !hk_primary_write_try_merge(&chunk_writes, &cur)) {
+            chunk_writes = cur;
+            in_chunk = 1;
+            chunks++;
+         } else {
+            in_chunk++;
+         }
+      }
+   }
+
+   if (host_flush) {
+      if (in_chunk == 0 || in_chunk >= max_batch ||
+          !hk_primary_write_try_merge(&chunk_writes, &empty)) {
+         chunks++;
+      }
+   }
+
+   return MAX2(chunks, 1u);
 }
 
 /* Version-6 primary-write contract diagnostics to stderr (mesa-stderr.log):
@@ -983,14 +1049,9 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
          if (!chunk_timelines) {
             unsigned merged = 1;
             while (merged < count) {
-               struct agx_primary_write_set trial = chunk_writes;
-               agx_primary_write_merge(&trial, &writes[submitted_cmds + merged]);
-               if (trial.incomplete ||
-                   (!trial.conservative_primaries &&
-                    hk_primary_write_pages(&trial) >
-                       HK_V6_MAX_PRIMARY_WRITE_PAGES))
+               if (!hk_primary_write_try_merge(&chunk_writes,
+                                               &writes[submitted_cmds + merged]))
                   break;
-               chunk_writes = trial;
                merged++;
             }
             count = merged;
@@ -2802,7 +2863,12 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool track_completion = true;
 #endif
    if (extra_bo_count && track_completion && !dev->dev.is_virtio) {
-      unsigned chunks = 1 + (command_count - 1) / max_commands_per_submit(dev);
+      unsigned chunks =
+         (dev->dev.primary_write_contract && !chunk_timelines &&
+          command_count > 1)
+            ? hk_count_primary_write_chunks(dev, submit, prepend_cdm,
+                                            host_flush)
+            : 1 + (command_count - 1) / max_commands_per_submit(dev);
       VkResult pin_result = hk_cmd_pending_begin(
          dev, chunks, extra_bos, extra_bo_count, queue, &done_cache->valid,
          &done_cache->point, done_cache->reaped, &pending);
@@ -10879,6 +10945,11 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          }
       }
    }
+#endif
+
+#ifdef _WIN32
+   if (dev->dev.primary_write_contract)
+      hk_device_flush_ww_memories(dev);
 #endif
 
    bool untouched;
