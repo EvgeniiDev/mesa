@@ -268,6 +268,8 @@ bool hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
 uint64_t hk_gpu_waits_begin_submit(struct hk_device *dev,
                                    uint32_t signal_count,
                                    const struct vk_sync_signal *signals);
+/* Release reservations from a begin_submit() whose submission was not issued. */
+void hk_gpu_waits_cancel_submit(struct hk_device *dev, uint64_t token);
 void hk_gpu_waits_forget_submit_signals(struct hk_device *dev,
                                        uint32_t signal_count,
                                        const struct vk_sync_signal *signals);

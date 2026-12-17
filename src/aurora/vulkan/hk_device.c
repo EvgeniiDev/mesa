@@ -1424,6 +1424,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    } else {
       dev->vk.sync = pdev->d3dkmt ? util_sync_provider_d3dkmt(&dev->dev)
                                   : util_sync_provider_ntagx(dev->dev.hdev);
+      dev->vk.copy_sync_payloads =
+         (dev->gpu_waits.enabled || dev->gpu_waits.done_enabled)
+            ? hk_gpu_waits_copy_sync_payloads
+            : vk_drm_syncobj_copy_payloads;
    }
    if (!dev->vk.sync) {
       result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);

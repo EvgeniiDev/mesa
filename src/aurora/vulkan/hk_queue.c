@@ -165,6 +165,13 @@ queue_signal_empty_on_cpu(struct hk_device *dev, struct hk_queue *queue,
    if (status != VK_SUCCESS)
       return status;
 
+   /* All input waits and prior queue work have already completed on CPU, so
+    * the output signals carry pure device-internal provenance with zero
+    * pending external waits. Reserve before signalling and record completion
+    * so future GPU submits waiting on these syncs do not treat them as
+    * external waits or permanently taint timeline provenance. */
+   const uint64_t tok =
+      hk_gpu_waits_begin_submit(dev, submit->signal_count, submit->signals);
    for (unsigned i = 0; i < submit->signal_count; ++i) {
       struct vk_sync_signal *signal = &submit->signals[i];
       assert(vk_sync_type_is_drm_syncobj(signal->sync->type));
@@ -177,10 +184,16 @@ queue_signal_empty_on_cpu(struct hk_device *dev, struct hk_queue *queue,
       } else {
          ret = hk_syncobj_signal(dev, &output, 1);
       }
-      if (ret)
+      if (ret) {
+         hk_gpu_waits_end_submit(dev, queue, tok, submit->signal_count,
+                                 submit->signals, VK_ERROR_DEVICE_LOST, 0, 0);
          return vk_error(dev, VK_ERROR_DEVICE_LOST);
+      }
    }
 
+   hk_gpu_waits_end_submit(dev, queue, tok, submit->signal_count,
+                           submit->signals, VK_SUCCESS,
+                           HK_GPU_WAITS_PURE_GPU_INTERNAL, queue_point);
    return VK_SUCCESS;
 }
 #endif
@@ -748,21 +761,43 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
                        ? submit->signals[i].signal_value
                        : 0;
          }
-         if (ok &&
-             agx_d3dkmt_async_empty_submit(
-                &dev->dev, p_atomic_read(&queue->drm.id),
-                queue->drm.syncobj, queue->drm.timeline_value,
-                wh, wp, submit->wait_count,
-                sh, sp, submit->signal_count) == 0) {
-            hk_gpu_waits_forget_signals(dev, submit->signal_count,
-                                        submit->signals);
-            return VK_SUCCESS;
+         if (ok) {
+            const bool empty_waits_internal =
+               !hk_queue_has_pending_external_wait(dev, queue) &&
+               (hk_queue_waits_known_internal(queue, submit) ||
+                hk_submit_waits_host_or_gpu_internal(dev, submit));
+            if (!empty_waits_internal)
+               hk_gpu_waits_taint_signals(dev, submit->signal_count,
+                                          submit->signals);
+            const uint64_t tok = hk_gpu_waits_begin_submit(
+               dev, submit->signal_count, submit->signals);
+            if (agx_d3dkmt_async_empty_submit(
+                   &dev->dev, p_atomic_read(&queue->drm.id),
+                   queue->drm.syncobj, queue->drm.timeline_value,
+                   wh, wp, submit->wait_count,
+                   sh, sp, submit->signal_count) == 0) {
+               hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
+               hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count,
+                                                    submit->waits);
+               hk_gpu_waits_end_submit(
+                  dev, queue, tok, submit->signal_count, submit->signals,
+                  VK_SUCCESS,
+                  empty_waits_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0,
+                  (empty_waits_internal && submit->wait_count == 0)
+                     ? queue->drm.timeline_value
+                     : 0);
+               return VK_SUCCESS;
+            }
+            hk_gpu_waits_cancel_submit(dev, tok);
          }
       }
       if (submit->wait_count > 0) {
          if (vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
                                VK_SYNC_WAIT_COMPLETE, UINT64_MAX) != VK_SUCCESS)
             return vk_error(dev, VK_ERROR_DEVICE_LOST);
+         hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
+         hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count,
+                                              submit->waits);
       }
       return queue_signal_empty_on_cpu(dev, queue, submit);
    }
@@ -771,6 +806,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       if (vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
                             VK_SYNC_WAIT_COMPLETE, UINT64_MAX) != VK_SUCCESS)
          return vk_error(dev, VK_ERROR_DEVICE_LOST);
+      hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
+      hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count,
+                                           submit->waits);
       return vk_device_check_status(&dev->vk);
 
    case HK_EMPTY_SUBMIT_TIMELINE:
@@ -8737,8 +8775,13 @@ check_ts_aliases:
    const unsigned signals_ordered =
       (gpu_waits_ok && !sib_target ? HK_GPU_WAITS_ORDERED_ALL : 0) |
       (pure_gpu_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0);
+   /* D3DKMT queues (primary_write_contract) are strictly FIFO WDDM hContexts
+    * whose SignalSynchronizationObjectFromGpu signals all out_syncs atomically
+    * behind the submitted DMA alongside queue->drm.syncobj, so every signal
+    * covers the cumulative queue prefix through queue->drm.timeline_value. */
    const bool completion_eligible =
-      (cumulative_signals || queue->sync.serialize) &&
+      (cumulative_signals || queue->sync.serialize ||
+       dev->dev.primary_write_contract) &&
       (!sib_target || kernel_cumulative);
 
    if (has_signals && (!pure_gpu_internal || host_owns_signals))

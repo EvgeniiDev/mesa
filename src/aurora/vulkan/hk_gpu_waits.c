@@ -883,7 +883,7 @@ gw_note_completion_locked(struct hk_gpu_waits *gw, struct hk_queue *queue,
    struct hk_sync_done_tag *tag = gw_done_find(gw, sync);
    const bool is_timeline = r->flags & VK_SYNC_IS_TIMELINE;
    if (!gw_done_eligible(r->wrapped, r->flags) ||
-       (!is_timeline && !queue_point)) {
+       (!is_timeline && !queue_point && !pure_gpu_internal)) {
       if (tag)
          tag->sync = NULL;
       return;
@@ -1044,6 +1044,21 @@ hk_gpu_waits_begin_submit(struct hk_device *dev, uint32_t signal_count,
    }
    simple_mtx_unlock(&gw->lock);
    return token;
+}
+
+void
+hk_gpu_waits_cancel_submit(struct hk_device *dev, uint64_t token)
+{
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   if (!token || (!gw->enabled && !gw->done_enabled))
+      return;
+
+   simple_mtx_lock(&gw->lock);
+   for (unsigned i = 0; i < HK_GPU_WAIT_RESERVATIONS; ++i) {
+      if (gw->reserved[i].sync && gw->reserved[i].token == token)
+         gw->reserved[i].sync = NULL;
+   }
+   simple_mtx_unlock(&gw->lock);
 }
 
 static void
