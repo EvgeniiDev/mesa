@@ -4577,7 +4577,8 @@ agx_ra(agx_context *ctx)
          const unsigned heavy_tex_cap =
             ROUND_DOWN_TO(heavy_raw, ra_file_alignment(ctx));
          if (heavy_tex_cap >= 160u && heavy_tex_cap < max_possible_regs &&
-             effective_demand > heavy_tex_cap) {
+             effective_demand > heavy_tex_cap &&
+             effective_demand <= heavy_tex_cap + 64u) {
             max_possible_regs = heavy_tex_cap;
             ctx->sampled_cap_applied = true;
             ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
@@ -5958,14 +5959,20 @@ agx_agx3b_heavy_tex_cap_for_ctx(const agx_context *ctx)
       return 0;
 
    unsigned tex_ops = 0;
+   unsigned instrs = 0;
+   const unsigned max_instrs =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+         ? AGX_AGX3B_DEEP_TRIAL_INSTRS
+         : AGX_MAX_CLEAN_FS_TRIAL_INSTRS;
    agx_foreach_instr_global(ctx, I) {
+      if (++instrs > max_instrs)
+         return 0;
       if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           I->op == AGX_OPCODE_TEXTURE_LOAD) {
-         if (++tex_ops >= 24u)
-            return 160u;
+         tex_ops++;
       }
    }
-   return 0;
+   return tex_ops >= 24u ? 160u : 0;
 }
 
 unsigned
