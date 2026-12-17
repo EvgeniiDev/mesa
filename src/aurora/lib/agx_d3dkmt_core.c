@@ -261,10 +261,11 @@ agx_d3dkmt_pool_release_record(
 /* -------------------------------------------------------------------------
  * VM_BIND translation.
  * ------------------------------------------------------------------------- */
-static bool
-in_usc(const struct agx_d3dkmt_policy *p, uint64_t addr, uint64_t range)
+bool
+agx_d3dkmt_range_in_usc(const struct agx_d3dkmt_policy *p, uint64_t addr,
+                        uint64_t range)
 {
-   if (p->usc_size == 0)
+   if (p == NULL || p->usc_size == 0 || range == 0)
       return false;
 
    /* Gen1 hardware ray tracing places its GPU-writable vertex directory table
@@ -279,6 +280,29 @@ in_usc(const struct agx_d3dkmt_policy *p, uint64_t addr, uint64_t range)
 
    return addr >= p->usc_base && (addr - p->usc_base) < p->usc_size &&
           range <= p->usc_size - (addr - p->usc_base);
+}
+
+bool
+agx_d3dkmt_bo_is_conservative_writable(const struct agx_d3dkmt_policy *policy,
+                                       uint32_t agx_bo_flags, bool cpu_mapped,
+                                       uint64_t gpu_va, uint64_t size)
+{
+   if (policy == NULL || size == 0)
+      return false;
+   if ((agx_bo_flags &
+        (AGX_D3DKMT_BO_PRIMARY | AGX_D3DKMT_BO_NO_CPU_MAP |
+         AGX_D3DKMT_BO_READONLY | AGX_D3DKMT_BO_EXEC |
+         AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC |
+         AGX_D3DKMT_BO_NO_CONSERVATIVE_WRITE)) != 0)
+      return false;
+   if (!cpu_mapped &&
+       (agx_bo_flags &
+        (AGX_D3DKMT_BO_SHARED | AGX_D3DKMT_BO_SHAREABLE |
+         AGX_D3DKMT_BO_EXTERNAL_CPU_MAP)) == 0)
+      return false;
+   if (agx_d3dkmt_range_in_usc(policy, gpu_va, size))
+      return false;
+   return true;
 }
 
 static int
@@ -330,7 +354,7 @@ translate_one(const struct agx_d3dkmt_bind *b,
    /* A bind op carries no execute bit -- drm_asahi_gem_bind_op has no such
     * field -- so executability is derived from the address, exactly as the
     * Linux driver derives it from the VA region. */
-   if (in_usc(policy, b->addr, b->range)) {
+   if (agx_d3dkmt_range_in_usc(policy, b->addr, b->range)) {
       /* VidMm enforces W^X. The BO may be generically writable, but once it
        * is placed in the dedicated shader window AGX only fetches it; CPU
        * uploads use the allocation mapping rather than GPU write access.

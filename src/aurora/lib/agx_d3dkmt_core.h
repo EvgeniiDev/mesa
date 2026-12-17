@@ -266,9 +266,12 @@ bool agx_d3dkmt_pool_release_record(
 #define AGX_D3DKMT_BO_WRITEBACK (1u << 3)
 #define AGX_D3DKMT_BO_SHAREABLE (1u << 4)
 #define AGX_D3DKMT_BO_READONLY  (1u << 5)
-#define AGX_D3DKMT_BO_SCANOUT_DONOR (1u << 9)
-#define AGX_D3DKMT_BO_NO_CPU_MAP    (1u << 11)
-#define AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC (1u << 12)
+#define AGX_D3DKMT_BO_SCANOUT_DONOR         (1u << 9)
+#define AGX_D3DKMT_BO_PRIMARY               (1u << 10)
+#define AGX_D3DKMT_BO_NO_CPU_MAP            (1u << 11)
+#define AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC     (1u << 12)
+#define AGX_D3DKMT_BO_NO_CONSERVATIVE_WRITE (1u << 14)
+#define AGX_D3DKMT_BO_EXTERNAL_CPU_MAP      (1u << 15)
 
 /* A drm_asahi_gem_bind_op with the GEM handle already resolved to D3DKMT. */
 struct agx_d3dkmt_bind {
@@ -316,6 +319,22 @@ struct agx_d3dkmt_bind {
  * and against the user VA window including the kernel carve-out, using the
  * miniport's own agxw_va_range_is_bindable/agxw_va_range_is_user.
  */
+/* Returns true if [addr, addr + range) lies inside the read-only/executable
+ * USC window (excluding the writable Gen1 RT vertex directory hole), matching
+ * the exact predicate agx_d3dkmt_translate_binds() uses to strip
+ * AGX_KMT_GPUVA_PROT_WRITE. */
+bool agx_d3dkmt_range_in_usc(const struct agx_d3dkmt_policy *policy,
+                             uint64_t addr, uint64_t range);
+
+/* Returns true when a live BO may enter v6 conservative/narrow primary write
+ * ranges. Excludes primaries (handled separately), non-CPU-mappable,
+ * read-only, executable, explicit-sync, upload-only BOs, and any VA range
+ * inside the executable USC window where agx_d3dkmt_translate_binds() strips
+ * AGX_KMT_GPUVA_PROT_WRITE for VidMm W^X. */
+bool agx_d3dkmt_bo_is_conservative_writable(
+   const struct agx_d3dkmt_policy *policy, uint32_t agx_bo_flags,
+   bool cpu_mapped, uint64_t gpu_va, uint64_t size);
+
 int agx_d3dkmt_translate_binds(const struct agx_d3dkmt_bind *binds,
                                uint32_t count,
                                const struct agx_d3dkmt_policy *policy,
