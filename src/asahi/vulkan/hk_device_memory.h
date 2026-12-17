@@ -14,6 +14,10 @@
 
 #include "util/list.h"
 
+#ifdef _WIN32
+#include "hk_write_watch.h"
+#endif
+
 struct hk_device;
 struct hk_image_plane;
 
@@ -63,12 +67,8 @@ struct hk_device_memory {
     * MEM_WRITE_WATCH shadow CPU buffer so persistently-mapped upload buffers
     * copy and mark only dirty 4 KiB pages on submit instead of forcing full-BO
     * ambient shadow copies in KMD. Protected by dev->ww_memories.lock. */
-   void *ww_ptr;
-   void *wc_ptr;
-   size_t ww_size;
+   struct hk_ww_state ww;
    struct list_head ww_link;
-   bool ww_eligible;
-   bool ww_active;
    bool ww_in_list;
    bool ww_no_ambient_set;
    bool ww_no_cons_write_set;

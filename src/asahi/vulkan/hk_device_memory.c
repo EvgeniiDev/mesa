@@ -41,8 +41,6 @@
 #endif
 
 #ifdef _WIN32
-#define HK_WW_MIN_SIZE            (1024ull * 1024ull)
-
 /* Positive allowlist of purely GPU-read-only VkBuffer usage bits. Only
  * dedicated allocations bound exclusively to a buffer whose usage is a
  * non-empty subset of these bits may use a MEM_WRITE_WATCH shadow mapping,
@@ -55,14 +53,6 @@
     VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |                                       \
     VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT |                                      \
     VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT)
-
-static int
-hk_ww_cmp_ptr_asc(const void *a, const void *b)
-{
-   uintptr_t pa = *(const uintptr_t *)a;
-   uintptr_t pb = *(const uintptr_t *)b;
-   return (pa > pb) - (pa < pb);
-}
 
 static void
 hk_bo_mark_dirty_chunked(struct agx_bo *bo, uint64_t off, uint64_t size)
@@ -77,6 +67,59 @@ hk_bo_mark_dirty_chunked(struct agx_bo *bo, uint64_t off, uint64_t size)
       size -= chunk;
    }
 }
+
+static void *
+hk_win32_ww_alloc_shadow(void *ctx, size_t size)
+{
+   (void)ctx;
+   return VirtualAlloc(NULL, (SIZE_T)size,
+                       MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                       PAGE_READWRITE);
+}
+
+static void
+hk_win32_ww_free_shadow(void *ctx, void *ptr, size_t size)
+{
+   (void)ctx;
+   (void)size;
+   VirtualFree(ptr, 0, MEM_RELEASE);
+}
+
+static int
+hk_win32_ww_get_dirty_pages(void *ctx, void *ptr, size_t size, void **addrs,
+                            size_t *count, uint32_t *gran)
+{
+   (void)ctx;
+   ULONG_PTR win_count = (ULONG_PTR)*count;
+   DWORD win_gran = 0;
+   UINT rc = GetWriteWatch(WRITE_WATCH_FLAG_RESET, ptr, (SIZE_T)size, addrs,
+                           &win_count, &win_gran);
+   *count = (size_t)win_count;
+   *gran = (uint32_t)win_gran;
+   return rc == 0 ? 0 : -1;
+}
+
+static void
+hk_win32_ww_reset_dirty_pages(void *ctx, void *ptr, size_t size)
+{
+   (void)ctx;
+   ResetWriteWatch(ptr, (SIZE_T)size);
+}
+
+static void
+hk_win32_ww_mark_dirty(void *ctx, uint64_t off, uint64_t size)
+{
+   struct agx_bo *bo = (struct agx_bo *)ctx;
+   hk_bo_mark_dirty_chunked(bo, off, size);
+}
+
+static const struct hk_ww_ops hk_win32_ww_ops = {
+   .alloc_shadow = hk_win32_ww_alloc_shadow,
+   .free_shadow = hk_win32_ww_free_shadow,
+   .get_dirty_pages = hk_win32_ww_get_dirty_pages,
+   .reset_dirty_pages = hk_win32_ww_reset_dirty_pages,
+   .mark_dirty = hk_win32_ww_mark_dirty,
+};
 
 static void
 hk_bo_update_ww_flags(struct hk_device *dev, struct hk_device_memory *mem,
@@ -115,115 +158,14 @@ hk_bo_update_ww_flags(struct hk_device *dev, struct hk_device_memory *mem,
 }
 
 /* Caller holds dev->ww_memories.lock. Returns true if any bytes were copied
- * into mem->wc_ptr. */
+ * into mem->ww.wc_ptr. */
 static bool
 hk_flush_ww_memory_locked(struct hk_device *dev, struct hk_device_memory *mem)
 {
-   if (!mem->ww_ptr || !mem->wc_ptr || mem->ww_size == 0)
-      return false;
-
-   void *stack_addrs[512];
-   void **addrs = dev->ww_memories.addrs ? dev->ww_memories.addrs : stack_addrs;
-   const ULONG_PTR cap = dev->ww_memories.addrs ? 16384u : 512u;
-   const uint64_t limit = (uint64_t)mem->ww_size;
-   bool flushed_any = false;
-
-   const unsigned max_passes =
-      (unsigned)(limit / ((uint64_t)cap * 4096u)) + 4u;
-   for (unsigned pass = 0; pass < max_passes; pass++) {
-      ULONG_PTR count = cap;
-      DWORD gran = 0;
-      UINT rc = GetWriteWatch(WRITE_WATCH_FLAG_RESET, mem->ww_ptr,
-                              (SIZE_T)mem->ww_size, addrs, &count, &gran);
-      if (rc != 0) {
-         ResetWriteWatch(mem->ww_ptr, (SIZE_T)mem->ww_size);
-         memcpy(mem->wc_ptr, mem->ww_ptr, mem->ww_size);
-         hk_bo_mark_dirty_chunked(mem->bo, 0, limit);
-         return true;
-      }
-      if (count == 0)
-         return flushed_any;
-
-      if (gran == 0)
-         gran = 4096u;
-
-      bool sorted = true;
-      for (ULONG_PTR i = 1; i < count; i++) {
-         if ((uintptr_t)addrs[i] < (uintptr_t)addrs[i - 1]) {
-            sorted = false;
-            break;
-         }
-      }
-      if (!sorted)
-         qsort(addrs, (size_t)count, sizeof(void *), hk_ww_cmp_ptr_asc);
-
-      const uintptr_t base = (uintptr_t)mem->ww_ptr;
-      uint64_t copy_start = 0, copy_end = 0;
-      uint64_t mark_start = 0, mark_end = 0;
-      bool have_copy = false;
-      bool have_mark = false;
-
-      for (ULONG_PTR i = 0; i < count; i++) {
-         uintptr_t pa = (uintptr_t)addrs[i];
-         if (pa < base)
-            continue;
-         uint64_t off = (uint64_t)(pa - base);
-         if (off >= limit)
-            continue;
-         uint64_t end = off + (uint64_t)gran;
-         if (end > limit)
-            end = limit;
-
-         if (!have_copy) {
-            copy_start = off;
-            copy_end = end;
-            have_copy = true;
-         } else if (off <= copy_end) {
-            if (end > copy_end)
-               copy_end = end;
-         } else {
-            memcpy((uint8_t *)mem->wc_ptr + copy_start,
-                   (const uint8_t *)mem->ww_ptr + copy_start,
-                   (size_t)(copy_end - copy_start));
-            copy_start = off;
-            copy_end = end;
-         }
-
-         uint64_t uat_off = off & ~UINT64_C(0x3fff);
-         uint64_t uat_end = (end + UINT64_C(0x3fff)) & ~UINT64_C(0x3fff);
-         if (uat_end > mem->bo->size)
-            uat_end = mem->bo->size;
-         if (!have_mark) {
-            mark_start = uat_off;
-            mark_end = uat_end;
-            have_mark = true;
-         } else if (uat_off <= mark_end) {
-            if (uat_end > mark_end)
-               mark_end = uat_end;
-         } else {
-            hk_bo_mark_dirty_chunked(mem->bo, mark_start,
-                                     mark_end - mark_start);
-            mark_start = uat_off;
-            mark_end = uat_end;
-         }
-      }
-      if (have_copy) {
-         memcpy((uint8_t *)mem->wc_ptr + copy_start,
-                (const uint8_t *)mem->ww_ptr + copy_start,
-                (size_t)(copy_end - copy_start));
-         flushed_any = true;
-      }
-      if (have_mark) {
-         hk_bo_mark_dirty_chunked(mem->bo, mark_start, mark_end - mark_start);
-      }
-      if (count < cap)
-         return flushed_any;
-   }
-
-   ResetWriteWatch(mem->ww_ptr, (SIZE_T)mem->ww_size);
-   memcpy(mem->wc_ptr, mem->ww_ptr, mem->ww_size);
-   hk_bo_mark_dirty_chunked(mem->bo, 0, limit);
-   return true;
+   return hk_ww_flush(&mem->ww, &hk_win32_ww_ops, mem->bo,
+                      dev->ww_memories.addrs,
+                      dev->ww_memories.addrs ? 16384u : 0u,
+                      mem->bo ? mem->bo->size : 0);
 }
 
 void
@@ -249,7 +191,7 @@ static void
 hk_device_memory_finish_write_watch(struct hk_device *dev,
                                     struct hk_device_memory *mem)
 {
-   if (!mem->ww_ptr && !mem->ww_active && !mem->ww_in_list &&
+   if (!mem->ww.ptr && !mem->ww.active && !mem->ww_in_list &&
        !mem->ww_no_ambient_set && !mem->ww_no_cons_write_set)
       return;
 
@@ -259,19 +201,13 @@ hk_device_memory_finish_write_watch(struct hk_device *dev,
       mem->ww_in_list = false;
       p_atomic_dec(&dev->ww_memories.active_count);
    }
-   if (mem->wc_ptr != NULL && mem->bo != NULL && mem->bo->_map != NULL) {
+   if (mem->ww.wc_ptr != NULL && mem->bo != NULL && mem->bo->_map != NULL) {
       dev->dev.ops.bo_munmap(&dev->dev, mem->bo);
       mem->bo->_map = NULL;
       mem->bo->_map_size = 0;
    }
-   mem->wc_ptr = NULL;
-   mem->ww_active = false;
    hk_bo_update_ww_flags(dev, mem, false, false);
-   if (mem->ww_ptr) {
-      VirtualFree(mem->ww_ptr, 0, MEM_RELEASE);
-      mem->ww_ptr = NULL;
-      mem->ww_size = 0;
-   }
+   hk_ww_disable(&mem->ww, &hk_win32_ww_ops, NULL);
    simple_mtx_unlock(&dev->ww_memories.lock);
 }
 #endif
@@ -1209,7 +1145,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          VK_FROM_HANDLE(hk_buffer, ded_buf, dedicated_info->buffer);
          if (ded_buf != NULL && ded_buf->vk.usage != 0 &&
              (ded_buf->vk.usage & ~HK_WW_READONLY_BUFFER_USAGE) == 0)
-            mem->ww_eligible = true;
+            mem->ww.eligible = true;
       }
    }
 #endif
@@ -1408,7 +1344,7 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    }
 
 #ifdef _WIN32
-   if (dev->dev.primary_write_contract && !fixed_addr && mem->ww_eligible &&
+   if (dev->dev.primary_write_contract && !fixed_addr && mem->ww.eligible &&
        mem->bo->size >= HK_WW_MIN_SIZE &&
        (mem->bo->flags &
         (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_PRIMARY | AGX_BO_WRITEBACK |
@@ -1433,14 +1369,11 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
                              mem->bo->uapi_handle);
          }
 
-         if (!mem->ww_ptr) {
-            mem->ww_ptr = VirtualAlloc(
-               NULL, (SIZE_T)ww_size,
-               MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
-            mem->ww_size = mem->ww_ptr ? ww_size : 0;
-         }
-         if (!mem->ww_ptr) {
-            /* Graceful fallback to direct WC mapping if VirtualAlloc fails. */
+         if (!hk_ww_begin_map(&mem->ww, &hk_win32_ww_ops, NULL, wc_ptr,
+                              ww_size)) {
+            /* Graceful fallback to direct WC mapping if VirtualAlloc fails.
+             * hk_ww_begin_map() has permanently disabled write-watch so later
+             * remaps stay on the direct path. */
             hk_bo_update_ww_flags(dev, mem, false, false);
             mem->map = wc_ptr;
             mem->map_offset = offset;
@@ -1450,15 +1383,13 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
             return VK_SUCCESS;
          }
 
-         mem->wc_ptr = wc_ptr;
-         mem->ww_active = true;
          list_addtail(&mem->ww_link, &dev->ww_memories.list);
          mem->ww_in_list = true;
          p_atomic_inc(&dev->ww_memories.active_count);
-         mem->map = mem->ww_ptr;
+         mem->map = mem->ww.ptr;
          mem->map_offset = offset;
          mem->map_range = size;
-         *ppData = (uint8_t *)mem->ww_ptr + offset;
+         *ppData = (uint8_t *)mem->ww.ptr + offset;
          simple_mtx_unlock(&dev->ww_memories.lock);
          return VK_SUCCESS;
       }
@@ -1489,6 +1420,17 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
                        mem->bo->uapi_handle);
    }
 
+#ifdef _WIN32
+   /* Once mapped directly (e.g. via placed map or non-WW range), permanently
+    * disable write-watch and release any retained shadow so later remaps stay
+    * on the direct path rather than reusing a stale shadow buffer. */
+   if (mem->ww.eligible || mem->ww.ptr) {
+      simple_mtx_lock(&dev->ww_memories.lock);
+      hk_ww_disable(&mem->ww, &hk_win32_ww_ops, NULL);
+      simple_mtx_unlock(&dev->ww_memories.lock);
+   }
+#endif
+
    assert(!fixed_addr || mem->map == fixed_addr);
    mem->map_offset = offset;
    mem->map_range = size;
@@ -1507,7 +1449,7 @@ hk_UnmapMemory2KHR(VkDevice device,
       return VK_SUCCESS;
 
 #ifdef _WIN32
-   if (mem->ww_active) {
+   if (mem->ww.active) {
       VK_FROM_HANDLE(hk_device, win_dev, device);
       if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
          return vk_errorf(win_dev, VK_ERROR_FEATURE_NOT_PRESENT,
@@ -1515,8 +1457,11 @@ hk_UnmapMemory2KHR(VkDevice device,
       }
       bool flushed = false;
       simple_mtx_lock(&win_dev->ww_memories.lock);
-      if (mem->ww_active) {
-         flushed = hk_flush_ww_memory_locked(win_dev, mem);
+      if (mem->ww.active) {
+         flushed = hk_ww_end_map(&mem->ww, &hk_win32_ww_ops, mem->bo,
+                                 win_dev->ww_memories.addrs,
+                                 win_dev->ww_memories.addrs ? 16384u : 0u,
+                                 mem->bo ? mem->bo->size : 0);
          if (mem->ww_in_list) {
             list_del(&mem->ww_link);
             mem->ww_in_list = false;
@@ -1527,9 +1472,7 @@ hk_UnmapMemory2KHR(VkDevice device,
             mem->bo->_map = NULL;
             mem->bo->_map_size = 0;
          }
-         mem->wc_ptr = NULL;
          hk_bo_update_ww_flags(win_dev, mem, false, false);
-         mem->ww_active = false;
          mem->map = NULL;
          mem->map_offset = 0;
          mem->map_range = 0;
@@ -1654,9 +1597,9 @@ hk_FlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
          /* Bump generation AFTER cache clean completes so a concurrent submit
           * on another thread cannot commit this flush before the clean lands. */
          agx_d3dkmt_bo_flush_cpu_producer(&dev->dev, mem->bo);
-      } else if (mem->ww_active) {
+      } else if (mem->ww.active) {
          simple_mtx_lock(&dev->ww_memories.lock);
-         if (mem->ww_active && hk_flush_ww_memory_locked(dev, mem))
+         if (mem->ww.active && hk_flush_ww_memory_locked(dev, mem))
             had_wc = true;
          simple_mtx_unlock(&dev->ww_memories.lock);
       } else {
