@@ -160,6 +160,17 @@ struct wsi_device {
        * device on the DXGI adapter with this LUID and on no other one. */
       bool luid_valid;
       uint8_t luid[VK_LUID_SIZE];
+      /* Optional: return a WDDM shared monitored-fence wait point covering
+       * `queue` and `wait_sems[0..wait_sem_count-1]` so the D3D11 WSI presenter
+       * can GPU-wait via ID3D11DeviceContext4::Wait instead of blocking on
+       * WaitForFences. If `export_nt_handle` is non-NULL, exports a fresh
+       * owning NT HANDLE for `*out_fence_id` (caller closes it). */
+      bool (*get_present_sync)(VkDevice device, VkQueue queue,
+                               uint32_t wait_sem_count,
+                               const VkSemaphore *wait_sems,
+                               uint64_t *out_fence_id,
+                               uint64_t *out_wait_val,
+                               void **export_nt_handle);
    } win32;
 
    struct {

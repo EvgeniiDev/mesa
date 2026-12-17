@@ -2052,6 +2052,130 @@ aurora_post_draw_barrier_locked(struct aurora_device *dev)
 }
 
 /* =========================================================================
+ * Fullscreen 1:1 Linear Surface Copy Fast-Path (Compute Blit)
+ * ========================================================================= */
+static bool
+aurora_try_fullscreen_copy_blit_locked(struct aurora_device *dev,
+                                       UINT vertex_count, UINT instance_count,
+                                       UINT start_vertex, UINT start_instance)
+{
+   if (vertex_count != 3u || instance_count != 1u ||
+       start_vertex != 0u || start_instance != 0u ||
+       dev->pipe_prim != MESA_PRIM_TRIANGLES)
+      return false;
+
+   if (!dev->vs || !dev->vs->is_fullscreen_tri_copy ||
+       !dev->ps || !dev->ps->is_point_copy_t0 ||
+       dev->gs || dev->hs || dev->ds ||
+       dev->num_so_targets != 0u || dev->has_om_uavs ||
+       dev->active_oq || dev->predication_active)
+      return false;
+
+   if (dev->num_rtvs != 1u || !dev->rtvs[0] || dev->dsv)
+      return false;
+   struct aurora_rtv *rtv = dev->rtvs[0];
+   if (rtv->is_uv_plane || rtv->dim != D3D10DDIRESOURCE_TEXTURE2D ||
+       !rtv->res || !rtv->res->prsrc ||
+       rtv->surf.level != 0 || rtv->surf.first_layer != 0 ||
+       rtv->surf.last_layer != 0)
+      return false;
+
+   struct aurora_srv *srv = dev->srvs[AURORA_STAGE_PS][0];
+   if (!srv || srv->is_uv_plane || srv->is_raw_or_struct ||
+       srv->dim != D3D10DDIRESOURCE_TEXTURE2D ||
+       !srv->res || !srv->res->prsrc || srv->res == rtv->res ||
+       srv->templ.u.tex.first_level != 0 || srv->templ.u.tex.last_level != 0 ||
+       srv->templ.u.tex.first_layer != 0 || srv->templ.u.tex.last_layer != 0 ||
+       srv->templ.swizzle_r != PIPE_SWIZZLE_X ||
+       srv->templ.swizzle_g != PIPE_SWIZZLE_Y ||
+       srv->templ.swizzle_b != PIPE_SWIZZLE_Z ||
+       srv->templ.swizzle_a != PIPE_SWIZZLE_W)
+      return false;
+
+   /* Target shared/primary linear presentation surfaces so tiled 3D passes
+    * never take a detour through u_blitter. */
+   if (!(rtv->res->is_primary || rtv->res->is_shared) ||
+       !(srv->res->is_primary || srv->res->is_shared))
+      return false;
+
+   struct pipe_resource *dst_res = rtv->res->prsrc;
+   struct pipe_resource *src_res = srv->res->prsrc;
+   if (dst_res->target != PIPE_TEXTURE_2D || src_res->target != PIPE_TEXTURE_2D ||
+       dst_res->nr_samples > 1 || src_res->nr_samples > 1 ||
+       dst_res->width0 == 0 || dst_res->height0 == 0 ||
+       dst_res->width0 != src_res->width0 || dst_res->height0 != src_res->height0)
+      return false;
+
+   enum pipe_format dst_fmt = rtv->surf.format;
+   enum pipe_format src_fmt = srv->templ.format;
+   if (util_format_is_srgb(dst_fmt) || util_format_is_srgb(src_fmt) ||
+       dst_fmt != util_format_linear(dst_res->format) ||
+       src_fmt != util_format_linear(src_res->format))
+      return false;
+   const bool same_fmt = (dst_fmt == src_fmt);
+   const bool rb_swap =
+      (src_fmt == PIPE_FORMAT_R8G8B8A8_UNORM &&
+       dst_fmt == PIPE_FORMAT_B8G8R8A8_UNORM) ||
+      (src_fmt == PIPE_FORMAT_B8G8R8A8_UNORM &&
+       dst_fmt == PIPE_FORMAT_R8G8B8A8_UNORM);
+   if (!same_fmt && !rb_swap)
+      return false;
+
+   if (!dev->rast || dev->rast->scissor_enable ||
+       dev->rast->state.cull_face != PIPE_FACE_NONE ||
+       dev->rast->state.fill_front != PIPE_POLYGON_MODE_FILL ||
+       dev->rast->state.fill_back != PIPE_POLYGON_MODE_FILL ||
+       dev->rast->state.rasterizer_discard ||
+       dev->rast->state.clip_plane_enable != 0u)
+      return false;
+
+   if (dev->sample_mask != 0xffffffffu)
+      return false;
+   if (dev->blend) {
+      if (dev->blend->state.alpha_to_coverage ||
+          dev->blend->state.logicop_enable ||
+          dev->blend->state.rt[0].blend_enable ||
+          dev->blend->state.rt[0].colormask != PIPE_MASK_RGBA)
+         return false;
+   }
+
+   if (dev->num_viewports < 1u)
+      return false;
+   const float half_w = 0.5f * (float)dst_res->width0;
+   const float half_h = 0.5f * (float)dst_res->height0;
+   if (dev->viewports[0].scale[0] != half_w ||
+       dev->viewports[0].scale[1] != -half_h ||
+       dev->viewports[0].translate[0] != half_w ||
+       dev->viewports[0].translate[1] != half_h)
+      return false;
+
+   aurora_flush_pending_clears_for_res_locked(dev, srv->res);
+   aurora_cancel_pending_clears_for_res_locked(dev, rtv->res);
+
+   struct pipe_blit_info blit;
+   memset(&blit, 0, sizeof(blit));
+   blit.dst.resource = dst_res;
+   blit.dst.level = 0;
+   blit.dst.format = dst_fmt;
+   blit.dst.box.width = (int)dst_res->width0;
+   blit.dst.box.height = (int)dst_res->height0;
+   blit.dst.box.depth = 1;
+   blit.src.resource = src_res;
+   blit.src.level = 0;
+   blit.src.format = src_fmt;
+   blit.src.box.width = (int)src_res->width0;
+   blit.src.box.height = (int)src_res->height0;
+   blit.src.box.depth = 1;
+   blit.mask = PIPE_MASK_RGBA;
+   blit.filter = PIPE_TEX_FILTER_NEAREST;
+
+   dev->pctx->blit(dev->pctx, &blit);
+   dev->ps_draw_seq++;
+   dev->has_unflushed_work = true;
+   return true;
+}
+
+/* =========================================================================
  * Draw & Dispatch Entrypoints
  * ========================================================================= */
 void APIENTRY
@@ -2065,6 +2189,12 @@ aurora_DrawInstanced(D3D10DDI_HDEVICE hDevice, UINT VertexCountPerInstance,
       return;
 
    aurora_lock(dev);
+   if (aurora_try_fullscreen_copy_blit_locked(dev, VertexCountPerInstance,
+                                              InstanceCount, StartVertexLocation,
+                                              StartInstanceLocation)) {
+      aurora_unlock(dev);
+      return;
+   }
    aurora_sync_draw_state(dev);
    struct pipe_draw_info info;
    memset(&info, 0, sizeof(info));

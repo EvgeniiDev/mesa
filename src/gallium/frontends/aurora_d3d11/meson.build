@@ -34,7 +34,7 @@ libaurora_d3d11 = static_library(
   c_args : aurora_d3d11_c_args,
   include_directories : [
     inc_include, inc_src, inc_asahi, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
-    include_directories('../../../asahi/libagx'),
+    include_directories('../../../aurora/libagx'),
   ],
   dependencies : [
     idep_nir_headers,

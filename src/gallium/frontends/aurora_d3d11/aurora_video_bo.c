@@ -6,7 +6,7 @@
  * Kept separate from Windows/D3D11 DDI headers to avoid macro collisions.
  */
 
-#include "asahi/agx_state.h"
+#include "aurora/agx_state.h"
 
 #include <stdint.h>
 #include <string.h>

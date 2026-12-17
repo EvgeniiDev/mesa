@@ -77,13 +77,13 @@ else
   driver_swrast = declare_dependency()
 endif
 
-if with_gallium_asahi
+if with_gallium_aurora
   if system_has_kms_drm
-    subdir('winsys/asahi/drm')
+    subdir('winsys/aurora/drm')
   endif
-  subdir('drivers/asahi')
+  subdir('drivers/aurora')
 else
-  driver_asahi = declare_dependency()
+  driver_aurora = declare_dependency()
 endif
 if with_gallium_r300 or with_gallium_radeonsi or with_gallium_r600
   subdir('winsys/radeon/drm')
@@ -250,7 +250,7 @@ if with_gallium_st_d3d10umd
   subdir('targets/d3d10umd')
 endif
 if with_platform_windows
-  if with_gallium_asahi and get_option('aurora-d3d11-winddk-dir') != ''
+  if with_gallium_aurora and get_option('aurora-d3d11-winddk-dir') != ''
     subdir('frontends/aurora_d3d11')
     subdir('targets/aurora_d3d11')
   endif

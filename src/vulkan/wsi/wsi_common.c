@@ -2988,6 +2988,33 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          }
       }
 
+      /* Capture optional Win32 GPU-ordered present sync before the pre-present
+       * submit consumes pWaitSemaphores. Only valid when no WSI blit command
+       * buffer is queued on top of the app's rendering work. */
+      for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+         VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
+         swapchain->win32_present_sync.valid = false;
+         swapchain->win32_present_sync.queue = VK_NULL_HANDLE;
+         swapchain->win32_present_sync.fence_id = 0;
+         swapchain->win32_present_sync.wait_val = 0;
+         if (results[i] == VK_SUCCESS &&
+             wsi->win32.get_present_sync != NULL &&
+             swapchain->blit.type == WSI_SWAPCHAIN_NO_BLIT &&
+             command_buffer_count == 0) {
+            uint64_t fid = 0, wval = 0;
+            if (wsi->win32.get_present_sync(vk_device_to_handle(dev),
+                                            vk_queue_to_handle(queue),
+                                            pPresentInfo->waitSemaphoreCount,
+                                            pPresentInfo->pWaitSemaphores,
+                                            &fid, &wval, NULL)) {
+               swapchain->win32_present_sync.valid = true;
+               swapchain->win32_present_sync.queue = vk_queue_to_handle(queue);
+               swapchain->win32_present_sync.fence_id = fid;
+               swapchain->win32_present_sync.wait_val = wval;
+            }
+         }
+      }
+
       const VkSubmitInfo2 submit_info = {
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
          .waitSemaphoreInfoCount = pPresentInfo->waitSemaphoreCount,

@@ -22,7 +22,7 @@
 #include "aurora_d3d11.h"
 #include "aurora_dxva_structs.h"
 #include "aurora_video_vp9.h"
-#include "asahi/lib/agx_d3dkmt_core.h"
+#include "aurora/lib/agx_d3dkmt_core.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 

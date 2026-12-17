@@ -64,7 +64,7 @@ vulkan_lite_runtime_deps = [
 # two HAVE_LIBDRM guards (util/libsync.h include + the fd-based sync-file
 # fallback paths, both fd/dma-buf-only and unreachable from the ntagx
 # provider) so it compiles clean without libdrm.
-with_drm_syncobj = dep_libdrm.found() or with_asahi_vk
+with_drm_syncobj = dep_libdrm.found() or with_aurora_vk
 if with_drm_syncobj
   vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
   if dep_libdrm.found()
@@ -227,7 +227,7 @@ libvulkan_lite_runtime = static_library(
   vulkan_lite_runtime_files,
   include_directories : [inc_include, inc_src],
   dependencies : vulkan_lite_runtime_deps,
-  c_args : [c_msvc_compat_args, soong_compat_c_args, vk_runtime_win32_args, '-DMESA_VK_LOG=@0@'.format(get_option('debug').to_int())],
+  c_args : [borealis_lto_args, c_msvc_compat_args, soong_compat_c_args, vk_runtime_win32_args, '-DMESA_VK_LOG=@0@'.format(get_option('debug').to_int())],
   gnu_symbol_visibility : 'hidden',
   build_by_default : false,
 )
@@ -317,7 +317,7 @@ libvulkan_runtime = static_library(
   [vulkan_runtime_files],
   include_directories : [inc_include, inc_src],
   dependencies : vulkan_runtime_deps,
-  c_args : [c_msvc_compat_args, soong_compat_c_args, vk_runtime_win32_args],
+  c_args : [borealis_lto_args, c_msvc_compat_args, soong_compat_c_args, vk_runtime_win32_args],
   gnu_symbol_visibility : 'hidden',
   build_by_default : false,
 )
@@ -368,6 +368,21 @@ if with_tests
     ),
     suite : ['vulkan'],
     timeout : 10,
+  )
+endif
+
+if with_tests
+  test(
+    'vk_pipeline_cache_dedup',
+    executable(
+      'vk_pipeline_cache_dedup_test',
+      'tests/vk_pipeline_cache_dedup_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_runtime_deps, idep_vulkan_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
+    ),
+    suite : ['vulkan'],
+    timeout : 30,
   )
 endif
 

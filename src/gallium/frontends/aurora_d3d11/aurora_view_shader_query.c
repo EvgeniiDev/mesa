@@ -10,9 +10,11 @@
 #include "sm5_tokens.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_constant_expressions.h"
 #include "compiler/nir/nir_xfb_info.h"
 #include "util/u_inlines.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -2583,6 +2585,359 @@ extract_signatures(const struct aurora_device *dev, mesa_shader_stage stage,
    }
 }
 
+#define AURORA_COPY_DETECT_MAX_SSA 128u
+
+static bool
+aurora_eval_nir_alu(const nir_alu_instr *alu,
+                    nir_const_value vals[AURORA_COPY_DETECT_MAX_SSA][NIR_MAX_VEC_COMPONENTS],
+                    const bool valid[AURORA_COPY_DETECT_MAX_SSA],
+                    unsigned float_controls_mode)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   if (alu->def.index >= AURORA_COPY_DETECT_MAX_SSA ||
+       alu->def.num_components > NIR_MAX_VEC_COMPONENTS ||
+       info->num_inputs > NIR_ALU_MAX_INPUTS)
+      return false;
+
+   nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
+   nir_const_value *src_ptrs[NIR_ALU_MAX_INPUTS];
+   memset(src, 0, sizeof(src));
+
+   for (unsigned i = 0; i < info->num_inputs; ++i) {
+      const nir_def *s = alu->src[i].src.ssa;
+      if (!s || s->index >= AURORA_COPY_DETECT_MAX_SSA || !valid[s->index])
+         return false;
+      unsigned ncomp = nir_ssa_alu_instr_src_components(alu, i);
+      if (ncomp > NIR_MAX_VEC_COMPONENTS)
+         return false;
+      for (unsigned j = 0; j < ncomp; ++j) {
+         unsigned sw = alu->src[i].swizzle[j];
+         if (sw >= s->num_components)
+            return false;
+         src[i][j] = vals[s->index][sw];
+      }
+      src_ptrs[i] = src[i];
+   }
+
+   unsigned bit_size = 0;
+   if (!nir_alu_type_get_type_size(info->output_type)) {
+      bit_size = alu->def.bit_size;
+   } else {
+      for (unsigned i = 0; i < info->num_inputs; ++i) {
+         if (!nir_alu_type_get_type_size(info->input_types[i])) {
+            bit_size = alu->src[i].src.ssa->bit_size;
+            break;
+         }
+      }
+   }
+   if (bit_size == 0)
+      bit_size = 32;
+
+   memset(vals[alu->def.index], 0, sizeof(vals[alu->def.index]));
+   nir_eval_const_opcode(alu->op, vals[alu->def.index], NULL,
+                         alu->def.num_components, bit_size, src_ptrs,
+                         float_controls_mode);
+   return true;
+}
+
+static bool
+aurora_vs_is_fullscreen_tri_copy(const nir_shader *nir)
+{
+   if (!nir || nir->info.stage != MESA_SHADER_VERTEX)
+      return false;
+   if (nir->info.outputs_written != BITFIELD64_BIT(VARYING_SLOT_POS) ||
+       nir->info.inputs_read != 0 ||
+       nir->info.num_ubos != 0 || nir->info.num_ssbos != 0 ||
+       nir->info.num_images != 0 || nir->info.writes_memory ||
+       !BITSET_IS_EMPTY(nir->info.textures_used))
+      return false;
+   BITSET_DECLARE(sv, SYSTEM_VALUE_MAX);
+   BITSET_COPY(sv, nir->info.system_values_read);
+   BITSET_CLEAR(sv, SYSTEM_VALUE_VERTEX_ID);
+   BITSET_CLEAR(sv, SYSTEM_VALUE_VERTEX_ID_ZERO_BASE);
+   BITSET_CLEAR(sv, SYSTEM_VALUE_FIRST_VERTEX);
+   if (!BITSET_IS_EMPTY(sv))
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint((nir_shader *)nir);
+   if (!impl || impl->ssa_alloc == 0 ||
+       impl->ssa_alloc > AURORA_COPY_DETECT_MAX_SSA ||
+       !exec_list_is_singular(&impl->body))
+      return false;
+   nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(&impl->body), node);
+   if (node->type != nir_cf_node_block)
+      return false;
+   nir_block *block = nir_cf_node_as_block(node);
+
+   float ndc[3][3];
+   for (uint32_t vid = 0; vid < 3u; ++vid) {
+      nir_const_value vals[AURORA_COPY_DETECT_MAX_SSA][NIR_MAX_VEC_COMPONENTS];
+      bool valid[AURORA_COPY_DETECT_MAX_SSA];
+      memset(valid, 0, sizeof(valid));
+      uint32_t pos_deref_idx = UINT32_MAX;
+      bool pos_written = false;
+      float clip[4] = { 0 };
+
+      nir_foreach_instr(instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_load_const: {
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            if (lc->def.index >= AURORA_COPY_DETECT_MAX_SSA ||
+                lc->def.num_components > NIR_MAX_VEC_COMPONENTS)
+               return false;
+            memcpy(vals[lc->def.index], lc->value,
+                   lc->def.num_components * sizeof(nir_const_value));
+            valid[lc->def.index] = true;
+            break;
+         }
+         case nir_instr_type_alu: {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (!aurora_eval_nir_alu(alu, vals, valid,
+                                     nir->info.float_controls_execution_mode))
+               return false;
+            valid[alu->def.index] = true;
+            break;
+         }
+         case nir_instr_type_deref: {
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type != nir_deref_type_var ||
+                d->modes != nir_var_shader_out ||
+                !d->var || d->var->data.location != VARYING_SLOT_POS)
+               return false;
+            pos_deref_idx = d->def.index;
+            break;
+         }
+         case nir_instr_type_intrinsic: {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_vertex_id ||
+                intr->intrinsic == nir_intrinsic_load_vertex_id_zero_base) {
+               if (intr->def.index >= AURORA_COPY_DETECT_MAX_SSA)
+                  return false;
+               vals[intr->def.index][0].u32 = vid;
+               valid[intr->def.index] = true;
+            } else if (intr->intrinsic == nir_intrinsic_load_first_vertex) {
+               if (intr->def.index >= AURORA_COPY_DETECT_MAX_SSA)
+                  return false;
+               vals[intr->def.index][0].u32 = 0u;
+               valid[intr->def.index] = true;
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               if (intr->src[0].ssa->index != pos_deref_idx ||
+                   nir_intrinsic_write_mask(intr) != 0xfu ||
+                   intr->src[1].ssa->num_components != 4 ||
+                   intr->src[1].ssa->bit_size != 32 ||
+                   intr->src[1].ssa->index >= AURORA_COPY_DETECT_MAX_SSA ||
+                   !valid[intr->src[1].ssa->index])
+                  return false;
+               for (unsigned c = 0; c < 4u; ++c)
+                  clip[c] = vals[intr->src[1].ssa->index][c].f32;
+               pos_written = true;
+            } else {
+               return false;
+            }
+            break;
+         }
+         case nir_instr_type_undef:
+            break;
+         default:
+            return false;
+         }
+      }
+      if (!pos_written || !isfinite(clip[0]) || !isfinite(clip[1]) ||
+          !isfinite(clip[2]) || !isfinite(clip[3]) || clip[3] <= 0.0f)
+         return false;
+      ndc[vid][0] = clip[0] / clip[3];
+      ndc[vid][1] = clip[1] / clip[3];
+      ndc[vid][2] = clip[2] / clip[3];
+      if (ndc[vid][2] < 0.0f || ndc[vid][2] > 1.0f)
+         return false;
+   }
+
+   float area2 = (ndc[1][0] - ndc[0][0]) * (ndc[2][1] - ndc[0][1]) -
+                 (ndc[1][1] - ndc[0][1]) * (ndc[2][0] - ndc[0][0]);
+   if (!isfinite(area2) || fabsf(area2) < 4.0f)
+      return false;
+   float sign = (area2 > 0.0f) ? 1.0f : -1.0f;
+   static const float corners[4][2] = {
+      { -1.0f, -1.0f }, { 1.0f, -1.0f }, { -1.0f, 1.0f }, { 1.0f, 1.0f },
+   };
+   for (unsigned ci = 0; ci < 4u; ++ci) {
+      float px = corners[ci][0], py = corners[ci][1];
+      for (unsigned e = 0; e < 3u; ++e) {
+         unsigned n = (e + 1u) % 3u;
+         float cross = (ndc[n][0] - ndc[e][0]) * (py - ndc[e][1]) -
+                       (ndc[n][1] - ndc[e][1]) * (px - ndc[e][0]);
+         if (cross * sign < -1e-4f)
+            return false;
+      }
+   }
+   return true;
+}
+
+static bool
+aurora_ps_is_point_copy_t0(const nir_shader *nir)
+{
+   if (!nir || nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   if (nir->info.outputs_written != BITFIELD64_BIT(FRAG_RESULT_DATA0) ||
+       (nir->info.inputs_read & ~BITFIELD64_BIT(VARYING_SLOT_POS)) != 0 ||
+       nir->info.num_ubos != 0 || nir->info.num_ssbos != 0 ||
+       nir->info.num_images != 0 || nir->info.writes_memory ||
+       nir->info.fs.uses_discard || nir->info.fs.uses_sample_shading ||
+       !nir->info.fs.origin_upper_left || nir->info.fs.pixel_center_integer)
+      return false;
+   BITSET_DECLARE(sv, SYSTEM_VALUE_MAX);
+   BITSET_COPY(sv, nir->info.system_values_read);
+   BITSET_CLEAR(sv, SYSTEM_VALUE_FRAG_COORD);
+   if (!BITSET_IS_EMPTY(sv))
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint((nir_shader *)nir);
+   if (!impl || impl->ssa_alloc == 0 ||
+       impl->ssa_alloc > AURORA_COPY_DETECT_MAX_SSA ||
+       !exec_list_is_singular(&impl->body))
+      return false;
+   nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(&impl->body), node);
+   if (node->type != nir_cf_node_block)
+      return false;
+   nir_block *block = nir_cf_node_as_block(node);
+
+   static const struct {
+      int32_t x, y;
+      float rgba[4];
+   } tests[4] = {
+      { 0, 0, { 0.125f, 0.375f, 0.625f, 0.875f } },
+      { 13, 29, { 0.9375f, 0.4375f, 0.1875f, 0.0625f } },
+      { 1023, 767, { 0.25f, 0.75f, 0.5f, 1.0f } },
+      { 2559, 1439, { 0.8125f, 0.1875f, 0.3125f, 0.6875f } },
+   };
+
+   for (unsigned ti = 0; ti < 4u; ++ti) {
+      nir_const_value vals[AURORA_COPY_DETECT_MAX_SSA][NIR_MAX_VEC_COMPONENTS];
+      bool valid[AURORA_COPY_DETECT_MAX_SSA];
+      memset(valid, 0, sizeof(valid));
+      uint32_t out_deref_idx = UINT32_MAX;
+      uint32_t pos_deref_idx = UINT32_MAX;
+      bool tex_seen = false;
+      bool out_written = false;
+      float out_rgba[4] = { 0 };
+
+      nir_foreach_instr(instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_load_const: {
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            if (lc->def.index >= AURORA_COPY_DETECT_MAX_SSA ||
+                lc->def.num_components > NIR_MAX_VEC_COMPONENTS)
+               return false;
+            memcpy(vals[lc->def.index], lc->value,
+                   lc->def.num_components * sizeof(nir_const_value));
+            valid[lc->def.index] = true;
+            break;
+         }
+         case nir_instr_type_alu: {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (!aurora_eval_nir_alu(alu, vals, valid,
+                                     nir->info.float_controls_execution_mode))
+               return false;
+            valid[alu->def.index] = true;
+            break;
+         }
+         case nir_instr_type_deref: {
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type != nir_deref_type_var || !d->var)
+               return false;
+            if (d->modes == nir_var_shader_out &&
+                d->var->data.location == FRAG_RESULT_DATA0) {
+               out_deref_idx = d->def.index;
+            } else if (d->modes == nir_var_shader_in &&
+                       d->var->data.location == VARYING_SLOT_POS) {
+               pos_deref_idx = d->def.index;
+            } else {
+               return false;
+            }
+            break;
+         }
+         case nir_instr_type_intrinsic: {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_frag_coord ||
+                (intr->intrinsic == nir_intrinsic_load_deref &&
+                 intr->src[0].ssa->index == pos_deref_idx)) {
+               if (intr->def.index >= AURORA_COPY_DETECT_MAX_SSA)
+                  return false;
+               vals[intr->def.index][0].f32 = (float)tests[ti].x;
+               vals[intr->def.index][1].f32 = (float)tests[ti].y;
+               vals[intr->def.index][2].f32 = 0.0f;
+               vals[intr->def.index][3].f32 = 1.0f;
+               valid[intr->def.index] = true;
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               if (intr->src[0].ssa->index != out_deref_idx ||
+                   nir_intrinsic_write_mask(intr) != 0xfu ||
+                   intr->src[1].ssa->num_components != 4 ||
+                   intr->src[1].ssa->bit_size != 32 ||
+                   intr->src[1].ssa->index >= AURORA_COPY_DETECT_MAX_SSA ||
+                   !valid[intr->src[1].ssa->index])
+                  return false;
+               for (unsigned c = 0; c < 4u; ++c)
+                  out_rgba[c] = vals[intr->src[1].ssa->index][c].f32;
+               out_written = true;
+            } else {
+               return false;
+            }
+            break;
+         }
+         case nir_instr_type_tex: {
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex_seen || tex->op != nir_texop_txf ||
+                tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+                tex->is_array || tex->is_shadow ||
+                tex->texture_index != 0u ||
+                tex->coord_components != 2u ||
+                tex->dest_type != nir_type_float32 ||
+                tex->def.num_components != 4u ||
+                tex->def.bit_size != 32u ||
+                tex->def.index >= AURORA_COPY_DETECT_MAX_SSA)
+               return false;
+            bool has_coord = false;
+            for (unsigned si = 0; si < tex->num_srcs; ++si) {
+               const nir_def *s = tex->src[si].src.ssa;
+               if (!s || s->index >= AURORA_COPY_DETECT_MAX_SSA || !valid[s->index])
+                  return false;
+               if (tex->src[si].src_type == nir_tex_src_coord) {
+                  if (s->num_components < 2u ||
+                      vals[s->index][0].i32 != tests[ti].x ||
+                      vals[s->index][1].i32 != tests[ti].y)
+                     return false;
+                  has_coord = true;
+               } else if (tex->src[si].src_type == nir_tex_src_lod) {
+                  if (vals[s->index][0].i32 != 0)
+                     return false;
+               } else {
+                  return false;
+               }
+            }
+            if (!has_coord)
+               return false;
+            for (unsigned c = 0; c < 4u; ++c)
+               vals[tex->def.index][c].f32 = tests[ti].rgba[c];
+            valid[tex->def.index] = true;
+            tex_seen = true;
+            break;
+         }
+         case nir_instr_type_undef:
+            break;
+         default:
+            return false;
+         }
+      }
+      if (!tex_seen || !out_written)
+         return false;
+      for (unsigned c = 0; c < 4u; ++c) {
+         if (out_rgba[c] != tests[ti].rgba[c])
+            return false;
+      }
+   }
+   return true;
+}
+
 static void
 create_shader_common(struct aurora_device *dev, mesa_shader_stage stage,
                      const UINT *pCode, struct aurora_shader *sh,
@@ -2642,6 +2997,7 @@ create_shader_common(struct aurora_device *dev, mesa_shader_stage stage,
       cso.type = PIPE_SHADER_IR_NIR;
       cso.ir.nir = nir;
       if (stage == MESA_SHADER_VERTEX) {
+         sh->is_fullscreen_tri_copy = aurora_vs_is_fullscreen_tri_copy(nir);
          /* Default precompile hint to HW VS -> FS (skips unused compute-VS
           * precompile variant; GS/TES/SO still compiles on demand if bound). */
          if (nir->info.next_stage == MESA_SHADER_NONE)
@@ -2649,6 +3005,7 @@ create_shader_common(struct aurora_device *dev, mesa_shader_stage stage,
          sh->cso = dev->pctx->create_vs_state(dev->pctx, &cso);
       }
       else if (stage == MESA_SHADER_FRAGMENT) {
+         sh->is_point_copy_t0 = aurora_ps_is_point_copy_t0(nir);
          sh->ps_nir = nir_shader_clone(NULL, nir);
          sh->cso = dev->pctx->create_fs_state(dev->pctx, &cso);
       } else if (stage == MESA_SHADER_GEOMETRY && dev->pctx->create_gs_state)

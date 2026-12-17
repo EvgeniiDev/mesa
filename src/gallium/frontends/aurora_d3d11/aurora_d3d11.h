@@ -34,9 +34,9 @@
 #include "util/format/u_format.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
-#include "asahi/lib/agx_d3dkmt.h"
-#include "gallium/drivers/asahi/agx_public.h"
-#include "asahi/lib/agx_perfstats.h"
+#include "aurora/lib/agx_d3dkmt.h"
+#include "gallium/drivers/aurora/agx_public.h"
+#include "aurora/lib/agx_perfstats.h"
 
 extern bool agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out,
                                           uint32_t capacity, uint32_t *count);
@@ -350,6 +350,8 @@ struct aurora_shader {
    uint8_t a8_mask;
    bool so_no_rasterized_stream;
    bool has_so_decls; /* GS created WithStreamOutput with >= 1 entry */
+   bool is_fullscreen_tri_copy; /* VS emits 3-vert fullscreen triangle covering NDC [-1,1]^2 */
+   bool is_point_copy_t0;       /* PS returns t0.Load(int3(SV_Position.xy, 0)) verbatim */
    /* VS/DS pass-through Stream Output GS state (cached by primitive class:
     * [0]=POINTS, [1]=LINES, [2]=TRIANGLES). */
    bool is_so_passthrough;

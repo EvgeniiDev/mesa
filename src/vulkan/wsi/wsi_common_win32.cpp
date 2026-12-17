@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "util/cnd_monotonic.h"
+#include "util/os_time.h"
 #include "util/u_debug.h"
 #include "util/timespec.h"
 #include "util/u_thread.h"
@@ -41,6 +42,7 @@
 #include <dxgi1_4.h>
 #include <dxgi1_5.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <directx/d3d12.h>
 #include <dxguids/dxguids.h>
 
@@ -68,11 +70,23 @@ struct wsi_win32 {
       bool lock_init;
       bool init_failed;
       bool allow_tearing;
+      bool single_fifo_ordered;
+      bool is_aurora_agx;
       uint32_t dev_gen;
       HMODULE d3d11_mod;
+      HMODULE d3dcompiler_mod;
       ID3D11Device *dev;
+      ID3D11Device5 *dev5;
       ID3D11DeviceContext *ctx;
+      ID3D11DeviceContext4 *ctx4;
       IDXGIFactory4 *factory;
+      bool blit_init_tried;
+      bool blit_ready;
+      ID3D11VertexShader *blit_vs;
+      ID3D11PixelShader *blit_ps;
+      ID3D11RasterizerState *blit_rs;
+      ID3D11BlendState *blit_bs;
+      ID3D11DepthStencilState *blit_ds;
    } d3d11;
 };
 
@@ -91,8 +105,10 @@ struct wsi_win32_image {
    } dxgi;
    struct {
       ID3D11Texture2D *shared_tex;
+      ID3D11ShaderResourceView *shared_srv;
       ID3D11Query *copy_query;
       bool copy_pending;
+      uint64_t copy_done_val;
    } d3d11;
    struct {
       HDC dc;
@@ -126,7 +142,10 @@ struct wsi_win32_swapchain {
       bool is_child_wnd;
       bool retry_swapchain;
       bool present_err_logged;
+      bool needs_format_blit;
+      bool gpu_sync_err_logged;
       uint32_t dev_gen;
+      DXGI_FORMAT src_format;
       DXGI_FORMAT format;
       IDXGISwapChain1 *swapchain;
       HWND swapchain_hwnd;
@@ -135,6 +154,17 @@ struct wsi_win32_swapchain {
       bool present_stopping;
       uint32_t global_pins;
       ID3D11Texture2D *headless_target;
+      struct {
+         ID3D11Texture2D *tex;
+         ID3D11RenderTargetView *rtv;
+      } rtv_cache[8];
+      uint32_t rtv_cache_count;
+      ID3D11Fence *vk_fence;
+      uint64_t vk_fence_id;
+      ID3D11Fence *copy_done_fence;
+      HANDLE copy_done_event;
+      HANDLE present_wait_event;
+      uint64_t copy_fence_seq;
       bool present_thread_active;
       bool present_stop;
       thrd_t present_thread;
@@ -142,6 +172,10 @@ struct wsi_win32_swapchain {
       cnd_t present_cond;
       uint32_t present_queue[16];
       uint64_t present_id_queue[16];
+      bool present_sync_valid_queue[16];
+      VkQueue present_queue_vk[16];
+      uint64_t present_fence_id_queue[16];
+      uint64_t present_wait_val_queue[16];
       uint32_t present_head;
       uint32_t present_count;
       uint64_t completed_present_id;
@@ -445,8 +479,13 @@ wsi_win32_surface_get_formats(VkIcdSurfaceBase *icd_surface,
 
    VkFormat sorted_formats[ARRAY_SIZE(available_surface_formats)];
    get_sorted_vk_formats(wsi_device, sorted_formats);
+   const bool bgra_only = debug_get_bool_option("MESA_VK_WSI_BGRA_ONLY", false);
 
    for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
+      if (bgra_only &&
+          sorted_formats[i] != VK_FORMAT_B8G8R8A8_UNORM &&
+          sorted_formats[i] != VK_FORMAT_B8G8R8A8_SRGB)
+         continue;
       vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
          f->format = sorted_formats[i];
          f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
@@ -467,8 +506,13 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
 
    VkFormat sorted_formats[ARRAY_SIZE(available_surface_formats)];
    get_sorted_vk_formats(wsi_device, sorted_formats);
+   const bool bgra_only = debug_get_bool_option("MESA_VK_WSI_BGRA_ONLY", false);
 
    for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
+      if (bgra_only &&
+          sorted_formats[i] != VK_FORMAT_B8G8R8A8_UNORM &&
+          sorted_formats[i] != VK_FORMAT_B8G8R8A8_SRGB)
+         continue;
       vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
          assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
          f->surfaceFormat.format = sorted_formats[i];
@@ -558,7 +602,198 @@ wsi_win32_vk_to_dxgi_format(VkFormat fmt)
    }
 }
 
+static bool wsi_win32_trace_enabled(void);
 static void wsi_win32_diag_log(const char *fmt, ...);
+
+static void
+wsi_win32_d3d11_release_blit_pipeline_locked(struct wsi_win32 *wsi)
+{
+   if (wsi->d3d11.blit_ds) {
+      wsi->d3d11.blit_ds->Release();
+      wsi->d3d11.blit_ds = NULL;
+   }
+   if (wsi->d3d11.blit_bs) {
+      wsi->d3d11.blit_bs->Release();
+      wsi->d3d11.blit_bs = NULL;
+   }
+   if (wsi->d3d11.blit_rs) {
+      wsi->d3d11.blit_rs->Release();
+      wsi->d3d11.blit_rs = NULL;
+   }
+   if (wsi->d3d11.blit_ps) {
+      wsi->d3d11.blit_ps->Release();
+      wsi->d3d11.blit_ps = NULL;
+   }
+   if (wsi->d3d11.blit_vs) {
+      wsi->d3d11.blit_vs->Release();
+      wsi->d3d11.blit_vs = NULL;
+   }
+   wsi->d3d11.blit_init_tried = false;
+   wsi->d3d11.blit_ready = false;
+}
+
+static bool
+wsi_win32_d3d11_ensure_blit_pipeline_locked(struct wsi_win32 *wsi)
+{
+   if (wsi->d3d11.blit_ready)
+      return true;
+   if (wsi->d3d11.blit_init_tried || !wsi->d3d11.dev)
+      return false;
+   wsi->d3d11.blit_init_tried = true;
+
+   if (!wsi->d3d11.d3dcompiler_mod)
+      wsi->d3d11.d3dcompiler_mod = LoadLibraryA("d3dcompiler_47.dll");
+   if (!wsi->d3d11.d3dcompiler_mod)
+      return false;
+
+   typedef HRESULT (WINAPI *PFN_D3DCOMPILE)(
+      LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
+      LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
+   PFN_D3DCOMPILE compile_fn =
+      (PFN_D3DCOMPILE)GetProcAddress(wsi->d3d11.d3dcompiler_mod, "D3DCompile");
+   if (!compile_fn)
+      return false;
+
+   static const char vs_src[] =
+      "float4 main(uint id : SV_VertexID) : SV_Position {\n"
+      "   float2 p = float2((id == 2) ? 3.0f : -1.0f, (id == 1) ? -3.0f : 1.0f);\n"
+      "   return float4(p, 0.0f, 1.0f);\n"
+      "}\n";
+   static const char ps_src[] =
+      "Texture2D<float4> srcTex : register(t0);\n"
+      "float4 main(float4 pos : SV_Position) : SV_Target0 {\n"
+      "   return srcTex.Load(int3((int)pos.x, (int)pos.y, 0));\n"
+      "}\n";
+
+   ID3DBlob *vs_blob = NULL, *ps_blob = NULL;
+   HRESULT hr = compile_fn(vs_src, sizeof(vs_src) - 1, "wsi_vs", NULL, NULL,
+                           "main", "vs_4_0", 0, 0, &vs_blob, NULL);
+   if (SUCCEEDED(hr) && vs_blob) {
+      hr = compile_fn(ps_src, sizeof(ps_src) - 1, "wsi_ps", NULL, NULL,
+                      "main", "ps_4_0", 0, 0, &ps_blob, NULL);
+   }
+   if (SUCCEEDED(hr) && vs_blob && ps_blob) {
+      hr = wsi->d3d11.dev->CreateVertexShader(
+         vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), NULL,
+         &wsi->d3d11.blit_vs);
+   }
+   if (SUCCEEDED(hr) && wsi->d3d11.blit_vs) {
+      hr = wsi->d3d11.dev->CreatePixelShader(
+         ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), NULL,
+         &wsi->d3d11.blit_ps);
+   }
+   if (vs_blob) vs_blob->Release();
+   if (ps_blob) ps_blob->Release();
+
+   if (SUCCEEDED(hr)) {
+      D3D11_RASTERIZER_DESC rd = {};
+      rd.FillMode = D3D11_FILL_SOLID;
+      rd.CullMode = D3D11_CULL_NONE;
+      rd.DepthClipEnable = FALSE;
+      hr = wsi->d3d11.dev->CreateRasterizerState(&rd, &wsi->d3d11.blit_rs);
+   }
+   if (SUCCEEDED(hr)) {
+      D3D11_BLEND_DESC bd = {};
+      bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+      hr = wsi->d3d11.dev->CreateBlendState(&bd, &wsi->d3d11.blit_bs);
+   }
+   if (SUCCEEDED(hr)) {
+      D3D11_DEPTH_STENCIL_DESC dd = {};
+      dd.DepthEnable = FALSE;
+      dd.StencilEnable = FALSE;
+      hr = wsi->d3d11.dev->CreateDepthStencilState(&dd, &wsi->d3d11.blit_ds);
+   }
+   if (SUCCEEDED(hr) && wsi->d3d11.blit_vs && wsi->d3d11.blit_ps &&
+       wsi->d3d11.blit_rs && wsi->d3d11.blit_bs && wsi->d3d11.blit_ds) {
+      wsi->d3d11.blit_ready = true;
+      return true;
+   }
+   wsi_win32_d3d11_release_blit_pipeline_locked(wsi);
+   wsi->d3d11.blit_init_tried = true;
+   return false;
+}
+
+static void
+wsi_win32_d3d11_clear_rtv_cache_locked(struct wsi_win32_swapchain *chain)
+{
+   if (!chain)
+      return;
+   for (uint32_t i = 0; i < chain->d3d11.rtv_cache_count; i++) {
+      if (chain->d3d11.rtv_cache[i].rtv)
+         chain->d3d11.rtv_cache[i].rtv->Release();
+      chain->d3d11.rtv_cache[i].tex = NULL;
+      chain->d3d11.rtv_cache[i].rtv = NULL;
+   }
+   chain->d3d11.rtv_cache_count = 0;
+}
+
+static bool
+wsi_win32_d3d11_blit_rgba_to_bgra_locked(struct wsi_win32 *wsi,
+                                         struct wsi_win32_swapchain *chain,
+                                         ID3D11Texture2D *dst,
+                                         ID3D11ShaderResourceView *src_srv,
+                                         uint32_t width, uint32_t height)
+{
+   if (!wsi->d3d11.blit_ready || !wsi->d3d11.dev || !wsi->d3d11.ctx ||
+       !dst || !src_srv)
+      return false;
+
+   ID3D11RenderTargetView *rtv = NULL;
+   bool cached = false;
+   if (chain) {
+      for (uint32_t i = 0; i < chain->d3d11.rtv_cache_count; i++) {
+         if (chain->d3d11.rtv_cache[i].tex == dst &&
+             chain->d3d11.rtv_cache[i].rtv != NULL) {
+            rtv = chain->d3d11.rtv_cache[i].rtv;
+            cached = true;
+            break;
+         }
+      }
+   }
+   if (!rtv) {
+      HRESULT hr = wsi->d3d11.dev->CreateRenderTargetView(dst, NULL, &rtv);
+      if (FAILED(hr) || !rtv)
+         return false;
+      if (chain) {
+         if (chain->d3d11.rtv_cache_count >= ARRAY_SIZE(chain->d3d11.rtv_cache))
+            wsi_win32_d3d11_clear_rtv_cache_locked(chain);
+         uint32_t slot = chain->d3d11.rtv_cache_count++;
+         chain->d3d11.rtv_cache[slot].tex = dst;
+         chain->d3d11.rtv_cache[slot].rtv = rtv;
+         cached = true;
+      }
+   }
+
+   ID3D11DeviceContext *ctx = wsi->d3d11.ctx;
+   D3D11_VIEWPORT vp = {};
+   vp.TopLeftX = 0.0f;
+   vp.TopLeftY = 0.0f;
+   vp.Width = (FLOAT)width;
+   vp.Height = (FLOAT)height;
+   vp.MinDepth = 0.0f;
+   vp.MaxDepth = 1.0f;
+   static const FLOAT blend_factor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+   ctx->OMSetRenderTargets(1, &rtv, NULL);
+   ctx->RSSetViewports(1, &vp);
+   ctx->RSSetState(wsi->d3d11.blit_rs);
+   ctx->OMSetBlendState(wsi->d3d11.blit_bs, blend_factor, 0xffffffffu);
+   ctx->OMSetDepthStencilState(wsi->d3d11.blit_ds, 0);
+   ctx->IASetInputLayout(NULL);
+   ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   ctx->VSSetShader(wsi->d3d11.blit_vs, NULL, 0);
+   ctx->PSSetShader(wsi->d3d11.blit_ps, NULL, 0);
+   ctx->PSSetShaderResources(0, 1, &src_srv);
+   ctx->Draw(3, 0);
+
+   ID3D11ShaderResourceView *null_srv = NULL;
+   ID3D11RenderTargetView *null_rtv = NULL;
+   ctx->PSSetShaderResources(0, 1, &null_srv);
+   ctx->OMSetRenderTargets(1, &null_rtv, NULL);
+   if (!cached)
+      rtv->Release();
+   return true;
+}
 
 static bool
 wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
@@ -602,6 +837,7 @@ wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
     * whose LUID is the Vulkan device's, and fall back to the GDI path when
     * there is none or it has no D3D11 device. */
    IDXGIAdapter1 *match = NULL;
+   UINT match_vendor_id = 0u;
    const struct wsi_device *wsi_device = wsi->wsi;
    if (wsi_device->win32.luid_valid) {
       typedef HRESULT (WINAPI *PFN_CREATE_DXGI_FACTORY1)(REFIID, void **);
@@ -619,6 +855,7 @@ wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
                 memcmp(&desc.AdapterLuid, wsi_device->win32.luid,
                        sizeof(desc.AdapterLuid)) == 0) {
                match = a;
+               match_vendor_id = desc.VendorId;
                break;
             }
             a->Release();
@@ -657,6 +894,11 @@ wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dxgi_dev))) &&
        SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) &&
        SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory)))) {
+      IDXGIDevice1 *dxgi_dev1 = NULL;
+      if (SUCCEEDED(dxgi_dev->QueryInterface(IID_PPV_ARGS(&dxgi_dev1)))) {
+         dxgi_dev1->SetMaximumFrameLatency(6u);
+         dxgi_dev1->Release();
+      }
       IDXGIFactory5 *factory5 = NULL;
       if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory5)))) {
          BOOL tearing = FALSE;
@@ -685,8 +927,32 @@ wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
    wsi->d3d11.ctx = ctx;
    wsi->d3d11.factory = factory;
    wsi->d3d11.allow_tearing = (allow_tearing != FALSE);
+   /* Apple Silicon Aurora WDDM reports VendorId 0x41525541 ("AURA"), 0x106B
+    * (Apple Inc.), or legacy synthetic 0x10005. All execute D3D11 and Vulkan
+    * submissions on a single ordered Node 0 FIFO with cross-device hardware
+    * barriers. */
+   wsi->d3d11.is_aurora_agx =
+      (match_vendor_id == 0x41525541u || match_vendor_id == 0x106Bu ||
+       match_vendor_id == 0x10005u);
+   wsi->d3d11.single_fifo_ordered = wsi->d3d11.is_aurora_agx;
+   wsi->d3d11.dev5 = NULL;
+   wsi->d3d11.ctx4 = NULL;
+   HRESULT hr5 = dev->QueryInterface(IID_PPV_ARGS(&wsi->d3d11.dev5));
+   HRESULT hr4 = ctx->QueryInterface(IID_PPV_ARGS(&wsi->d3d11.ctx4));
+   if (FAILED(hr5) || FAILED(hr4) || !wsi->d3d11.dev5 || !wsi->d3d11.ctx4) {
+      if (wsi->d3d11.dev5) { wsi->d3d11.dev5->Release(); wsi->d3d11.dev5 = NULL; }
+      if (wsi->d3d11.ctx4) { wsi->d3d11.ctx4->Release(); wsi->d3d11.ctx4 = NULL; }
+   }
    wsi->d3d11.dev_gen++;
    wsi->d3d11.init_failed = false;
+   if (wsi_win32_trace_enabled()) {
+      wsi_win32_diag_log("d3d11 vid=0x%x dev5=%d ctx4=%d tearing=%d fifo=%d\n",
+                         (unsigned)match_vendor_id,
+                         wsi->d3d11.dev5 != NULL ? 1 : 0,
+                         wsi->d3d11.ctx4 != NULL ? 1 : 0,
+                         (int)wsi->d3d11.allow_tearing,
+                         (int)wsi->d3d11.single_fifo_ordered);
+   }
    return true;
 }
 
@@ -695,6 +961,15 @@ wsi_win32_d3d11_recreate_device_locked(struct wsi_win32 *wsi, HRESULT reason)
 {
    wsi_win32_diag_log("d3d11 device removed (reason=0x%08lx gen=%u), recreating WSI device\n",
                       (unsigned long)reason, wsi->d3d11.dev_gen);
+   wsi_win32_d3d11_release_blit_pipeline_locked(wsi);
+   if (wsi->d3d11.ctx4) {
+      wsi->d3d11.ctx4->Release();
+      wsi->d3d11.ctx4 = NULL;
+   }
+   if (wsi->d3d11.dev5) {
+      wsi->d3d11.dev5->Release();
+      wsi->d3d11.dev5 = NULL;
+   }
    if (wsi->d3d11.factory) {
       wsi->d3d11.factory->Release();
       wsi->d3d11.factory = NULL;
@@ -751,58 +1026,9 @@ wsi_win32_d3d11_usable(const struct wsi_device *wsi_device)
    return wsi_win32_d3d11_ensure_device(wsi);
 }
 
-static VkResult
-wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
-                           const struct wsi_image_info *info,
-                           struct wsi_image *image)
+static bool
+wsi_win32_d3d11_is_linear_shared(void)
 {
-   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;
-   const struct wsi_device *wsi = chain->base.wsi;
-   struct wsi_win32 *wsi_win = chain->wsi;
-   struct wsi_win32_image *win32_image =
-      container_of(image, struct wsi_win32_image, base);
-
-   assert(chain->base.blit.type == WSI_SWAPCHAIN_IMAGE_BLIT);
-
-   const uint32_t width = info->create.extent.width;
-   const uint32_t height = info->create.extent.height;
-
-   D3D11_TEXTURE2D_DESC td = {};
-   td.Width = width;
-   td.Height = height;
-   td.MipLevels = 1;
-   td.ArraySize = 1;
-   td.Format = chain->d3d11.format;
-   td.SampleDesc.Count = 1;
-   td.Usage = D3D11_USAGE_DEFAULT;
-   td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-   td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-
-   HANDLE kmt_handle = NULL;
-   HRESULT hr = E_FAIL;
-   mtx_lock(&wsi_win->d3d11.lock);
-   if (wsi_win->d3d11.dev) {
-      hr = wsi_win->d3d11.dev->CreateTexture2D(
-         &td, NULL, &win32_image->d3d11.shared_tex);
-   }
-   if (SUCCEEDED(hr) && win32_image->d3d11.shared_tex) {
-      IDXGIResource *dxgi_res = NULL;
-      hr = win32_image->d3d11.shared_tex->QueryInterface(IID_PPV_ARGS(&dxgi_res));
-      if (SUCCEEDED(hr) && dxgi_res) {
-         hr = dxgi_res->GetSharedHandle(&kmt_handle);
-         dxgi_res->Release();
-      }
-      if (SUCCEEDED(hr)) {
-         D3D11_QUERY_DESC qd = {};
-         qd.Query = D3D11_QUERY_EVENT;
-         wsi_win->d3d11.dev->CreateQuery(&qd, &win32_image->d3d11.copy_query);
-      }
-   }
-   mtx_unlock(&wsi_win->d3d11.lock);
-
-   if (FAILED(hr) || !win32_image->d3d11.shared_tex || !kmt_handle)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
    /* Match the layout of the D3D11 driver that backed the shared texture:
     * - Triton/DXVK allocates MISC_SHARED textures with GPU-tiled OPTIMAL layout
     *   (uncompressed, matching this Vulkan driver's OPTIMAL image).
@@ -846,16 +1072,106 @@ wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
          native_aurora_d3d11 = true;
       }
    }
-   const bool linear_shared =
-      debug_get_bool_option("MESA_VK_WSI_D3D11_LINEAR_SHARED",
-                            native_aurora_d3d11);
-   uint32_t row_pitch = 0;
-   if (linear_shared) {
-      const uint32_t bpp = vk_format_get_blocksize(info->create.format);
-      const uint32_t raw_pitch = width * bpp;
-      row_pitch = (bpp == 4u && (raw_pitch & 15u) != 0u)
-                     ? ((raw_pitch + 127u) & ~127u) : raw_pitch;
+   return debug_get_bool_option("MESA_VK_WSI_D3D11_LINEAR_SHARED",
+                                native_aurora_d3d11);
+}
+
+static uint32_t
+wsi_win32_d3d11_linear_row_pitch(VkFormat format, uint32_t width)
+{
+   const uint32_t bpp = vk_format_get_blocksize(format);
+   const uint32_t raw_pitch = width * bpp;
+   return (bpp == 4u && (raw_pitch & 15u) != 0u)
+             ? ((raw_pitch + 127u) & ~127u) : raw_pitch;
+}
+
+static VkResult
+wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
+                           const struct wsi_image_info *info,
+                           struct wsi_image *image)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;
+   const struct wsi_device *wsi = chain->base.wsi;
+   struct wsi_win32 *wsi_win = chain->wsi;
+   struct wsi_win32_image *win32_image =
+      container_of(image, struct wsi_win32_image, base);
+
+   assert(chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT);
+
+   const uint32_t width = info->create.extent.width;
+   const uint32_t height = info->create.extent.height;
+
+   D3D11_TEXTURE2D_DESC td = {};
+   td.Width = width;
+   td.Height = height;
+   td.MipLevels = 1;
+   td.ArraySize = 1;
+   td.Format = chain->d3d11.src_format;
+   td.SampleDesc.Count = 1;
+   td.Usage = D3D11_USAGE_DEFAULT;
+   td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+   td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+   HANDLE kmt_handle = NULL;
+   HRESULT hr = E_FAIL;
+   mtx_lock(&wsi_win->d3d11.lock);
+   if (wsi_win->d3d11.dev) {
+      hr = wsi_win->d3d11.dev->CreateTexture2D(
+         &td, NULL, &win32_image->d3d11.shared_tex);
    }
+   if (SUCCEEDED(hr) && win32_image->d3d11.shared_tex) {
+      IDXGIResource *dxgi_res = NULL;
+      hr = win32_image->d3d11.shared_tex->QueryInterface(IID_PPV_ARGS(&dxgi_res));
+      if (SUCCEEDED(hr) && dxgi_res) {
+         hr = dxgi_res->GetSharedHandle(&kmt_handle);
+         dxgi_res->Release();
+      }
+      if (SUCCEEDED(hr) && chain->d3d11.needs_format_blit) {
+         wsi_win->d3d11.dev->CreateShaderResourceView(
+            win32_image->d3d11.shared_tex, NULL, &win32_image->d3d11.shared_srv);
+      }
+      if (SUCCEEDED(hr)) {
+         D3D11_QUERY_DESC qd = {};
+         qd.Query = D3D11_QUERY_EVENT;
+         wsi_win->d3d11.dev->CreateQuery(&qd, &win32_image->d3d11.copy_query);
+      }
+   }
+   mtx_unlock(&wsi_win->d3d11.lock);
+
+   if (FAILED(hr) || !win32_image->d3d11.shared_tex || !kmt_handle)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   if (chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT) {
+      VkMemoryRequirements reqs = {};
+      wsi->GetImageMemoryRequirements(chain->base.device, image->image, &reqs);
+
+      VkImportMemoryWin32HandleInfoKHR import_info = {
+         VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
+         nullptr,
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
+         kmt_handle,
+         nullptr,
+      };
+      VkMemoryDedicatedAllocateInfo dedicated_info = {
+         VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+         &import_info,
+         image->image,
+         VK_NULL_HANDLE,
+      };
+      VkMemoryAllocateInfo alloc_info = {
+         VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         &dedicated_info,
+         reqs.size,
+         info->select_image_memory_type(wsi, reqs.memoryTypeBits),
+      };
+
+      return wsi->AllocateMemory(chain->base.device, &alloc_info,
+                                 &chain->base.alloc, &image->memory);
+   }
+
+   const bool linear_shared = wsi_win32_d3d11_is_linear_shared();
+   const uint32_t row_pitch =
+      linear_shared ? wsi_win32_d3d11_linear_row_pitch(info->create.format, width) : 0u;
 
    VkExternalMemoryImageCreateInfo ext_mem = {
       VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
@@ -1029,8 +1345,13 @@ wsi_dxgi_image_needs_blit(const struct wsi_device *wsi,
                           const struct wsi_dxgi_image_params *params,
                           VkDevice device)
 {
-   if (wsi->win32.use_d3d11_dxgi)
-      return WSI_SWAPCHAIN_IMAGE_BLIT;
+   if (wsi->win32.use_d3d11_dxgi) {
+      if (params->storage_image)
+         return WSI_SWAPCHAIN_IMAGE_BLIT;
+      if (!debug_get_bool_option("MESA_VK_WSI_D3D11_DIRECT", true))
+         return WSI_SWAPCHAIN_IMAGE_BLIT;
+      return WSI_SWAPCHAIN_NO_BLIT;
+   }
    if (wsi->win32.requires_blits && wsi->win32.requires_blits(device))
       return WSI_SWAPCHAIN_IMAGE_BLIT;
    else if (params->storage_image)
@@ -1044,15 +1365,31 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
                          const struct wsi_dxgi_image_params *params,
                          struct wsi_image_info *info)
 {
+   const bool d3d11_direct =
+      chain->wsi->win32.use_d3d11_dxgi &&
+      chain->blit.type == WSI_SWAPCHAIN_NO_BLIT;
+   const VkExternalMemoryHandleTypeFlags handle_types =
+      d3d11_direct ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT : 0;
+
    VkResult result =
-      wsi_configure_image(chain, pCreateInfo, 0, info);
+      wsi_configure_image(chain, pCreateInfo, handle_types, info);
    if (result != VK_SUCCESS)
       return result;
 
    info->create_mem = chain->wsi->win32.use_d3d11_dxgi ?
       wsi_create_d3d11_image_mem : wsi_create_dxgi_image_mem;
 
-   if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+   if (d3d11_direct) {
+      const bool linear_shared = wsi_win32_d3d11_is_linear_shared();
+      info->create.tiling =
+         linear_shared ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+      if (linear_shared) {
+         info->wsi.explicit_linear_stride_B =
+            wsi_win32_d3d11_linear_row_pitch(pCreateInfo->imageFormat,
+                                             pCreateInfo->imageExtent.width);
+      }
+      info->select_image_memory_type = wsi_select_device_memory_type;
+   } else if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
       wsi_configure_image_blit_image(chain, info);
       info->select_image_memory_type = wsi_select_device_memory_type;
       info->select_blit_dst_memory_type = wsi_select_device_memory_type;
@@ -1122,7 +1459,7 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
       DeleteObject(image->sw.bmp);
    wsi_destroy_image(&chain->base, &image->base);
 
-   if (image->d3d11.copy_query || image->d3d11.shared_tex) {
+   if (image->d3d11.copy_query || image->d3d11.shared_srv || image->d3d11.shared_tex) {
       struct wsi_win32 *wsi_win = chain->wsi;
       if (wsi_win && wsi_win->d3d11.lock_init)
          mtx_lock(&wsi_win->d3d11.lock);
@@ -1130,11 +1467,16 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
          image->d3d11.copy_query->Release();
          image->d3d11.copy_query = NULL;
       }
+      if (image->d3d11.shared_srv) {
+         image->d3d11.shared_srv->Release();
+         image->d3d11.shared_srv = NULL;
+      }
       if (image->d3d11.shared_tex) {
          image->d3d11.shared_tex->Release();
          image->d3d11.shared_tex = NULL;
       }
       image->d3d11.copy_pending = false;
+      image->d3d11.copy_done_val = 0;
       if (wsi_win && wsi_win->d3d11.lock_init)
          mtx_unlock(&wsi_win->d3d11.lock);
    }
@@ -1234,10 +1576,21 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
    if (chain->dxgi)
       chain->dxgi->Release();
 
-   if (chain->d3d11.active || chain->d3d11.swapchain || chain->d3d11.headless_target) {
+   if (chain->d3d11.active || chain->d3d11.swapchain || chain->d3d11.headless_target ||
+       chain->d3d11.vk_fence || chain->d3d11.copy_done_fence) {
       struct wsi_win32 *wsi_win = chain->wsi;
       if (wsi_win && wsi_win->d3d11.lock_init)
          mtx_lock(&wsi_win->d3d11.lock);
+      if (chain->d3d11.vk_fence) {
+         chain->d3d11.vk_fence->Release();
+         chain->d3d11.vk_fence = NULL;
+         chain->d3d11.vk_fence_id = 0;
+      }
+      if (chain->d3d11.copy_done_fence) {
+         chain->d3d11.copy_done_fence->Release();
+         chain->d3d11.copy_done_fence = NULL;
+      }
+      wsi_win32_d3d11_clear_rtv_cache_locked(chain);
       if (chain->d3d11.swapchain) {
          chain->d3d11.swapchain->Release();
          chain->d3d11.swapchain = NULL;
@@ -1253,6 +1606,14 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
       }
       if (wsi_win && wsi_win->d3d11.lock_init)
          mtx_unlock(&wsi_win->d3d11.lock);
+   }
+   if (chain->d3d11.copy_done_event) {
+      CloseHandle(chain->d3d11.copy_done_event);
+      chain->d3d11.copy_done_event = NULL;
+   }
+   if (chain->d3d11.present_wait_event) {
+      CloseHandle(chain->d3d11.present_wait_event);
+      chain->d3d11.present_wait_event = NULL;
    }
 
    wsi_swapchain_finish(&chain->base);
@@ -1318,6 +1679,55 @@ wsi_win32_find_idle_image(struct wsi_win32_swapchain *chain,
       return false;
 
    uint32_t start = chain->next_acquire_idx % count;
+   if (chain->d3d11.active) {
+      /* Prefer an idle image whose D3D11 staging copy has already retired so
+       * acquire avoids stalling on an in-flight copy when another image is
+       * immediately reusable. */
+      struct wsi_win32 *wsi_win = chain->wsi;
+      for (uint32_t k = 0; k < count; k++) {
+         uint32_t i = (start + k) % count;
+         if (chain->images[i].state != WSI_IMAGE_IDLE)
+            continue;
+         if (chain->d3d11.copy_done_fence &&
+             chain->images[i].d3d11.copy_done_val > 0) {
+            if (chain->d3d11.copy_done_fence->GetCompletedValue() >=
+                chain->images[i].d3d11.copy_done_val) {
+               chain->images[i].d3d11.copy_done_val = 0;
+               *out_image_index = i;
+               chain->images[i].state = WSI_IMAGE_DRAWING;
+               chain->next_acquire_idx = (i + 1) % count;
+               return true;
+            }
+            continue;
+         }
+         if (!chain->images[i].d3d11.copy_pending ||
+             !chain->images[i].d3d11.copy_query) {
+            *out_image_index = i;
+            chain->images[i].state = WSI_IMAGE_DRAWING;
+            chain->next_acquire_idx = (i + 1) % count;
+            return true;
+         }
+         BOOL done = FALSE;
+         HRESULT qhr = S_FALSE;
+         mtx_lock(&wsi_win->d3d11.lock);
+         if (wsi_win->d3d11.ctx &&
+             chain->d3d11.dev_gen == wsi_win->d3d11.dev_gen) {
+            qhr = wsi_win->d3d11.ctx->GetData(
+               chain->images[i].d3d11.copy_query, &done, sizeof(done),
+               D3D11_ASYNC_GETDATA_DONOTFLUSH);
+         } else {
+            qhr = S_OK;
+         }
+         mtx_unlock(&wsi_win->d3d11.lock);
+         if (qhr != S_FALSE) {
+            chain->images[i].d3d11.copy_pending = false;
+            *out_image_index = i;
+            chain->images[i].state = WSI_IMAGE_DRAWING;
+            chain->next_acquire_idx = (i + 1) % count;
+            return true;
+         }
+      }
+   }
    for (uint32_t k = 0; k < count; k++) {
       uint32_t i = (start + k) % count;
       if (chain->images[i].state == WSI_IMAGE_IDLE) {
@@ -1394,31 +1804,102 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
       VkResult res = wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
       if (res == VK_SUCCESS && chain->d3d11.active) {
          struct wsi_win32_image *img = &chain->images[*image_index];
-         if (img->d3d11.copy_pending && img->d3d11.copy_query) {
-            struct wsi_win32 *wsi_win = chain->wsi;
-            mtx_lock(&wsi_win->d3d11.lock);
-            if (wsi_win->d3d11.ctx && chain->d3d11.dev_gen == wsi_win->d3d11.dev_gen) {
-               BOOL done = FALSE;
-               HRESULT qhr = wsi_win->d3d11.ctx->GetData(
-                  img->d3d11.copy_query, &done, sizeof(done),
-                  D3D11_ASYNC_GETDATA_DONOTFLUSH);
-               if (qhr == S_FALSE) {
-                  wsi_win->d3d11.ctx->Flush();
-                  for (unsigned spin = 0; spin < 640u && qhr == S_FALSE; spin++) {
-                     if (spin < 64u)
-                        YieldProcessor();
-                     else if (spin < 128u)
-                        SwitchToThread();
-                     else
-                        Sleep(1);
-                     qhr = wsi_win->d3d11.ctx->GetData(
-                        img->d3d11.copy_query, &done, sizeof(done),
-                        D3D11_ASYNC_GETDATA_DONOTFLUSH);
+         if (chain->d3d11.copy_done_fence && img->d3d11.copy_done_val > 0) {
+            const uint64_t need = img->d3d11.copy_done_val;
+            if (chain->d3d11.copy_done_fence->GetCompletedValue() < need) {
+               if (chain->d3d11.copy_done_event) {
+                  ResetEvent(chain->d3d11.copy_done_event);
+                  if (SUCCEEDED(chain->d3d11.copy_done_fence->SetEventOnCompletion(
+                         need, chain->d3d11.copy_done_event))) {
+                     WaitForSingleObject(chain->d3d11.copy_done_event, 500);
                   }
                }
             }
-            img->d3d11.copy_pending = false;
+            img->d3d11.copy_done_val = 0;
+         } else if (!chain->wsi->d3d11.single_fifo_ordered &&
+                    img->d3d11.copy_pending && img->d3d11.copy_query) {
+            struct wsi_win32 *wsi_win = chain->wsi;
+            HRESULT qhr = S_OK;
+            BOOL done = FALSE;
+            mtx_lock(&wsi_win->d3d11.lock);
+            if (wsi_win->d3d11.ctx && chain->d3d11.dev_gen == wsi_win->d3d11.dev_gen) {
+               qhr = wsi_win->d3d11.ctx->GetData(
+                  img->d3d11.copy_query, &done, sizeof(done),
+                  D3D11_ASYNC_GETDATA_DONOTFLUSH);
+               if (qhr == S_FALSE)
+                  wsi_win->d3d11.ctx->Flush();
+            }
             mtx_unlock(&wsi_win->d3d11.lock);
+
+            if (qhr == S_FALSE) {
+               LARGE_INTEGER qpc_freq = {}, t0 = {}, now = {};
+               bool has_qpc = QueryPerformanceFrequency(&qpc_freq) && qpc_freq.QuadPart > 0;
+               if (has_qpc)
+                  QueryPerformanceCounter(&t0);
+               LONGLONG spin_budget = has_qpc ? (qpc_freq.QuadPart * 2000ll) / 1000000ll : 0;
+               LONGLONG max_wait = has_qpc ? (qpc_freq.QuadPart * 500ll) / 1000ll : 0;
+               HANDLE hr_timer = NULL;
+               bool hr_timer_tried = false;
+               for (unsigned iter = 0; qhr == S_FALSE; iter++) {
+                  if (has_qpc) {
+                     QueryPerformanceCounter(&now);
+                     LONGLONG elapsed = now.QuadPart - t0.QuadPart;
+                     if (elapsed >= max_wait)
+                        break;
+                     if (elapsed < spin_budget) {
+                        if (iter < 64u) {
+                           for (unsigned k = 0; k < 16u; k++)
+                              YieldProcessor();
+                        } else {
+                           SwitchToThread();
+                        }
+                     } else {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#endif
+                        if (!hr_timer_tried) {
+                           hr_timer_tried = true;
+                           hr_timer = CreateWaitableTimerExW(
+                              NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                              TIMER_ALL_ACCESS);
+                        }
+                        if (hr_timer != NULL) {
+                           LARGE_INTEGER due;
+                           due.QuadPart = -2000ll; /* 200 us high-res wait instead of 15.6 ms Sleep(1) */
+                           if (SetWaitableTimer(hr_timer, &due, 0, NULL, NULL, FALSE))
+                              WaitForSingleObject(hr_timer, 1);
+                           else
+                              SwitchToThread();
+                        } else {
+                           Sleep(1);
+                        }
+                     }
+                  } else {
+                     if (iter >= 640u)
+                        break;
+                     if (iter < 64u)
+                        YieldProcessor();
+                     else if (iter < 128u)
+                        SwitchToThread();
+                     else
+                        Sleep(1);
+                  }
+                  mtx_lock(&wsi_win->d3d11.lock);
+                  if (wsi_win->d3d11.ctx &&
+                      chain->d3d11.dev_gen == wsi_win->d3d11.dev_gen &&
+                      img->d3d11.copy_query) {
+                     qhr = wsi_win->d3d11.ctx->GetData(
+                        img->d3d11.copy_query, &done, sizeof(done),
+                        D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                  } else {
+                     qhr = S_OK;
+                  }
+                  mtx_unlock(&wsi_win->d3d11.lock);
+               }
+               if (hr_timer != NULL)
+                  CloseHandle(hr_timer);
+            }
+            img->d3d11.copy_pending = false;
          }
       }
       return res;
@@ -1492,31 +1973,103 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
 static VkResult
 wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
                             uint32_t image_index,
-                            uint64_t present_id)
+                            uint64_t present_id,
+                            bool has_gpu_sync,
+                            VkQueue sync_queue,
+                            uint64_t sync_fence_id,
+                            uint64_t sync_wait_val)
 {
    struct wsi_win32_image *image = &chain->images[image_index];
    const struct wsi_device *wsi = chain->base.wsi;
-   VkResult wait_res = wsi->WaitForFences(chain->base.device, 1,
-                                          &chain->base.fences[image_index],
-                                          VK_TRUE, UINT64_MAX);
-   if (wait_res != VK_SUCCESS) {
-      wsi_win32_set_image_idle(chain, image);
-      if (wait_res == VK_ERROR_DEVICE_LOST)
-         chain->status = wait_res;
-      if (chain->d3d11.present_wait_cond_init && present_id) {
-         mtx_lock(&chain->d3d11.present_mutex);
-         if (present_id > chain->d3d11.completed_present_id)
-            chain->d3d11.completed_present_id = present_id;
-         u_cnd_monotonic_broadcast(&chain->d3d11.present_wait_cond);
-         mtx_unlock(&chain->d3d11.present_mutex);
+   struct wsi_win32 *wsi_win = chain->wsi;
+
+   const bool try_gpu_sync =
+      has_gpu_sync &&
+      wsi->win32.get_present_sync != NULL &&
+      wsi_win->d3d11.dev5 != NULL &&
+      wsi_win->d3d11.ctx4 != NULL &&
+      chain->d3d11.copy_done_fence != NULL &&
+      debug_get_bool_option("MESA_VK_WSI_D3D11_GPU_SYNC", true);
+
+   bool used_gpu_sync = false;
+   if (try_gpu_sync) {
+      mtx_lock(&wsi_win->d3d11.lock);
+      if (wsi_win->d3d11.dev5 && wsi_win->d3d11.ctx4 &&
+          chain->d3d11.dev_gen == wsi_win->d3d11.dev_gen) {
+         if (sync_wait_val == 0) {
+            used_gpu_sync = true;
+         } else {
+            if (!chain->d3d11.vk_fence ||
+                chain->d3d11.vk_fence_id != sync_fence_id) {
+               if (chain->d3d11.vk_fence) {
+                  chain->d3d11.vk_fence->Release();
+                  chain->d3d11.vk_fence = NULL;
+                  chain->d3d11.vk_fence_id = 0;
+               }
+               void *nt_handle = NULL;
+               uint64_t tmp_id = 0, tmp_val = 0;
+               if (wsi->win32.get_present_sync(chain->base.device, sync_queue,
+                                               0, NULL, &tmp_id, &tmp_val,
+                                               &nt_handle) &&
+                   nt_handle != NULL) {
+                  HRESULT ohr = wsi_win->d3d11.dev5->OpenSharedFence(
+                     (HANDLE)nt_handle, IID_PPV_ARGS(&chain->d3d11.vk_fence));
+                  CloseHandle((HANDLE)nt_handle);
+                  if (SUCCEEDED(ohr) && chain->d3d11.vk_fence) {
+                     chain->d3d11.vk_fence_id = sync_fence_id;
+                     if (wsi_win32_trace_enabled()) {
+                        wsi_win32_diag_log("d3d11 OpenSharedFence OK fid=0x%llx\n",
+                                           (unsigned long long)sync_fence_id);
+                     }
+                  } else if (!chain->d3d11.gpu_sync_err_logged) {
+                     chain->d3d11.gpu_sync_err_logged = true;
+                     wsi_win32_diag_log("d3d11 OpenSharedFence FAILED hr=0x%08lx\n",
+                                        (unsigned long)ohr);
+                  }
+               }
+            }
+            if (chain->d3d11.vk_fence) {
+               /* Do not call vk_fence->GetCompletedValue() on a D3DKMT-shared
+                * fence opened via OpenSharedFence (d3d11.dll can leave its CPU
+                * VA unmapped on WDDM 2.1); Vulkan already checked ctx->fence_cpu
+                * before passing sync_wait_val > 0. */
+               HRESULT whr = wsi_win->d3d11.ctx4->Wait(
+                  chain->d3d11.vk_fence, sync_wait_val);
+               if (SUCCEEDED(whr)) {
+                  used_gpu_sync = true;
+               } else if (!chain->d3d11.gpu_sync_err_logged) {
+                  chain->d3d11.gpu_sync_err_logged = true;
+                  wsi_win32_diag_log("d3d11 ctx4->Wait FAILED hr=0x%08lx\n",
+                                     (unsigned long)whr);
+               }
+            }
+         }
       }
-      return wait_res;
+      if (!used_gpu_sync)
+         mtx_unlock(&wsi_win->d3d11.lock);
    }
 
-   struct wsi_win32 *wsi_win = chain->wsi;
-   VkResult ret = VK_SUCCESS;
+   if (!used_gpu_sync) {
+      VkResult wait_res = wsi->WaitForFences(chain->base.device, 1,
+                                             &chain->base.fences[image_index],
+                                             VK_TRUE, UINT64_MAX);
+      if (wait_res != VK_SUCCESS) {
+         wsi_win32_set_image_idle(chain, image);
+         if (wait_res == VK_ERROR_DEVICE_LOST)
+            chain->status = wait_res;
+         if (chain->d3d11.present_wait_cond_init && present_id) {
+            mtx_lock(&chain->d3d11.present_mutex);
+            if (present_id > chain->d3d11.completed_present_id)
+               chain->d3d11.completed_present_id = present_id;
+            u_cnd_monotonic_broadcast(&chain->d3d11.present_wait_cond);
+            mtx_unlock(&chain->d3d11.present_mutex);
+         }
+         return wait_res;
+      }
+      mtx_lock(&wsi_win->d3d11.lock);
+   }
 
-   mtx_lock(&wsi_win->d3d11.lock);
+   VkResult ret = VK_SUCCESS;
 
    if (!wsi_win->d3d11.dev || !wsi_win->d3d11.ctx ||
        chain->d3d11.dev_gen != wsi_win->d3d11.dev_gen) {
@@ -1548,7 +2101,7 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
          scd.Stereo = FALSE;
          scd.SampleDesc.Count = 1;
          scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-         scd.BufferCount = MAX2(MIN2(chain->base.image_count, 8u), 2u);
+         scd.BufferCount = MAX2(MIN2(chain->base.image_count + 1u, 8u), 4u);
          scd.Scaling = DXGI_SCALING_STRETCH;
          scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
          scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -1578,6 +2131,7 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
             chain->d3d11.retry_swapchain = false;
             attached_on_retry = true;
             if (chain->d3d11.headless_target) {
+               wsi_win32_d3d11_clear_rtv_cache_locked(chain);
                chain->d3d11.headless_target->Release();
                chain->d3d11.headless_target = NULL;
             }
@@ -1598,9 +2152,24 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
       dst->AddRef();
    }
 
+   uint64_t copy_sig_val = 0;
    if (SUCCEEDED(hr) && dst && image->d3d11.shared_tex) {
-      wsi_win->d3d11.ctx->CopyResource(dst, image->d3d11.shared_tex);
-      if (image->d3d11.copy_query) {
+      if (chain->d3d11.needs_format_blit && image->d3d11.shared_srv) {
+         wsi_win32_d3d11_blit_rgba_to_bgra_locked(
+            wsi_win, chain, dst, image->d3d11.shared_srv,
+            chain->extent.width, chain->extent.height);
+      } else {
+         wsi_win->d3d11.ctx->CopyResource(dst, image->d3d11.shared_tex);
+      }
+      if (used_gpu_sync && wsi_win->d3d11.ctx4 && chain->d3d11.copy_done_fence) {
+         copy_sig_val = ++chain->d3d11.copy_fence_seq;
+         if (SUCCEEDED(wsi_win->d3d11.ctx4->Signal(chain->d3d11.copy_done_fence,
+                                                   copy_sig_val))) {
+            image->d3d11.copy_done_val = copy_sig_val;
+         } else {
+            copy_sig_val = 0;
+         }
+      } else if (!wsi_win->d3d11.single_fifo_ordered && image->d3d11.copy_query) {
          wsi_win->d3d11.ctx->End(image->d3d11.copy_query);
          image->d3d11.copy_pending = true;
       }
@@ -1619,6 +2188,9 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
          present_flags |= DXGI_PRESENT_ALLOW_TEARING;
       }
       hr = chain->d3d11.swapchain->Present(sync_interval, present_flags);
+      if (wsi_win->d3d11.single_fifo_ordered &&
+          (FAILED(hr) || hr == DXGI_STATUS_OCCLUDED))
+         wsi_win->d3d11.ctx->Flush();
       if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
          HRESULT reason = wsi_win->d3d11.dev
             ? wsi_win->d3d11.dev->GetDeviceRemovedReason() : hr;
@@ -1683,6 +2255,15 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
    wsi_win32_set_image_idle(chain, image);
    chain->status = (ret == VK_ERROR_DEVICE_LOST) ? ret : VK_SUCCESS;
    if (chain->d3d11.present_wait_cond_init && present_id) {
+      if (used_gpu_sync && copy_sig_val > 0 && chain->d3d11.copy_done_fence &&
+          chain->d3d11.copy_done_fence->GetCompletedValue() < copy_sig_val &&
+          chain->d3d11.present_wait_event) {
+         ResetEvent(chain->d3d11.present_wait_event);
+         if (SUCCEEDED(chain->d3d11.copy_done_fence->SetEventOnCompletion(
+                copy_sig_val, chain->d3d11.present_wait_event))) {
+            WaitForSingleObject(chain->d3d11.present_wait_event, 500);
+         }
+      }
       mtx_lock(&chain->d3d11.present_mutex);
       if (present_id > chain->d3d11.completed_present_id)
          chain->d3d11.completed_present_id = present_id;
@@ -1707,12 +2288,17 @@ wsi_win32_d3d11_present_thread_main(void *arg)
       }
       uint32_t idx = chain->d3d11.present_queue[chain->d3d11.present_head];
       uint64_t pid = chain->d3d11.present_id_queue[chain->d3d11.present_head];
+      bool sync_ok = chain->d3d11.present_sync_valid_queue[chain->d3d11.present_head];
+      VkQueue sync_q = chain->d3d11.present_queue_vk[chain->d3d11.present_head];
+      uint64_t sync_fid = chain->d3d11.present_fence_id_queue[chain->d3d11.present_head];
+      uint64_t sync_wval = chain->d3d11.present_wait_val_queue[chain->d3d11.present_head];
       chain->d3d11.present_head = (chain->d3d11.present_head + 1u) % 16u;
       chain->d3d11.present_count--;
       cnd_broadcast(&chain->d3d11.present_cond);
       mtx_unlock(&chain->d3d11.present_mutex);
 
-      VkResult ret = wsi_win32_d3d11_present_one(chain, idx, pid);
+      VkResult ret = wsi_win32_d3d11_present_one(
+         chain, idx, pid, sync_ok, sync_q, sync_fid, sync_wval);
       if (ret != VK_SUCCESS) {
          mtx_lock(&chain->d3d11.present_mutex);
          if (chain->d3d11.last_present_result == VK_SUCCESS ||
@@ -1757,8 +2343,15 @@ wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
                               const VkPresentRegionKHR *damage)
 {
    (void)damage;
+   const bool sync_ok = chain->base.win32_present_sync.valid;
+   const VkQueue sync_q = chain->base.win32_present_sync.queue;
+   const uint64_t sync_fid = chain->base.win32_present_sync.fence_id;
+   const uint64_t sync_wval = chain->base.win32_present_sync.wait_val;
+   chain->base.win32_present_sync.valid = false;
+
    if (!chain->d3d11.present_thread_active)
-      return wsi_win32_d3d11_present_one(chain, image_index, present_id);
+      return wsi_win32_d3d11_present_one(chain, image_index, present_id,
+                                         sync_ok, sync_q, sync_fid, sync_wval);
 
    mtx_lock(&chain->acquire_mutex);
    image->state = WSI_IMAGE_QUEUED;
@@ -1770,6 +2363,10 @@ wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
    uint32_t tail = (chain->d3d11.present_head + chain->d3d11.present_count) % 16u;
    chain->d3d11.present_queue[tail] = image_index;
    chain->d3d11.present_id_queue[tail] = present_id;
+   chain->d3d11.present_sync_valid_queue[tail] = sync_ok;
+   chain->d3d11.present_queue_vk[tail] = sync_q;
+   chain->d3d11.present_fence_id_queue[tail] = sync_fid;
+   chain->d3d11.present_wait_val_queue[tail] = sync_wval;
    chain->d3d11.present_count++;
    VkResult ret = chain->d3d11.last_present_result;
    if (ret == VK_SUBOPTIMAL_KHR)
@@ -1977,9 +2574,23 @@ wsi_win32_surface_create_swapchain_d3d11(
    const bool is_child_wnd = valid_hwnd && ((wnd_style & WS_CHILD) != 0);
 
    chain->d3d11.active = true;
-   chain->d3d11.format = wsi_win32_vk_to_dxgi_format(create_info->imageFormat);
+   chain->d3d11.src_format = wsi_win32_vk_to_dxgi_format(create_info->imageFormat);
+   chain->d3d11.format = chain->d3d11.src_format;
+   chain->d3d11.needs_format_blit = false;
+   if (wsi->d3d11.is_aurora_agx && !is_child_wnd &&
+       chain->d3d11.src_format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+       debug_get_bool_option("MESA_VK_WSI_D3D11_BGRA_PROMOTE", true)) {
+      mtx_lock(&wsi->d3d11.lock);
+      bool ok = wsi_win32_d3d11_ensure_blit_pipeline_locked(wsi);
+      mtx_unlock(&wsi->d3d11.lock);
+      if (ok) {
+         chain->d3d11.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+         chain->d3d11.needs_format_blit = true;
+      }
+   }
    chain->d3d11.is_child_wnd = is_child_wnd;
-   chain->d3d11.allow_tearing = !is_child_wnd && wsi->d3d11.allow_tearing;
+   chain->d3d11.allow_tearing =
+      !is_child_wnd && wsi->d3d11.allow_tearing;
    chain->base.set_present_mode = wsi_win32_d3d11_set_present_mode;
 
    DXGI_SWAP_CHAIN_DESC1 scd = {};
@@ -1989,7 +2600,7 @@ wsi_win32_surface_create_swapchain_d3d11(
    scd.Stereo = FALSE;
    scd.SampleDesc.Count = 1;
    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-   scd.BufferCount = MAX2(MIN2(create_info->minImageCount, 8u), 2u);
+   scd.BufferCount = MAX2(MIN2(create_info->minImageCount + 1u, 8u), 4u);
    scd.Scaling = DXGI_SCALING_STRETCH;
    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
    scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -2069,6 +2680,7 @@ wsi_win32_surface_create_swapchain_d3d11(
       if (ow && ow->d3d11.lock_init)
          mtx_lock(&ow->d3d11.lock);
       if (old_chain->d3d11.swapchain && old_chain->d3d11.swapchain_hwnd == hwnd) {
+         wsi_win32_d3d11_clear_rtv_cache_locked(old_chain);
          old_chain->d3d11.swapchain->Release();
          old_chain->d3d11.swapchain = NULL;
          old_chain->d3d11.swapchain_hwnd = NULL;
@@ -2088,6 +2700,7 @@ wsi_win32_surface_create_swapchain_d3d11(
       if (ow && ow->d3d11.lock_init)
          mtx_lock(&ow->d3d11.lock);
       if (it->d3d11.swapchain && it->d3d11.swapchain_hwnd == hwnd) {
+         wsi_win32_d3d11_clear_rtv_cache_locked(it);
          it->d3d11.swapchain->Release();
          it->d3d11.swapchain = NULL;
          it->d3d11.swapchain_hwnd = NULL;
@@ -2108,6 +2721,7 @@ wsi_win32_surface_create_swapchain_d3d11(
    }
    if (old_chain && old_chain->wsi == wsi && old_chain->d3d11.swapchain &&
        old_chain->d3d11.swapchain_hwnd == hwnd) {
+      wsi_win32_d3d11_clear_rtv_cache_locked(old_chain);
       if (old_chain->d3d11.dev_gen == wsi->d3d11.dev_gen) {
          reused_sc = old_chain->d3d11.swapchain;
       } else {
@@ -2123,10 +2737,12 @@ wsi_win32_surface_create_swapchain_d3d11(
           it->d3d11.swapchain_hwnd != hwnd)
          continue;
       if (!reused_sc && it->d3d11.dev_gen == wsi->d3d11.dev_gen) {
+         wsi_win32_d3d11_clear_rtv_cache_locked(it);
          reused_sc = it->d3d11.swapchain;
          it->d3d11.swapchain = NULL;
          it->d3d11.swapchain_hwnd = NULL;
       } else {
+         wsi_win32_d3d11_clear_rtv_cache_locked(it);
          it->d3d11.swapchain->Release();
          it->d3d11.swapchain = NULL;
          it->d3d11.swapchain_hwnd = NULL;
@@ -2220,13 +2836,43 @@ wsi_win32_surface_create_swapchain_d3d11(
    }
 
    chain->d3d11.dev_gen = wsi->d3d11.dev_gen;
+   if (wsi->d3d11.dev5 && wsi->d3d11.ctx4) {
+      if (SUCCEEDED(wsi->d3d11.dev5->CreateFence(
+             0, D3D11_FENCE_FLAG_NONE,
+             IID_PPV_ARGS(&chain->d3d11.copy_done_fence)))) {
+         chain->d3d11.copy_done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+         chain->d3d11.present_wait_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+         if (!chain->d3d11.copy_done_event || !chain->d3d11.present_wait_event) {
+            if (chain->d3d11.copy_done_event) {
+               CloseHandle(chain->d3d11.copy_done_event);
+               chain->d3d11.copy_done_event = NULL;
+            }
+            if (chain->d3d11.present_wait_event) {
+               CloseHandle(chain->d3d11.present_wait_event);
+               chain->d3d11.present_wait_event = NULL;
+            }
+            chain->d3d11.copy_done_fence->Release();
+            chain->d3d11.copy_done_fence = NULL;
+         }
+      }
+   }
    if (SUCCEEDED(hr) && chain->d3d11.swapchain) {
       chain->d3d11.swapchain_hwnd = hwnd;
       chain->d3d11.retry_swapchain = false;
       wsi->d3d11.factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
       if (!reused_ok && wsi_win32_trace_enabled()) {
-         wsi_win32_diag_log("d3d11 CreateSwapChainForHwnd OK hwnd=%p %ux%u child=%d effect=%u\n",
-                            (void *)hwnd, scd.Width, scd.Height, (int)is_child_wnd,
+         wsi_win32_diag_log("d3d11 CreateSwapChainForHwnd OK hwnd=%p %ux%u srcFmt=%u scFmt=%u blit=%d gpuFence=%d imgs=%u bufs=%u mode=%u tear=%d flags=0x%x child=%d effect=%u\n",
+                            (void *)hwnd, scd.Width, scd.Height,
+                            (unsigned)chain->d3d11.src_format,
+                            (unsigned)scd.Format,
+                            (int)chain->d3d11.needs_format_blit,
+                            chain->d3d11.copy_done_fence != NULL ? 1 : 0,
+                            (unsigned)create_info->minImageCount,
+                            (unsigned)scd.BufferCount,
+                            (unsigned)chain->base.present_mode,
+                            (int)chain->d3d11.allow_tearing,
+                            (unsigned)scd.Flags,
+                            (int)is_child_wnd,
                             (unsigned)scd.SwapEffect);
       }
    } else {
@@ -2533,12 +3179,19 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
    if (!wsi)
       return;
 
+   wsi_win32_d3d11_release_blit_pipeline_locked(wsi);
+   if (wsi->d3d11.ctx4)
+      wsi->d3d11.ctx4->Release();
+   if (wsi->d3d11.dev5)
+      wsi->d3d11.dev5->Release();
    if (wsi->d3d11.factory)
       wsi->d3d11.factory->Release();
    if (wsi->d3d11.ctx)
       wsi->d3d11.ctx->Release();
    if (wsi->d3d11.dev)
       wsi->d3d11.dev->Release();
+   if (wsi->d3d11.d3dcompiler_mod)
+      FreeLibrary(wsi->d3d11.d3dcompiler_mod);
    if (wsi->d3d11.d3d11_mod)
       FreeLibrary(wsi->d3d11.d3d11_mod);
    if (wsi->d3d11.lock_init)
