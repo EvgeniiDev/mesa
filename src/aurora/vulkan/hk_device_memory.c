@@ -834,8 +834,32 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * Exclude them from ambient per-submit v6 read_ranges so host-copied
        * textures do not permanently occupy the cached_mappable_wc budget. */
       if (!handle_types &&
-          !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+          !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
          flags |= AGX_BO_NO_AMBIENT_CPU_READ | AGX_BO_NO_CONSERVATIVE_WRITE;
+#ifdef _WIN32
+         /* Without VK_EXT_host_image_copy (or on dedicated allocations that
+          * cannot be host-image-copied), private DEVICE_LOCAL-only memory is
+          * never CPU-mapped. Passing AGX_BO_NO_CPU_MAP lets KMD mark
+          * Plan.cpu_visible = 0 so fragmented UMA shadow slabs for textures,
+          * meshes, and render targets skip source-page copy-in/copy-out. */
+         bool may_host_image_copy =
+            dev->vk.enabled_extensions.EXT_host_image_copy ||
+            dev->vk.enabled_features.hostImageCopy;
+         if (may_host_image_copy && dedicated_info != NULL) {
+            if (dedicated_info->buffer != VK_NULL_HANDLE &&
+                dedicated_info->image == VK_NULL_HANDLE) {
+               may_host_image_copy = false;
+            } else if (dedicated_info->image != VK_NULL_HANDLE) {
+               VK_FROM_HANDLE(hk_image, ded_img, dedicated_info->image);
+               if (ded_img != NULL &&
+                   !(ded_img->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+                  may_host_image_copy = false;
+            }
+         }
+         if (!may_host_image_copy)
+            flags |= AGX_BO_NO_CPU_MAP;
+#endif
+      }
       /* Pure DEVICE_LOCAL (non-HOST_VISIBLE) private allocations on drm/aurora
        * are never CPU-mapped and use GPU L2 + SLC write-back caching. External
        * and WSI scanout allocations always stay uncached. */
@@ -1085,8 +1109,8 @@ fail_alloc:
 void *
 hk_device_memory_copy_map(struct hk_device_memory *mem)
 {
-   /* GPU-cached (PTE_ATTR_CACHED) memory is non-coherent with CPU access. */
-   if (mem->bo && (mem->bo->flags & AGX_BO_GPU_CACHED))
+   /* GPU-cached (PTE_ATTR_CACHED) and NO_CPU_MAP memory cannot be CPU-mapped. */
+   if (mem->bo && (mem->bo->flags & (AGX_BO_GPU_CACHED | AGX_BO_NO_CPU_MAP)))
       return NULL;
 
    void *map = p_atomic_read(&mem->copy_map);
