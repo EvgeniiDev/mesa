@@ -74,6 +74,7 @@ struct wsi_win32 {
       bool is_aurora_agx;
       uint32_t dev_gen;
       HMODULE d3d11_mod;
+      HMODULE dxgi_mod;
       HMODULE d3dcompiler_mod;
       ID3D11Device *dev;
       ID3D11Device5 *dev5;
@@ -632,6 +633,30 @@ wsi_win32_d3d11_release_blit_pipeline_locked(struct wsi_win32 *wsi)
    wsi->d3d11.blit_ready = false;
 }
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
+static HMODULE
+wsi_win32_load_system32_dll(const char *dll_name)
+{
+   char sysdir[MAX_PATH];
+   UINT len = GetSystemDirectoryA(sysdir, sizeof(sysdir));
+   if (len > 0 && len < sizeof(sysdir)) {
+      char fullpath[MAX_PATH + 64];
+      int n = snprintf(fullpath, sizeof(fullpath), "%s\\%s", sysdir, dll_name);
+      if (n > 0 && (size_t)n < sizeof(fullpath)) {
+         HMODULE mod = LoadLibraryExA(fullpath, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+         if (!mod)
+            mod = LoadLibraryA(fullpath);
+         if (mod)
+            return mod;
+      }
+   }
+   HMODULE mod = LoadLibraryExA(dll_name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+   return mod ? mod : LoadLibraryA(dll_name);
+}
+
 static bool
 wsi_win32_d3d11_ensure_blit_pipeline_locked(struct wsi_win32 *wsi)
 {
@@ -641,8 +666,11 @@ wsi_win32_d3d11_ensure_blit_pipeline_locked(struct wsi_win32 *wsi)
       return false;
    wsi->d3d11.blit_init_tried = true;
 
-   if (!wsi->d3d11.d3dcompiler_mod)
-      wsi->d3d11.d3dcompiler_mod = LoadLibraryA("d3dcompiler_47.dll");
+   if (!wsi->d3d11.d3dcompiler_mod) {
+      wsi->d3d11.d3dcompiler_mod = wsi_win32_load_system32_dll("d3dcompiler_47.dll");
+      if (!wsi->d3d11.d3dcompiler_mod)
+         wsi->d3d11.d3dcompiler_mod = LoadLibraryA("d3dcompiler_47.dll");
+   }
    if (!wsi->d3d11.d3dcompiler_mod)
       return false;
 
@@ -801,8 +829,11 @@ wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
    HMODULE d3d11_mod = wsi->d3d11.d3d11_mod;
    bool owns_mod = false;
    if (!d3d11_mod) {
-      d3d11_mod = LoadLibraryA("d3d11.dll");
+      d3d11_mod = wsi_win32_load_system32_dll("d3d11.dll");
       if (!d3d11_mod) {
+         if (wsi_win32_trace_enabled())
+            wsi_win32_diag_log("d3d11 init: LoadLibraryEx(System32\\d3d11.dll) failed err=%lu\n",
+                               (unsigned long)GetLastError());
          wsi->d3d11.init_failed = true;
          return false;
       }
@@ -835,15 +866,23 @@ wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
     * driver of its own) is the Microsoft Basic Render Driver: every import
     * then fails and swapchain creation fails with it. Use the DXGI adapter
     * whose LUID is the Vulkan device's, and fall back to the GDI path when
-    * there is none or it has no D3D11 device. */
+    * there is none or it has no D3D11 device.
+    *
+    * Always load dxgi.dll and d3d11.dll by full System32 path so drop-in
+    * application wrappers (vkd3d-proton, DXVK, AuroraDxgi) next to the
+    * executable cannot hijack WSI's internal hardware presentation device. */
+   HMODULE dxgi_mod = wsi->d3d11.dxgi_mod;
+   bool owns_dxgi = false;
    IDXGIAdapter1 *match = NULL;
    UINT match_vendor_id = 0u;
    const struct wsi_device *wsi_device = wsi->wsi;
    if (wsi_device->win32.luid_valid) {
       typedef HRESULT (WINAPI *PFN_CREATE_DXGI_FACTORY1)(REFIID, void **);
-      HMODULE dxgi_mod = GetModuleHandleA("dxgi.dll");
-      if (!dxgi_mod)
-         dxgi_mod = LoadLibraryA("dxgi.dll");
+      if (!dxgi_mod) {
+         dxgi_mod = wsi_win32_load_system32_dll("dxgi.dll");
+         if (dxgi_mod)
+            owns_dxgi = true;
+      }
       PFN_CREATE_DXGI_FACTORY1 create_factory1 = dxgi_mod ?
          (PFN_CREATE_DXGI_FACTORY1)GetProcAddress(dxgi_mod, "CreateDXGIFactory1") : NULL;
       IDXGIFactory1 *f1 = NULL;
@@ -864,6 +903,11 @@ wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
       }
    }
    if (!match) {
+      if (wsi_win32_trace_enabled())
+         wsi_win32_diag_log("d3d11 init: no DXGI adapter matched Vulkan LUID (dxgi_mod=%p)\n",
+                            (void *)dxgi_mod);
+      if (owns_dxgi)
+         FreeLibrary(dxgi_mod);
       if (owns_mod)
          FreeLibrary(d3d11_mod);
       wsi->d3d11.init_failed = true;
@@ -878,8 +922,13 @@ wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
                               &dev, NULL, &ctx);
    match->Release();
    if (FAILED(hr) || !dev || !ctx) {
+      if (wsi_win32_trace_enabled())
+         wsi_win32_diag_log("d3d11 init: D3D11CreateDevice failed hr=0x%08lx vid=0x%x\n",
+                            (unsigned long)hr, (unsigned)match_vendor_id);
       if (ctx) ctx->Release();
       if (dev) dev->Release();
+      if (owns_dxgi)
+         FreeLibrary(dxgi_mod);
       if (owns_mod)
          FreeLibrary(d3d11_mod);
       wsi->d3d11.init_failed = true;
@@ -916,6 +965,8 @@ wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
    if (!factory) {
       ctx->Release();
       dev->Release();
+      if (owns_dxgi)
+         FreeLibrary(dxgi_mod);
       if (owns_mod)
          FreeLibrary(d3d11_mod);
       wsi->d3d11.init_failed = true;
@@ -923,6 +974,7 @@ wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
    }
 
    wsi->d3d11.d3d11_mod = d3d11_mod;
+   wsi->d3d11.dxgi_mod = dxgi_mod;
    wsi->d3d11.dev = dev;
    wsi->d3d11.ctx = ctx;
    wsi->d3d11.factory = factory;
@@ -3059,7 +3111,7 @@ fail:
 static IDXGIFactory4 *
 dxgi_get_factory(bool debug)
 {
-   HMODULE dxgi_mod = LoadLibraryA("DXGI.DLL");
+   HMODULE dxgi_mod = wsi_win32_load_system32_dll("dxgi.dll");
    if (!dxgi_mod) {
       return NULL;
    }
@@ -3088,7 +3140,7 @@ dxgi_get_factory(bool debug)
 static IDCompositionDevice *
 dcomp_get_device()
 {
-   HMODULE dcomp_mod = LoadLibraryA("DComp.DLL");
+   HMODULE dcomp_mod = wsi_win32_load_system32_dll("dcomp.dll");
    if (!dcomp_mod) {
       return NULL;
    }
@@ -3192,6 +3244,8 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
       wsi->d3d11.dev->Release();
    if (wsi->d3d11.d3dcompiler_mod)
       FreeLibrary(wsi->d3d11.d3dcompiler_mod);
+   if (wsi->d3d11.dxgi_mod)
+      FreeLibrary(wsi->d3d11.dxgi_mod);
    if (wsi->d3d11.d3d11_mod)
       FreeLibrary(wsi->d3d11.d3d11_mod);
    if (wsi->d3d11.lock_init)
