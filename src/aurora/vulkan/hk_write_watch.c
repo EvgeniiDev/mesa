@@ -93,8 +93,13 @@ hk_ww_flush(struct hk_ww_state *ww, const struct hk_ww_ops *ops,
          if (ops->reset_dirty_pages)
             ops->reset_dirty_pages(ops_ctx, ww->ptr, ww->size);
          memcpy(ww->wc_ptr, ww->ptr, ww->size);
-         if (ops->mark_dirty)
-            ops->mark_dirty(ops_ctx, 0, limit);
+         if (ops->post_copy_fence)
+            ops->post_copy_fence(ops_ctx);
+         if (ops->mark_dirty) {
+            const uint64_t full_mark = limit < mark_limit ? limit : mark_limit;
+            if (full_mark > 0)
+               ops->mark_dirty(ops_ctx, 0, full_mark);
+         }
          return true;
       }
       if (count == 0)
@@ -115,10 +120,9 @@ hk_ww_flush(struct hk_ww_state *ww, const struct hk_ww_ops *ops,
 
       const uintptr_t base = (uintptr_t)ww->ptr;
       uint64_t copy_start = 0, copy_end = 0;
-      uint64_t mark_start = 0, mark_end = 0;
       bool have_copy = false;
-      bool have_mark = false;
 
+      /* Phase 1: coalesce and copy all dirty pages in this pass into WC. */
       for (size_t i = 0; i < count; i++) {
          uintptr_t pa = (uintptr_t)addrs[i];
          if (pa < base)
@@ -144,33 +148,55 @@ hk_ww_flush(struct hk_ww_state *ww, const struct hk_ww_ops *ops,
             copy_start = off;
             copy_end = end;
          }
-
-         uint64_t uat_off = off & ~uat_mask;
-         uint64_t uat_end = (end + uat_mask) & ~uat_mask;
-         if (uat_end > mark_limit)
-            uat_end = mark_limit;
-         if (!have_mark) {
-            mark_start = uat_off;
-            mark_end = uat_end;
-            have_mark = true;
-         } else if (uat_off <= mark_end) {
-            if (uat_end > mark_end)
-               mark_end = uat_end;
-         } else {
-            if (ops->mark_dirty)
-               ops->mark_dirty(ops_ctx, mark_start, mark_end - mark_start);
-            mark_start = uat_off;
-            mark_end = uat_end;
-         }
       }
       if (have_copy) {
          memcpy((uint8_t *)ww->wc_ptr + copy_start,
                 (const uint8_t *)ww->ptr + copy_start,
                 (size_t)(copy_end - copy_start));
          flushed_any = true;
+         /* Drain the WC store buffer BEFORE publishing dirty ranges so a
+          * concurrent queue submit on another core cannot observe the new
+          * dirty mark (or a reset watch) while WC stores are still buffered. */
+         if (ops->post_copy_fence)
+            ops->post_copy_fence(ops_ctx);
       }
-      if (have_mark && ops->mark_dirty) {
-         ops->mark_dirty(ops_ctx, mark_start, mark_end - mark_start);
+
+      /* Phase 2: coalesce 16 KiB UAT dirty marks and publish them. */
+      if (have_copy && ops->mark_dirty) {
+         uint64_t mark_start = 0, mark_end = 0;
+         bool have_mark = false;
+         for (size_t i = 0; i < count; i++) {
+            uintptr_t pa = (uintptr_t)addrs[i];
+            if (pa < base)
+               continue;
+            uint64_t off = (uint64_t)(pa - base);
+            if (off >= limit)
+               continue;
+            uint64_t end = off + (uint64_t)gran;
+            if (end > limit)
+               end = limit;
+
+            uint64_t uat_off = off & ~uat_mask;
+            if (uat_off >= mark_limit)
+               continue;
+            uint64_t uat_end = (end + uat_mask) & ~uat_mask;
+            if (uat_end > mark_limit)
+               uat_end = mark_limit;
+            if (!have_mark) {
+               mark_start = uat_off;
+               mark_end = uat_end;
+               have_mark = true;
+            } else if (uat_off <= mark_end) {
+               if (uat_end > mark_end)
+                  mark_end = uat_end;
+            } else {
+               ops->mark_dirty(ops_ctx, mark_start, mark_end - mark_start);
+               mark_start = uat_off;
+               mark_end = uat_end;
+            }
+         }
+         if (have_mark)
+            ops->mark_dirty(ops_ctx, mark_start, mark_end - mark_start);
       }
       if (count < cap)
          return flushed_any;
@@ -179,8 +205,13 @@ hk_ww_flush(struct hk_ww_state *ww, const struct hk_ww_ops *ops,
    if (ops->reset_dirty_pages)
       ops->reset_dirty_pages(ops_ctx, ww->ptr, ww->size);
    memcpy(ww->wc_ptr, ww->ptr, ww->size);
-   if (ops->mark_dirty)
-      ops->mark_dirty(ops_ctx, 0, limit);
+   if (ops->post_copy_fence)
+      ops->post_copy_fence(ops_ctx);
+   if (ops->mark_dirty) {
+      const uint64_t full_mark = limit < mark_limit ? limit : mark_limit;
+      if (full_mark > 0)
+         ops->mark_dirty(ops_ctx, 0, full_mark);
+   }
    return true;
 }
 

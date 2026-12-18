@@ -35,6 +35,8 @@ struct hk_ww_ops {
    int (*get_dirty_pages)(void *ctx, void *ptr, size_t size, void **addrs,
                           size_t *count, uint32_t *gran);
    void (*reset_dirty_pages)(void *ctx, void *ptr, size_t size);
+   /* Drains WC store buffers after memcpy(s) and strictly before mark_dirty(). */
+   void (*post_copy_fence)(void *ctx);
    void (*mark_dirty)(void *ctx, uint64_t off, uint64_t size);
 };
 

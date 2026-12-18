@@ -1581,26 +1581,39 @@ max_commands_per_submit(struct hk_device *dev)
    return dev->submit_batch_size ? MIN2(limit, dev->submit_batch_size) : limit;
 }
 
-/* Count the exact number of ioctl chunks queue_submit_looped() will emit when
+/* Count the number of ioctl chunks queue_submit_looped() may emit when
  * splitting on both max_commands_per_submit() and primary-write bounds so
- * hk_cmd_pending_begin() reserves one completion syncobj per chunk. */
+ * hk_cmd_pending_begin() reserves enough completion syncobjs. Absorbable bare
+ * CDM stamp carriers and deferrable heap resets are excluded from relaxing
+ * precise primary-write splits during pre-counting so later absorption or
+ * reordering cannot increase the emitted chunk count past the reservation. */
 static unsigned
 hk_count_primary_write_chunks(struct hk_device *dev,
+                              const struct hk_queue *queue,
                               const struct vk_queue_submit *submit,
+                              unsigned post_strip_command_count,
                               bool prepend_cdm, bool host_flush,
+                              bool can_absorb_bare_cdm,
                               const bool *strip_mask, unsigned stream_count)
 {
    const unsigned max_batch = max_commands_per_submit(dev);
    const struct agx_primary_write_set empty = {.observed = true};
    struct agx_primary_write_set chunk_writes = {0};
-   unsigned chunks = 0;
+   struct agx_primary_write_set merge_writes = {0};
+   unsigned exact_chunks = 0;
    unsigned in_chunk = 0;
+   unsigned merge_chunks = 0;
+   bool has_merge = false;
+   bool has_reorderable = false;
    unsigned stream_idx = 0;
 
    if (prepend_cdm) {
       chunk_writes = empty;
       in_chunk = 1;
-      chunks = 1;
+      exact_chunks = 1;
+      merge_writes = empty;
+      has_merge = true;
+      merge_chunks = 1;
    }
 
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
@@ -1613,6 +1626,14 @@ hk_count_primary_write_chunks(struct hk_device *dev,
             continue;
          }
          stream_idx++;
+
+         const bool may_absorb_or_defer =
+            (can_absorb_bare_cdm &&
+             hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(cs)) ||
+            hk_sync_cs_is_deferrable_heap_reset(queue, cs);
+         if (may_absorb_or_defer)
+            has_reorderable = true;
+
          struct agx_primary_write_set cur;
          if (!cs->primary_writes.observed || cs->primary_writes.incomplete) {
             cur = (struct agx_primary_write_set){
@@ -1629,9 +1650,18 @@ hk_count_primary_write_chunks(struct hk_device *dev,
              !hk_primary_write_try_merge(&chunk_writes, &cur)) {
             chunk_writes = cur;
             in_chunk = 1;
-            chunks++;
+            exact_chunks++;
          } else {
             in_chunk++;
+         }
+
+         if (!may_absorb_or_defer) {
+            if (!has_merge ||
+                !hk_primary_write_try_merge(&merge_writes, &cur)) {
+               merge_writes = cur;
+               has_merge = true;
+               merge_chunks++;
+            }
          }
       }
    }
@@ -1639,11 +1669,24 @@ hk_count_primary_write_chunks(struct hk_device *dev,
    if (host_flush) {
       if (in_chunk == 0 || in_chunk >= max_batch ||
           !hk_primary_write_try_merge(&chunk_writes, &empty)) {
-         chunks++;
+         exact_chunks++;
+      }
+      if (!has_merge ||
+          !hk_primary_write_try_merge(&merge_writes, &empty)) {
+         merge_chunks++;
       }
    }
 
-   return MAX2(chunks, 1u);
+   if (!has_reorderable)
+      return MAX2(exact_chunks, 1u);
+
+   const unsigned extra_batch_splits =
+      post_strip_command_count > 1
+         ? (post_strip_command_count - 1) / max_batch
+         : 0;
+   const unsigned upper =
+      MAX2(exact_chunks, MAX2(merge_chunks, 1u) + extra_batch_splits);
+   return MIN2(upper, MAX2(post_strip_command_count, 1u));
 }
 
 /* Version-6 primary-write contract diagnostics to stderr (mesa-stderr.log):
@@ -2002,11 +2045,28 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
       if (writes) {
          chunk_writes = writes[submitted_cmds];
          if (!chunk_timelines) {
+            const unsigned remaining_signals =
+               pending ? hk_cmd_pending_remaining(pending) : UINT_MAX;
             unsigned merged = 1;
             while (merged < count) {
                if (!hk_primary_write_try_merge(&chunk_writes,
-                                               &writes[submitted_cmds + merged]))
-                  break;
+                                               &writes[submitted_cmds + merged])) {
+                  const unsigned left = commands_remaining - merged;
+                  const unsigned tail_min_chunks =
+                     (left + max_batch - 1) / max_batch;
+                  if (tail_min_chunks < remaining_signals)
+                     break;
+                  agx_primary_write_merge(&chunk_writes,
+                                          &writes[submitted_cmds + merged]);
+                  if (chunk_writes.incomplete ||
+                      (!chunk_writes.conservative_primaries &&
+                       hk_primary_write_pages(&chunk_writes) >
+                          HK_V6_MAX_PRIMARY_WRITE_PAGES)) {
+                     chunk_writes.conservative_primaries = true;
+                     chunk_writes.incomplete = false;
+                     chunk_writes.count = 0;
+                  }
+               }
                merged++;
             }
             count = merged;
@@ -7484,7 +7544,8 @@ check_ts_aliases:
          (dev->dev.primary_write_contract && !chunk_timelines &&
           post_strip_command_count > 1)
             ? hk_count_primary_write_chunks(
-                 dev, submit, prepend_cdm, host_flush,
+                 dev, queue, submit, post_strip_command_count, prepend_cdm,
+                 host_flush, can_absorb_bare_cdm,
                  stripped_total ? combined_strip_mask : NULL, stream_count)
             : 1 + (post_strip_command_count - 1) / max_commands_per_submit(dev);
       VkResult pin_result = hk_cmd_pending_begin(

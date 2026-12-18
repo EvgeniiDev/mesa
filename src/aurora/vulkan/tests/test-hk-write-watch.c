@@ -2,7 +2,7 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * Verify Honeykrisp Win32 MEM_WRITE_WATCH shadow state transitions, dirty-page
+ * Verify Borealis Win32 MEM_WRITE_WATCH shadow state transitions, dirty-page
  * flushing, and direct-map fallback semantics:
  *  - Failing shadow allocation permanently disables write-watch so a later
  *    remap stays on the direct path instead of overlaying a zeroed shadow
@@ -38,6 +38,14 @@ struct fake_ww_env {
    unsigned alloc_calls;
    unsigned free_calls;
    unsigned reset_calls;
+   unsigned fence_calls;
+   unsigned marks_before_fence;
+   bool fence_seen_in_pass;
+   const uint8_t *check_bo;
+   size_t check_off_a;
+   uint8_t check_val_a;
+   size_t check_off_b;
+   uint8_t check_val_b;
    void *last_shadow;
    size_t last_shadow_size;
 
@@ -83,6 +91,7 @@ fake_get_dirty_pages(void *ctx, void *ptr, size_t size, void **addrs,
    struct fake_ww_env *env = (struct fake_ww_env *)ctx;
    (void)ptr;
    (void)size;
+   env->fence_seen_in_pass = false;
    if (env->fail_get_dirty)
       return -1;
 
@@ -107,9 +116,25 @@ fake_reset_dirty_pages(void *ctx, void *ptr, size_t size)
 }
 
 static void
+fake_post_copy_fence(void *ctx)
+{
+   struct fake_ww_env *env = (struct fake_ww_env *)ctx;
+   env->fence_calls++;
+   env->fence_seen_in_pass = true;
+   /* Every WC memcpy in this pass must have already landed before the fence. */
+   if (env->check_bo) {
+      assert(env->check_bo[env->check_off_a] == env->check_val_a);
+      assert(env->check_bo[env->check_off_b] == env->check_val_b);
+   }
+}
+
+static void
 fake_mark_dirty(void *ctx, uint64_t off, uint64_t size)
 {
    struct fake_ww_env *env = (struct fake_ww_env *)ctx;
+   if (!env->fence_seen_in_pass)
+      env->marks_before_fence++;
+   assert(size > 0);
    assert(env->mark_count < sizeof(env->marks) / sizeof(env->marks[0]));
    env->marks[env->mark_count++] = (struct mark_range){
       .off = off,
@@ -122,6 +147,7 @@ static const struct hk_ww_ops fake_ops = {
    .free_shadow = fake_free_shadow,
    .get_dirty_pages = fake_get_dirty_pages,
    .reset_dirty_pages = fake_reset_dirty_pages,
+   .post_copy_fence = fake_post_copy_fence,
    .mark_dirty = fake_mark_dirty,
 };
 
@@ -317,10 +343,13 @@ test_retained_shadow_remap_partial_write(void)
    assert(env.mark_count == 1);
    assert(env.marks[0].off == 0 && env.marks[0].size == HK_WW_UAT_PAGE_SIZE);
 
-   /* Clean flush with no dirty pages is a no-op. */
+   /* Clean flush with no dirty pages is a no-op (no fence or mark). */
    env.mark_count = 0;
+   unsigned fences_before = env.fence_calls;
    assert(!hk_ww_flush(&ww, &fake_ops, &env, NULL, 0, BUF_SIZE));
    assert(env.mark_count == 0);
+   assert(env.fence_calls == fences_before);
+   assert(env.marks_before_fence == 0);
 
    sim_unmap(&ww, &env);
    hk_ww_disable(&ww, &fake_ops, &env);
@@ -382,6 +411,81 @@ test_multipass_unsorted_and_error_fallback(void)
    free(bo);
 }
 
+/* Verify WC store-buffer fence ordering (memcpy -> post_copy_fence ->
+ * mark_dirty) for both multi-range passes and error fallback, plus the
+ * defensive uat_off >= mark_limit guard when 0 < bo_size < ww->size. */
+static void
+test_fence_ordering_and_bo_size_bounds(void)
+{
+   uint8_t *bo = calloc(1, BUF_SIZE);
+   assert(bo != NULL);
+
+   struct fake_ww_env env = {
+      .check_bo = bo,
+      .check_off_a = 0 * PAGE_SIZE,
+      .check_val_a = 0x31,
+      .check_off_b = 12 * PAGE_SIZE,
+      .check_val_b = 0x42,
+   };
+   struct hk_ww_state ww = { .eligible = true };
+
+   uint8_t *p = sim_map(&ww, &env, bo, false);
+   assert(p != bo);
+
+   /* Two disjoint UAT ranges in one pass: both WC copies must finish before
+    * post_copy_fence(), and post_copy_fence() must run before either
+    * mark_dirty() call. */
+   p[0 * PAGE_SIZE] = 0x31;
+   p[12 * PAGE_SIZE] = 0x42;
+   push_dirty_page(&env, p, 12);
+   push_dirty_page(&env, p, 0);
+   env.fence_seen_in_pass = false;
+   assert(hk_ww_flush(&ww, &fake_ops, &env, NULL, 0, BUF_SIZE));
+   assert(env.fence_calls == 1);
+   assert(env.marks_before_fence == 0);
+   assert(env.mark_count == 2);
+   assert(env.marks[0].off == 0 && env.marks[0].size == HK_WW_UAT_PAGE_SIZE);
+   assert(env.marks[1].off == 48u * 1024u &&
+          env.marks[1].size == HK_WW_UAT_PAGE_SIZE);
+
+   /* Defensive bounds check: 0 < bo_size < ww->size with a dirty page past
+    * bo_size must not underflow (mark_end - mark_start) or emit OOB marks. */
+   const uint64_t small_bo_size = 2u * HK_WW_UAT_PAGE_SIZE; /* 32 KiB */
+   env.check_bo = NULL;
+   env.mark_count = 0;
+   env.fence_seen_in_pass = false;
+   p[0 * PAGE_SIZE] = 0x51;
+   p[16 * PAGE_SIZE] = 0x62; /* 64 KiB >= 32 KiB small_bo_size */
+   push_dirty_page(&env, p, 0);
+   push_dirty_page(&env, p, 16);
+   assert(hk_ww_flush(&ww, &fake_ops, &env, NULL, 0, small_bo_size));
+   assert(env.fence_calls == 2);
+   assert(env.marks_before_fence == 0);
+   assert(env.mark_count == 1);
+   assert(env.marks[0].off == 0 && env.marks[0].size == HK_WW_UAT_PAGE_SIZE);
+
+   /* Error fallback with small bo_size clamps full_mark to bo_size and still
+    * fences after memcpy and before mark_dirty. */
+   env.mark_count = 0;
+   env.fence_seen_in_pass = false;
+   env.fail_get_dirty = true;
+   p[1 * PAGE_SIZE] = 0x73;
+   env.check_bo = bo;
+   env.check_off_a = 1 * PAGE_SIZE;
+   env.check_val_a = 0x73;
+   env.check_off_b = 0 * PAGE_SIZE;
+   env.check_val_b = 0x51;
+   assert(hk_ww_flush(&ww, &fake_ops, &env, NULL, 0, small_bo_size));
+   assert(env.fence_calls == 3);
+   assert(env.marks_before_fence == 0);
+   assert(env.mark_count == 1);
+   assert(env.marks[0].off == 0 && env.marks[0].size == small_bo_size);
+
+   hk_ww_disable(&ww, &fake_ops, &env);
+   assert(env.free_calls == 1);
+   free(bo);
+}
+
 int
 main(void)
 {
@@ -389,6 +493,7 @@ main(void)
    test_direct_placed_between_shadow_maps();
    test_retained_shadow_remap_partial_write();
    test_multipass_unsorted_and_error_fallback();
-   printf("test-hk-write-watch: all 4 tests passed\n");
+   test_fence_ordering_and_bo_size_bounds();
+   printf("test-hk-write-watch: all 5 tests passed\n");
    return 0;
 }

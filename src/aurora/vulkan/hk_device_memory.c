@@ -110,6 +110,13 @@ hk_win32_ww_reset_dirty_pages(void *ctx, void *ptr, size_t size)
 }
 
 static void
+hk_win32_ww_post_copy_fence(void *ctx)
+{
+   (void)ctx;
+   util_post_flush_fence();
+}
+
+static void
 hk_win32_ww_mark_dirty(void *ctx, uint64_t off, uint64_t size)
 {
    struct agx_bo *bo = (struct agx_bo *)ctx;
@@ -121,6 +128,7 @@ static const struct hk_ww_ops hk_win32_ww_ops = {
    .free_shadow = hk_win32_ww_free_shadow,
    .get_dirty_pages = hk_win32_ww_get_dirty_pages,
    .reset_dirty_pages = hk_win32_ww_reset_dirty_pages,
+   .post_copy_fence = hk_win32_ww_post_copy_fence,
    .mark_dirty = hk_win32_ww_mark_dirty,
 };
 
@@ -177,17 +185,15 @@ hk_device_flush_ww_memories(struct hk_device *dev)
    if (!dev || p_atomic_read(&dev->ww_memories.active_count) == 0)
       return;
 
-   bool flushed_any = false;
    simple_mtx_lock(&dev->ww_memories.lock);
    list_for_each_entry(struct hk_device_memory, mem, &dev->ww_memories.list,
                        ww_link) {
-      if (hk_flush_ww_memory_locked(dev, mem))
-         flushed_any = true;
+      /* hk_ww_flush() emits util_post_flush_fence() via post_copy_fence()
+       * strictly after WC memcpy(s) and before mark_dirty(), while still
+       * holding dev->ww_memories.lock. */
+      (void)hk_flush_ww_memory_locked(dev, mem);
    }
    simple_mtx_unlock(&dev->ww_memories.lock);
-
-   if (flushed_any)
-      util_post_flush_fence();
 }
 
 static void
@@ -909,20 +915,16 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
          goto fail_alloc;
       }
-      /* External dedicated TRANSFER_DST-only images (e.g. Win32 WSI swapchain
-       * blit destinations) are exclusively GPU-written by Vulkan and never
-       * GPU-read after external CPU writes. hk_CreateImage() augments
-       * TRANSFER_DST with COLOR_ATTACHMENT_BIT (for meta blits), so match
-       * TRANSFER_DST images with no GPU-read usage bits and exclude them from
-       * ambient per-submit v6 read_ranges shadow copies. */
+      /* Win32 WSI swapchain blit-destination images (created with
+       * WSI_IMAGE_CREATE_INFO_MESA and TRANSFER_DST-only pre-augmentation
+       * usage) are exclusively GPU-written by WSI present blits and never
+       * GPU-read after external CPU writes. Restrict this exclusion to
+       * wsi_transfer_dst_only so non-WSI imported interop images keep ambient
+       * v6 read_ranges shadow copies intact. */
       if (!local_allocation && dedicated_info != NULL &&
           dedicated_info->image != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_image, ded_img, dedicated_info->image);
-         if (ded_img != NULL &&
-             (ded_img->vk.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0 &&
-             (ded_img->vk.usage &
-              ~(VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) == 0) {
+         if (ded_img != NULL && ded_img->wsi_transfer_dst_only) {
             agx_d3dkmt_bo_set_ambient_cpu_read(&dev->dev, mem->bo, false, false);
          }
       }
@@ -1560,13 +1562,14 @@ hk_UnmapMemory2KHR(VkDevice device,
          return vk_errorf(win_dev, VK_ERROR_FEATURE_NOT_PRESENT,
                           "VK_MEMORY_UNMAP_RESERVE_BIT_EXT unsupported");
       }
-      bool flushed = false;
       simple_mtx_lock(&win_dev->ww_memories.lock);
       if (mem->ww.active) {
-         flushed = hk_ww_end_map(&mem->ww, &hk_win32_ww_ops, mem->bo,
-                                 win_dev->ww_memories.addrs,
-                                 win_dev->ww_memories.addrs ? 16384u : 0u,
-                                 mem->bo ? mem->bo->size : 0);
+         /* hk_ww_end_map() -> hk_ww_flush() emits util_post_flush_fence()
+          * before mark_dirty(), bo_munmap(), and unlocking ww_memories.lock. */
+         (void)hk_ww_end_map(&mem->ww, &hk_win32_ww_ops, mem->bo,
+                             win_dev->ww_memories.addrs,
+                             win_dev->ww_memories.addrs ? 16384u : 0u,
+                             mem->bo ? mem->bo->size : 0);
          if (mem->ww_in_list) {
             list_del(&mem->ww_link);
             mem->ww_in_list = false;
@@ -1583,8 +1586,6 @@ hk_UnmapMemory2KHR(VkDevice device,
          mem->map_range = 0;
       }
       simple_mtx_unlock(&win_dev->ww_memories.lock);
-      if (flushed)
-         util_post_flush_fence();
       return VK_SUCCESS;
    }
 
@@ -1703,9 +1704,11 @@ hk_FlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
           * on another thread cannot commit this flush before the clean lands. */
          agx_d3dkmt_bo_flush_cpu_producer(&dev->dev, mem->bo);
       } else if (mem->ww.active) {
+         /* hk_ww_flush() emits util_post_flush_fence() before mark_dirty()
+          * while holding dev->ww_memories.lock. */
          simple_mtx_lock(&dev->ww_memories.lock);
-         if (mem->ww.active && hk_flush_ww_memory_locked(dev, mem))
-            had_wc = true;
+         if (mem->ww.active)
+            (void)hk_flush_ww_memory_locked(dev, mem);
          simple_mtx_unlock(&dev->ww_memories.lock);
       } else {
          had_wc = true;
