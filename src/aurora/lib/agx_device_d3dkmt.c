@@ -5006,7 +5006,10 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             for (uint32_t i = 0; i < primary->count; ++i) {
                if (!agxw_va_layout_range_is_user(&ws->policy.layout,
                                                  primary->ranges[i].address,
-                                                 primary->ranges[i].size)) {
+                                                 primary->ranges[i].size) ||
+                   agx_d3dkmt_range_in_usc(&ws->policy,
+                                           primary->ranges[i].address,
+                                           primary->ranges[i].size)) {
                   needs_narrow = true;
                   break;
                }
@@ -7311,14 +7314,35 @@ agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
    for (uint32_t i = 0; i < e.NumAdapters; ++i) {
       struct agx_d3dkmt_policy policy;
       struct agxw_adapter_identity id;
+      struct agx_kmt_adaptertype type = {0};
+      struct agx_kmt_queryadapterinfo type_q = {
+         .hAdapter = infos[i].hAdapter,
+         .Type = AGX_KMT_QAITYPE_ADAPTERTYPE,
+         .pPrivateDriverData = &type,
+         .PrivateDriverDataSize = sizeof(type),
+      };
+      agx_kmt_status type_status = fns.QueryAdapterInfo(&type_q);
 
       if (enum_log_enabled())
          d3dkmt_log_flushed(
                  "NTAGX_ENUM candidate=%u adapter=0x%08x "
-                 "luid=%08x:%08x\n",
+                 "luid=%08x:%08x type_st=0x%08x type=0x%08x\n",
                  i, (unsigned)infos[i].hAdapter,
                  (unsigned)infos[i].AdapterLuid.HighPart,
-                 (unsigned)infos[i].AdapterLuid.LowPart);
+                 (unsigned)infos[i].AdapterLuid.LowPart,
+                 (unsigned)type_status, type.Value);
+
+      /* Skip software and display-only/indirect-display adapters (e.g. IddCx
+       * IndirectKmd). dxgkrnl forwards KMTQAITYPE_UMDRIVERPRIVATE from an
+       * indirect display adapter to its render adapter, so query_identity()
+       * alone would accept the non-render LUID before GET_PARAMS hits
+       * IndirectKmd and fails. */
+      if (AGX_KMT_SUCCESS(type_status) &&
+          (!(type.Value & AGX_KMT_ADAPTERTYPE_RENDERSUPPORTED) ||
+           (type.Value & AGX_KMT_ADAPTERTYPE_SOFTWAREDEVICE) ||
+           (type.Value & AGX_KMT_ADAPTERTYPE_INDIRECTDISPLAYDEVICE))) {
+         continue;
+      }
 
       /* A foreign adapter's UMDRIVERPRIVATE blob fails the magic/version/
        * contract-version check and is skipped. */
@@ -7328,6 +7352,13 @@ agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
       if (found < capacity)
          out[found] = infos[i].AdapterLuid;
       found++;
+   }
+
+   for (uint32_t i = 0; i < e.NumAdapters; ++i) {
+      if (infos[i].hAdapter != 0) {
+         struct agx_kmt_closeadapter ca = {.hAdapter = infos[i].hAdapter};
+         fns.CloseAdapter(&ca);
+      }
    }
 
    free(infos);

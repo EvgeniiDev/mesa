@@ -93,6 +93,7 @@ CHECK_SIZE(D3DKMT_ADAPTERTYPE, agx_kmt_adaptertype);
 static_assert(AGX_KMT_ADAPTERTYPE_RENDERSUPPORTED == 1u, "RenderSupported bit");
 static_assert(AGX_KMT_ADAPTERTYPE_DISPLAYSUPPORTED == 2u, "DisplaySupported bit");
 static_assert(AGX_KMT_ADAPTERTYPE_SOFTWAREDEVICE == 4u, "SoftwareDevice bit");
+static_assert(AGX_KMT_ADAPTERTYPE_INDIRECTDISPLAYDEVICE == 64u, "IndirectDisplayDevice bit");
 
 /* Device. */
 CHECK_SIZE(D3DKMT_CREATEDEVICE, agx_kmt_createdevice);

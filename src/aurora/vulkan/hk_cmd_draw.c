@@ -7145,15 +7145,17 @@ hk_agx3_decompress_layout_level_ex(struct hk_cmd_buffer *cmd,
          uint64_t lo = base, hi = base + layout->size_B;
          uint64_t bloom = 0;
          bool ambiguous = false;
+         bool priv = false;
          if (image) {
             hk_image_va_range(image, &lo, &hi);
             bloom = hk_image_att_bloom_cmd(cmd, &image->vk);
-            ambiguous = hk_primary_image_flags_ambiguous(image->vk.create_flags);
+            priv = hk_image_is_no_cpu_map_private(image);
+            ambiguous = priv ? false : hk_primary_image_flags_ambiguous(image->vk.create_flags);
          }
          if ((barrier & AGX_PREGFX) && !saved_kind_override)
             cmd->sync.kind_override = HK_SYNC_GFX;
          hk_sync_xfer_begin_dst_primary(
-            cmd, lo, hi, false, bloom, true, ambiguous, false);
+            cmd, lo, hi, false, bloom, true, ambiguous, priv);
       }
       libagx_reset_compression_metadata(
          cmd, agx_3d(width_tl, height_tl, layer_count), barrier, metadata,

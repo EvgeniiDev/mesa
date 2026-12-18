@@ -130,6 +130,7 @@ struct agx_kmt_adaptertype { /* D3DKMT_ADAPTERTYPE, bitfield block */
 #define AGX_KMT_ADAPTERTYPE_RENDERSUPPORTED (1u << 0)
 #define AGX_KMT_ADAPTERTYPE_DISPLAYSUPPORTED (1u << 1)
 #define AGX_KMT_ADAPTERTYPE_SOFTWAREDEVICE (1u << 2)
+#define AGX_KMT_ADAPTERTYPE_INDIRECTDISPLAYDEVICE (1u << 6)
 
 /* -------------------------------------------------------------------------
  * Device.
