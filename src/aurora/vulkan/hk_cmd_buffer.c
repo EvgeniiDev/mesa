@@ -11459,9 +11459,11 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
    if (primary) {
       uint64_t lo, hi;
       hk_image_va_range(image, &lo, &hi);
+      const bool priv = hk_image_is_no_cpu_map_private(image);
       hk_sync_xfer_begin_dst_primary(
          cmd, lo, hi, false, hk_image_att_bloom_cmd(cmd, &image->vk), true,
-         hk_primary_image_flags_ambiguous(image->vk.create_flags), false);
+         priv ? false : hk_primary_image_flags_ambiguous(image->vk.create_flags),
+         priv);
    }
    hk_clear_image(cmd, image, vk_format_to_pipe_format(format),
                   att->clear_colour, &range, false /* partially clear 3D */);

@@ -5475,6 +5475,14 @@ static inline bool
 hk_primary_write_can_merge(const struct agx_primary_write_set *a,
                            const struct agx_primary_write_set *b)
 {
+   /* When both streams already share the same fallback class (both incomplete,
+    * or both non-incomplete conservative_primaries), merging preserves
+    * identical submit-time semantics without degrading a precise write set or
+    * forcing a v6-accepted conservative_primaries stream onto incomplete/v5. */
+   if ((a->incomplete && b->incomplete) ||
+       (!a->incomplete && !b->incomplete &&
+        a->conservative_primaries && b->conservative_primaries))
+      return true;
    struct agx_primary_write_set trial = *a;
    agx_primary_write_merge(&trial, b);
    if (trial.incomplete)

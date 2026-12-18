@@ -7637,25 +7637,11 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       cmd->state.cs.lazy_in_threads = false;
       return;
    }
-   const bool is_gen1_rq =
-      hk_cmd_buffer_device(cmd)->gen1_native_rq &&
-      selected->b.info.uses_ray_traversal;
-   if (cs->stats.cmds > 0 && cs->gen1_native_rq != is_gen1_rq &&
-       !cmd->sync.pin_cs && !cmd->sync.brl_transition_active &&
-       cs == cmd->current_cs.cs) {
-      cs->cdm_barrier_split = true;
-      hk_cmd_buffer_end_compute(cmd);
-      cs = hk_cmd_buffer_get_cs(cmd, true);
-      if (!cs) {
-         cmd->state.cs.lazy_unsplit_local[0] = 0;
-         cmd->state.cs.lazy_unsplit_local[1] = 0;
-         cmd->state.cs.lazy_unsplit_local[2] = 0;
-         cmd->state.cs.lazy_coalesced_local = false;
-         cmd->state.cs.lazy_split_local = false;
-         cmd->state.cs.lazy_in_threads = false;
-         return;
-      }
-   }
+   /* AGX3B Gen1 native ray queries share a CDM stream across both non-RQ and
+    * same-profile RQ dispatches (matching aurora-wip), avoiding unnecessary
+    * per-dispatch CDM splits and KMD scs_compute_conflict drains; profile
+    * changes (compact <-> candidate) are split above by
+    * hk_cmd_buffer_agx3b_rq_profile_cs(). */
    uint8_t saved_im2col_push[sizeof(struct hk_im2col_push)];
    if (has_im2col_push) {
       memcpy(saved_im2col_push, desc->root.push + im2col_push_off, sizeof(saved_im2col_push));
@@ -7777,12 +7763,6 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    cs->stats.calls++;
    if (cmd->in_meta)
       cs->render_pack_compute_internal = true;
-   if (is_gen1_rq &&
-       !cmd->sync.pin_cs && !cmd->sync.brl_transition_active &&
-       cs == cmd->current_cs.cs) {
-      cs->cdm_barrier_split = true;
-      hk_cmd_buffer_end_compute(cmd);
-   }
 
    /* Arm the native AGX3 steady-state direct-dispatch fast path when the
     * launch landed through hk_dispatch_g17p_native() with an elidable weak
