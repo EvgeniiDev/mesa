@@ -26686,9 +26686,21 @@ agx3c_vertex_remat_better(const struct agx_shader_info *base,
              (uint64_t)base->stats.native * 103;
 }
 
-/* AGX_MAX_TRIAL_INSTRS (65536) and AGX_MAX_CLEAN_FS_TRIAL_INSTRS (24576) are
- * defined in agx_compiler.h so agx_register_allocate.c and agx_compile.c share
- * the same mega-shader retry ceilings. */
+/* Each optional retry in agx_compile_function() compiles the whole function
+ * again. Past this size one backend compile takes seconds, and a soft-fp64
+ * ray-tracing kernel of 110,805 instructions went through nine of them. Keep
+ * the first program instead; a refused first compile still retries. */
+#define AGX_MAX_TRIAL_INSTRS 65536
+
+/* A fragment shader that compiles without spilling can only gain registers
+ * from the retries in agx_compile_function(): each one aims for a higher
+ * occupancy tier or a smaller register count. Past this size they cost far
+ * more than they find. A 32,019-instruction RealityKit effect shader ran 23
+ * full compiles of them for each pass form and kept none, while the largest
+ * non-spilling fragment shader a retry still improved in the app shaders we
+ * measured had 13,862 instructions. Spilling shaders keep their retries up to
+ * AGX_MAX_TRIAL_INSTRS. */
+#define AGX_MAX_CLEAN_FS_TRIAL_INSTRS 24576
 
 static bool
 agx_compile_function(nir_shader *nir, nir_function_impl *impl,
@@ -26825,7 +26837,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        out->stats.instrs > AGX_AGX3B_SPILL_TRIAL_INSTRS)
       return true;
    if (compiled && nir->info.stage == MESA_SHADER_FRAGMENT &&
-       out->stats.instrs > AGX_MAX_CLEAN_FS_TRIAL_INSTRS)
+       out->stats.instrs > AGX_MAX_CLEAN_FS_TRIAL_INSTRS &&
+       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0)
       return true;
 
    const unsigned max_threads_hoist =
@@ -27354,9 +27367,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
    if (!compiled)
       return false;
-   if (!retry_remat || out->stats.instrs > AGX_MAX_TRIAL_INSTRS ||
-       (out->stats.instrs > AGX_MAX_CLEAN_FS_TRIAL_INSTRS &&
-        (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0)))
+   if (!retry_remat || out->stats.instrs > AGX_MAX_TRIAL_INSTRS)
       return true;
 
    const unsigned max_threads = agx_occupancy_for_register_count(0).max_threads;
@@ -28966,7 +28977,8 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
     * when the split result already hits max occupancy with zero spills and
     * zero scratch (agx_coarse_ubo_should_rollback() cannot return true). */
    const bool coarse_already_optimal =
-      ok && (!cprog_rejected || !*cprog_rejected) &&
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3B && ok &&
+      (!cprog_rejected || !*cprog_rejected) &&
       agx_occupancy_for_register_count(out->info.nr_gprs).max_threads >=
          agx_occupancy_for_register_count(0).max_threads &&
       agx_effective_scratch_B(&out->info) == 0 &&
@@ -30284,7 +30296,8 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
     * inside agx_compile_function(), so restrict this outer retry to AGX3C. */
    const bool can_retry_frag_sink =
       nir->info.stage == MESA_SHADER_FRAGMENT &&
-      key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      agx_isa_is_agx3(key->dev.encoding) &&
+      key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
       !key->dev.emit_agx3d && agx_nir_has_loop(nir);
    nir_shader *retry_nir = NULL;
    struct agx_shader_part saved_out;
@@ -30300,7 +30313,6 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
                                       uses_scs, opt_select_shifted_half,
                                       cprog_rejected, false, slim_trials);
    if (retry_nir && ok && (!cprog_rejected || !*cprog_rejected) &&
-       out->info.stats.instrs <= AGX_MAX_CLEAN_FS_TRIAL_INSTRS &&
        (agx_spill_ops(&out->info.stats) > 0 || out->info.scratch_size > 0)) {
       struct agx_shader_part retry_out = saved_out;
       struct agx_shader_key retry_key = saved_key;
@@ -30443,19 +30455,18 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
    const bool agx3b_over_half =
       is_agx3b && (!ok || out->info.nr_gprs > AGX3B_NUM_REGS / 2);
-   const unsigned outer_cap =
-      is_agx3b ? AGX_AGX3B_DEEP_TRIAL_INSTRS : AGX_MAX_CLEAN_FS_TRIAL_INSTRS;
-   const bool mega_compiled = ok && out->info.stats.instrs > outer_cap;
+   const bool agx3b_mega_compiled =
+      is_agx3b && ok && out->info.stats.instrs > AGX_AGX3B_DEEP_TRIAL_INSTRS;
    const bool retry_slim =
       slim_trials ||
       (is_agx3b && ok &&
        out->info.stats.instrs > AGX_AGX3B_SLIM_OUTER_RETRY_INSTRS);
    /* Also when the wider unroll did not compile at all, or exceeded half the
     * AGX3B register file (try factor 4 before falling back to factor 1).
-    * Skip optional re-compiles once a large shader already compiled, and run
-    * speculative narrower unrolls in slim mode on medium AGX3B shaders so
+    * Skip optional re-compiles once a large AGX3B shader already compiled, and
+    * run speculative narrower unrolls in slim mode on medium AGX3B shaders so
     * inner 20-trial sweeps are not multiplied 3-6x. */
-   if (widest > 4 && !mega_compiled && (first < full || agx3b_over_half)) {
+   if (widest > 4 && !agx3b_mega_compiled && (first < full || agx3b_over_half)) {
       nir_shader *narrow_nir = nir_shader_clone(NULL, clone_src);
       struct agx_shader_part narrow = {0};
       struct blob narrow_blob;
@@ -30647,14 +30658,13 @@ agx_compile_shader_nir_unrolled_impl(nir_shader *nir, struct agx_shader_key *key
    const unsigned first =
       ok ? agx_occupancy_for_register_count(out->info.nr_gprs).max_threads : 0;
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-   const unsigned outer_cap =
-      is_agx3b ? AGX_AGX3B_DEEP_TRIAL_INSTRS : AGX_MAX_CLEAN_FS_TRIAL_INSTRS;
    const bool plain_slim =
       is_agx3b && ok &&
       out->info.stats.instrs > AGX_AGX3B_SLIM_OUTER_RETRY_INSTRS;
 
    if (!cprog_rejected && fired && first < full &&
-       !(ok && out->info.stats.instrs > outer_cap)) {
+       !(is_agx3b && ok &&
+         out->info.stats.instrs > AGX_AGX3B_DEEP_TRIAL_INSTRS)) {
       const struct agx_shader_key first_key = *key;
       struct agx_shader_part plain = {0};
       struct blob plain_blob;
