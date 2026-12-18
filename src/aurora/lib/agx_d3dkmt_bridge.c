@@ -1778,6 +1778,7 @@ bridge_adapter_matches(struct agx_d3dkmt_winsys *ws, const AuroraGpuBridge *b)
        * own this hardware runtime root. Unknown render adapters are never
        * silently skipped as proof of uniqueness. */
       if ((type.Value & AGX_KMT_ADAPTERTYPE_SOFTWAREDEVICE) ||
+          (type.Value & AGX_KMT_ADAPTERTYPE_INDIRECTDISPLAYDEVICE) ||
           !(type.Value & AGX_KMT_ADAPTERTYPE_RENDERSUPPORTED))
          continue;
       struct agxw_adapter_identity id = {0};

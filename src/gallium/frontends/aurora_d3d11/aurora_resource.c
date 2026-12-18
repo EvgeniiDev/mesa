@@ -11,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef DXGI_DDI_PRIMARY_INDIRECT
+#define DXGI_DDI_PRIMARY_INDIRECT 0x8u
+#endif
+
 static bool
 is_direct_scanout_candidate(const D3D11DDIARG_CREATERESOURCE *args,
                             UINT width, UINT height)
@@ -18,6 +22,12 @@ is_direct_scanout_candidate(const D3D11DDIARG_CREATERESOURCE *args,
    if (!args || !args->pPrimaryDesc)
       return false;
    const DXGI_DDI_PRIMARY_DESC *p = args->pPrimaryDesc;
+   /* Indirect display primaries (IddCx) are never scanned out by DCP on this
+    * adapter; keep them off the bounded noncached primary scanout pool so
+    * external display modes and resolution changes never starve internal
+    * panel primaries. */
+   if ((p->Flags & DXGI_DDI_PRIMARY_INDIRECT) != 0u)
+      return false;
    if ((args->BindFlags & (D3D10_DDI_BIND_PRESENT | D3D10_DDI_BIND_RENDER_TARGET)) !=
           (D3D10_DDI_BIND_PRESENT | D3D10_DDI_BIND_RENDER_TARGET) ||
        args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
@@ -1098,9 +1108,10 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
                        (unsigned)row_bytes, (unsigned long long)alloc_size);
          } else {
             aurora_unlock(dev);
-            aurora_log_err("CreateResource: runtime AllocateCb FAILED hr=0x%08lx %ux%u primary=%u direct=%u flags=0x%x fmt=%u",
+            aurora_log_err("CreateResource: runtime AllocateCb FAILED hr=0x%08lx %ux%u primary=%u direct=%u pFlags=0x%x flags=0x%x fmt=%u",
                            (unsigned long)hr, (unsigned)r->width, (unsigned)r->height,
                            km_primary ? 1u : 0u, direct_scanout ? 1u : 0u,
+                           pArgs->pPrimaryDesc ? (unsigned)pArgs->pPrimaryDesc->Flags : 0u,
                            (unsigned)alloc_flags, (unsigned)r->dxgi_format);
             aurora_set_error(dev, FAILED(hr) ? hr : E_OUTOFMEMORY);
             return;

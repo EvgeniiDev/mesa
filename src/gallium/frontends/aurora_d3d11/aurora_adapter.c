@@ -1196,7 +1196,11 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
       return E_OUTOFMEMORY;
    }
 
-   dev->screen = agx_screen_create_d3dkmt(&luids[0], &dev->bridge_slot->bridge);
+   dev->screen = NULL;
+   uint32_t try_count = luid_count < ARRAY_SIZE(luids) ? luid_count : (uint32_t)ARRAY_SIZE(luids);
+   for (uint32_t i = 0; i < try_count && !dev->screen; ++i) {
+      dev->screen = agx_screen_create_d3dkmt(&luids[i], &dev->bridge_slot->bridge);
+   }
    if (!dev->screen) {
       aurora_log("CreateDevice: agx_screen_create_d3dkmt failed");
       aurora_bridge_slot_release(dev->bridge_slot);
