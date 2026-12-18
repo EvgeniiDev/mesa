@@ -2853,6 +2853,44 @@ d3dkmt_cached_wb_push(struct agx_d3dkmt_cached_wb **vec, uint32_t *count,
    return true;
 }
 
+/* VidMm enforces W^X on the dedicated USC window: translate_one() strips
+ * AGX_KMT_GPUVA_PROT_WRITE for every VA mapped inside [usc_base, usc_base +
+ * usc_size), even when the BO itself did not pass AGX_BO_READONLY or
+ * AGX_BO_EXEC (e.g. hk_lazy_twin_patch_alloc_bytes() uses AGX_BO_LOW_VA).
+ * Any such BO is GPU-read-only in the hardware UAT, so naming it in a v6
+ * primary_write_ranges vector makes AgxwPrimaryWritesAcquireLocked() fail
+ * closed with STATUS_ACCESS_DENIED (0xC0000022) and lose the WDDM device. */
+static inline bool
+d3dkmt_range_overlaps_usc(const struct agx_d3dkmt_winsys *ws, uint64_t addr,
+                          uint64_t size)
+{
+   if (size == 0 || ws->policy.usc_size == 0)
+      return false;
+   const uint64_t usc_start = ws->policy.usc_base;
+   const uint64_t usc_end =
+      (usc_start > UINT64_MAX - ws->policy.usc_size)
+         ? UINT64_MAX
+         : (usc_start + ws->policy.usc_size);
+   if (addr > UINT64_MAX - size)
+      return true;
+   return addr < usc_end && (addr + size) > usc_start;
+}
+
+static inline bool
+d3dkmt_bo_eligible_for_conservative_write(const struct agx_d3dkmt_winsys *ws,
+                                          const struct agx_bo *bo)
+{
+   if ((bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP | AGX_BO_READONLY |
+                     AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_EXPLICIT_CPU_SYNC |
+                     AGX_BO_NO_CONSERVATIVE_WRITE)) != 0)
+      return false;
+   if (bo->_map == NULL &&
+       (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
+                     AGX_BO_EXTERNAL_CPU_MAP)) == 0)
+      return false;
+   return !d3dkmt_range_overlaps_usc(ws, bo->va->addr, bo->size);
+}
+
 /* Rebuild the compact live BO interval arrays once per dev->bo_table_gen
  * mutation while holding dev->bo_map_lock, eliminating O(max_handle) scans
  * from steady-state submits. */
@@ -2899,10 +2937,7 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
          bo->_map != NULL || (bo->flags & AGX_BO_EXTERNAL_CPU_MAP) != 0;
       const bool shared = (bo->flags & AGX_BO_SHARED) != 0;
       const bool shareable = (bo->flags & AGX_BO_SHAREABLE) != 0;
-      if ((bo->flags & (AGX_BO_READONLY | AGX_BO_EXEC |
-                        AGX_BO_EXPLICIT_CPU_SYNC |
-                        AGX_BO_NO_CONSERVATIVE_WRITE)) == 0 &&
-          (mapped || shared || shareable)) {
+      if (d3dkmt_bo_eligible_for_conservative_write(ws, bo)) {
          if (!d3dkmt_cached_range_push(&ws->cached_writable_cpu,
                                        &ws->cached_writable_cpu_count,
                                        &ws->cached_writable_cpu_cap,
@@ -4952,14 +4987,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                for (uint32_t handle = dev->max_handle; handle-- > 0;) {
                   struct agx_bo *bo = agx_lookup_bo(dev, handle);
                   if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
-                      (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP |
-                                    AGX_BO_READONLY | AGX_BO_EXEC |
-                                    AGX_BO_EXPLICIT_CPU_SYNC |
-                                    AGX_BO_NO_CONSERVATIVE_WRITE)) != 0)
-                     continue;
-                  if (bo->_map == NULL &&
-                      (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
-                                    AGX_BO_EXTERNAL_CPU_MAP)) == 0)
+                      !d3dkmt_bo_eligible_for_conservative_write(ws, bo))
                      continue;
                   if (!agxw_va_layout_range_is_user(&ws->policy.layout,
                                                     bo->va->addr, bo->size))
@@ -4999,7 +5027,9 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             for (uint32_t i = 0; i < primary->count; ++i) {
                if (!agxw_va_layout_range_is_user(&ws->policy.layout,
                                                  primary->ranges[i].address,
-                                                 primary->ranges[i].size)) {
+                                                 primary->ranges[i].size) ||
+                   d3dkmt_range_overlaps_usc(ws, primary->ranges[i].address,
+                                             primary->ranges[i].size)) {
                   needs_narrow = true;
                   break;
                }
@@ -5077,11 +5107,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                   for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
                      struct agx_bo *bo = agx_lookup_bo(dev, handle);
                      if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
-                         (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP)) != 0)
-                        continue;
-                     if (bo->_map == NULL &&
-                         (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
-                                       AGX_BO_EXTERNAL_CPU_MAP)) == 0)
+                         !d3dkmt_bo_eligible_for_conservative_write(ws, bo))
                         continue;
                      uint64_t bstart = bo->va->addr;
                      uint64_t bend = bstart + bo->size;
