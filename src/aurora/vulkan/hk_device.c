@@ -1424,6 +1424,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    } else {
       dev->vk.sync = pdev->d3dkmt ? util_sync_provider_d3dkmt(&dev->dev)
                                   : util_sync_provider_ntagx(dev->dev.hdev);
+      /* Leave dev->vk.copy_sync_payloads NULL on Windows D3DKMT/ntagx:
+       * activating d3dkmt_syncobj_transfer() funnels unordered WSI/vkd3d
+       * payload transfers through a single FIFO ws->xfer_ctx, causing
+       * head-of-line FIFO contention/deadlock under multi-queue Direct3D 12
+       * workloads.  Keeping it NULL routes empty submits cleanly through
+       * queue_submit_empty(), which tracks HK_GPU_WAITS_PURE_GPU_INTERNAL
+       * directly on the submitting queue context. */
    }
    if (!dev->vk.sync) {
       result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);

@@ -1014,13 +1014,13 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       flags = dev->ops.bo_normalize_flags(dev, flags);
    size = agx_bo_round_size(size, flags);
 
-   /* GPU-cached BOs cannot be safely zeroed from the CPU while bound with
-    * PTE_ATTR_CACHED. Allocate a fresh kernel-zeroed BO instead of reusing
-    * one from the BO cache, and strip AGX_BO_ZERO_ON_REUSE so it can still
-    * recycle for ordinary GPU-cached allocations when freed. */
+   /* GPU-cached and NO_CPU_MAP BOs cannot be safely zeroed from the CPU.
+    * Allocate a fresh kernel-zeroed BO instead of reusing one from the BO
+    * cache, and strip AGX_BO_ZERO_ON_REUSE so it can still recycle for
+    * ordinary allocations when freed. */
    const bool skip_cache =
-      (flags & (AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE)) ==
-      (AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE);
+      (flags & AGX_BO_ZERO_ON_REUSE) &&
+      (flags & (AGX_BO_GPU_CACHED | AGX_BO_NO_CPU_MAP));
    if (skip_cache)
       flags &= ~AGX_BO_ZERO_ON_REUSE;
 
@@ -1117,7 +1117,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
     * before publishing the new reference; a failed map must neither expose
     * stale contents nor put an unmappable object back into the cache. */
    if (reused && (flags & AGX_BO_ZERO_ON_REUSE)) {
-      assert(!(bo->flags & AGX_BO_GPU_CACHED));
+      assert(!(bo->flags & (AGX_BO_GPU_CACHED | AGX_BO_NO_CPU_MAP)));
       void *map = agx_bo_map(bo);
       if (!map) {
          simple_mtx_lock(&dev->bo_map_lock);

@@ -2032,6 +2032,16 @@ void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
 void agx_lower_m5_alu_operands(agx_context *ctx);
 bool agx_lower_agx3c_unsupported_operands(agx_context *ctx);
 bool agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx);
+/* Instruction ceilings for optional AGX3B occupancy/spill-retry passes.
+ * AGX3B stacks multiple outer speculative retries (shifted-index, unroll
+ * factors 8/4/1, diamond load sharing) on top of 20+ inner occupancy/NIR
+ * retries. Bound multiplicative outer and deep retries on medium and large
+ * AGX3B shaders so cold pipeline creation stays fast without giving up
+ * occupancy wins on small/hot kernels and unit tests. */
+#define AGX_AGX3B_SLIM_OUTER_RETRY_INSTRS 1024u
+#define AGX_AGX3B_DEEP_TRIAL_INSTRS       4096u
+#define AGX_AGX3B_SPILL_TRIAL_INSTRS      8192u
+
 unsigned agx_sampled_compute_cap_for_ctx(const agx_context *ctx,
                                          unsigned *level_inout);
 unsigned agx_agx3b_heavy_tex_cap_for_ctx(const agx_context *ctx);

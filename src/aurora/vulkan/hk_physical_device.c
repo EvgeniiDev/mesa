@@ -3102,8 +3102,8 @@ hk_physical_device_init_common(struct hk_instance *instance,
    /* Same-queue binary semaphore waits ordered on the GPU (hk_gpu_waits.h)
     * need to see every change of a payload. */
    pdev->syncobj_base_type = pdev->syncobj_sync_type;
-#ifndef _WIN32
-   if ((pdev->dev.params.features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) &&
+   if (((pdev->dev.params.features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) ||
+        pdev->d3dkmt) &&
        !pdev->dev.is_virtio && pdev->syncobj_sync_type.features) {
       hk_gpu_waits_wrap_type(&pdev->syncobj_sync_type,
                              &pdev->syncobj_base_type);
@@ -3115,7 +3115,6 @@ hk_physical_device_init_common(struct hk_instance *instance,
          pdev->syncobj_sync_type = pdev->syncobj_base_type;
       }
    }
-#endif
    pdev->sync_types[st_idx++] = &pdev->syncobj_sync_type;
    pdev->sync_types[st_idx++] = NULL;
    assert(st_idx <= ARRAY_SIZE(pdev->sync_types));

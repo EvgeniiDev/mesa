@@ -412,6 +412,93 @@ test_bind_write_only_and_usc(void)
 }
 
 static void
+test_conservative_write_set_excludes_usc(void)
+{
+   struct agx_d3dkmt_policy policy = agx_d3dkmt_policy_default();
+   CHECK_EQ(agxw_va_layout_from_params(15u, AGXW_VM_USER_START,
+                                       AGXW_J813_VA_LIMIT, AGXW_PAGE_SIZE,
+                                       &policy.layout),
+            0);
+   policy.usc_base = UINT64_C(0x10000000000);
+   policy.usc_size = UINT64_C(0x10000000000);
+
+   const uint64_t main_va = UINT64_C(0x20000000000);
+   const uint64_t lazy_twin_usc_va = UINT64_C(0x100fd190000);
+   const uint64_t vdir_hole_va = UINT64_C(0x10040000000);
+   const uint64_t bo_size = 0x20000; /* 128 KiB (HK_CMD_BO_SIZE) */
+
+   /* Range predicate matches translate_binds() W^X classification, including
+    * the writable 32 MiB Gen1 RT vertex directory hole. */
+   CHECK(agx_d3dkmt_range_in_usc(&policy, lazy_twin_usc_va, bo_size));
+   CHECK(!agx_d3dkmt_range_in_usc(&policy, lazy_twin_usc_va, 0));
+   CHECK(!agx_d3dkmt_range_in_usc(&policy, vdir_hole_va, 0x2000000));
+   CHECK(agx_d3dkmt_range_in_usc(&policy, vdir_hole_va + 0x2000000,
+                                 AGXW_PAGE_SIZE));
+   CHECK(!agx_d3dkmt_range_in_usc(&policy, main_va, bo_size));
+   CHECK(!agx_d3dkmt_range_in_usc(NULL, lazy_twin_usc_va, bo_size));
+
+   /* Cross-check: translate_binds() strips PROT_WRITE on lazy_twin_usc_va, so
+    * a generic RW AGX_BO_LOW_VA BO without READONLY/EXEC must be excluded from
+    * conservative write sets to avoid KMD STATUS_ACCESS_DENIED. */
+   struct agx_d3dkmt_bind b = {
+      .flags = AGX_D3DKMT_BIND_READ | AGX_D3DKMT_BIND_WRITE,
+      .kmt_handle = 7,
+      .range = bo_size,
+      .addr = lazy_twin_usc_va,
+   };
+   struct agx_kmt_updategpuva_op op;
+   uint32_t n = 0;
+   CHECK_EQ(agx_d3dkmt_translate_binds(&b, 1, &policy, &op, 1, &n),
+            AGX_D3DKMT_OK);
+   CHECK(!(op.MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_WRITE));
+   CHECK(!agx_d3dkmt_bo_is_conservative_writable(
+      &policy, AGX_D3DKMT_BO_LOW_VA, true, lazy_twin_usc_va, bo_size));
+   CHECK(!agx_d3dkmt_bo_is_conservative_writable(
+      &policy, AGX_D3DKMT_BO_LOW_VA | AGX_D3DKMT_BO_WRITEBACK, true,
+      lazy_twin_usc_va, bo_size));
+
+   /* Gen1 RT vertex directory hole stays GPU-writable in translate_binds() and
+    * remains eligible if mapped RW. */
+   b.addr = vdir_hole_va;
+   CHECK_EQ(agx_d3dkmt_translate_binds(&b, 1, &policy, &op, 1, &n),
+            AGX_D3DKMT_OK);
+   CHECK(op.MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_WRITE);
+   CHECK(agx_d3dkmt_bo_is_conservative_writable(&policy, 0, true, vdir_hole_va,
+                                                bo_size));
+
+   /* Main-heap BO eligibility: mapped or shared/shareable/external-mapped only,
+    * and never PRIMARY/NO_CPU_MAP/READONLY/EXEC/EXPLICIT_CPU_SYNC/
+    * NO_CONSERVATIVE_WRITE. */
+   CHECK(agx_d3dkmt_bo_is_conservative_writable(&policy, 0, true, main_va,
+                                                bo_size));
+   CHECK(!agx_d3dkmt_bo_is_conservative_writable(&policy, 0, false, main_va,
+                                                 bo_size));
+   CHECK(agx_d3dkmt_bo_is_conservative_writable(
+      &policy, AGX_D3DKMT_BO_SHARED, false, main_va, bo_size));
+   CHECK(agx_d3dkmt_bo_is_conservative_writable(
+      &policy, AGX_D3DKMT_BO_SHAREABLE, false, main_va, bo_size));
+   CHECK(agx_d3dkmt_bo_is_conservative_writable(
+      &policy, AGX_D3DKMT_BO_EXTERNAL_CPU_MAP, false, main_va, bo_size));
+
+   static const uint32_t excluded_flags[] = {
+      AGX_D3DKMT_BO_PRIMARY,
+      AGX_D3DKMT_BO_NO_CPU_MAP,
+      AGX_D3DKMT_BO_READONLY,
+      AGX_D3DKMT_BO_EXEC,
+      AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC,
+      AGX_D3DKMT_BO_NO_CONSERVATIVE_WRITE,
+   };
+   for (unsigned i = 0; i < sizeof(excluded_flags) / sizeof(excluded_flags[0]);
+        ++i) {
+      CHECK(!agx_d3dkmt_bo_is_conservative_writable(
+         &policy, excluded_flags[i], true, main_va, bo_size));
+   }
+   CHECK(!agx_d3dkmt_bo_is_conservative_writable(NULL, 0, true, main_va,
+                                                 bo_size));
+   CHECK(!agx_d3dkmt_bo_is_conservative_writable(&policy, 0, true, main_va, 0));
+}
+
+static void
 test_production_bind_policy_guard(void)
 {
    struct agx_d3dkmt_policy runtime = agx_d3dkmt_policy_default();
@@ -1776,6 +1863,7 @@ main(void)
    test_bind_alignment_is_rejected();
    test_bind_single_page_is_one_op();
    test_bind_write_only_and_usc();
+   test_conservative_write_set_excludes_usc();
    test_production_bind_policy_guard();
    test_bind_rejects_kernel_carveout();
    test_va_split_carveout();
