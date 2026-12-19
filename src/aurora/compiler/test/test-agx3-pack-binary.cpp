@@ -27061,7 +27061,7 @@ TEST_F(AGX3PackBinary, ExtraWaitRetiresAgx3cLateSrcMaskWarOnDest)
              code.end());
 }
 
-TEST_F(AGX3PackBinary, ExtraWaitRefusesMultiplePendingWarReadersSameHalf)
+TEST_F(AGX3PackBinary, ExtraWaitRetiresMultiplePendingWarReadersOnDestination)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3C;
    key.dev.chip = AGX_CHIP_G17S;
@@ -27087,15 +27087,83 @@ TEST_F(AGX3PackBinary, ExtraWaitRefusesMultiplePendingWarReadersSameHalf)
                      agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 15, false,
                      false, false);
 
-   /* Both slot 1 and slot 2 late-read half 16: retiring slot 1 via an identity
-    * write to half 16 while slot 2 is still reading it must fail closed. */
+   /* Both slot 1 and slot 2 late-read half 16: a single-slot identity write
+    * to half 16 would race slot 2, so agx3_retire_extra_waits() must fall back
+    * to agx3_retire_result_wait() and retire both slots together on half 16
+    * before the saturating add runs. */
    agx_instr *add = agx_iadd_to(b, agx_register(16, AGX_SIZE_16),
                                 agx_register(24, AGX_SIZE_16),
                                 agx_register(26, AGX_SIZE_16), 0);
    add->saturate = true;
    agx_stop(b);
 
-   EXPECT_TRUE(pack(b, false).empty());
+   const std::vector<uint8_t> code = pack(b);
+   ASSERT_FALSE(code.empty());
+   uint8_t carrier[AGX3_ALU_MAX_LENGTH], clen = 0;
+   ASSERT_TRUE(agx3_alu_bit_imm(enc, AGX3_ALU_BOR, true, 16, 16, 0,
+                                AGX3_ALU_HINT_NONE, 0x83, carrier, &clen));
+   EXPECT_NE(std::search(code.begin(), code.end(), carrier, carrier + clen),
+             code.end());
+}
+
+TEST_F(AGX3PackBinary, ExtraWaitJoinedCfMixedWidthIaddAvoidsCfDrainAll)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.dev.emit_agx3d = false;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *then_arm = agx_test_block(b->shader);
+   agx_block *else_arm = agx_test_block(b->shader);
+   agx_block *pop = agx_test_block(b->shader);
+   const agx_index value = agx_register(6, AGX_SIZE_32);
+
+   agx_begin_cf(b);
+   agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32),
+               1, AGX_ICOND_ULT, false, else_arm);
+   agx_jmp_exec_none(b, else_arm);
+   agx_block_add_successor(entry, then_arm);
+   agx_block_add_successor(entry, else_arm);
+
+   /* Then arm writes r3 (halves 6..7) asynchronously on slot 1. */
+   agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_arm));
+   agx_device_load_to(&tb, value, agx_uniform(0, AGX_SIZE_64),
+                      agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+   agx_block_add_successor(then_arm, else_arm);
+
+   /* Else arm overwrites r3 synchronously, hiding the slot-1 producer from
+    * the linear backward operand scan in agx3_find_select_wait_operand(). */
+   agx_builder eb = agx_init_builder(b->shader, agx_after_block(else_arm));
+   agx_else_fcmp(&eb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, pop);
+   agx_jmp_exec_none(&eb, pop);
+   agx_mov_imm_to(&eb, value, 7);
+   agx_block_add_successor(else_arm, pop);
+
+   /* Merge issues a second async load on slot 2 into r4l (half 8), then
+    * consumes both r3 (32-bit, slot 1) and abs(r4l) (16-bit, slot 2) in a
+    * mixed-width AGX3B iadd that carries at most one wait slot. */
+   agx_builder pb = agx_init_builder(b->shader, agx_after_block(pop));
+   agx_pop_exec(&pb, 1);
+   agx_device_load_to(&pb, agx_register(8, AGX_SIZE_32),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                      AGX_FORMAT_I32, 1, 0, false);
+   agx_index s1 = agx_register(8, AGX_SIZE_16);
+   s1.abs = true;
+   agx_iadd_to(&pb, agx_register(10, AGX_SIZE_32), value, s1, 0);
+   agx_stop(&pb);
+
+   /* Must succeed without falling back to cf_drain_all, retiring the
+    * remaining multi-slot wait atomically on destination r5 (half 10). */
+   const std::vector<uint8_t> code = pack(b);
+   ASSERT_FALSE(code.empty());
+   EXPECT_FALSE(b->shader->agx3_cf_drain_all);
+   EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
+   uint8_t carrier[AGX3_ALU_MAX_LENGTH], clen = 0;
+   ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 10, 0x3, carrier, &clen));
+   EXPECT_NE(std::search(code.begin(), code.end(), carrier, carrier + clen),
+             code.end());
 }
 
 TEST_F(AGX3PackBinary, Agx3bAndM5ImageLoadReusesCachedCoordinates)

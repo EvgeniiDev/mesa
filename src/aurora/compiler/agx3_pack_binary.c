@@ -9270,8 +9270,16 @@ agx3_retire_extra_waits(struct util_dynarray *emission,
       agx_index operand;
       if (!agx3_find_select_wait_operand(sl, res, consumer, I,
                                          (uint8_t)ffs(bit), *wait, &operand) ||
-          !agx3_retire_select_operand_wait(emission, enc, operand, bit))
-         return false;
+          !agx3_retire_select_operand_wait(emission, enc, operand, bit)) {
+         /* When a remaining wait bit came from a joined control-flow arm (so
+          * the linear backward operand scan cannot match a single producer),
+          * retire the entire remaining wait mask on I->dest[0] in one carrier
+          * instead of refusing the instruction and forcing cf_drain_all. */
+         if (!agx3_retire_result_wait(emission, enc, I, *wait))
+            return false;
+         *wait = 0;
+         return true;
+      }
       *wait &= (uint16_t)~bit;
    }
    return true;
