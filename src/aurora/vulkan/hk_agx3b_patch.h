@@ -195,6 +195,25 @@ hk_g17p_patch_ldimm(uint8_t *restrict out, bool is_short, uint64_t dest,
    }
 }
 
+/* For strided indirect draw arguments and draw IDs, prove that all
+ * addresses fit the template and bake the invariant high LDIMM once.
+ * A low half can wrap through values >= 128 even when both endpoints fit
+ * the short form, so require a single 4 GiB window before checking it. */
+static inline bool
+hk_g17p_patch_ldimm_span(uint8_t *out, uint8_t short_mask, uint64_t high_dest,
+                         uint64_t first, uint64_t last)
+{
+   const uint32_t high = last >> 32;
+   if (last < first || (first >> 32) != high ||
+       ((short_mask & 1) && (uint32_t)last >= 128) ||
+       ((short_mask & 2) && high >= 128))
+      return false;
+
+   hk_g17p_patch_ldimm(out + ((short_mask & 1) ? 2 : 8), short_mask & 2,
+                       high_dest, high);
+   return true;
+}
+
 static inline void
 hk_g17p_patch_relocs_apply(const struct hk_g17p_patch_reloc *restrict rels,
                            unsigned reloc_count,

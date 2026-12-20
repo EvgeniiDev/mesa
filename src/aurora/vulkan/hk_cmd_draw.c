@@ -28862,7 +28862,8 @@ hk_draw_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
 static inline uint64_t
 hk_agx3_multi_draw_ioto_emit(struct hk_cmd_buffer *cmd,
                              const struct hk_agx3_multi_draw_ioto_tpl *tpl,
-                             uint64_t draw_params, uint64_t draw_id_ptr)
+                             uint64_t draw_params, uint64_t draw_id_ptr,
+                             bool fixed_high)
 {
    struct hk_ioto_arena *arena = &cmd->ioto;
    const uint32_t len = tpl->length;
@@ -28902,8 +28903,9 @@ copy:
       uint8_t *out = dst + rel->offset;
       const bool low_short = rel->short_mask & 1;
       hk_g17p_patch_ldimm(out, low_short, rel->dest[0], (uint32_t)base);
-      hk_g17p_patch_ldimm(out + (low_short ? 2 : 8), rel->short_mask & 2,
-                          rel->dest[1], (uint32_t)(base >> 32));
+      if (unlikely(!fixed_high))
+         hk_g17p_patch_ldimm(out + (low_short ? 2 : 8), rel->short_mask & 2,
+                             rel->dest[1], (uint32_t)(base >> 32));
    }
    return va;
 }
@@ -29109,6 +29111,29 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
       }
    }
 
+   /* The template already contains the static ranges. In the common case
+    * only the low LDIMMs of the dynamic ranges vary across the batch. If
+    * any range crosses a window or outgrows a short immediate, retain the
+    * per-record checks and patch both halves of every relocation. */
+   bool fixed_high = true;
+   for (unsigned r = 0; r < ioto_tpl.dyn_reloc_count; ++r) {
+      const struct hk_agx3_multi_draw_ioto_reloc *rel = &ioto_tpl.dyn_relocs[r];
+      const uint64_t first =
+         rel->is_draw_id ? draw_ids.gpu
+                         : buffer + (uint64_t)stride * start + param_offset;
+      const uint64_t step = rel->is_draw_id ? sizeof(uint32_t) : stride;
+      const uint64_t last = first + step * (draw_count - start - 1);
+      if (!(rel->is_draw_id ? uses_draw_id : uses_base_param) ||
+          !hk_g17p_patch_ldimm_span(ioto_tpl.bytes + rel->offset,
+                                     rel->short_mask, rel->dest[1],
+                                     first + rel->delta, last + rel->delta)) {
+         fixed_high = false;
+         break;
+      }
+   }
+
+   const unsigned check_count = fixed_high ? 0 : ioto_tpl.dyn_reloc_count;
+
    /* Pre-pack draw packet template (non-robust) or robust batch parameters. */
    uint8_t draw_body[AGX_VDM_INDEX_LIST_INDIRECT_INDEXED_MAX_LENGTH];
    size_t draw_body_len = 0;
@@ -29239,7 +29264,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
             pipeline_program = fixed_pipeline_program;
          } else {
             bool fits = true;
-            for (unsigned r = 0; r < ioto_tpl.dyn_reloc_count; ++r) {
+            for (unsigned r = 0; r < check_count; ++r) {
                const uint8_t sm = ioto_tpl.dyn_relocs[r].short_mask;
                if (unlikely(sm)) {
                   const uint64_t base =
@@ -29257,7 +29282,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
                break;
 
             pipeline_program = hk_agx3_multi_draw_ioto_emit(
-               cmd, &ioto_tpl, draw_params, draw_id_ptr);
+               cmd, &ioto_tpl, draw_params, draw_id_ptr, fixed_high);
             if (unlikely(!pipeline_program ||
                          pipeline_program >= (UINT64_C(1) << 48) ||
                          (pipeline_program & UINT64_C(0x3f)) != 0))

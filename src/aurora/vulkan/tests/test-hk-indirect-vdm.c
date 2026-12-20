@@ -53,6 +53,34 @@ test_ldimm_encoding(void)
 }
 
 static void
+test_ldimm_span(void)
+{
+   const uint64_t dest[] = {agx_ioto_load_ldimm_long_dest(4),
+                            agx_ioto_load_ldimm_long_dest(6)};
+   const uint64_t window = UINT64_C(127) << 32;
+   for (unsigned mask = 0; mask < 4; ++mask) {
+      uint8_t tpl[16] = {0};
+      CHECK(hk_g17p_patch_ldimm_span(tpl, mask, dest[1], window, window + 127));
+      for (unsigned i = 0; i <= 127; ++i) {
+         uint8_t ref[16] = {0};
+         hk_g17p_patch_ldimm(ref, mask & 1, dest[0], i);
+         hk_g17p_patch_ldimm(ref + ((mask & 1) ? 2 : 8), mask & 2, dest[1], 127);
+         hk_g17p_patch_ldimm(tpl, mask & 1, dest[0], i);
+         CHECK(!memcmp(tpl, ref, sizeof(ref)));
+      }
+
+      CHECK(hk_g17p_patch_ldimm_span(tpl, mask, dest[1], window, window + 128) ==
+            !(mask & 1));
+      const uint64_t next = window + (UINT64_C(1) << 32);
+      CHECK(hk_g17p_patch_ldimm_span(tpl, mask, dest[1], next, next + 4) ==
+            !(mask & 2));
+      CHECK(!hk_g17p_patch_ldimm_span(tpl, mask, dest[1], window, next + 4));
+      CHECK(!hk_g17p_patch_ldimm_span(tpl, mask, dest[1], next - 4, next));
+      CHECK(!hk_g17p_patch_ldimm_span(tpl, mask, dest[1], UINT64_MAX, 0));
+   }
+}
+
+static void
 test_gpu_vdm_builder(enum agx_chip chip, bool indexed, bool republishes,
                      bool uses_draw_id, bool with_count, uint32_t max_draws,
                      uint32_t runtime_count)
@@ -718,6 +746,7 @@ int
 main(void)
 {
    test_ldimm_encoding();
+   test_ldimm_span();
    test_chip_gating();
    test_gpu_vdm_coalescer();
 
