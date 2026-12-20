@@ -594,6 +594,38 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
       .bind = PIPE_BIND_SCANOUT | PIPE_BIND_RENDER_TARGET |
               PIPE_BIND_SAMPLER_VIEW,
    };
+   /* The shim has no KMS fd. Exercise both display policies, including
+    * reuse of the same size with different CPU mapping attributes.
+    */
+   static const struct {
+      bool simpledrm;
+      unsigned bind;
+      uint64_t modifier;
+      bool writeback;
+   } cases[] = {
+      {false, PIPE_BIND_SCANOUT, DRM_FORMAT_MOD_LINEAR, false},
+      {true, PIPE_BIND_SCANOUT, DRM_FORMAT_MOD_LINEAR, true},
+      {true, 0, DRM_FORMAT_MOD_LINEAR, false},
+      {true, PIPE_BIND_SCANOUT, DRM_FORMAT_MOD_APPLE_GPU_TILED, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      struct pipe_resource templ = ix_templ;
+      templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHARED | cases[i].bind;
+      agx_screen(screen)->simpledrm = cases[i].simpledrm;
+      struct pipe_resource *res = screen->resource_create_with_modifiers(
+         screen, &templ, &cases[i].modifier, 1);
+      agx_screen(screen)->simpledrm = false;
+      const unsigned flags = res ? agx_resource(res)->bo->flags : 0;
+      const bool wb = cases[i].writeback || (dev->debug & AGX_DBG_NOWC);
+      if (!(flags & AGX_BO_SHAREABLE) || (flags & AGX_BO_GPU_CACHED) ||
+          !!(flags & AGX_BO_WRITEBACK) != wb) {
+         fprintf(stderr, "scanout case %u on %s: BO flags %#x\n", i,
+                 agx_chip_name(dev->chip), flags);
+         ok = false;
+      }
+      pipe_resource_reference(&res, NULL);
+   }
+
    struct pipe_resource *ix = screen->resource_create_with_modifiers(
       screen, &ix_templ, display_mods, ARRAY_SIZE(display_mods));
    bool rt_rejected = false;

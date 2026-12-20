@@ -1162,6 +1162,15 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
       create_flags |= AGX_BO_WRITEBACK;
    }
 
+   /* simpledrm reads the linear image on the CPU on every update. Select
+    * writeback at allocation so mmap and the exporter's vmap agree. Keep
+    * the shared GPU mapping and direct display scanout policy unchanged.
+    */
+   if ((bind & PIPE_BIND_SCANOUT) &&
+       nresource->modifier == DRM_FORMAT_MOD_LINEAR &&
+       agx_screen(screen)->simpledrm)
+      create_flags |= AGX_BO_WRITEBACK;
+
    /* Allow disabling write-combine to debug performance issues */
    if (dev->debug & AGX_DBG_NOWC) {
       create_flags |= AGX_BO_WRITEBACK;
@@ -4421,6 +4430,18 @@ agx_screen_create(int fd, struct renderonly *ro,
    if (!agx_open_device(agx_screen, &agx_screen->dev)) {
       ralloc_free(agx_screen);
       return NULL;
+   }
+
+   /* Only the KMS fd identifies the consumer. A render node alone says
+    * nothing about whether a display controller will read the buffer.
+    */
+   if (ro && !agx_screen->dev.is_virtio) {
+      drmVersionPtr version = drmGetVersion(ro->kms_fd);
+      if (version) {
+         agx_screen->simpledrm =
+            version->name && !strcmp(version->name, "simpledrm");
+         drmFreeVersion(version);
+      }
    }
 
    /* GL on a chip whose row says so runs through zink over Borealis, which

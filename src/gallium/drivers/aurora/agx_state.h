@@ -1737,6 +1737,9 @@ struct agx_screen {
    struct disk_cache *disk_cache;
    struct util_queue shader_compiler_queue;
 
+   /* The KMS device copies scanout into a separate system framebuffer. */
+   bool simpledrm;
+
    /* Atomic: a context with unknown completion keeps the device alive. */
    bool submit_quarantined;
    struct agx_bo *rodata;
