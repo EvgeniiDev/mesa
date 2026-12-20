@@ -2780,12 +2780,70 @@ hk_render_pack_note_undef_alias_image_ptr(struct util_dynarray *images,
    arr[l] = image;
 }
 
+/* A native WSI export and a private allocation cannot share storage. Both
+ * are allocated locally (hk_AllocateMemory), and the private BO cannot be
+ * opened through a second handle. Restrict this proof to direct bindings:
+ * sparse mappings, host pointers and AX03 shadows need a different proof.
+ */
+static const struct agx_bo *
+render_pack_local_bo(const struct hk_image *img)
+{
+   if (img->plane_count != 1 || img->disjoint || img->ax03 ||
+       (img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
+      return NULL;
+
+   const struct hk_image_plane *plane = &img->planes[0];
+   const struct hk_device_memory *mem = plane->mem;
+   if (plane->va || plane->ax03.enabled || !plane->addr ||
+       !plane->layout.size_B ||
+       plane->layout.size_B > UINT64_MAX - plane->addr ||
+       !mem || mem->alias_import || mem->alias_fd || mem->host_alias_tracked ||
+       mem->vk.import_handle_type || mem->vk.host_ptr)
+      return NULL;
+
+   return mem->bo;
+}
+
+/* Only the complete image list can rule out imports and alternate bindings.
+ * Keep the VA interval check too, including all compression metadata. */
+static bool
+render_pack_wsi_export_vs_private(const struct hk_image *img,
+                                  const struct vk_image *const *images,
+                                  unsigned count)
+{
+   if (!img->swapchain_memory || !images || !count)
+      return false;
+
+   const struct agx_bo *bo = render_pack_local_bo(img);
+   if (!bo || img->planes[0].mem->vk.export_handle_types !=
+                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+      return false;
+
+   for (unsigned i = 0; i < count; ++i) {
+      if (!images[i])
+         return false;
+      const struct hk_image *other =
+         container_of(images[i], struct hk_image, vk);
+      const struct agx_bo *private_bo = render_pack_local_bo(other);
+      if (!private_bo || private_bo == bo || other->swapchain_memory ||
+          other->vk.external_handle_types ||
+          other->planes[0].mem->vk.export_handle_types ||
+          (private_bo->flags &
+           (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)))
+         return false;
+   }
+   return true;
+}
+
 static bool
 hk_image_overlaps_va_ranges(const struct vk_image *vk_img,
-                            const struct hk_render_pack_va_range *r, unsigned n)
+                            const struct hk_render_pack_va_range *r, unsigned n,
+                            const struct vk_image *const *images,
+                            unsigned count)
 {
    const struct hk_image *img = container_of(vk_img, struct hk_image, vk);
-   if (hk_image_va_unknown_or_external(img))
+   if (hk_image_va_unknown_or_external(img) &&
+       !render_pack_wsi_export_vs_private(img, images, count))
       return true;
 
    for (unsigned p = 0; p < img->plane_count; ++p) {
@@ -2822,24 +2880,35 @@ hk_render_pack_pass_aliases_va_ranges_ex(
    /* Resuming dynamic rendering ignores loadOp and continues the suspended
     * pass's tile contents, so every attachment must stay strictly disjoint
     * from UNDEFINED ALIAS_BIT transitions. */
-   const bool allow_self_undef =
+   const bool have_images =
       hk_pass_merge_unified_ext_enabled() &&
       !(pass->flags & VK_RENDERING_RESUMING_BIT) && undef_images &&
       !images_overflow;
    const unsigned n_imgs =
-      allow_self_undef
+      have_images
          ? util_dynarray_num_elements(undef_images, const struct vk_image *)
          : 0;
-   const struct vk_image *const *imgs = allow_self_undef ? undef_images->data
-                                                         : NULL;
+   const struct vk_image *const *imgs = have_images ? undef_images->data : NULL;
    const struct hk_render_pack_va_range *r = ranges->data;
 
    for (unsigned s = 0; s < HK_RENDER_PACK_SLOTS; ++s) {
       if (pass->att[s].resolve_image &&
-          hk_image_overlaps_va_ranges(pass->att[s].resolve_image, r, n))
+          hk_image_overlaps_va_ranges(pass->att[s].resolve_image, r, n, NULL,
+                                      0))
          return true;
       const struct vk_image *att_vk = pass->att[s].image;
-      if (!att_vk || !hk_image_overlaps_va_ranges(att_vk, r, n))
+      if (!att_vk)
+         continue;
+
+      /* A swapchain colour LOAD can continue the preceding tile pass. Leave
+       * resolves, MSAA and suspended rendering on the strict external path. */
+      const bool color_load =
+         s < pass->color_count && s < HK_RENDER_PACK_COLORS &&
+         pass->att[s].samples == 1 &&
+         !(pass->flags & VK_RENDERING_SUSPENDING_BIT) &&
+         pass->att[s].load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
+      if (!hk_image_overlaps_va_ranges(att_vk, r, n, imgs,
+                                       color_load ? n_imgs : 0))
          continue;
 
       /* Only a whole-attachment CLEAR or DONT_CARE slot (strictly excluding
@@ -2847,7 +2916,7 @@ hk_render_pack_pass_aliases_va_ranges_ex(
        * and ONLY when every overlapping transitioned ALIAS_BIT image is that
        * exact attachment image itself (zero overlapping foreign aliases). */
       const bool slot_overwrites =
-         allow_self_undef && pass->att[s].whole_attachment &&
+         have_images && pass->att[s].whole_attachment &&
          (pass->att[s].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
           pass->att[s].load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE);
       if (!slot_overwrites)

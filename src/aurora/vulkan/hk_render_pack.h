@@ -762,8 +762,9 @@ void hk_render_pack_note_undef_alias_image_ptr(struct util_dynarray *images,
  * transition of the head pass's own whole-attachment CLEAR/DONT_CARE
  * attachment in a non-resuming pass provided no distinct aliased image in
  * `undef_images` overlaps it and no LOAD/NONE/partial/resolve attachment
- * overlaps any range. Fails closed on overflow, missing image tracking,
- * RESUMING passes, or unknown/external VA. */
+ * overlaps any range. A single-sample swapchain colour LOAD may use the VA
+ * check for a local DMA-BUF export against exclusively private transitions.
+ * Both exceptions require complete tracking and a non-resuming pass. */
 bool hk_render_pack_pass_aliases_va_ranges_ex(
    const struct hk_render_pack_pass *pass, const struct util_dynarray *ranges,
    const struct util_dynarray *undef_images, bool overflow,

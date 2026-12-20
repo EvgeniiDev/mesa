@@ -2144,6 +2144,163 @@ test_undef_alias_va_ranges(void)
 }
 
 static void
+test_swapchain_private_transitions(void)
+{
+   const VkImageCreateFlags alias = VK_IMAGE_CREATE_ALIAS_BIT;
+   struct agx_bo wsi_bo = {.flags = AGX_BO_SHARED | AGX_BO_SHAREABLE};
+   struct agx_bo local_bo = {0};
+   struct hk_device_memory wsi = {.bo = &wsi_bo};
+   wsi.vk.export_handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   struct hk_device_memory local = {.bo = &local_bo};
+   struct hk_image rt = make_test_image(&wsi, 0x200000, 0x90000, alias);
+   rt.swapchain_memory = true;
+   rt.planes[0].layout.compressed = true;
+   rt.planes[0].layout.metadata_offset_B = 0x80000;
+   struct hk_image lo = make_test_image(&local, 0x100000, 0x100000, alias);
+   struct hk_image hi = make_test_image(&local, 0x290000, 0x100000, alias);
+   struct hk_render_pack_pass pass = {.color_count = 1};
+   pass.att[0] = (struct hk_render_pack_att){
+      .image = &rt.vk,
+      .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .samples = 1,
+   };
+
+   struct util_dynarray ranges = UTIL_DYNARRAY_INIT;
+   struct util_dynarray images = UTIL_DYNARRAY_INIT;
+   bool va_ov = false, img_ov = false;
+   hk_render_pack_note_undef_alias_image(&ranges, &va_ov, &lo.vk);
+   hk_render_pack_note_undef_alias_image_ptr(&images, &img_ov, &lo.vk);
+   hk_render_pack_note_undef_alias_image(&ranges, &va_ov, &hi.vk);
+   hk_render_pack_note_undef_alias_image_ptr(&images, &img_ov, &hi.vk);
+
+#define WSI_ALIASES()                                                          \
+   hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &images, va_ov,    \
+                                             img_ov)
+
+   hk_pass_merge_unified_ext_set_for_test(1);
+   T("WSI LOAD: both adjacent private transitions are disjoint",
+     !va_ov && !img_ov && !WSI_ALIASES());
+   T("WSI LOAD: VA-only and pairwise checks remain conservative",
+     hk_render_pack_pass_aliases_va_ranges(&pass, &ranges, false) &&
+        hk_render_pack_pass_aliases_image(&pass, &lo.vk));
+   T("WSI LOAD: incomplete image list rejects",
+     hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &images, false,
+                                              true));
+   T("WSI LOAD: VA overflow rejects",
+     hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &images, true,
+                                              false));
+   hk_pass_merge_unified_ext_set_for_test(0);
+   T("WSI LOAD: disabling unified extensions rejects", WSI_ALIASES());
+   hk_pass_merge_unified_ext_set_for_test(1);
+
+   pass.flags = VK_RENDERING_RESUMING_BIT;
+   T("WSI LOAD: resuming rejects", WSI_ALIASES());
+   pass.flags = VK_RENDERING_SUSPENDING_BIT;
+   T("WSI LOAD: suspending rejects", WSI_ALIASES());
+   pass.flags = 0;
+   pass.att[0].samples = 4;
+   T("WSI LOAD: multisampling rejects", WSI_ALIASES());
+   pass.att[0].samples = 1;
+   pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   T("WSI LOAD: unrelated load ops stay conservative", WSI_ALIASES());
+   pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+   pass.att[0].resolve_image = &rt.vk;
+   T("WSI LOAD: external resolve rejects", WSI_ALIASES());
+   pass.att[0].resolve_image = NULL;
+   pass.att[HK_RENDER_PACK_DEPTH].image = &lo.vk;
+   T("WSI LOAD: another overlapping slot rejects", WSI_ALIASES());
+   pass.att[HK_RENDER_PACK_DEPTH].image = NULL;
+
+   rt.swapchain_memory = false;
+   T("WSI LOAD: ordinary DMA-BUF export rejects", WSI_ALIASES());
+   rt.swapchain_memory = true;
+   wsi.vk.export_handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+   T("WSI LOAD: opaque FD export rejects", WSI_ALIASES());
+   wsi.vk.export_handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   wsi.vk.import_handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   T("WSI LOAD: re-exported import rejects", WSI_ALIASES());
+   wsi.vk.import_handle_type = 0;
+   rt.vk.create_flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   T("WSI LOAD: sparse attachment rejects", WSI_ALIASES());
+   rt.vk.create_flags = alias;
+   rt.ax03 = true;
+   T("WSI LOAD: shadow attachment rejects", WSI_ALIASES());
+   rt.ax03 = false;
+   rt.planes[0].mem = NULL;
+   T("WSI LOAD: unbound attachment rejects", WSI_ALIASES());
+   rt.planes[0].mem = &wsi;
+   rt.planes[0].addr = 0;
+   T("WSI LOAD: zero attachment address rejects", WSI_ALIASES());
+   rt.planes[0].addr = UINT64_MAX - 1;
+   T("WSI LOAD: wrapping attachment rejects", WSI_ALIASES());
+   rt.planes[0].addr = 0x200000;
+
+   rt.planes[0].layout.size_B = 0;
+   T("WSI LOAD: zero attachment size rejects", WSI_ALIASES());
+   rt.planes[0].layout.size_B = 0x90000;
+   rt.planes[0].ax03.enabled = true;
+   T("WSI LOAD: shadow plane rejects", WSI_ALIASES());
+   rt.planes[0].ax03.enabled = false;
+   rt.plane_count = 2;
+   T("WSI LOAD: multiple planes reject", WSI_ALIASES());
+   rt.plane_count = 1;
+   rt.disjoint = true;
+   T("WSI LOAD: disjoint binding rejects", WSI_ALIASES());
+   rt.disjoint = false;
+
+   local.bo = NULL;
+   T("WSI LOAD: missing transition BO rejects", WSI_ALIASES());
+   local.bo = &wsi_bo;
+   T("WSI LOAD: same backing at another VA rejects", WSI_ALIASES());
+   local.bo = &local_bo;
+   local_bo.flags = AGX_BO_SHAREABLE;
+   T("WSI LOAD: shareable transition rejects", WSI_ALIASES());
+   local_bo.flags = AGX_BO_SHARED;
+   T("WSI LOAD: shared transition rejects", WSI_ALIASES());
+   local_bo.flags = AGX_BO_HOST_PTR;
+   T("WSI LOAD: host-backed transition rejects", WSI_ALIASES());
+   local_bo.flags = 0;
+   local.alias_import = true;
+   T("WSI LOAD: imported backing rejects", WSI_ALIASES());
+   local.alias_import = false;
+   local.alias_fd = true;
+   T("WSI LOAD: FD import rejects", WSI_ALIASES());
+   local.alias_fd = false;
+   local.vk.export_handle_types =
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   T("WSI LOAD: exportable transition rejects", WSI_ALIASES());
+   local.vk.export_handle_types = 0;
+   local.vk.host_ptr = &local_bo;
+   T("WSI LOAD: host pointer rejects", WSI_ALIASES());
+   local.vk.host_ptr = NULL;
+   local.host_alias_tracked = true;
+   T("WSI LOAD: tracked host alias rejects", WSI_ALIASES());
+   local.host_alias_tracked = false;
+   hi.vk.external_handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   T("WSI LOAD: one external image in the batch rejects", WSI_ALIASES());
+   hi.vk.external_handle_types = 0;
+   hi.swapchain_memory = true;
+   T("WSI LOAD: another swapchain binding rejects", WSI_ALIASES());
+   hi.swapchain_memory = false;
+   struct agx_va alternate = {0};
+   hi.planes[0].va = &alternate;
+   T("WSI LOAD: alternate binding rejects", WSI_ALIASES());
+   hi.planes[0].va = NULL;
+   T("WSI LOAD: baseline restored", !WSI_ALIASES());
+
+   struct hk_image meta = make_test_image(&local, 0x28ffff, 1, alias);
+   hk_render_pack_note_undef_alias_image(&ranges, &va_ov, &meta.vk);
+   hk_render_pack_note_undef_alias_image_ptr(&images, &img_ov, &meta.vk);
+   T("WSI LOAD: one byte of compression metadata overlap rejects",
+     !va_ov && !img_ov && WSI_ALIASES());
+
+#undef WSI_ALIASES
+   hk_pass_merge_unified_ext_set_for_test(-1);
+   util_dynarray_fini(&ranges);
+   util_dynarray_fini(&images);
+}
+
+static void
 test_stamp_compatibility(void)
 {
    T("stamps_compatible: empty run accepts any slot",
@@ -5048,6 +5205,7 @@ main(int argc, char **argv)
    test_note_image_unique();
    test_va_aware_alias_pack();
    test_undef_alias_va_ranges();
+   test_swapchain_private_transitions();
    test_tier2_alias_opt_att_render_pack();
    test_pass_merge_unrelated_image_barrier_unified();
    test_gs_draw_primitive_bound();
