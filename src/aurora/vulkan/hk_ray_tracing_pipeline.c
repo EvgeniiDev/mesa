@@ -52,6 +52,7 @@
 #include "hk_nir_agx3c_rt_packet.h"
 #include "hk_nir_ray_tracing.h"
 #include "hk_physical_device.h"
+#include "hk_prelink.h"
 #include "hk_shader.h"
 
 #include "vk_alloc.h"

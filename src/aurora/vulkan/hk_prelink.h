@@ -6,6 +6,7 @@
 #pragma once
 
 #include "util/u_debug.h"
+#include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "vk_pipeline.h"
 
@@ -26,6 +27,34 @@ hk_prelink_flags(void)
        "Compile M5 sparse-buffer guards before the first residency buffer"},
       DEBUG_NAMED_VALUE_END};
    return debug_get_flags_option("BRL_PRELINK", options, 0);
+}
+
+/* A shader compiled without sparse residency has no source for a guarded
+ * twin. Keep it separate from both lazy variants, even before any buffer
+ * exists. Preserve the existing deferred and guarded key values.
+ */
+enum hk_sparse_bda_mode {
+   HK_SPARSE_BDA_DEFERRED = 0,
+   HK_SPARSE_BDA_GUARDED = 1,
+   HK_SPARSE_BDA_DISABLED = 2,
+};
+
+static inline enum hk_sparse_bda_mode
+hk_sparse_bda_mode_for_features(const struct hk_physical_device *pdev,
+                                const struct vk_features *features)
+{
+   if (!features || !features->sparseResidencyBuffer)
+      return HK_SPARSE_BDA_DISABLED;
+
+   /* Only a successful sparse buffer creation can latch residency. Prelink
+    * selects the same code on this logical device without changing siblings.
+    */
+   if (p_atomic_read(&pdev->sparse_bda_residency) ||
+       ((pdev->prelink & HK_PERF_PRELINKSPARSE) && features->sparseBinding &&
+        agx_chip_g17_m5(pdev->dev.chip)))
+      return HK_SPARSE_BDA_GUARDED;
+
+   return HK_SPARSE_BDA_DEFERRED;
 }
 
 /* Only inspect state owned by a complete, monolithic pipeline. In particular
