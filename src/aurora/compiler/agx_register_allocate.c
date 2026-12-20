@@ -4372,17 +4372,23 @@ agx_ra(agx_context *ctx)
     * Register allocation and the rematerializing spiller both reserve it. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       agx_foreach_instr_global(ctx, I) {
+         /* lod_mode shares a union with imm, sr, target and others, and
+          * src[1] exists only on texture instructions: test the opcode first
+          * so other instructions never read past their sources. */
+         const bool is_cube_sample =
+            I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+            (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY);
          const bool own_scratch =
             !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
-         const bool bias_min =
+         const bool bias_min = is_cube_sample &&
             I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
          const bool register_lod = bias_min ||
-            ((I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+            (is_cube_sample && I->nr_srcs > 1 &&
+             (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
               I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
              I->src[1].type != AGX_INDEX_IMMEDIATE);
          const bool needs_shared_cube_scratch =
-            I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-            (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY) &&
+            is_cube_sample &&
             (!own_scratch ||
              (register_lod && (I->dim == AGX_DIM_CUBE_ARRAY || bias_min)));
          if (needs_shared_cube_scratch ||

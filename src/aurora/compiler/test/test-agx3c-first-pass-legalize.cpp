@@ -689,3 +689,43 @@ TEST(AGX3CFirstPassLegalize, EndToEndNirCompile)
 }
 
 } // namespace
+
+namespace {
+
+/* agx_ra() scans every AGX3C instruction for cube samples that need the low
+ * CEM scratch bank. lod_mode shares a union with imm, so a MOV_IMM of 5
+ * (AUTO_LOD_BIAS) or 6 (LOD_MIN) looks like a register-LOD sample unless the
+ * opcode is tested first, and the scan then reads src[1] of an instruction
+ * that has no sources. Give the source-less instructions no source storage
+ * and allocate. */
+TEST(AGX3CFirstPassLegalize, CubeScratchScanSkipsInstructionsWithoutSources)
+{
+   for (const auto &t : kTargets) {
+      for (uint64_t imm : {UINT64_C(5), UINT64_C(6), UINT64_C(13)}) {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key;
+         agx_builder *b = make_agx3c_builder(mem, &key, t);
+
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *mov = agx_mov_imm_to(b, v, imm);
+         ASSERT_EQ(mov->nr_srcs, 0u);
+         agx_unit_test(b, v);
+         agx_stop(b);
+
+         struct agx_shader_info info = {};
+         b->shader->out = &info;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->nr_srcs == 0)
+               I->src = NULL;
+         }
+
+         agx_ra(b->shader);
+         EXPECT_FALSE(b->shader->ra_failed) << t.name << " imm=" << imm;
+         EXPECT_FALSE(b->shader->agx3_cem_low_scratch)
+            << t.name << " imm=" << imm;
+         ralloc_free(mem);
+      }
+   }
+}
+
+} // namespace
