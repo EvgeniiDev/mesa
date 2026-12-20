@@ -1529,6 +1529,29 @@ TEST_F(HoistLoads, Agx3BGfxSplitRematEligibilityAndAcceptance)
    spill_base.stats.cf_drains = 3;
    spill_base.stats.loop_cf_drains = 1;
 
+   /* A spill budget cut leaves physical assignment free to exceed 184.
+    * Require a real tier gain or strictly fewer spill ops at equal occupancy.
+    */
+   for (unsigned gprs : {185u, 191u, 192u}) {
+      agx_shader_info base = spill_base;
+      base.nr_gprs = gprs;
+      agx_shader_info cut = base;
+      cut.nr_gprs = 184;
+      EXPECT_EQ(agx_occupancy_for_register_count(gprs).max_threads, 512u);
+      EXPECT_EQ(agx_occupancy_for_register_count(cut.nr_gprs).max_threads, 576u);
+      EXPECT_TRUE(agx3b_gfx_split_remat_better(&base, &cut));
+      cut.stats.fills++;
+      EXPECT_FALSE(agx3b_gfx_split_remat_better(&base, &cut));
+      cut.stats.fills--;
+      cut.stats.scratch++;
+      EXPECT_FALSE(agx3b_gfx_split_remat_better(&base, &cut));
+      cut.stats.scratch -= 2;
+      cut.nr_gprs = 185;
+      EXPECT_FALSE(agx3b_gfx_split_remat_better(&base, &cut));
+      cut.stats.spills--;
+      EXPECT_TRUE(agx3b_gfx_split_remat_better(&base, &cut));
+   }
+
    agx_shader_info fewer_spills = spill_base;
    fewer_spills.stats.spills = 5;
    fewer_spills.stats.fills = 5;

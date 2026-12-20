@@ -28692,6 +28692,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool unhoist;
          bool cliff_rescue;
          bool gfx_split_remat;
+         unsigned spill_target;
       } trials[] = {
          {remat_cap, false,
           remat_cap != 0 && (!spilling || (agx3_rt_fixed_frame && !had_ra_spills)),
@@ -28709,6 +28710,16 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           compute_spill_remat && !g18g_main &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
           true, false, false, false},
+         /* A remat-only cap rejects scratch fallback. Instead lower the
+          * spill budget from 192 to 184 halves (512 -> 576 threads),
+          * leaving assignment free to use the full file. Check the actual
+          * packed tier and spill traffic with the graphics split gate.
+          */
+         {.split_remat = true,
+          .enabled = agx3b_main && m5_fragment && gfx_spill_remat &&
+                     key->has_scratch && gprs > 184 && gprs <= AGX3B_NUM_REGS,
+          .gfx_split_remat = true,
+          .spill_target = 184},
          {0, true, gfx_spill_remat, false, false, false, false},
          {0, true, gfx_spill_remat && hoist_window != 0, false, true, false, true},
          {0, true,
@@ -28745,6 +28756,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             for (unsigned j = 0; j < i; ++j) {
                if (skip_unhoisted[j] && !trials[j].unhoist &&
                    trials[j].cap == target &&
+                   trials[j].spill_target == trials[i].spill_target &&
                    trials[j].split_remat == split_remat &&
                    trials[j].pressure_first == trials[i].pressure_first) {
                   redundant = true;
@@ -28801,8 +28813,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                remat_gate_ptr = &remat_gate;
             }
          }
+         const unsigned spill_cut = trials[i].spill_target
+            ? AGX3B_NUM_REGS - trials[i].spill_target : 0;
          const bool ok = agx_compile_function_nir_ex(
-            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            nir, impl, &trial_key, &trial, &info, &offset, spill_cut,
             target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
             selected_budget, opt_select_shifted_half, &shifted, target,
             split_remat,
