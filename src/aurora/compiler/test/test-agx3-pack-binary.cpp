@@ -4043,6 +4043,71 @@ TEST_F(AGX3PackBinary, DeviceAtomicMapsPostRaDiscardHints)
    }
 }
 
+TEST_F(AGX3PackBinary, G17SDeviceAtomic64MinMax)
+{
+   key.dev.chip = AGX_CHIP_G17S;
+   const auto enc = agx_chip_isa_encoding(key.dev.chip);
+   ASSERT_EQ(enc, AGX_ISA_ENCODING_AGX3C);
+   const struct {
+      enum agx_atomic_opc op;
+      enum agx3_atomic_op selector;
+   } cases[] = {
+      {AGX_ATOMIC_OPC_UMIN, AGX3_ATOMIC_UMIN},
+      {AGX_ATOMIC_OPC_IMIN, AGX3_ATOMIC_IMIN},
+      {AGX_ATOMIC_OPC_UMAX, AGX3_ATOMIC_UMAX},
+      {AGX_ATOMIC_OPC_IMAX, AGX3_ATOMIC_IMAX},
+   };
+
+   for (auto c : cases) {
+      SCOPED_TRACE(c.op);
+      for (auto idx : {agx_immediate(4095), agx_register(246, AGX_SIZE_32),
+                       agx_uniform(510, AGX_SIZE_32)}) {
+         agx_builder *b = builder(enc);
+         agx_index value = agx_register(248, AGX_SIZE_64);
+         value.discard = true;
+         idx.discard = idx.type == AGX_INDEX_REGISTER;
+         agx_atomic_to(b, agx_null(), value, agx_register(240, AGX_SIZE_64),
+                       idx, c.op);
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         const int len = agx3c_instr_length(code.data(), code.size(), nullptr);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         ASSERT_GE(agx3_decode(&agx3c_table, code.data(), len,
+                               AGX3_MN_atomicdev, f), 0);
+         EXPECT_EQ(f[16], 248u);
+         EXPECT_EQ(f[27], 1u);
+         EXPECT_EQ(f[45], 240u);
+         EXPECT_EQ(f[74], 3u);
+         EXPECT_EQ(f[88], c.selector);
+         EXPECT_EQ(f[90], 3u);
+         EXPECT_EQ(f[89], 0u);
+         EXPECT_EQ(f[12], 0u);
+         EXPECT_EQ(f[41], idx.discard);
+         if (idx.type == AGX_INDEX_IMMEDIATE) {
+            EXPECT_EQ(f[37], AGX3_ATOMIC_INDEX_IMMEDIATE);
+            EXPECT_EQ(f[93], 32760u);
+         } else {
+            const bool reg = idx.type == AGX_INDEX_REGISTER;
+            EXPECT_EQ(f[37], reg ? AGX3_ATOMIC_INDEX_REGISTER
+                                 : AGX3_ATOMIC_INDEX_UNIFORM);
+            EXPECT_EQ(f[reg ? 30 : 31], idx.value);
+            EXPECT_EQ(f[92], 3u);
+         }
+      }
+   }
+
+   /* The first element beyond the signed displacement needs a register. */
+   agx_builder *b = builder(enc);
+   agx_atomic_to(b, agx_null(), agx_register(4, AGX_SIZE_64),
+                 agx_uniform(8, AGX_SIZE_64), agx_immediate(4096),
+                 AGX_ATOMIC_OPC_UMIN);
+   agx_stop(b);
+   pack(b, false);
+}
+
 TEST_F(AGX3PackBinary, DeviceAtomicEncodesHighRegistersOnG17Class)
 {
    /* Exact failing instruction from KHR-Single-GL46.arrays_of_arrays_gl.AtomicUsage

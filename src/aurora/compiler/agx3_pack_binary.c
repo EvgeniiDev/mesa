@@ -6775,9 +6775,9 @@ agx3_map_atomic_op(enum agx_atomic_opc in, enum agx3_atomic_op *out)
    return false;
 }
 
-/* Translate Mesa's global atomic IR into the fully witnessed 32-bit AGX3
- * family.  The address lowering represents a constant byte displacement as a
- * 32-bit element index; fold it back into the signed byte-offset field, the
+/* Translate Mesa's global atomic IR into AGX3 device atomics. Address
+ * lowering represents a constant byte displacement as a 32-bit element
+ * index. Fold it back into the signed byte-offset field, the
  * only immediate address atomicdev has, matching Apple (the optimizer keeps an
  * index that does not fit in a register).  AGX3b returned atomics are
  * physically in-place, so only an RA-coalesced value/result pair is accepted
@@ -6802,12 +6802,16 @@ agx3_translate_device_atomic(const agx_instr *I,
    const agx_index value = I->src[0];
    const bool is_64bit = value.size == AGX_SIZE_64;
    if (is_64bit) {
-      if (enc != AGX_ISA_ENCODING_AGX3B ||
+      /* Match the encoder's addressable range. RA separately reserves
+       * r126 and r127 on AGX3c. */
+      const unsigned file_halves =
+         agx_encoding_is_g17_class(enc) ? AGX_NUM_REGS : AGX3B_NUM_REGS;
+      if (!agx_isa_is_agx3(enc) ||
           d->op < AGX3_ATOMIC_UMIN || d->op > AGX3_ATOMIC_IMAX ||
           !agx3_src_is_register(value) || value.memory || value.abs ||
           value.neg || value.kill || (value.cache && value.discard) ||
           agx_channels(value) != 1 || (value.value & 1) != 0 ||
-          value.value + 4 > 192)
+          value.value + 4 > file_halves)
          return false;
       d->is_64bit = true;
    } else {

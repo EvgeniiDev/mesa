@@ -9,7 +9,7 @@
 #include "agx_nir.h"
 
 /*
- * AGX device atomics are 32-bit only across AGX2 and AGX3.  To support
+ * AGX3B and AGX3C support non-returning 64-bit min/max. To support
  * VK_KHR_shader_atomic_int64 (shaderBufferInt64Atomics) and 64-bit float
  * buffer atomics (lowered via 64-bit global cmpxchg loops), lower 64-bit
  * integer global atomics and 64-bit ACCESS_ATOMIC global loads/stores to a
@@ -413,7 +413,7 @@ agx_nir_lower_global_atomic64_ex(nir_shader *shader,
 
    /* If every 64-bit global atomic in this shader is an unused-result
     * UMIN/IMIN/UMAX/IMAX and the target supports native 64-bit min/max
-    * device atomics (AGX3B f90=3), keep them native so they never spinlock.
+    * device atomics (f90=3), keep them native so they never spinlock.
     * Rewrite any dead phi/ALU uses of the atomic def to undef so backend
     * emission sees list_is_empty(&intr->def.uses) and emits a non-returning
     * atomic.  If the shader also contains a spinlock-lowered 64-bit atomic,

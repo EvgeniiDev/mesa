@@ -180,8 +180,14 @@ check_case(enum agx_chip chip, uint32_t shared_size, bool expect_uses_root)
    free(instance);
 }
 
+enum global_case {
+   GLOBAL_MIXED,
+   GLOBAL_FLOAT64,
+   GLOBAL_MINMAX,
+};
+
 static nir_shader *
-build_global_atomic64_shader(mesa_shader_stage stage, bool test_float64)
+build_global_atomic64_shader(mesa_shader_stage stage, enum global_case test)
 {
    nir_builder b = nir_builder_init_simple_shader(stage, &agx_nir_options,
                                                   "global_atomic64_root");
@@ -198,7 +204,14 @@ build_global_atomic64_shader(mesa_shader_stage stage, bool test_float64)
    nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, lane, 3)));
    nir_def *res;
 
-   if (test_float64) {
+   if (test == GLOBAL_MINMAX) {
+      nir_def *v = nir_pack_64_2x32_split(&b, lane, nir_iadd_imm(&b, lane, 7));
+      nir_global_atomic(&b, 64, addr, v, .atomic_op = nir_atomic_op_umax);
+      nir_shader_gather_info(b.shader, b.impl);
+      return b.shader;
+   }
+
+   if (test == GLOBAL_FLOAT64) {
       nir_def *fval = nir_imm_double(&b, 1.5);
       nir_def *a = nir_global_atomic(&b, 64, addr, fval,
                                      .atomic_op = nir_atomic_op_fadd);
@@ -233,7 +246,7 @@ build_global_atomic64_shader(mesa_shader_stage stage, bool test_float64)
 
 static void
 check_global_case(enum agx_chip chip, mesa_shader_stage stage,
-                  bool test_float64)
+                  enum global_case test)
 {
    fake_code_next = 0;
 
@@ -254,7 +267,7 @@ check_global_case(enum agx_chip chip, mesa_shader_stage stage,
 
    struct vk_shader_compile_info info = {
       .stage = stage,
-      .nir = build_global_atomic64_shader(stage, test_float64),
+      .nir = build_global_atomic64_shader(stage, test),
       .robustness = &vk_robustness_disabled,
       .set_layout_count = 0,
       .set_layouts = NULL,
@@ -268,10 +281,14 @@ check_global_case(enum agx_chip chip, mesa_shader_stage stage,
    struct hk_shader *shader = &api_shader->variants[0];
    CHECK(shader->compiled);
    CHECK(shader->b.info.uses_global_atomics);
+   /* G18G shares the M5 compiler frontend, but still needs the lock. */
+   const bool native = test == GLOBAL_MINMAX &&
+                       agx_isa_is_agx3(agx_chip_isa_encoding(chip));
    if (agx_chip_agx3_path(chip))
-      CHECK(shader->info.agx3_uses_root);
-   CHECK(shader->root_descriptor_size >=
-         hk_root_descriptor_offset(shared_atomic64_locks) + sizeof(uint64_t));
+      CHECK(shader->info.agx3_uses_root == !native);
+   CHECK((shader->root_descriptor_size >=
+          hk_root_descriptor_offset(shared_atomic64_locks) + sizeof(uint64_t)) ==
+         !native);
 
    shader->bo = NULL;
    if (shader->only_linked) {
@@ -491,10 +508,11 @@ main(void)
       AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(all_chips); ++i) {
-      check_global_case(all_chips[i], MESA_SHADER_COMPUTE, false);
-      check_global_case(all_chips[i], MESA_SHADER_COMPUTE, true);
-      check_global_case(all_chips[i], MESA_SHADER_FRAGMENT, false);
-      check_global_case(all_chips[i], MESA_SHADER_FRAGMENT, true);
+      check_global_case(all_chips[i], MESA_SHADER_COMPUTE, GLOBAL_MINMAX);
+      check_global_case(all_chips[i], MESA_SHADER_COMPUTE, GLOBAL_MIXED);
+      check_global_case(all_chips[i], MESA_SHADER_COMPUTE, GLOBAL_FLOAT64);
+      check_global_case(all_chips[i], MESA_SHADER_FRAGMENT, GLOBAL_MIXED);
+      check_global_case(all_chips[i], MESA_SHADER_FRAGMENT, GLOBAL_FLOAT64);
    }
 
    check_gs_float64_case(AGX_CHIP_G13G);

@@ -138,7 +138,7 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
       (desc.is_64bit || desc.op == AGX3_ATOMIC_CMPXCHG) ? 4u : 2u;
 
    if (desc.is_64bit &&
-       (enc != AGX_ISA_ENCODING_AGX3B || desc.returns_value ||
+       (desc.returns_value ||
         desc.op < AGX3_ATOMIC_UMIN || desc.op > AGX3_ATOMIC_IMAX))
       return false;
 
@@ -194,7 +194,7 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
    unsigned n = 0;
 
    /* Cross-generation constants and named roles. */
-   f[n++] = (struct agx3_field_kv)KV(10, 2); /* witnessed 32-bit form */
+   f[n++] = (struct agx3_field_kv)KV(10, 2);
    f[n++] = (struct agx3_field_kv)KV(16, desc.value);
    f[n++] = (struct agx3_field_kv)KV(23, 2);
    f[n++] = (struct agx3_field_kv)KV(24, 2);
@@ -250,8 +250,10 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
       f[n++] = (struct agx3_field_kv)KV(59, 15);
       f[n++] = (struct agx3_field_kv)KV(67, 1);
       f[n++] = (struct agx3_field_kv)KV(73, 6);
-      f[n++] = (struct agx3_field_kv)KV(
-         74, desc.op == AGX3_ATOMIC_CMPXCHG ? 3 : 1);
+      /* The f90=3 rows require both input words (f74=3), just like
+       * 32-bit compare-exchange. The short forms only encode signed min/max.
+       */
+      f[n++] = (struct agx3_field_kv)KV(74, value_halves == 4 ? 3 : 1);
    }
 
    /* On AGX3b, f76 also selects the elected/partial-execution arithmetic

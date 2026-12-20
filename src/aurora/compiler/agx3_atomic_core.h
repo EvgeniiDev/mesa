@@ -11,9 +11,8 @@
  * threadgroup atomics with immediate and register byte addresses.  The float
  * add selector was established on A18 Pro and M5 Pro (G17S B1) hardware for
  * device memory.  The 64-bit f90=3 min/max family (UMIN/IMIN/UMAX/IMAX)
- * returns a changed flag rather than the old 64-bit value on hardware, so it
- * is encoded only for non-returning AGX3b device atomics (`is_64bit = true`,
- * `returns_value = false`).
+ * only provides a changed flag on AGX3b. Both AGX3b and AGX3c restrict this
+ * family to device atomics with an unused result.
  * G17G/G18G ground returned and no-result threadgroup atomics with immediate
  * and register byte addresses; G18G (agx3d) additionally kills the register
  * address of a returning form (agx3_atomic_encode_local_g18g).
@@ -59,7 +58,7 @@ enum agx3_atomic_index_kind {
 
 struct agx3_device_atomic_desc {
    enum agx3_atomic_op op;
-   bool is_64bit;  /* AGX3b non-returning 64-bit UMIN/IMIN/UMAX/IMAX (f90=3) */
+   bool is_64bit;  /* Non-returning 64-bit UMIN/IMIN/UMAX/IMAX (f90=3) */
    uint16_t value; /* GPR half index */
    bool value_kill;
    bool exec_masked; /* instruction is inside partial/elected execution */

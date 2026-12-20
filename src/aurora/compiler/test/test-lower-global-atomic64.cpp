@@ -563,10 +563,9 @@ TEST(GlobalAtomic64, DeadPhiWrapperStillEnablesMinMaxEarlyOut)
    }
 }
 
-TEST(GlobalAtomic64, NativeAgx3bMinMaxEndToEnd)
+static void
+check_native_minmax(const ChipTarget &target)
 {
-   const ChipTarget g16g = {"G16G", AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B,
-                            false};
    static const nir_atomic_op ops[] = {
       nir_atomic_op_umin,
       nir_atomic_op_imin,
@@ -577,7 +576,7 @@ TEST(GlobalAtomic64, NativeAgx3bMinMaxEndToEnd)
    for (nir_atomic_op op : ops) {
       /* Compute shader with dynamic index, small constant offset, large
        * constant offset (> INT16_MAX bytes), and dead nir_if_phi wrapper. */
-      nir_builder b = make_cs("native_agx3b_minmax_cs");
+      nir_builder b = make_cs("native_minmax_cs");
       nir_def *idx = nir_load_local_invocation_index(&b);
       nir_def *base = nir_imm_int64(&b, 0x2000000);
       nir_def *val = nir_pack_64_2x32_split(&b, idx, nir_iadd_imm(&b, idx, 7));
@@ -601,12 +600,12 @@ TEST(GlobalAtomic64, NativeAgx3bMinMaxEndToEnd)
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 0u)
          << op;
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_root_agx), 0u) << op;
-      nir_validate_shader(b.shader, "native_agx3b_minmax_cs");
+      nir_validate_shader(b.shader, "native_minmax_cs");
 
-      preprocess_for_target(b.shader, g16g);
+      preprocess_for_target(b.shader, target);
       struct agx_shader_key key = {};
-      key.dev.chip = g16g.chip;
-      key.dev.encoding = g16g.encoding;
+      key.dev.chip = target.chip;
+      key.dev.encoding = target.encoding;
       key.dev.needs_g13x_coherency = U_TRISTATE_NO;
       key.reserved_preamble = 16;
       key.no_preamble = true;
@@ -622,7 +621,7 @@ TEST(GlobalAtomic64, NativeAgx3bMinMaxEndToEnd)
    /* Fragment shader with native unused-result 64-bit umax compiles cleanly
     * with helper-write protection. */
    {
-      nir_builder b = make_fs("native_agx3b_minmax_fs");
+      nir_builder b = make_fs("native_minmax_fs");
       nir_def *addr = nir_imm_int64(&b, 0x2000000);
       nir_global_atomic(&b, 64, addr, nir_imm_int64(&b, 0x123456789abcdef0ull),
                         .atomic_op = nir_atomic_op_umax);
@@ -630,15 +629,15 @@ TEST(GlobalAtomic64, NativeAgx3bMinMaxEndToEnd)
 
       EXPECT_FALSE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset, true));
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 1u);
-      preprocess_for_target(b.shader, g16g);
+      preprocess_for_target(b.shader, target);
       nir_shader_intrinsics_pass(b.shader, lower_root_for_compile,
                                  nir_metadata_control_flow, nullptr);
       agx_nir_lower_discard_zs_emit(b.shader);
       agx_nir_lower_sample_mask(b.shader);
 
       struct agx_shader_key key = {};
-      key.dev.chip = g16g.chip;
-      key.dev.encoding = g16g.encoding;
+      key.dev.chip = target.chip;
+      key.dev.encoding = target.encoding;
       key.dev.needs_g13x_coherency = U_TRISTATE_NO;
       key.reserved_preamble = 16;
       key.no_preamble = true;
@@ -650,24 +649,35 @@ TEST(GlobalAtomic64, NativeAgx3bMinMaxEndToEnd)
       free(part.binary);
       ralloc_free(b.shader);
    }
+}
 
-   /* Mixed shader (unused-result umax + returning iadd) must lower BOTH
-    * through the spinlock so concurrent accesses to the same address cannot
-    * tear. */
-   {
-      nir_builder b = make_cs("mixed_minmax_and_iadd");
+TEST(GlobalAtomic64, NativeAgx3bMinMaxEndToEnd)
+{
+   check_native_minmax({"G16G", AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, false});
+}
+
+TEST(GlobalAtomic64, NativeAgx3cMinMaxEndToEnd)
+{
+   check_native_minmax({"G17S", AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, false});
+}
+
+TEST(GlobalAtomic64, NativeMinMaxMixedWithSoftware)
+{
+   /* A live min/max or unsupported op requires the lock for both accesses. */
+   for (auto op : {nir_atomic_op_iadd, nir_atomic_op_imin}) {
+      nir_builder b = make_cs("mixed_minmax");
       nir_def *addr = nir_imm_int64(&b, 0x2000000);
       nir_global_atomic(&b, 64, addr, nir_imm_int64(&b, 5),
                         .atomic_op = nir_atomic_op_umax);
       nir_def *old = nir_global_atomic(&b, 64, addr, nir_imm_int64(&b, 1),
-                                       .atomic_op = nir_atomic_op_iadd);
+                                       .atomic_op = op);
       nir_store_global(&b, old, nir_iadd_imm(&b, addr, 64), .write_mask = 1,
                        .align_mul = 8);
 
       ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset, true));
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 0u);
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 2u);
-      nir_validate_shader(b.shader, "mixed_minmax_and_iadd");
+      nir_validate_shader(b.shader, "mixed_minmax");
       ralloc_free(b.shader);
    }
 }
