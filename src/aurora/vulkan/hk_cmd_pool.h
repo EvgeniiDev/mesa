@@ -330,6 +330,8 @@ struct hk_cmd_pool {
    /** Recyclable push-descriptor staging buffers (16 KiB each). */
    struct hk_push_descriptor_set *free_push_sets[HK_CMD_POOL_PUSH_SET_CACHE_MAX];
    uint32_t num_free_push_sets;
+   /* Lazily allocated on the first diagnostic M5 mesh upload. */
+   struct hk_m5_mesh_shadow *mesh_shadow;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_cmd_pool, vk.base, VkCommandPool,

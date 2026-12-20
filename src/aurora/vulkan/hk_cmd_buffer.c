@@ -15,6 +15,7 @@
 #include "aurora/compiler/agx3_graphics_program.h"
 #include "hk_agx3b_compression.h"
 #include "hk_agx3b_patch.h"
+#include "hk_m5_mesh_shadow.h"
 #include "hk_agx3b_varyings.h"
 
 #include "agx_abi.h"
@@ -7680,6 +7681,55 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    return published;
 }
 
+static ATTRIBUTE_NOINLINE void
+hk_mesh_shadow_record(struct hk_cmd_pool *pool, enum agx_chip chip,
+                      bool object, bool task,
+                      const struct agx3_g17p_graphics_program_desc *d,
+                      size_t bound, const struct agx3_g17p_graphics_program *stock)
+{
+   /* Vulkan externally synchronizes recording within a command pool.
+    * Separate pools share only the atomic ID counter and OOM warning. */
+   if (!pool)
+      return;
+
+   struct hk_m5_mesh_shadow *cache = pool->mesh_shadow;
+   if (!cache) {
+      static unsigned workers;
+      cache = calloc(1, sizeof(*cache));
+      if (!cache) {
+         static unsigned warned;
+         if (!p_atomic_cmpxchg(&warned, 0, 1))
+            mesa_logw("hk-mesh-shadow unavailable (pool storage)");
+         return;
+      }
+      cache->worker = p_atomic_inc_return(&workers);
+      pool->mesh_shadow = cache;
+   }
+
+   const enum hk_m5_shadow_role role =
+      !object ? HK_M5_SHADOW_MESH : task ? HK_M5_SHADOW_TASK : HK_M5_SHADOW_OBJECT;
+   const struct hk_m5_shadow_stats *s = &cache->role[role].stats;
+   const struct hk_m5_shadow_stats before = *s;
+   hk_m5_shadow_compare(cache, role, chip, d, bound, stock);
+
+   /* Cumulative per pool and role. Report the first hit of each kind and
+    * each failure category immediately, even in short recordings. */
+   if (s->calls == 1 || s->calls == 64 || !(s->calls % 4096) ||
+       (!before.exact && s->exact) || (!before.moved && s->moved) ||
+       (!before.bad_length && s->bad_length) ||
+       (!before.bad_bytes && s->bad_bytes) || (!before.rejected && s->rejected)) {
+      mesa_logi("hk-mesh-shadow worker=%u role=%s calls=%" PRIu64
+                " misses=%" PRIu64 " exact=%" PRIu64 " moved=%" PRIu64
+                " rejected=%" PRIu64 " bad_length=%" PRIu64 " bad_bytes=%" PRIu64
+                " chunks=%" PRIu64 " hit_chunks=%" PRIu64
+                " bytes=%" PRIu64 " hit_bytes=%" PRIu64,
+                cache->worker, !object ? "mesh" : task ? "task" : "object",
+                s->calls, s->misses, s->exact, s->moved, s->rejected,
+                s->bad_length, s->bad_bytes, s->chunks, s->hit_chunks,
+                s->bytes, s->hit_bytes);
+   }
+}
+
 uint64_t
 hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                               struct hk_linked_shader *linked, bool object,
@@ -7772,6 +7822,9 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (!agx3_g17g_mesh_program_generate(dev->dev.chip, &d, object, &program))
       goto refused;
    memcpy(allocation.cpu, program.bytes, program.length);
+   if (unlikely(dev->m5_mesh_shadow))
+      hk_mesh_shadow_record(hk_cmd_buffer_pool(cmd), dev->dev.chip, object,
+                            task_object, &d, bound, &program);
    return allocation.gpu;
 refused:
    mesa_loge("native mesh/object program refused: object=%u", object);

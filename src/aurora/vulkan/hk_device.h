@@ -295,6 +295,7 @@ struct hk_device {
    bool disable_late_desc_lazy_twins;
    bool disable_lazy_lod_bias;
    bool disable_lazy_long_texel;
+   bool m5_mesh_shadow;
    /* Serializes submit-time lazy-twin patching of recorded command buffers
     * without holding host_alias.patch_lock during shader compilation. */
    simple_mtx_t lazy_twin_patch_lock;

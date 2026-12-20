@@ -348,6 +348,18 @@ agx3_g17g_compute_program_template_generate(
 }
 
 bool
+agx3_g17g_mesh_program_template_generate(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   bool object, struct agx3_g17p_graphics_program_template *program)
+{
+   /* The vertex entry point selects a different profile helper group. */
+   return desc && program && g17g_graphics_program_generate(
+      chip, desc,
+      object ? AGX_IOTO_G17G_PROGRAM_OBJECT : AGX_IOTO_G17G_PROGRAM_MESH,
+      &program->program, program);
+}
+
+bool
 agx3_g17g_tile_program_template_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
    bool store, struct agx3_g17p_graphics_program_template *program)

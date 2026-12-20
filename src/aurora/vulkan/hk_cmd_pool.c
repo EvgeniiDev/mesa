@@ -876,6 +876,8 @@ hk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
       return;
 
    vk_command_pool_finish(&pool->vk);
+   if (pool->mesh_shadow)
+      free(pool->mesh_shadow);
    hk_cmd_pool_destroy_bos(pool);
    if (p_atomic_dec_return(&device->num_cmd_pools) == 0)
       hk_device_drain_cmd_bos(device);

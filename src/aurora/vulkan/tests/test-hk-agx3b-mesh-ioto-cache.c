@@ -21,11 +21,13 @@
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_vdm_hal200_direct_draw_core.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
+#include "drm-uapi/asahi_drm.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
+#include "hk_m5_mesh_shadow.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 
@@ -42,6 +44,81 @@
          abort();                                                              \
       }                                                                        \
    } while (0)
+
+static void
+test_m5_mesh_shadow(void)
+{
+   const enum agx_chip chip = AGX_CHIP_G17S;
+   struct hk_m5_mesh_shadow *cache = calloc(1, sizeof(*cache));
+   CHECK(cache);
+   struct agx3_ioto_uniform_range ranges[] = {
+      {.start_halfs = 0, .size_halfs = 4, .address = UINT64_C(0x4000001000)},
+      {.start_halfs = 4, .size_halfs = 2, .address = UINT64_C(0x4000002000)},
+   };
+   struct agx3_g17p_graphics_program_desc d = {
+      .program_va = UINT64_C(0x10000128000),
+      .shader_va = UINT64_C(0x10000002a40),
+      .shader_binary_size = 660, .scratch_size = 16, .nr_gprs = 32,
+      .compiler_d_valid = true, .usc_clusters = 2,
+      .threadgroup_memory_size_B = 192,
+      .uniform_ranges = ranges, .uniform_range_count = ARRAY_SIZE(ranges),
+   };
+   size_t bound;
+   CHECK(agx3_g17g_graphics_program_bound(chip, ranges, ARRAY_SIZE(ranges),
+                                         &bound));
+   struct agx3_g17p_graphics_program stock;
+   CHECK(agx3_g17g_mesh_program_generate(chip, &d, false, &stock));
+   const struct hk_m5_shadow_stats *s = &cache->role[HK_M5_SHADOW_MESH].stats;
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_MESH, chip, &d, bound, &stock);
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_MESH, chip, &d, bound, &stock);
+   CHECK(s->misses == 1 && s->exact == 1);
+
+   /* Preserve the clustered delta while moving the allocation and ranges. */
+   d.program_va += 4096;
+   ranges[0].address += 64;
+   ranges[1].address += 64;
+   CHECK(agx3_g17g_mesh_program_generate(chip, &d, false, &stock));
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_MESH, chip, &d, bound, &stock);
+   CHECK(s->moved == 1 && s->chunks == 6 && s->hit_chunks == 4);
+   CHECK(s->hit_bytes == 2u * stock.length);
+
+   /* Inject faults into the candidate only. Neither may modify stock. */
+   const struct agx3_g17p_graphics_program reference = stock;
+   struct hk_m5_shadow_entry *e = cache->role[HK_M5_SHADOW_MESH].entries;
+   e[0].program.bytes[stock.length - 1] ^= 1;
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_MESH, chip, &d, bound, &stock);
+   CHECK(s->bad_bytes == 1 && !e[0].program.length);
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_MESH, chip, &d, bound, &stock);
+   CHECK(s->misses == 2 && e[1].program.length == stock.length);
+   e[1].program.length--;
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_MESH, chip, &d, bound, &stock);
+   CHECK(s->bad_length == 1 && !e[1].program.length);
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_MESH, chip, &d, 0, &stock);
+   CHECK(s->calls == 7 && s->rejected == 1);
+   struct agx3_g17p_graphics_program_desc invalid = d;
+   invalid.uniform_range_count = HK_G17P_PATCH_MAX_RANGES + 1;
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_MESH, chip, &invalid, bound, &stock);
+   invalid.uniform_range_count = 1;
+   invalid.uniform_ranges = NULL;
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_MESH, chip, &invalid, bound, &stock);
+   CHECK(s->calls == 9 && s->rejected == 3);
+   CHECK(stock.length == reference.length &&
+         !memcmp(stock.bytes, reference.bytes, stock.length));
+
+   /* Ordinary object and task must not share entries, even for identical
+    * descriptors. Moving just one shared range requires a new plan. */
+   d.threadgroup_memory_size_B = 64;
+   CHECK(agx3_g17g_mesh_program_generate(chip, &d, true, &stock));
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_OBJECT, chip, &d, bound, &stock);
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_TASK, chip, &d, bound, &stock);
+   CHECK(cache->role[HK_M5_SHADOW_OBJECT].stats.misses == 1);
+   CHECK(cache->role[HK_M5_SHADOW_TASK].stats.misses == 1);
+   ranges[1].address += 64;
+   CHECK(agx3_g17g_mesh_program_generate(chip, &d, true, &stock));
+   hk_m5_shadow_compare(cache, HK_M5_SHADOW_TASK, chip, &d, bound, &stock);
+   CHECK(cache->role[HK_M5_SHADOW_TASK].stats.misses == 2);
+   free(cache);
+}
 
 struct test_fixture {
    struct hk_instance inst;
@@ -221,8 +298,59 @@ fixture_fini(struct test_fixture *f)
    simple_mtx_destroy(&f->dev.dev.bo_map_lock);
    simple_mtx_destroy(&f->dev.dev.bo_mmap_lock);
    mtx_destroy(&f->inst.vk.debug_utils.callbacks_mutex);
+   free(f->pool.mesh_shadow);
    free(f->ioto_map);
    free(f->main_map);
+}
+
+static void
+test_m5_shadow_upload(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.pdev.dev.chip = f.dev.dev.chip = AGX_CHIP_G17S;
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
+   f.dev.dev.params.num_clusters_total = 2;
+   f.obj_linked_va.addr = UINT64_C(0x10000002a40);
+   f.obj_linked.b.entry_offset = 0;
+   f.cmd.state.gfx.mesh.grid = UINT64_C(0x4000001000);
+   f.cmd.uploader.main.base = UINT64_C(0x4000002000);
+   struct hk_uploader *usc = &f.cmd.uploader.usc;
+   usc->map = f.ioto_map;
+   usc->base = UINT64_C(0x10000128000);
+   usc->capacity = f.arena_va.size_B;
+   uint8_t *reference = malloc(usc->capacity);
+   CHECK(reference);
+
+   /* Repeat the same upload at the same VA, including a damaged candidate.
+    * Compare the entire allocation and untouched space around the program. */
+   uint32_t used = 0;
+   for (unsigned pass = 0; pass < 4; ++pass) {
+      f.dev.m5_mesh_shadow = pass != 0;
+      usc->offset = 0;
+      memset(f.ioto_map, 0xa5, usc->capacity);
+      CHECK(hk_upload_native_mesh_program(&f.cmd, &f.obj_s, &f.obj_linked,
+                                          true, false) == usc->base);
+      if (!pass) {
+         CHECK(!f.pool.mesh_shadow && usc->offset);
+         used = usc->offset;
+         memcpy(reference, f.ioto_map, usc->capacity);
+         continue;
+      }
+      CHECK(usc->offset == used && !memcmp(reference, f.ioto_map, usc->capacity));
+      CHECK(f.pool.mesh_shadow);
+      struct hk_m5_mesh_shadow *cache = f.pool.mesh_shadow;
+      CHECK(cache->role[HK_M5_SHADOW_OBJECT].stats.misses == 1);
+      if (pass == 2) {
+         CHECK(cache->role[HK_M5_SHADOW_OBJECT].stats.exact == 1);
+         struct hk_m5_shadow_entry *e = cache->role[HK_M5_SHADOW_OBJECT].entries;
+         CHECK(e->program.length);
+         e->program.bytes[e->program.length - 1] ^= 1;
+      }
+   }
+   CHECK(f.pool.mesh_shadow->role[HK_M5_SHADOW_OBJECT].stats.bad_bytes == 1);
+   free(reference);
+   fixture_fini(&f);
 }
 
 static void
@@ -1117,6 +1245,8 @@ test_inline_push_bypass_lru_demote(void)
 int
 main(void)
 {
+   test_m5_mesh_shadow();
+   test_m5_shadow_upload();
    test_mesh_and_object_loader_caching();
    test_g17p_mesh_object_nir_fastpath();
    test_vdm_mesh_state_elision();
