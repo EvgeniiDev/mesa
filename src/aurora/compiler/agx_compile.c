@@ -30429,6 +30429,10 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
+   const bool guard_alu =
+      is_agx3 && !key->is_helper && !nir->info.internal &&
+      (nir->info.stage == MESA_SHADER_COMPUTE ||
+       nir->info.stage == MESA_SHADER_FRAGMENT);
    const bool agx2_graphics_post =
       key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
       !key->is_helper && !nir->info.internal &&
@@ -30442,21 +30446,18 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       if (forward_merged)
          NIR_PASS(_, nir, nir_opt_dce);
 
-      if (mesa_shader_stage_is_compute(nir->info.stage) ||
-          agx2_graphics_post ||
-          ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-            (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-             key->dev.emit_agx3d)) &&
-           !key->is_helper && !nir->info.internal &&
-           (nir->info.stage == MESA_SHADER_FRAGMENT ||
-            nir->info.stage == MESA_SHADER_VERTEX))) {
+      const bool guard_loads =
+         mesa_shader_stage_is_compute(nir->info.stage) || agx2_graphics_post ||
+         ((is_agx3b || (is_agx3 && key->dev.emit_agx3d)) &&
+          !key->is_helper && !nir->info.internal &&
+          (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX));
+
+      if (guard_alu || guard_loads) {
          bool guarded_sel = false;
-         if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-              key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-             nir->info.stage == MESA_SHADER_COMPUTE &&
-             !nir->info.internal && !key->is_helper)
+         if (guard_alu)
             NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_alu);
-         NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_selected_loads);
+         if (guard_loads)
+            NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_selected_loads);
          if (guarded_sel) {
             NIR_PASS(_, nir, nir_opt_if_merge);
             NIR_PASS(_, nir, nir_opt_dce);
@@ -30475,10 +30476,8 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   if (!nir->info.internal && !key->is_helper &&
-       !((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-          key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-         nir->info.stage == MESA_SHADER_COMPUTE)) {
+   /* guard_alu already deduplicates sqrt/rsq. */
+   if (!nir->info.internal && !key->is_helper && !guard_alu) {
       bool deduped_sqrt = false;
       NIR_PASS(deduped_sqrt, nir, agx_nir_opt_dedup_sqrt_rsq);
       if (deduped_sqrt) {

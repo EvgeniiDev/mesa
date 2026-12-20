@@ -119,6 +119,56 @@ collect_arm(nir_alu_instr *sel, unsigned side, struct guard_arm_info *info)
 }
 
 static bool
+instr_is_terminate(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+   return op == nir_intrinsic_terminate || op == nir_intrinsic_terminate_if ||
+          op == nir_intrinsic_demote || op == nir_intrinsic_demote_if;
+}
+
+/* Only scalar ALU is collected. Derivatives, helper queries and implicit
+ * samples are intrinsics or texture instructions and stay in their block.
+ * Don't cross a change of active lanes or trade a single 32-bit result for
+ * several live inputs at the branch. Bound the scan as in collect_arm().
+ */
+static bool
+fragment_arm_safe(nir_alu_instr *sel, const struct guard_arm_info *arm)
+{
+   nir_instr *first = arm->instrs[arm->count - 1];
+   unsigned budget = 96;
+   for (nir_instr *i = nir_instr_prev(&sel->instr); i != first;
+        i = nir_instr_prev(i)) {
+      if (!budget-- || instr_is_terminate(i))
+         return false;
+   }
+
+   nir_def *input = NULL;
+   for (unsigned i = 0; i < arm->count; ++i) {
+      nir_alu_instr *alu = nir_instr_as_alu(arm->instrs[i]);
+      for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s) {
+         nir_def *def = alu->src[s].src.ssa;
+         nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(def);
+         if (nir_src_is_const(alu->src[s].src) ||
+             (intr && intr->intrinsic == nir_intrinsic_load_preamble))
+            continue;
+
+         unsigned j = i + 1;
+         while (j < arm->count && arm->instrs[j] != nir_def_instr(def))
+            ++j;
+         if (j < arm->count)
+            continue;
+
+         if ((input && input != def) || def->num_components * def->bit_size > 32)
+            return false;
+         input = def;
+      }
+   }
+   return true;
+}
+
+static bool
 guard_arm(nir_builder *b, nir_alu_instr *sel, unsigned side)
 {
    struct guard_arm_info arm;
@@ -126,7 +176,9 @@ guard_arm(nir_builder *b, nir_alu_instr *sel, unsigned side)
       return false;
 
    /* Only pay for control flow around a substantial dependent FP chain. */
-   if (!arm.has_rcp || arm.single_cost < 16)
+   if (!arm.has_rcp || arm.single_cost < 16 ||
+       (b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+        !fragment_arm_safe(sel, &arm)))
       return false;
 
    b->cursor = nir_before_instr(&sel->instr);
@@ -171,6 +223,10 @@ guard_two_arms(nir_builder *b, nir_alu_instr *sel)
       arm_t.two_arm_cost >= 5 && arm_f.two_arm_cost >= 5 &&
       (arm_t.two_arm_cost + arm_f.two_arm_cost >= 12);
    if (!both_sfu && !one_sfu_loop)
+      return false;
+
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+       (!fragment_arm_safe(sel, &arm_t) || !fragment_arm_safe(sel, &arm_f)))
       return false;
 
    b->cursor = nir_before_instr(&sel->instr);
@@ -456,16 +512,6 @@ scalar_is_proven_nonzero_at(nir_scalar s, const nir_block *use_block)
    if (!s.def || (s.def->bit_size != 16 && s.def->bit_size != 32))
       return false;
    return enclosing_if_proves_guard(s, use_block, true);
-}
-
-static bool
-instr_is_terminate(const nir_instr *instr)
-{
-   if (instr->type != nir_instr_type_intrinsic)
-      return false;
-   nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
-   return op == nir_intrinsic_terminate || op == nir_intrinsic_terminate_if ||
-          op == nir_intrinsic_demote || op == nir_intrinsic_demote_if;
 }
 
 struct rsq_entry {

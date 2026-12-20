@@ -4,6 +4,7 @@
 #include "compiler/nir/nir_builder.h"
 extern "C" {
 #include "agx_compiler.h"
+#include "agx_debug.h"
 #include "agx_nir.h"
 }
 
@@ -62,6 +63,124 @@ TEST(GuardAlu, RejectDivergentCheapOrShared)
    check_guard(true, true, 20, false);
    check_guard(true, false, 4, false);
    check_guard(true, false, 20, true);
+}
+
+static nir_def *
+fragment_chain(nir_builder *b, nir_def *x)
+{
+   nir_def *y = x;
+   for (unsigned i = 0; i < 20; ++i)
+      y = nir_ffma(b, y, y, x);
+   return nir_fmul(b, nir_frcp(b, y), x);
+}
+
+TEST(GuardAlu, FragmentKeepsImplicitSamplesAndDerivativesUnconditional)
+{
+   for (auto op : {nir_texop_tex, nir_texop_txb}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fragment guard");
+      nir_def *coord = nir_trim_vector(&b, nir_load_frag_coord(&b), 2);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, op == nir_texop_txb ? 2 : 1);
+      tex->op = op;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      if (op == nir_texop_txb)
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_bias, nir_imm_float(&b, 0.5f));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_def *sample = nir_channel(&b, &tex->def, 0);
+      nir_def *dx = nir_ddx(&b, sample);
+      nir_def *dy = nir_ddy(&b, sample);
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      /* Each derivative is private to its arm. Sharing the derivative
+       * between arms would already prevent motion by the use-count check.
+       */
+      nir_def *yes = fragment_chain(&b, dx);
+      nir_def *no = fragment_chain(&b, dy);
+      nir_def *value = nir_bcsel(&b, cond, yes, no);
+      nir_store_global(&b, value, nir_load_preamble(&b, 1, 64, .base = 4),
+                       .align_mul = 4);
+
+      ASSERT_TRUE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "guarded fragment");
+      nir_block *entry = nir_start_block(b.impl);
+      nir_if *nif = nir_block_get_following_if(entry);
+      ASSERT_NE(nif, nullptr);
+      EXPECT_EQ(nif->condition.ssa, cond);
+      EXPECT_EQ(nir_def_block(yes), nir_if_first_then_block(nif));
+      EXPECT_EQ(nir_def_block(no), nir_if_first_else_block(nif));
+      EXPECT_EQ(tex->instr.block, entry);
+      EXPECT_EQ(nir_def_block(dx), entry);
+      EXPECT_EQ(nir_def_block(dy), entry);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardAlu, FragmentRejectsDivergenceLaneChangesAndExtraLiveInputs)
+{
+   enum scenario { divergent, demote, terminate, extra_input };
+   for (auto test : {divergent, demote, terminate, extra_input}) {
+      SCOPED_TRACE(test);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "unsafe fragment guard");
+      nir_def *pos = nir_load_frag_coord(&b);
+      nir_def *x = nir_channel(&b, pos, 0);
+      nir_def *lane = nir_flt_imm(&b, x, 0.5f);
+      nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *cond = test == divergent ? lane : nir_ine_imm(&b, flag, 0);
+      nir_def *chain = fragment_chain(&b, x);
+      if (test == demote)
+         nir_demote_if(&b, lane);
+      if (test == terminate)
+         nir_terminate_if(&b, lane);
+      if (test == extra_input)
+         chain = nir_fadd(&b, chain, nir_ddy(&b, x));
+      nir_def *value = nir_bcsel(&b, cond, chain, x);
+      nir_store_global(&b, value, nir_load_preamble(&b, 1, 64, .base = 4),
+                       .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "rejected fragment guard");
+      EXPECT_EQ(nir_block_get_following_if(nir_start_block(b.impl)), nullptr);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardAlu, Agx3CompilesGuardedFragment)
+{
+   for (bool m5 : {false, true}) {
+      SCOPED_TRACE(m5);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fragment guard compile");
+      b.shader->info.internal = false;
+      nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *value = nir_bcsel(&b, nir_ine_imm(&b, flag, 0),
+                                 fragment_chain(&b, x), x);
+      nir_store_global(&b, value, nir_load_preamble(&b, 1, 64, .base = 4),
+                       .align_mul = 4);
+      if (m5)
+         agx_preprocess_nir_m5(b.shader);
+      else
+         agx_preprocess_nir_g17p(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.chip = m5 ? AGX_CHIP_G17S : AGX_CHIP_G17P;
+      key.dev.encoding = m5 ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      key.no_preamble = true;
+      key.reserved_preamble = 8;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_NE(nir_block_get_following_if(nir_start_block(b.impl)), nullptr);
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      EXPECT_EQ(part.info.stats.fills, 0u);
+      EXPECT_LE(part.info.nr_gprs, 104u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
 }
 
 TEST(GuardAlu, G18GComputeGuardsExpensiveUniformSelect)
