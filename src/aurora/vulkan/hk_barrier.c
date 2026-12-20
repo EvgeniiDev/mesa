@@ -524,6 +524,16 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
    const VkAccessFlags2 non_compute_mem_write_reject =
       VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
 
+   /* DRAW_INDIRECT consumes both dispatch and draw arguments. As with a
+    * COMPUTE_SHADER | DRAW_INDIRECT destination, keep the ordering record
+    * and defer visibility to the indirect helper/launch or stream close.
+    * hk_sync still orders the graphics consumer after this CDM stream.
+    * Indirect argument reads cannot produce SSBO writes, so only extend
+    * the destination of memory and buffer barriers. */
+   const VkPipelineStageFlags2 buffer_dst_stages =
+      compute_stage | ((flags & HK_CDM_SSBO_BARRIER_ALLOW_INDIRECT_DST)
+                          ? VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+                          : 0);
    bool has_compute_src = false;
    bool has_compute_dst = false;
 
@@ -536,7 +546,7 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
       const bool entry_src = (b->srcStageMask & compute_stage) != 0;
-      const bool entry_dst = (b->dstStageMask & compute_stage) != 0;
+      const bool entry_dst = (b->dstStageMask & buffer_dst_stages) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
       if (!entry_src && (b->srcAccessMask & non_compute_mem_write_reject))
@@ -557,7 +567,7 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
       const bool entry_src = (b->srcStageMask & compute_stage) != 0;
-      const bool entry_dst = (b->dstStageMask & compute_stage) != 0;
+      const bool entry_dst = (b->dstStageMask & buffer_dst_stages) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
       if (!entry_src && (b->srcAccessMask & non_compute_mem_write_reject))

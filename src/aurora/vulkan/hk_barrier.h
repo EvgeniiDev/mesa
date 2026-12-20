@@ -120,6 +120,9 @@ enum hk_cdm_ssbo_barrier_flags {
     * compute-capable producer and consumer, and still rejecting MEMORY_READ,
     * DESCRIPTOR_BUFFER_READ, HOST, QFOTs, and non-compute transfer writes). */
    HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS = 1u << 1,
+   /* Count DRAW_INDIRECT as a compute consumer of buffer arguments on
+    * chips that allow weak ordering before indirect launches. */
+   HK_CDM_SSBO_BARRIER_ALLOW_INDIRECT_DST = 1u << 2,
 };
 
 bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,

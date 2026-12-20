@@ -1167,6 +1167,19 @@ test_compute_stream_ssbo(void)
    check("compute_stream_ssbo: missing COMPUTE_SHADER rejected",
          hk_dependency_is_compute_stream_ssbo(&dep), 0);
 
+   const uint32_t indirect = HK_CDM_SSBO_BARRIER_ALLOW_INDIRECT_DST;
+   mb.srcStageMask = cs;
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+   check("compute_stream_ssbo: indirect-only destination needs narrowing",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+   check("compute_stream_ssbo: dispatch arguments are a compute destination",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep, indirect), 1);
+   mb.srcStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   mb.srcAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+   check("compute_stream_ssbo: indirect arguments are not a compute producer",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep, indirect), 0);
+
    VkImageMemoryBarrier2 ib = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
       .srcStageMask = cs,

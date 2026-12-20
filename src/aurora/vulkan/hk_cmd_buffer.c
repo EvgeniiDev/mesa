@@ -3547,6 +3547,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (!init)
          ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES;
       ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS;
+      /* Keep G15 wide visibility. Sparse indirect launches check their
+       * actual map address and drain pending visibility before use. */
+      if (cs && !cmd->state.cs.cdm_stream_has_images &&
+          !hk_g17p_indirect_needs_ssbo_flush(dev, 0))
+         ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_INDIRECT_DST;
    }
    const bool pure_ssbo_weak =
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&

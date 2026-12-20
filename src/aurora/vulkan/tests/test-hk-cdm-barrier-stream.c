@@ -1008,6 +1008,58 @@ test_agx3_war_and_layout_barrier_flushes(void)
          assert(!f.cs.pending_ssbo_image_flush);
       }
 
+      /* Cull dispatches publish draw arguments to DRAW_INDIRECT alone.
+       * Three independent producers can share one flush at stream close,
+       * while each retains its ordering record and the graphics wait. */
+      const bool weak_indirect =
+         weak_ssbo_chip && !agx_chip_indirect_geometry_flush(chips[ci].chip);
+      struct hk_buffer args = {0};
+      args.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      args.vk.size = 4096;
+      VkBufferMemoryBarrier2 indirect = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+         .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = hk_buffer_to_handle(&args),
+         .size = sizeof(VkDrawIndexedIndirectCommand),
+      };
+      const VkDependencyInfo indirect_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &indirect,
+      };
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      hk_sync_stream_created(&f.cmd, &f.cs, &f.cmd.current_cs.cs, true);
+      for (unsigned i = 0; i < 3; ++i) {
+         if (i) {
+            hk_agx3_prepare_cdm_dispatch(&f.cmd, &f.cs, false);
+            f.cs.current = f.stream + 64 * (i + 1);
+            f.cs.app_dispatch_end = f.cs.weak_barrier_end = f.cs.current;
+            f.cs.stats.cmds++;
+         }
+         indirect.offset = i * indirect.size;
+         hk_CmdPipelineBarrier2(cb, &indirect_dep);
+         assert(!f.cs.app_dispatch_end);
+         assert(f.cs.pending_ssbo_image_flush == weak_indirect);
+         assert(f.cs.stats.flushes == (weak_indirect ? 0 : i + 1));
+      }
+      hk_sync_end_cs_if_gfx_waits(&f.cmd);
+      assert(!f.cmd.current_cs.cs);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(!f.cs.pending_ssbo_image_flush);
+      assert(f.cs.stats.flushes == (weak_indirect ? 1 : 3));
+
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = true;
+      hk_CmdPipelineBarrier2(cb, &indirect_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(!f.cs.pending_ssbo_image_flush);
+
       /* With an unflushed transfer write on the stream, COPY/TRANSFER barrier
        * MUST flush immediately and clear has_unflushed_xfer_write. */
       agx3_reset_cs_with_weak_barrier(&f);
