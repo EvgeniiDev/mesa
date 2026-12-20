@@ -6,6 +6,7 @@
  */
 #include "hk_gpu_waits.h"
 #include "hk_nir_lower_image_view_min_lod.h"
+#include "hk_nir_lower_sampler_minmax.h"
 #include "hk_physical_device.h"
 
 #include "aurora/compiler/agx_compile.h"
@@ -388,7 +389,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       /* G18G requires DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS so older G18G
        * kernels that refuse non-default sample positions stay gated off. */
       .EXT_sample_locations = hk_dev_has_sample_locations(dev),
-      .EXT_sampler_filter_minmax = true,
+      .EXT_sampler_filter_minmax =
+         hk_sampler_minmax_exposed(dev->chip, instance),
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
       .EXT_shader_64bit_indexing = true,
@@ -1750,8 +1752,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxDescriptorSetUpdateAfterBindSampledImages = HK_MAX_DESCRIPTORS,
       .maxDescriptorSetUpdateAfterBindStorageImages = HK_MAX_DESCRIPTORS,
       .maxDescriptorSetUpdateAfterBindInputAttachments = HK_MAX_DESCRIPTORS,
-      .filterMinmaxSingleComponentFormats = true,
-      .filterMinmaxImageComponentMapping = true,
+      .filterMinmaxSingleComponentFormats =
+         hk_sampler_minmax_exposed(dev->chip, instance),
+      .filterMinmaxImageComponentMapping =
+         hk_sampler_minmax_exposed(dev->chip, instance),
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
       .framebufferIntegerColorSampleCounts = sample_counts,
 
@@ -2366,12 +2370,25 @@ hk_minmax_emulation_key(struct hk_physical_device *pdev, cache_key key)
 #endif
 }
 
+bool
+hk_sampler_minmax_exposed(enum agx_chip chip,
+                          const struct hk_instance *instance)
+{
+   return hk_chip_has_native_sampler_minmax(chip) ||
+          !instance->drirc.misc.disable_sampler_minmax_emulation;
+}
+
 void
 hk_minmax_emulation_recall(struct hk_physical_device *pdev)
 {
 #ifdef ENABLE_SHADER_CACHE
    if (agx_chip_sampler_generation(pdev->dev.chip) ==
        AGX_SAMPLER_GENERATION_GEN5)
+      return;
+   /* With the extension hidden no sampler can need the emulation, so a hint
+    * left by an earlier run with it exposed must not turn it on. */
+   if (!hk_sampler_minmax_exposed(pdev->dev.chip,
+                                  hk_physical_device_instance(pdev)))
       return;
    cache_key key;
    size_t size;

@@ -198,6 +198,20 @@ main(void)
       check_nir_lowering(gen5_chips[i], false);
    }
 
+   /* hk_disable_sampler_minmax_emulation hides the extension, and its
+    * properties, only where it would be emulated. */
+   for (unsigned i = 0; i < ARRAY_SIZE(gen4_chips); ++i) {
+      instance.drirc.misc.disable_sampler_minmax_emulation = false;
+      assert(hk_sampler_minmax_exposed(gen4_chips[i], &instance));
+      instance.drirc.misc.disable_sampler_minmax_emulation = true;
+      assert(!hk_sampler_minmax_exposed(gen4_chips[i], &instance));
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(gen5_chips); ++i) {
+      instance.drirc.misc.disable_sampler_minmax_emulation = true;
+      assert(hk_sampler_minmax_exposed(gen5_chips[i], &instance));
+   }
+   instance.drirc.misc.disable_sampler_minmax_emulation = false;
+
    vk_object_base_finish(&dev.vk.base);
    return 0;
 }

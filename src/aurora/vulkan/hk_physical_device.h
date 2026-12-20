@@ -222,6 +222,10 @@ bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
+/* Whether VK_EXT_sampler_filter_minmax is exposed: always with native
+ * reduction, otherwise unless hk_disable_sampler_minmax_emulation is set. */
+bool hk_sampler_minmax_exposed(enum agx_chip chip,
+                               const struct hk_instance *instance);
 void hk_minmax_emulation_recall(struct hk_physical_device *pdev);
 void hk_minmax_emulation_remember(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_recall(struct hk_physical_device *pdev);

@@ -21,6 +21,11 @@ def declare_options():
         B("hk_disable_border_emulation", False,
           "Disable custom border colour emulation",
           c_name="disable_border_emulation"),
+        B("hk_disable_sampler_minmax_emulation", False,
+          "Do not expose VK_EXT_sampler_filter_minmax on chips without "
+          "native min/max sampler reduction. The emulation recompiles every "
+          "sampling shader of the process once one MIN/MAX sampler exists",
+          c_name="disable_sampler_minmax_emulation"),
         B("hk_sparse_strict_residency", False,
           "Report sparseResidencyNonResidentStrict on G13, G14 and G17P, "
           "where a write to an unbound page can still be read back",
