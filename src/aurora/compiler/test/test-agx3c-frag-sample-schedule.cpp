@@ -385,14 +385,16 @@ TEST(M5FragSampleSchedule, ChainedBindlessBatchesWhenOtherBlockAtStepTop)
 }
 
 static void
-check_chained_bindless(bool interlock, bool wait)
+check_chained_bindless(bool interlock, bool wait, bool agx3b = false)
 {
    frag_schedule_shader s;
    frag_shader_init(&s, false, true);
+   if (agx3b) {
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      s.key.dev.chip = AGX_CHIP_G17P;
+   }
    agx_builder *b = s.b;
 
-   /* Push entry block's peak close to the 112-half occupancy step boundary so
-    * shader-wide occupancy_cap is 0, while s.body itself stays well below 112. */
    b->cursor = agx_after_block(s.entry);
    agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
    agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
@@ -403,11 +405,14 @@ check_chained_bindless(bool interlock, bool wait)
    cc->src[0] = cx;
    cc->src[1] = cy;
 
-   agx_index pressure[48];
-   for (unsigned i = 0; i < 48; ++i)
+   /* Put the entry at a tier boundary on M5 and above the AGX3B
+    * scheduling ceiling, with room left in the physical file. */
+   agx_index pressure[87];
+   const unsigned live = agx3b ? ARRAY_SIZE(pressure) : 48;
+   for (unsigned i = 0; i < live; ++i)
       pressure[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
    agx_index acc = agx_mov_imm(b, 32, 0);
-   for (unsigned i = 0; i < 48; ++i)
+   for (unsigned i = 0; i < live; ++i)
       acc = agx_fadd(b, acc, pressure[i]);
 
    b->cursor = agx_after_block(s.body);
@@ -428,8 +433,9 @@ check_chained_bindless(bool interlock, bool wait)
                           agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
                           0xf, false, false);
       agx_instr *sp = agx_split(b, 4, texel);
+      /* A masked split still holds the full vec4 slot until its use. */
       for (unsigned c = 0; c < 4; ++c)
-         sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         sp->dest[c] = agx3b && c ? agx_null() : agx_temp(b->shader, AGX_SIZE_32);
       acc = agx_fadd(b, acc, sp->dest[0]);
    }
    agx_device_store(b, acc, mat_base, agx_immediate(64), AGX_FORMAT_I32, 1,
@@ -454,8 +460,16 @@ check_chained_bindless(bool interlock, bool wait)
 
    agx_ra(s.b->shader);
    EXPECT_FALSE(s.b->shader->ra_failed);
-   EXPECT_LE(s.b->shader->max_reg + 1u, 112u);
+   EXPECT_LE(s.b->shader->max_reg + 1u, agx3b ? 192u : 112u);
+   EXPECT_EQ(s.b->shader->scratch_size_B, 0u);
    ralloc_free(s.mem);
+}
+
+TEST(Agx3bFragSchedule, ChainedMaskedSamplesInsideStepRespectAcquire)
+{
+   check_chained_bindless(false, false, true);
+   check_chained_bindless(true, false, true);
+   check_chained_bindless(false, true, true);
 }
 
 TEST(M5FragSampleSchedule, ChainedBindlessRespectsAcquire)
@@ -573,23 +587,34 @@ TEST(M5FragSampleSchedule, LoopWithNonCoherentDeviceLoadHoistsSamples)
    }
 }
 
-TEST(M5FragSampleSchedule, SpillingFragSubPeakLightLoopBatchesDeviceLoads)
+static void
+check_subpeak_loads(bool agx3b, bool loop, unsigned live)
 {
-   /* A spilling M5 fragment shader (g=247 in entry block) with a lower-pressure
-    * light-loop block doing 6 device_loads should batch 2..4 device_loads in
-    * flight strictly below the spill threshold without adding spills. */
-   auto build_spilling_loop = [](frag_schedule_shader *sh) {
-      frag_shader_init(sh, true);
+   auto build_shader = [=](frag_schedule_shader *sh) {
+      frag_shader_init(sh, loop, !loop);
+      if (agx3b) {
+         sh->key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         sh->key.dev.chip = AGX_CHIP_G17P;
+      }
       sh->key.has_scratch = true;
       agx_builder *b = sh->b;
 
       b->cursor = agx_after_block(sh->entry);
       agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
       agx_index pressure[128];
-      for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
-         pressure[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+      CHECK(live <= ARRAY_SIZE(pressure));
+      for (unsigned i = 0; i < live; ++i) {
+         if (agx3b && loop) {
+            /* Constants can be rematerialized. Force actual spill traffic. */
+            pressure[i] = agx_temp(b->shader, AGX_SIZE_32);
+            agx_device_load_to(b, pressure[i], base, agx_immediate(i),
+                               AGX_FORMAT_I32, 1, 0, false);
+         } else {
+            pressure[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+         }
+      }
       agx_index acc = agx_mov_imm(b, 32, 0);
-      for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
+      for (unsigned i = 0; i < live; ++i)
          acc = agx_fadd(b, acc, pressure[i]);
 
       b->cursor = agx_after_block(sh->body);
@@ -612,15 +637,19 @@ TEST(M5FragSampleSchedule, SpillingFragSubPeakLightLoopBatchesDeviceLoads)
    };
 
    frag_schedule_shader base_s;
-   build_spilling_loop(&base_s);
+   build_shader(&base_s);
    agx_ra(base_s.b->shader);
    EXPECT_FALSE(base_s.b->shader->ra_failed);
    const unsigned base_scratch = base_s.b->shader->scratch_size_B;
    const unsigned base_stack_ops = count_stack_ops(base_s.b->shader);
+   const unsigned base_regs = base_s.b->shader->max_reg + 1;
+   if (agx3b && loop) {
+      EXPECT_GT(base_stack_ops, 0u);
+   }
    ralloc_free(base_s.mem);
 
    frag_schedule_shader s;
-   build_spilling_loop(&s);
+   build_shader(&s);
    agx_builder *b = s.b;
 
    auto dev_loads_before_fadd = [](agx_block *blk) {
@@ -641,9 +670,27 @@ TEST(M5FragSampleSchedule, SpillingFragSubPeakLightLoopBatchesDeviceLoads)
 
    agx_ra(b->shader);
    EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_LE(b->shader->max_reg + 1u, base_regs);
    EXPECT_LE(b->shader->scratch_size_B, base_scratch);
    EXPECT_LE(count_stack_ops(b->shader), base_stack_ops);
    ralloc_free(s.mem);
+}
+
+TEST(M5FragSampleSchedule, SpillingFragSubPeakLightLoopBatchesDeviceLoads)
+{
+   check_subpeak_loads(false, true, 128);
+}
+
+TEST(Agx3bFragSchedule, SpillingLoopBatchesLoadsWithoutExtraScratch)
+{
+   check_subpeak_loads(true, true, 128);
+}
+
+TEST(Agx3bFragSchedule, FlatLoadsStayBelowEntryPeak)
+{
+   /* 48 scalars, the accumulator and a 64-bit base leave just two
+    * halves below the first occupancy cliff. */
+   check_subpeak_loads(true, false, 48);
 }
 
 TEST(M5FragSampleSchedule, SubPeakRegionInsidePeakBlockBatchesAtZeroGrowth)
