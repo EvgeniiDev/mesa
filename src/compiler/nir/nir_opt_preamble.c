@@ -93,12 +93,6 @@ typedef struct {
    /* Per-definition array of states */
    def_state *states;
 
-   /* Number of levels of non-uniform control flow we're in. We don't
-    * reconstruct loops, so loops count as non-uniform conservatively. If-else
-    * is counted if the condition is not marked can_move.
-    */
-   unsigned nonuniform_cf_nesting;
-
    /* Set of nir_if's that must be reconstructed in the preamble. Note an if may
     * need reconstruction even when not entirely moved. This does not account
     * for nesting: the parent CF nodes of ifs in this set must be reconstructed
@@ -290,13 +284,12 @@ can_move_intrinsic(nir_intrinsic_instr *instr, opt_preamble_ctx *ctx)
 }
 
 static bool
-can_move_instr(nir_instr *instr, opt_preamble_ctx *ctx)
+can_move_instr(nir_instr *instr, opt_preamble_ctx *ctx, bool must_speculate)
 {
-   /* If we are only contained within uniform control flow, no speculation is
-    * needed since the control flow will be reconstructed in the preamble. But
-    * if we are not, we must be able to speculate instructions to move them.
+   /* Only uniform ifs can be reconstructed in the preamble. An earlier
+    * exit or a non-uniform guard requires speculation.
     */
-   if (ctx->nonuniform_cf_nesting > 0 && !instr_can_speculate(instr))
+   if (must_speculate && !instr_can_speculate(instr))
       return false;
 
    switch (instr->type) {
@@ -350,6 +343,12 @@ can_move_instr(nir_instr *instr, opt_preamble_ctx *ctx)
          assert(prev_node->type == nir_cf_node_loop);
          return false;
       }
+
+      /* A jump in either arm can leave the merge with fewer than two
+       * predecessors. Reconstructing an if always creates both edges.
+       */
+      if (exec_list_length(&nir_instr_as_phi(instr)->srcs) != 2)
+         return false;
 
       nir_if *nif = nir_cf_node_as_if(prev_node);
       if (!can_move_src(&nif->condition, ctx))
@@ -618,65 +617,87 @@ number_shared_values(opt_preamble_ctx *ctx, nir_function_impl *impl)
    free(next_in_bucket);
 }
 
-static bool
-calculate_can_move_for_block(opt_preamble_ctx *ctx, nir_block *block)
+enum {
+   LOOP_EXIT = BITFIELD_BIT(0),
+   SHADER_EXIT = BITFIELD_BIT(1),
+};
+
+static unsigned
+instr_exits(nir_instr *instr)
 {
-   bool all_can_move = true;
-
-   nir_foreach_instr(instr, block) {
-      nir_def *def = nir_instr_def(instr);
-      if (!def)
-         continue;
-
-      def_state *state = &ctx->states[def->index];
-      state->can_move = can_move_instr(instr, ctx);
-      all_can_move &= state->can_move;
+   if (instr->type == nir_instr_type_jump) {
+      nir_jump_type jump = nir_instr_as_jump(instr)->type;
+      return (jump == nir_jump_break || jump == nir_jump_continue)
+                ? LOOP_EXIT : SHADER_EXIT;
    }
 
-   return all_can_move;
+   if (instr->type != nir_instr_type_intrinsic)
+      return instr->type == nir_instr_type_call ? SHADER_EXIT : 0;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_launch_mesh_workgroups:
+   case nir_intrinsic_launch_mesh_workgroups_with_payload_deref:
+   case nir_intrinsic_terminate_ray:
+   case nir_intrinsic_ignore_ray_intersection:
+      return SHADER_EXIT;
+   default:
+      /* Includes terminate and demote, conditional or otherwise. */
+      return nir_instr_can_change_active_invocations(instr) ? SHADER_EXIT : 0;
+   }
 }
 
-static bool
-calculate_can_move_for_cf_list(opt_preamble_ctx *ctx, struct exec_list *list)
+/* Return possible exits so that an exit in either arm of an if affects the
+ * merge, but not its sibling arm. Only shader exits escape a loop.
+ */
+static unsigned
+calculate_can_move_for_cf_list(opt_preamble_ctx *ctx, struct exec_list *list,
+                               bool in_loop, bool must_speculate)
 {
-   bool all_can_move = true;
+   unsigned exits = 0;
 
    foreach_list_typed(nir_cf_node, node, node, list) {
       switch (node->type) {
       case nir_cf_node_block:
-         all_can_move &=
-            calculate_can_move_for_block(ctx, nir_cf_node_as_block(node));
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            nir_def *def = nir_instr_def(instr);
+            if (def)
+               ctx->states[def->index].can_move =
+                  can_move_instr(instr, ctx, must_speculate || exits);
+
+            exits |= instr_exits(instr);
+         }
          break;
 
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
-         bool uniform = can_move_src(&nif->condition, ctx);
-
-         if (!uniform)
-            ctx->nonuniform_cf_nesting++;
-
-         bool if_can_move = uniform;
-         if_can_move &= calculate_can_move_for_cf_list(ctx, &nif->then_list);
-         if_can_move &= calculate_can_move_for_cf_list(ctx, &nif->else_list);
-
-         if (!uniform)
-            ctx->nonuniform_cf_nesting--;
-
-         all_can_move &= if_can_move;
+         bool speculate = must_speculate || exits ||
+                          !can_move_src(&nif->condition, ctx);
+         exits |= calculate_can_move_for_cf_list(ctx, &nif->then_list,
+                                                 in_loop, speculate);
+         exits |= calculate_can_move_for_cf_list(ctx, &nif->else_list,
+                                                 in_loop, speculate);
          break;
       }
 
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
 
-         /* Conservatively treat loops like conditional control flow, since an
-          * instruction might be conditionally unreachabled due to an earlier
-          * break in a loop that executes only one iteration.
+         /* The first iteration runs whenever we enter the loop. Until a
+          * possible exit, only the enclosing guards need reconstruction.
+          * A continue construct, however, can be skipped on the first trip.
           */
-         ctx->nonuniform_cf_nesting++;
-         calculate_can_move_for_cf_list(ctx, &loop->body);
-         ctx->nonuniform_cf_nesting--;
-         all_can_move = false;
+         unsigned loop_exits =
+            calculate_can_move_for_cf_list(ctx, &loop->body, true,
+                                           must_speculate || exits);
+         if (nir_loop_has_continue_construct(loop))
+            loop_exits |= calculate_can_move_for_cf_list(ctx, &loop->continue_list,
+                                                         true, true);
+
+         exits |= loop_exits & SHADER_EXIT;
+
+         /* Don't assume an inner loop will reach its successor. */
+         if (in_loop)
+            exits |= LOOP_EXIT;
          break;
       }
 
@@ -685,7 +706,7 @@ calculate_can_move_for_cf_list(opt_preamble_ctx *ctx, struct exec_list *list)
       }
    }
 
-   return all_can_move;
+   return exits;
 }
 
 static void
@@ -850,6 +871,8 @@ replace_for_cf_list(nir_builder *b, opt_preamble_ctx *ctx,
          /* We don't try to reconstruct loops */
          nir_loop *loop = nir_cf_node_as_loop(node);
          replace_for_cf_list(b, ctx, remap_table, &loop->body, instr_set);
+         if (nir_loop_has_continue_construct(loop))
+            replace_for_cf_list(b, ctx, remap_table, &loop->continue_list, instr_set);
          break;
       }
 
@@ -913,9 +936,17 @@ analyze_speculation_for_cf_list(opt_preamble_ctx *ctx, struct exec_list *list)
          break;
       }
 
-      /* We don't reconstruct loops */
-      default:
+      case nir_cf_node_loop:
+         /* The loop itself is never cloned, but its prefix may need a
+          * guard inside or outside the loop. Continue constructs can only
+          * contribute speculatable instructions.
+          */
+         reconstruct_cf_list |=
+            analyze_speculation_for_cf_list(ctx, &nir_cf_node_as_loop(node)->body);
          break;
+
+      default:
+         UNREACHABLE("Unexpected CF node type");
       }
    }
 
@@ -1008,7 +1039,7 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
    ctx.states = calloc(impl->ssa_alloc, sizeof(*ctx.states));
 
    /* Step 1: Calculate can_move */
-   calculate_can_move_for_cf_list(&ctx, &impl->body);
+   calculate_can_move_for_cf_list(&ctx, &impl->body, false, false);
 
    if (options->share_equal_values)
       number_shared_values(&ctx, impl);
@@ -1195,13 +1226,16 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
     */
    ctx.reconstructed_ifs = _mesa_pointer_set_create(NULL);
    ctx.reconstructed_defs = BITSET_CALLOC(impl->ssa_alloc);
-   analyze_reconstructed(&ctx, impl);
 
-   /* If we make progress analyzing speculation, we need to re-analyze
-    * reconstructed defs to get the if-conditions in there.
+   /* A newly reconstructed condition may itself depend on a guarded load.
+    * Repeat until all such guards have been accounted for.
     */
-   if (analyze_speculation_for_cf_list(&ctx, &impl->body))
+   unsigned prev_reconstructed_ifs;
+   do {
       analyze_reconstructed(&ctx, impl);
+      prev_reconstructed_ifs = ctx.reconstructed_ifs->entries;
+      analyze_speculation_for_cf_list(&ctx, &impl->body);
+   } while (ctx.reconstructed_ifs->entries > prev_reconstructed_ifs);
 
    /* Step 5: Actually do the replacement. */
    struct hash_table remap_table;
