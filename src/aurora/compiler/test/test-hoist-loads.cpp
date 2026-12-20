@@ -1317,7 +1317,7 @@ TEST_F(HoistLoads, Agx3BLoopingFragmentCliffRescueAndNoRegression)
    EXPECT_TRUE(saw_max_occupancy);
 }
 
-TEST_F(HoistLoads, Agx3cVertexTrialReusesKilledSplitOnly)
+TEST_F(HoistLoads, Agx3VertexTrialReusesKilledSplitOnly)
 {
    agx_builder *b = agx_test_builder(mem_ctx);
    agx_shader_key key = {};
@@ -1339,7 +1339,7 @@ TEST_F(HoistLoads, Agx3cVertexTrialReusesKilledSplitOnly)
    ctx->occupancy_remat_cap = 104;
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
    ctx->occupancy_remat_cap = 0;
-   ctx->compute_split_remat = true;
+   ctx->vs_split_remat = true;
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
    ctx->occupancy_remat_cap = 104;
    EXPECT_TRUE(agx_trial_coalesces_split(ctx, split));
@@ -1358,27 +1358,104 @@ TEST_F(HoistLoads, Agx3cVertexTrialReusesKilledSplitOnly)
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
    key.dev.emit_agx3d = false;
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   EXPECT_TRUE(agx_trial_coalesces_split(ctx, split));
+   ctx->vs_split_remat = false;
+   ctx->compute_split_remat = true;
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
+}
+
+TEST_F(HoistLoads, Agx3bVertexSplitLiftsTierWithoutReorderingLoads)
+{
+   /* A pair and 17 vec4s need 140 halves. Moving constants past the
+    * peak only reaches the 144-half tier when the last split can hand
+    * off the vector registers directly to its lanes. */
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   agx_shader_info base = {};
+   base.device_loads = 18;
+   base.nr_gprs = 159;
+   EXPECT_EQ(agx_vertex_remat_target(&base, enc), 144u);
+   EXPECT_EQ(agx_vertex_remat_target(&base, AGX_ISA_ENCODING_AGX3C), 0u);
+
+   for (bool retry : {false, true}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_context *ctx = b->shader;
+      ctx->key = &agx3b_key;
+      ctx->stage = MESA_SHADER_VERTEX;
+      ctx->nir = rzalloc(mem_ctx, nir_shader);
+      ctx->nir->info.stage = ctx->stage;
+      ctx->out = rzalloc(mem_ctx, agx_shader_info);
+      agx_index constants[3];
+      for (unsigned i = 0; i < ARRAY_SIZE(constants); ++i)
+         constants[i] = agx_mov_imm(b, 32, 0x3f800001 + i);
+      std::vector<agx_index> lanes;
+      for (unsigned i = 0; i < 18; ++i) {
+         const unsigned n = i ? 4 : 2;
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, n);
+         agx_device_load_to(b, v, agx_uniform(0, AGX_SIZE_64),
+                            agx_immediate(i * 4), AGX_FORMAT_I32,
+                            BITFIELD_MASK(n), 0, false);
+         agx_instr *split = agx_split(b, n, v);
+         for (unsigned c = 0; c < n; ++c) {
+            split->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+            lanes.push_back(split->dest[c]);
+         }
+      }
+      for (agx_index lane : lanes)
+         agx_unit_test(b, lane);
+      for (agx_index constant : constants)
+         agx_unit_test(b, constant);
+
+      agx_compute_liveness(ctx);
+      EXPECT_EQ(agx_calc_register_demand(ctx, false), 154u);
+      if (retry) {
+         ctx->occupancy_remat_cap = agx_vertex_remat_target(&base, enc);
+         ctx->vs_split_remat = true;
+         EXPECT_EQ(agx_calc_register_demand(ctx, true), 140u);
+      }
+
+      agx_ra(ctx);
+      ASSERT_FALSE(ctx->ra_failed);
+      EXPECT_EQ(ctx->scratch_size_B, 0u);
+      const unsigned regs = ctx->max_reg + 1;
+      EXPECT_EQ(agx_occupancy_for_register_count(regs).max_threads,
+                retry ? 704u : 640u);
+      unsigned loads = 0;
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+            EXPECT_EQ(I->src[1].value, loads * 4);
+            loads++;
+         }
+      }
+      EXPECT_EQ(loads, 18u);
+      if (!retry) {
+         base.nr_gprs = regs;
+      } else {
+         agx_shader_info trial = base;
+         trial.nr_gprs = regs;
+         EXPECT_TRUE(agx_vertex_remat_better(&base, &trial, enc));
+      }
+   }
 }
 
 TEST_F(HoistLoads, Agx3cVertexTrialRequiresCleanOccupancyLift)
 {
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
    agx_shader_info base = {};
    base.stats.instrs = base.stats.native = 100;
    base.device_loads = 4;
    base.nr_gprs = 104;
-   EXPECT_EQ(agx3c_vertex_remat_target(&base), 0u);
+   EXPECT_EQ(agx_vertex_remat_target(&base, enc), 0u);
    base.nr_gprs = 128;
-   EXPECT_EQ(agx3c_vertex_remat_target(&base), 0u);
+   EXPECT_EQ(agx_vertex_remat_target(&base, enc), 0u);
    base.nr_gprs = 144;
-   EXPECT_EQ(agx3c_vertex_remat_target(&base), 136u);
+   EXPECT_EQ(agx_vertex_remat_target(&base, enc), 136u);
    base.nr_gprs = 112;
-   EXPECT_EQ(agx3c_vertex_remat_target(&base), 104u);
+   EXPECT_EQ(agx_vertex_remat_target(&base, enc), 104u);
    agx_shader_info win = base;
    win.nr_gprs = 104;
    win.stats.instrs = win.stats.native = 103;
-   EXPECT_TRUE(agx3c_vertex_remat_better(&base, &win));
-   EXPECT_FALSE(agx3c_vertex_remat_better(&base, &base));
+   EXPECT_TRUE(agx_vertex_remat_better(&base, &win, enc));
+   EXPECT_FALSE(agx_vertex_remat_better(&base, &base, enc));
 
    for (auto change : std::initializer_list<void (*)(agx_shader_info &)>{
            [](agx_shader_info &i) { i.stats.spills++; },
@@ -1393,9 +1470,9 @@ TEST_F(HoistLoads, Agx3cVertexTrialRequiresCleanOccupancyLift)
         }) {
       agx_shader_info dirty = base;
       change(dirty);
-      EXPECT_EQ(agx3c_vertex_remat_target(&dirty), 0u);
+      EXPECT_EQ(agx_vertex_remat_target(&dirty, enc), 0u);
       dirty.nr_gprs = win.nr_gprs;
-      EXPECT_FALSE(agx3c_vertex_remat_better(&base, &dirty));
+      EXPECT_FALSE(agx_vertex_remat_better(&base, &dirty, enc));
    }
    for (auto change : std::initializer_list<void (*)(agx_shader_info &)>{
            [](agx_shader_info &i) { i.device_loads++; },
@@ -1407,7 +1484,7 @@ TEST_F(HoistLoads, Agx3cVertexTrialRequiresCleanOccupancyLift)
         }) {
       agx_shader_info trial = win;
       change(trial);
-      EXPECT_FALSE(agx3c_vertex_remat_better(&base, &trial));
+      EXPECT_FALSE(agx_vertex_remat_better(&base, &trial, enc));
    }
 }
 

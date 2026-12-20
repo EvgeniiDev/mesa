@@ -742,9 +742,11 @@ struct agx_vs_schedule {
 
 bool agx_vs_preserves_loads(const struct agx_vs_schedule *base,
                             const struct agx_vs_schedule *trial);
-unsigned agx3c_vertex_remat_target(const struct agx_shader_info *info);
-bool agx3c_vertex_remat_better(const struct agx_shader_info *base,
-                               const struct agx_shader_info *trial);
+unsigned agx_vertex_remat_target(const struct agx_shader_info *info,
+                                 enum agx_isa_encoding encoding);
+bool agx_vertex_remat_better(const struct agx_shader_info *base,
+                             const struct agx_shader_info *trial,
+                             enum agx_isa_encoding encoding);
 
 /* How the AGX3 packer lets a loop's breaks leave it (agx3_slot_core.h). */
 enum agx3_break_joins {
@@ -873,6 +875,8 @@ typedef struct {
     * near-tier AGX3C rematerialization retries. */
    unsigned occupancy_remat_cap;
    bool compute_split_remat;
+   /* RA-only killed-split retry with a verified vertex load timeline. */
+   bool vs_split_remat;
    enum agx_m5_sample_sched_mode {
       AGX_M5_SAMPLE_SCHED_DEFAULT = 0,
       AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
@@ -1746,10 +1750,9 @@ static inline bool
 agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
 {
    return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
-           (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
+           (ctx->occupancy_remat_cap && ctx->vs_split_remat &&
             ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
-            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d &&
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) ||
+            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
           agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_SPLIT && I->src[0].kill;

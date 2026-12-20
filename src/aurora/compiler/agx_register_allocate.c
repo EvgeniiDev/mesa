@@ -3278,7 +3278,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
        * path if it cannot inherit the vector's physical register. */
       bool coalesce_split = I->op == AGX_OPCODE_SPLIT && I->src[0].kill;
       if (coalesce_split &&
-          rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+          (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+           rctx->shader->vs_split_remat)) {
          const unsigned base = ssa_to_reg[I->src[0].value];
          const unsigned width = agx_size_align_16(agx_split_width(I));
          agx_foreach_ssa_dest(I, d) {

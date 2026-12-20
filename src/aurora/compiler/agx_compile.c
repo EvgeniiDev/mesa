@@ -21239,8 +21239,10 @@ agx_compile_function_nir_ex(nir_shader *nir, nir_function_impl *impl,
    const unsigned initial_binary_size = binary->size;
    const struct agx_shader_info initial_out = *out;
    const struct agx_shader_key initial_key = *key;
-   const bool vs_split = nir->info.stage == MESA_SHADER_VERTEX &&
-      key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+   /* Only the scored hoist retry captures a load timeline. Keep the
+    * separate AGX3B pressure-first and cross-block remat trials intact. */
+   const bool vs_split = attempt && nir->info.stage == MESA_SHADER_VERTEX &&
+      agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
       compute_split_remat && occupancy_remat_cap;
    const bool can_use_snap =
       snap && !impl->function->is_preamble && !key->is_helper &&
@@ -21875,7 +21877,7 @@ after_pre_ilp:
 
    if (vs_split) {
       ctx->occupancy_remat_cap = occupancy_remat_cap;
-      ctx->compute_split_remat = true;
+      ctx->vs_split_remat = true;
    }
 
    /* Record provenance before RA can create stack instructions. */
@@ -22224,7 +22226,7 @@ after_pre_ilp:
        */
       if (attempt && ctx->stage == MESA_SHADER_VERTEX && !ctx->any_cf &&
           impl->function->is_entrypoint && !ctx->has_preamble &&
-          !key->is_helper && key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          !key->is_helper && agx_isa_is_agx3(key->dev.encoding) &&
           !key->dev.emit_agx3d && m5_hoist_window && ctx->m5_hoist_max_dist &&
           !ctx->scratch_size_B &&
           (occupancy_remat_cap || ctx->max_reg + 1 > agx_round_registers(1)))
@@ -27396,14 +27398,18 @@ agx_vs_preserves_loads(const struct agx_vs_schedule *base,
 /* Only decode the two schedules after a successful allocation. */
 static bool
 agx_vs_index_events(struct agx_vs_schedule *s, const struct util_dynarray *binary,
-                    unsigned offset)
+                    unsigned offset, enum agx_isa_encoding encoding)
 {
+   if (offset >= binary->size)
+      return false;
+   signed (*length)(const uint8_t *, size_t, const char **) =
+      encoding == AGX_ISA_ENCODING_AGX3B ? agx3b_instr_length : agx3c_instr_length;
    const uint8_t *code = (const uint8_t *)binary->data + offset;
    const unsigned size = binary->size - offset;
    unsigned pc = 0, pos = 0;
    for (unsigned i = 0; i < s->count; ++i) {
       while (pc < s->events[i].pos && pc < size) {
-         int n = agx3c_instr_length(code + pc, size - pc, NULL);
+         int n = length(code + pc, size - pc, NULL);
          if (n <= 0)
             return false;
          pc += n;
@@ -27420,7 +27426,7 @@ agx_vs_index_events(struct agx_vs_schedule *s, const struct util_dynarray *binar
  * the straight-line scoreboard trace. Exclude them from both schedules.
  */
 static bool
-agx3c_vertex_remat_clean(const struct agx_shader_info *info)
+agx_vertex_remat_clean(const struct agx_shader_info *info)
 {
    return info->nr_gprs && info->device_loads &&
           !info->stats.texture_operations && !info->stats.carriers &&
@@ -27430,25 +27436,29 @@ agx3c_vertex_remat_clean(const struct agx_shader_info *info)
 }
 
 unsigned
-agx3c_vertex_remat_target(const struct agx_shader_info *info)
+agx_vertex_remat_target(const struct agx_shader_info *info,
+                        enum agx_isa_encoding encoding)
 {
-   /* Bound the retry to one vec4 split from the next tier. */
    if (info->nr_gprs <= agx_round_registers(1) ||
-       !agx3c_vertex_remat_clean(info))
+       !agx_vertex_remat_clean(info))
       return 0;
 
    const unsigned threads =
       agx_occupancy_for_register_count(info->nr_gprs).max_threads;
    const unsigned next = agx_max_registers_for_occupancy(threads + 1);
-   return info->nr_gprs - next <= 8 ? next : 0;
+   /* AGX3B's 640-thread step spans two vec4s above the 704-thread
+    * tier. Keep the existing one-vec4 window on AGX3C. */
+   const unsigned window = encoding == AGX_ISA_ENCODING_AGX3B ? 16 : 8;
+   return info->nr_gprs - next <= window ? next : 0;
 }
 
 bool
-agx3c_vertex_remat_better(const struct agx_shader_info *base,
-                          const struct agx_shader_info *trial)
+agx_vertex_remat_better(const struct agx_shader_info *base,
+                        const struct agx_shader_info *trial,
+                        enum agx_isa_encoding encoding)
 {
-   return agx3c_vertex_remat_clean(trial) &&
-          trial->nr_gprs <= agx3c_vertex_remat_target(base) &&
+   return agx_vertex_remat_clean(trial) &&
+          trial->nr_gprs <= agx_vertex_remat_target(base, encoding) &&
           trial->device_loads == base->device_loads &&
           trial->shared_loads == base->shared_loads &&
           trial->stats.staging_copies <= base->stats.staging_copies &&
@@ -27762,12 +27772,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned offset = 0;
          bool shifted = false;
          unsigned trial_max_dist = 0;
+         struct agx_compile_attempt candidate;
          ok = ok && agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             trial_remat_cap ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
             selected_budget, opt_select_shifted_half, &shifted,
             trial_remat_cap, false, AGX_M5_SAMPLE_SCHED_DEFAULT, w, cap, 0, 0, 0,
-            &trial_max_dist, NULL, &snap, NULL);
+            &trial_max_dist, &candidate, &snap, NULL);
          bool take_trial = false;
          if (ok) {
             const unsigned trial_threads =
@@ -27815,6 +27826,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             *offset_out = offset;
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
+            if (winner.vs.count)
+               ralloc_free(winner.vs.events);
+            winner = candidate;
             hoist_window = w;
             selected_hoist_ra_cap = cap;
             hoist_max_dist = trial_max_dist;
@@ -27823,6 +27837,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                 agx_spill_ops(&out->stats) == 0)
                break;
          } else {
+            if (ok && candidate.vs.count)
+               ralloc_free(candidate.vs.events);
             util_dynarray_fini(&trial);
             char *buf = agx_refusal_buffer(false);
             if (buf)
@@ -28145,8 +28161,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * 64-instruction window can extend live ranges just enough to cross an
     * occupancy cliff. After trying narrower windows, give spill-free
     * programs one full-window trial constrained by register demand. */
-   if (hoist_window == AGX_HOIST_WINDOW && compiled && (m5_main || g18g_main) &&
-       nir->info.stage == MESA_SHADER_VERTEX &&
+   const bool try_vs_ladder =
+      hoist_window == AGX_HOIST_WINDOW && (m5_main || g18g_main);
+   if (compiled && nir->info.stage == MESA_SHADER_VERTEX &&
+       (try_vs_ladder || (agx3b_main && hoist_window && winner.vs.count)) &&
        (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
            max_threads_hoist ||
         agx_spill_ops(&out->stats) > 0)) {
@@ -28160,17 +28178,20 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * Let killed vector splits reuse the source in the pressure estimate.
        * RA refuses this attempt if a physical constraint prevents the reuse.
        */
-      for (unsigned li = 0; li <= ARRAY_SIZE(vs_ladder); ++li) {
+      /* AGX3B has already selected its window and cap above. */
+      const unsigned first = agx3b_main ? ARRAY_SIZE(vs_ladder) : 0;
+      for (unsigned li = first; li <= ARRAY_SIZE(vs_ladder); ++li) {
          const bool split = li == ARRAY_SIZE(vs_ladder);
          const unsigned w = split ? hoist_window : vs_ladder[li];
          const bool capped = !split && w == AGX_HOIST_WINDOW;
-         const unsigned target = split ? agx3c_vertex_remat_target(out) : 0;
+         const unsigned target =
+            split ? agx_vertex_remat_target(out, key->dev.encoding) : 0;
          const unsigned cap =
             split ? selected_hoist_ra_cap : (capped ? AGX_HOIST_RA_CAP_TIER : 0);
          const unsigned cur_threads =
             agx_occupancy_for_register_count(out->nr_gprs).max_threads;
          if (split) {
-            if (!m5_main || !winner.vs.count || !target ||
+            if (key->dev.emit_agx3d || !winner.vs.count || !target ||
                 out->stats.instrs > AGX_MAX_TRIAL_INSTRS ||
                 (agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)))
                break;
@@ -28214,9 +28235,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             if (split) {
                take_trial =
                   trial_max_dist == hoist_max_dist &&
-                  agx3c_vertex_remat_better(out, &info) &&
-                  agx_vs_index_events(&winner.vs, binary, *offset_out) &&
-                  agx_vs_index_events(&candidate.vs, &trial, offset) &&
+                  agx_vertex_remat_better(out, &info, key->dev.encoding) &&
+                  agx_vs_index_events(&winner.vs, binary, *offset_out,
+                                      key->dev.encoding) &&
+                  agx_vs_index_events(&candidate.vs, &trial, offset,
+                                      trial_key.dev.encoding) &&
                   agx_vs_preserves_loads(&winner.vs, &candidate.vs);
             } else if (capped) {
                const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
