@@ -1246,6 +1246,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    list_inithead(&cmd->control_streams);
    /* Freshly zalloc'd command buffers already match post-reset state. */
    cmd->g17p_pristine = true;
+   cmd->sync_pass_records_monotonic = true;
 
    *cmd_buffer_out = &cmd->vk;
 
@@ -1431,6 +1432,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
       cmd->state.gfx.g17p_bind_tail_memo.valid = false;
       cmd->state.gfx.g17p_bind_tail_memo.viewport_valid = false;
+      cmd->state.gfx.g17p_bind_tail_memo.fs_record_words[0] = 0;
       cmd->state.gfx.g17p_vdm_update_memo.valid = false;
       cmd->state.gfx.fast_link_vs.valid = false;
       cmd->state.gfx.fast_link_fs.valid = false;
