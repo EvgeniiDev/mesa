@@ -27494,8 +27494,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const bool m5_fragment =
       (m5_main || g18g_main || agx3b_main) &&
       nir->info.stage == MESA_SHADER_FRAGMENT;
-   const bool m5_vertex =
-      agx3b_main && nir->info.stage == MESA_SHADER_VERTEX;
+   const bool agx3_vertex =
+      agx3_main && nir->info.stage == MESA_SHADER_VERTEX;
+   /* AGX3C already has a dedicated clean VS hoist/split ladder. Only
+    * enter the common remat loop for VS if that ladder left spills.
+    */
+   const bool spill_only_vs = agx3_vertex && !agx3b_main;
    const bool m5_hoist =
       (m5_main || g18g_main || agx3b_main) &&
       (nir->info.stage == MESA_SHADER_VERTEX ||
@@ -27503,7 +27507,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        nir->info.stage == MESA_SHADER_COMPUTE) &&
       !(agx_compiler_debug & AGX_DBG_NOSCHED);
    const bool retry_remat =
-      (m5_compute || m5_fragment || m5_vertex) && impl->function->is_entrypoint &&
+      (m5_compute || m5_fragment || agx3_vertex) && impl->function->is_entrypoint &&
       !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL));
 
    const bool cap_rt =
@@ -28106,7 +28110,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                info.stats.carriers <= out->stats.carriers &&
                (!m5_fragment ||
                 info.stats.texture_operations == out->stats.texture_operations) &&
-               (!m5_vertex ||
+               (!agx3_vertex ||
                 (info.device_loads <= out->device_loads &&
                  info.shared_loads <= out->shared_loads));
          } else {
@@ -28281,7 +28285,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       ralloc_free(snap.ctx);
       return false;
    }
-   if (!retry_remat || out->stats.instrs > AGX_MAX_TRIAL_INSTRS) {
+   if (!retry_remat || out->stats.instrs > AGX_MAX_TRIAL_INSTRS ||
+       (spill_only_vs && !agx_spill_ops(&out->stats))) {
       ralloc_free(snap.ctx);
       out->fs_spill_ra_hoist_rescued = fs_spill_ra_hoist_rescued;
       return true;
@@ -28308,7 +28313,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    nir_shader *lca_nir = NULL;
    nir_shader *hoist_nir = NULL;
    nir_shader *sink_loop_nir = NULL;
-   if (agx3_main && impl->function->is_entrypoint) {
+   if (agx3_main && !spill_only_vs && impl->function->is_entrypoint) {
       nir_shader **owned[3] = {&lca_nir, &hoist_nir, &sink_loop_nir};
 
       for (unsigned pi = 0; pi < 3; ++pi) {
@@ -28592,17 +28597,19 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       const bool spilling = agx_spill_ops(&out->stats) != 0;
       const bool had_ra_spills =
          out->ra_spill_ops != 0 || out->ra_spill_bytes != 0;
-      const bool m5_rt_fixed_frame =
-         m5_main && nir->info.stage == MESA_SHADER_COMPUTE &&
+      const bool agx3_rt_fixed_frame =
+         agx3_main && nir->info.stage == MESA_SHADER_COMPUTE &&
          out->uses_ray_traversal && out->spill_base_B > 0;
-      const bool m5_rt_fixed_frame_remat =
-         m5_rt_fixed_frame && (step == 0 || !had_ra_spills);
+      const bool agx3_rt_fixed_frame_remat =
+         agx3_rt_fixed_frame && (step == 0 || !had_ra_spills);
       const bool compute_spill_remat =
          step == 0 && m5_compute && spilling;
-      const bool agx3b_gfx_spill_remat =
-         step == 0 && agx3b_main && (m5_fragment || m5_vertex) && spilling;
-      if (spilling && !compute_spill_remat && !agx3b_gfx_spill_remat &&
-          !m5_rt_fixed_frame_remat)
+      const bool gfx_spill_remat =
+         step == 0 && (m5_fragment || agx3_vertex) && spilling;
+      if (spill_only_vs && !gfx_spill_remat)
+         break;
+      if (spilling && !compute_spill_remat && !gfx_spill_remat &&
+          !agx3_rt_fixed_frame_remat)
          break;
 
       const unsigned gprs = out->nr_gprs;
@@ -28665,7 +28672,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * serializing them to chase an extra occupancy tier. */
       const bool has_loop = agx_nir_has_loop(nir);
       const bool agx3b_gfx_cliff_split_remat =
-         agx3b_main && (m5_fragment || m5_vertex) && remat_cap != 0 &&
+         agx3b_main && (m5_fragment || agx3_vertex) && remat_cap != 0 &&
          !spilling && agx3b_should_try_gfx_split_remat(out);
       const bool try_compute_pf =
          m5_compute && remat_cap != 0 && !m5_dense_tex_remat &&
@@ -28687,7 +28694,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool gfx_split_remat;
       } trials[] = {
          {remat_cap, false,
-          remat_cap != 0 && (!spilling || (m5_rt_fixed_frame && !had_ra_spills)),
+          remat_cap != 0 && (!spilling || (agx3_rt_fixed_frame && !had_ra_spills)),
           false, false, false, false},
          {remat_cap, true, remat_cap != 0 && m5_compute, false, false, false, false},
          {remat_cap, true, agx3b_gfx_cliff_split_remat, false, false, false, true},
@@ -28702,20 +28709,20 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           compute_spill_remat && !g18g_main &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
           true, false, false, false},
-         {0, true, agx3b_gfx_spill_remat, false, false, false, false},
-         {0, true, agx3b_gfx_spill_remat && hoist_window != 0, false, true, false, true},
+         {0, true, gfx_spill_remat, false, false, false, false},
+         {0, true, gfx_spill_remat && hoist_window != 0, false, true, false, true},
          {0, true,
-          agx3b_gfx_spill_remat &&
+          gfx_spill_remat && !g18g_main &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
           true, true, false, false},
          {remat_cap, agx3b_main,
-          (m5_fragment || m5_vertex) && remat_cap != 0 &&
+          (m5_fragment || agx3_vertex) && remat_cap != 0 &&
              (agx3b_main ||
               selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST),
           true, false, false, false},
          {remat_cap, agx3b_main,
           try_unhoisted && agx3b_main && !spilling &&
-             (m5_fragment || m5_vertex) && remat_cap != 0 &&
+             (m5_fragment || agx3_vertex) && remat_cap != 0 &&
              hoist_window != 0 && has_loop &&
              (agx3b_in_register_cliff_band(gprs) ||
               agx3b_should_try_cliff_rescue(out)),
@@ -28770,7 +28777,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned trial_hoist_dist = 0;
          struct agx_pack_gate remat_gate = {0};
          struct agx_pack_gate *remat_gate_ptr = NULL;
-         if (!m5_rt_fixed_frame && !trials[i].cliff_rescue &&
+         if (!agx3_rt_fixed_frame && !trials[i].cliff_rescue &&
              !trials[i].gfx_split_remat) {
             if (target != 0 && !m5_fragment) {
                remat_gate = (struct agx_pack_gate){
@@ -28856,7 +28863,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const unsigned air_slack = MAX2(MAX2(8u, out->stats.instrs / 32), occ_air_slack);
          const unsigned native_slack = MAX2(MAX2(8u, out->stats.native / 32), occ_native_slack);
          const bool fits = target
-            ? (m5_rt_fixed_frame
+            ? (agx3_rt_fixed_frame
                   ? agx_m5_rt_fixed_frame_remat_fits(out, &info, target)
                   : (info.nr_gprs <= target && !agx_spill_ops(&info.stats) &&
                      !agx_effective_scratch_B(&info)))
@@ -28916,7 +28923,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              agx_occupancy_for_register_count(info.nr_gprs).max_threads >
                 threads);
          const bool vertex_remat_ok =
-            !m5_vertex ||
+            !agx3_vertex ||
             ((target == 0
                  ? agx_m5_sampled_sched_better(out, &info)
                  : (!agx_spill_ops(&info.stats) &&
@@ -28963,7 +28970,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             const bool cleared_spills =
                target == 0 && spilling &&
                ((!agx_spill_ops(&out->stats) && !agx_effective_scratch_B(out)) ||
-                (m5_rt_fixed_frame && had_ra_spills &&
+                (agx3_rt_fixed_frame && had_ra_spills &&
                  out->ra_spill_ops == 0 && out->ra_spill_bytes == 0));
             lifted_tier = cleared_spills ||
                (target != 0 &&

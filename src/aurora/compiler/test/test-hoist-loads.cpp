@@ -1572,11 +1572,11 @@ TEST_F(HoistLoads, Agx3BGfxSplitRematEligibilityAndAcceptance)
 }
 
 static void
-compile_agx3b_split_remat_gfx(mesa_shader_stage stage, unsigned live_vecs,
-                              agx_shader_info *info_out)
+compile_agx3_split_remat_gfx(mesa_shader_stage stage, unsigned live_vecs,
+                             agx_shader_info *info_out, bool m5 = false)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      stage, &agx_nir_options, "AGX3B gfx split_remat test");
+      stage, &agx_nir_options, "AGX3 gfx split_remat test");
 
    nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
    nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
@@ -1634,11 +1634,14 @@ compile_agx3b_split_remat_gfx(mesa_shader_stage stage, unsigned live_vecs,
       &b, final_res, nir_iadd(&b, out, nir_u2u64(&b, nir_imul_imm(&b, idx, 16))));
    nir_intrinsic_set_align(store, 16, 0);
 
-   agx_preprocess_nir_g17p(b.shader);
+   if (m5)
+      agx_preprocess_nir_m5(b.shader);
+   else
+      agx_preprocess_nir_g17p(b.shader);
 
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-   key.dev.chip = AGX_CHIP_G17P;
+   key.dev.encoding = m5 ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = m5 ? AGX_CHIP_G17S : AGX_CHIP_G17P;
    key.no_preamble = true;
    key.reserved_preamble = 10;
    key.has_scratch = true;
@@ -1658,7 +1661,7 @@ TEST_F(HoistLoads, Agx3BGfxSplitRematFragmentAndVertexCompile)
    for (mesa_shader_stage stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
       /* Low-pressure shader: clean compile at max occupancy with 0 spills. */
       agx_shader_info low = {};
-      compile_agx3b_split_remat_gfx(stage, 4, &low);
+      compile_agx3_split_remat_gfx(stage, 4, &low);
       EXPECT_EQ(low.stats.spills, 0u) << "stage=" << stage;
       EXPECT_EQ(low.stats.fills, 0u) << "stage=" << stage;
       EXPECT_EQ(agx_occupancy_for_register_count(low.nr_gprs).max_threads,
@@ -1670,7 +1673,7 @@ TEST_F(HoistLoads, Agx3BGfxSplitRematFragmentAndVertexCompile)
       bool saw_cliff_or_spill = false;
       for (unsigned n : {16u, 20u, 26u}) {
          agx_shader_info info = {};
-         compile_agx3b_split_remat_gfx(stage, n, &info);
+         compile_agx3_split_remat_gfx(stage, n, &info);
          EXPECT_GT(info.stats.instrs, 0u) << "stage=" << stage << " n=" << n;
          EXPECT_LE(info.nr_gprs, AGX3B_NUM_REGS)
             << "stage=" << stage << " n=" << n;
@@ -1678,6 +1681,18 @@ TEST_F(HoistLoads, Agx3BGfxSplitRematFragmentAndVertexCompile)
             saw_cliff_or_spill = true;
       }
       EXPECT_TRUE(saw_cliff_or_spill) << "stage=" << stage;
+   }
+}
+
+TEST_F(HoistLoads, Agx3cSpillingFragmentAndVertexCompile)
+{
+   for (auto stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      SCOPED_TRACE(stage);
+      agx_shader_info info = {};
+      compile_agx3_split_remat_gfx(stage, 36, &info, true);
+      EXPECT_GT(info.stats.spills, 0u);
+      EXPECT_GT(info.stats.fills, 0u);
+      EXPECT_LE(info.nr_gprs, AGX3C_NUM_REGS);
    }
 }
 

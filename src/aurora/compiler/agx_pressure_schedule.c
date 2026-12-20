@@ -7313,22 +7313,16 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       spill_budget < hw_budget && !(ctx->out && ctx->out->uses_ray_traversal);
 
    bool progress = false;
-   const bool agx3_compute_trial_elig =
-      ilp_m5_compute(ctx) ||
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-       (ctx->stage == MESA_SHADER_COMPUTE ||
-        ctx->stage == MESA_SHADER_FRAGMENT ||
-        ctx->stage == MESA_SHADER_VERTEX) &&
-       !ctx->is_preamble) ||
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble);
-   const bool compute_trial = ctx->compute_split_remat && agx3_compute_trial_elig;
+   const bool split_trial =
+      ctx->compute_split_remat && is_agx3 && !ctx->is_preamble &&
+      (ctx->stage == MESA_SHADER_COMPUTE ||
+       ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_VERTEX);
 
    /* Fast O(N) early-exit for small shaders whose total SSA destination halves
     * cannot exceed either the intra-block spill budget or the 104-half minimum
     * occupancy-cliff threshold, avoiding liveness and 23 heap allocations. */
    bool uniforms_written = false;
-   if (!compute_trial && !ctx->occupancy_remat_cap) {
+   if (!split_trial && !ctx->occupancy_remat_cap) {
       const signed min_threshold =
          ctx->num_blocks > 1 ? MIN2(local_budget, 104) : local_budget;
       signed total_halves = ilp_ra_reserved_halves(ctx);
@@ -7358,7 +7352,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       }
    }
 
-   if (compute_trial) {
+   if (split_trial) {
       const unsigned pre_alloc = ctx->alloc;
       agx_instr **pre_def_instr = calloc(pre_alloc, sizeof(*pre_def_instr));
       agx_block **pre_def_block = calloc(pre_alloc, sizeof(*pre_def_block));
@@ -7790,8 +7784,6 @@ agx_remat_high_pressure_chains(agx_context *ctx)
     * f's SSA sources live-in without entering a deeper loop or rewriting phis,
     * clone f right before the first use of v in each such U. This kills v
     * across H without raising register pressure in any block. */
-   const bool compute_split_trial =
-      ctx->compute_split_remat && agx3_compute_trial_elig;
    const bool occupancy_trial =
       ctx->occupancy_remat_cap && !ctx->is_preamble &&
       agx_isa_is_agx3(ctx->key->dev.encoding) &&
@@ -7799,7 +7791,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
        ((ctx->stage == MESA_SHADER_COMPUTE ||
          ctx->stage == MESA_SHADER_VERTEX) &&
         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
-   const bool trial_extended_remat = compute_split_trial || occupancy_trial;
+   const bool trial_extended_remat = split_trial || occupancy_trial;
    const bool m5_compute_remat =
       ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble;
