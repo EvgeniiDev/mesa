@@ -151,9 +151,6 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
 {
    if (ctx->is_preamble)
       return;
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       ctx->stage != MESA_SHADER_FRAGMENT)
-      return;
 
    const bool is_g18g = agx_is_g18g(&ctx->key->dev);
    /* AGX2 inserts scoreboard waits (agx_insert_waits) before this pass, so

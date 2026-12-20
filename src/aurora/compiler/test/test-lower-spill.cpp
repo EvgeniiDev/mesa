@@ -878,17 +878,18 @@ TEST(SpillSlots, Agx2SpillBoundHonorsImmediateOffsetCeiling)
    ralloc_free(mem);
 }
 
-TEST_F(LowerSpill, Agx3bScheduleStaticFillsComputeFragmentVertex)
+TEST_F(LowerSpill, Agx3ScheduleStaticFillsComputeFragmentVertex)
 {
    /* Verify agx3_schedule_static_fills hoists independent static STACK_LOADs
     * above scalar FP ALU while respecting memory, register-overlap, and
-    * tex-coord-stage boundaries, and packs cleanly on AGX3B for CS/FS/VS. */
-   for (mesa_shader_stage stage :
-        {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+    * tex-coord-stage boundaries, and packs cleanly on AGX3 for CS/FS/VS. */
+   auto check = [&](mesa_shader_stage stage, bool m5) {
+      SCOPED_TRACE(stage);
+      SCOPED_TRACE(m5);
       void *lmem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-      key.dev.chip = AGX_CHIP_G17P;
+      key.dev.encoding = m5 ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = m5 ? AGX_CHIP_G17S : AGX_CHIP_G17P;
       key.has_scratch = true;
 
       agx_builder *b = agx_test_builder(lmem);
@@ -927,7 +928,7 @@ TEST_F(LowerSpill, Agx3bScheduleStaticFillsComputeFragmentVertex)
       /* Second static fill must NOT cross the tex-coord-staged ALU. */
       EXPECT_EQ(tc->link.next, &load_after_tc->link);
 
-      /* Verify AGX3B register-cache hints and native binary packing succeed. */
+      /* Verify AGX3 register-cache hints and native binary packing succeed. */
       tc->agx3_tex_coord_stage = false;
       agx_opt_register_cache(ctx);
       util_dynarray binary;
@@ -936,6 +937,11 @@ TEST_F(LowerSpill, Agx3bScheduleStaticFillsComputeFragmentVertex)
       EXPECT_GT(binary.size, 0u);
 
       ralloc_free(lmem);
+   };
+
+   for (auto stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      check(stage, false);
+      check(stage, true);
    }
 }
 

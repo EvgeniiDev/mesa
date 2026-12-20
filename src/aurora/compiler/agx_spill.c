@@ -1859,7 +1859,11 @@ candidate_eviction_tier(struct spill_ctx *ctx, unsigned node, dist_t dist,
       return 0;
    }
 
-   if (is_agx3b(ctx) && sb->in_loop) {
+   /* Next-use analysis charges loop exits on every ISA. Keep ordinary
+    * post-loop values (tier 2) below repeatable post-loop values but
+    * ahead of repeats that would execute on every iteration.
+    */
+   if (sb->in_loop) {
       if (dist >= AGX_SPILL_LOOP_EXIT_PENALTY) {
          if (repeat_load == 1)
             return 4;
@@ -1994,7 +1998,7 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
        */
       const struct spill_block *sb = spill_block(ctx, ctx->block);
       if (!ctx->remat_only &&
-          (tier == 0 || (is_agx3b(ctx) && sb->in_loop && tier == 2)) &&
+          (tier == 0 || (sb->in_loop && tier == 2)) &&
           BITSET_TEST(ctx->S, i) && raw_dist > 0 && raw_dist < DIST_INFINITY) {
          dist = MIN2(dist_sum(raw_dist, AGX_SPILL_CLEAN_EVICT_BIAS),
                      DIST_INFINITY - 1);

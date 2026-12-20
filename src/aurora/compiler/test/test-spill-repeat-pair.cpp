@@ -919,8 +919,16 @@ TEST_F(SpillRepeatPair, RepeatsHalfFloatAndExtract)
    EXPECT_GE(hfma, 2u);
 }
 
-TEST_F(SpillRepeatPair, LoopExitPenaltyProtectsHotLoopValues)
+class SpillLoopExit : public SpillRepeatPair,
+                      public testing::WithParamInterface<enum agx_isa_encoding> {};
+
+TEST_P(SpillLoopExit, LoopExitPenaltyProtectsHotLoopValues)
 {
+   key.dev.encoding = GetParam();
+   key.dev.chip = GetParam() == AGX_ISA_ENCODING_AGX2 ? AGX_CHIP_G14G :
+                  GetParam() == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G17P :
+                                                        AGX_CHIP_G17S;
+
    /* A value used immediately after a loop exit has a larger effective
     * next-use distance inside the loop than a value used on the next loop
     * iteration, so the spiller evicts the cold post-loop value instead of
@@ -970,6 +978,11 @@ TEST_F(SpillRepeatPair, LoopExitPenaltyProtectsHotLoopValues)
    EXPECT_EQ(loop_fills, 0u);
    EXPECT_GE(exit_fills, 1u);
 }
+
+INSTANTIATE_TEST_SUITE_P(Encodings, SpillLoopExit,
+                         testing::Values(AGX_ISA_ENCODING_AGX2,
+                                         AGX_ISA_ENCODING_AGX3B,
+                                         AGX_ISA_ENCODING_AGX3C));
 
 TEST_F(SpillRepeatPair, RepeatsTwoHopPureAluInSpillingLoop)
 {

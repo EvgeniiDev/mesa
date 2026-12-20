@@ -491,7 +491,7 @@ TEST(RegisterCache, Agx3bRemovesRedundantPhysicalCopiesAllStages)
    EXPECT_EQ(pmoves, 2u);
 }
 
-TEST(RegisterCache, Agx3cComputeKeepsRedundantPhysicalCopies)
+TEST(RegisterCache, Agx3cComputeRemovesRedundantPhysicalCopies)
 {
    Shader s(AGX_ISA_ENCODING_AGX3C);
    agx_builder *b = s.b;
@@ -501,9 +501,9 @@ TEST(RegisterCache, Agx3cComputeKeepsRedundantPhysicalCopies)
 
    agx_mov_imm_to(b, reg(0), 7);
    agx_bitop_to(b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
-   agx_iadd_to(b, reg(8), reg(4), reg(0), 0);
+   agx_instr *first = agx_iadd_to(b, reg(8), reg(4), reg(0), 0);
    agx_bitop_to(b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
-   agx_unit_test(b, reg(4));
+   agx_instr *last = agx_unit_test(b, reg(4));
 
    agx_opt_register_cache(b->shader);
 
@@ -512,7 +512,9 @@ TEST(RegisterCache, Agx3cComputeKeepsRedundantPhysicalCopies)
       if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
          movs++;
    }
-   EXPECT_EQ(movs, 2u);
+   EXPECT_EQ(movs, 1u);
+   EXPECT_FALSE(first->src[0].discard);
+   EXPECT_TRUE(last->src[0].discard);
 }
 
 TEST(RegisterCache, Agx3bCubeSampleInvalidatesPhysicalCopyCache)
@@ -672,6 +674,8 @@ TEST(RegisterCache, StaticTpsSpillFillForwardingAndRedundantElimination)
       {AGX_ISA_ENCODING_AGX3B, MESA_SHADER_FRAGMENT, true},
       {AGX_ISA_ENCODING_AGX3B, MESA_SHADER_VERTEX, true},
       {AGX_ISA_ENCODING_AGX3C, MESA_SHADER_FRAGMENT, true},
+      {AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE, true},
+      {AGX_ISA_ENCODING_AGX3C, MESA_SHADER_VERTEX, true},
    };
 
    for (const auto &c : cases) {
@@ -944,12 +948,12 @@ TEST(RegisterCache, StaticTpsPartialOverwriteAndHazardsInvalidate)
       EXPECT_TRUE(forwarded_r4);
    }
 
-   /* 4. Preambles and AGX3C compute keep static TPS ops untouched. */
-   for (bool is_preamble : {true, false}) {
-      Shader s(is_preamble ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C);
+   /* 4. Preambles keep static TPS ops untouched on both encodings. */
+   for (auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      Shader s(enc);
       agx_builder *b = s.b;
       b->shader->stage = MESA_SHADER_COMPUTE;
-      b->shader->is_preamble = is_preamble;
+      b->shader->is_preamble = true;
       b->shader->any_cf = false;
       agx_block *entry = agx_start_block(b->shader);
       b->cursor = agx_after_block(entry);

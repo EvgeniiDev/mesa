@@ -22149,7 +22149,7 @@ after_pre_ilp:
       agx3_order_fragment_device_loads_after_ra(ctx);
 
    if (!ctx->is_preamble && ctx->scratch_size_B &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       agx_isa_is_agx3(ctx->key->dev.encoding) &&
        (ctx->stage == MESA_SHADER_COMPUTE ||
         ctx->stage == MESA_SHADER_FRAGMENT ||
         ctx->stage == MESA_SHADER_VERTEX))
