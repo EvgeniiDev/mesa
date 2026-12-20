@@ -23,6 +23,7 @@
 #include "aurora/vulkan/hk_nir_fold_passthrough_gs.h"
 #include "aurora/vulkan/hk_physical_device.h"
 #include "aurora/vulkan/hk_shader.h"
+#include "c11/threads.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
@@ -1644,6 +1645,59 @@ test_generated_gs_keys(void)
    free(gs);
 }
 
+struct replay_worker {
+   struct hk_device *dev;
+   const struct poly_passthrough_gs_key *gs;
+   struct hk_api_shader *shader;
+};
+
+static int
+replay_conservative(void *arg)
+{
+   struct replay_worker *worker = arg;
+   VkResult result;
+   worker->shader = hk_meta_shader(worker->dev, HK_META_GS_CONSERVATIVE,
+                                   worker->gs, &result);
+   CHECK(result == VK_SUCCESS && worker->shader);
+   return 0;
+}
+
+/* Multiple replay threads must publish a single device-owned shader. The
+ * cache counters below also check that only one lookup and write occurred.
+ */
+static void
+replay_concurrently(struct hk_device *dev,
+                    const struct poly_passthrough_gs_key *gs)
+{
+   struct replay_worker workers[8];
+   thrd_t threads[ARRAY_SIZE(workers)];
+   for (unsigned i = 0; i < ARRAY_SIZE(workers); ++i) {
+      workers[i] = (struct replay_worker){.dev = dev, .gs = gs};
+      CHECK(thrd_create(&threads[i], replay_conservative, &workers[i]) ==
+            thrd_success);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(workers); ++i) {
+      CHECK(thrd_join(threads[i], NULL) == thrd_success);
+      CHECK(workers[i].shader == workers[0].shader);
+   }
+}
+
+static void
+conservative_code_hash(struct hk_api_shader *s, blake3_hash hash)
+{
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   hk_foreach_variant(s, v) {
+      _mesa_blake3_update(&ctx, &v->code_size, sizeof(v->code_size));
+      if (v->code_size)
+         _mesa_blake3_update(&ctx, v->code_ptr, v->code_size);
+      _mesa_blake3_update(&ctx, &v->data_size, sizeof(v->data_size));
+      if (v->data_size)
+         _mesa_blake3_update(&ctx, v->data_ptr, v->data_size);
+   }
+   _mesa_blake3_final(&ctx, hash);
+}
+
 static void
 test_generated_gs_cache(void)
 {
@@ -1671,17 +1725,19 @@ test_generated_gs_cache(void)
       OTHER_FEATURES,
       CONSERVATIVE,
       CONSERVATIVE_HIT,
+      CONSERVATIVE_RECOMPILE,
       STIPPLE,
       STIPPLE_HIT,
       NO_CACHE,
       DISABLED,
    };
+   blake3_hash replay_code;
    enum hk_meta_gs_kind kind = HK_META_GS_NATIVE;
    for (unsigned i = COLD; i <= DISABLED; ++i) {
       struct fixture f;
       fixture_init(&f, AGX_CHIP_G17S);
       CHECK(hk_init_internal_shaders(&f.dev->kernels) == VK_SUCCESS);
-      if (i != NO_CACHE)
+      if (i != NO_CACHE && i != CONSERVATIVE_RECOMPILE)
          f.pdev->vk.disk_cache = (struct disk_cache *)&cache_slot;
       CHECK(setenv("MESA_SHADER_CACHE_DISABLE",
                    i == DISABLED ? "true" : "false", 1) == 0);
@@ -1712,8 +1768,36 @@ test_generated_gs_cache(void)
          data[0] = MESA_SHADER_COMPUTE;
       if (i == OTHER_SHADER)
          gs.outputs |= VARYING_BIT_VAR(1);
-      if (i == CONSERVATIVE)
+      if (i >= CONSERVATIVE && i <= CONSERVATIVE_RECOMPILE) {
          kind = HK_META_GS_CONSERVATIVE;
+         /* Replay enables a broad feature set. A fresh application device
+          * requests just two extensions. Both support depth clip control.
+          */
+         struct vk_device_extension_table *ext = &f.dev->vk.enabled_extensions;
+         ext->KHR_swapchain = ext->EXT_conservative_rasterization = true;
+         f.dev->vk.enabled_features.depthClipControl = false;
+         if (i == CONSERVATIVE) {
+            unsigned count = 2;
+            for (unsigned j = 0; j < VK_DEVICE_EXTENSION_COUNT && count < 194; ++j) {
+               if (!ext->extensions[j]) {
+                  ext->extensions[j] = true;
+                  ++count;
+               }
+            }
+            CHECK(count == 194);
+            struct vk_features *features = &f.dev->vk.enabled_features;
+            features->meshShader = true;
+            features->depthClipControl = true;
+            features->stippledBresenhamLines = true;
+            features->sparseResidencyBuffer = true;
+            features->legacyVertexAttributes = true;
+            features->rayTracingPositionFetch = true;
+            features->robustBufferAccess = true;
+            features->fragmentShaderBarycentric = true;
+            features->descriptorBindingSampledImageUpdateAfterBind = true;
+            features->descriptorBindingStorageImageUpdateAfterBind = true;
+         }
+      }
       if (i == STIPPLE) {
          gs.prim = MESA_PRIM_LINES;
          kind = HK_META_GS_LINE_STIPPLE;
@@ -1722,6 +1806,8 @@ test_generated_gs_cache(void)
       cache_key previous;
       memcpy(previous, cache_slot.key, sizeof(previous));
       cache_slot.gets = cache_slot.puts = 0;
+      if (i == CONSERVATIVE || i == CONSERVATIVE_HIT)
+         replay_concurrently(f.dev, &gs);
       VkResult result;
       struct hk_api_shader *s = hk_meta_shader(f.dev, kind, &gs, &result);
       CHECK(result == VK_SUCCESS && s && s->is_passthrough);
@@ -1729,7 +1815,14 @@ test_generated_gs_cache(void)
       CHECK(hk_meta_shader(f.dev, kind, &gs, &result) == s);
       CHECK(result == VK_SUCCESS);
       const bool hit = i == WARM || i == CONSERVATIVE_HIT || i == STIPPLE_HIT;
-      const bool enabled = i != NO_CACHE && i != DISABLED;
+      const bool enabled = f.pdev->vk.disk_cache && i != DISABLED;
+      if (i == CONSERVATIVE) {
+         conservative_code_hash(s, replay_code);
+      } else if (i == CONSERVATIVE_HIT || i == CONSERVATIVE_RECOMPILE) {
+         blake3_hash app_code;
+         conservative_code_hash(s, app_code);
+         CHECK(!memcmp(app_code, replay_code, sizeof(app_code)));
+      }
       CHECK(cache_slot.gets == enabled);
       CHECK(cache_slot.puts == (!hit && enabled));
       if (i != COLD && enabled) {

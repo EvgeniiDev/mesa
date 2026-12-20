@@ -23033,6 +23033,70 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
 }
 
+/* Replay and draw must derive exactly the same packed generator inputs. */
+static struct hk_api_shader *
+hk_get_passthrough_gs(struct hk_device *dev, enum hk_meta_gs_kind kind,
+                      enum mesa_prim prim, const struct hk_shader *sw,
+                      uint64_t per_vertex, unsigned xfb_outputs, VkResult *result)
+{
+   size_t key_size = poly_passthrough_gs_key_size(xfb_outputs);
+   struct poly_passthrough_gs_key *key = alloca(key_size);
+
+   *key = (struct poly_passthrough_gs_key){
+      .prim = prim,
+      .outputs = sw->b.info.outputs,
+      .clip_distance_array_size = sw->info.clip_distance_array_size,
+      .cull_distance_array_size = sw->info.cull_distance_array_size,
+      .vertex_indices = per_vertex != 0,
+      .barycentrics =
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT) ? 2 : 0),
+   };
+
+   /* Nothing interpolates what the fragment shader reads per vertex: leave
+    * the words to the vertex indices, unless transform feedback captures
+    * them. */
+   if (!xfb_outputs)
+      key->outputs &= ~per_vertex;
+
+   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
+      unsigned num_comps = 0;
+      switch (i) {
+         case VARYING_SLOT_TESS_LEVEL_OUTER:
+         case VARYING_SLOT_TESS_LEVEL_INNER:
+         case VARYING_SLOT_BOUNDING_BOX1:
+            num_comps = 4;
+            break;
+         default:
+            num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
+            break;
+      }
+      key->output_components[i] = num_comps ?: 4;
+
+      /* We don't care about VS varying types in AGX, just set everything to
+       * uint32 to improve cache hits. */
+      key->output_types[i] = nir_type_uint32;
+   }
+
+   if (xfb_outputs) {
+      typed_memcpy(key->xfb_stride, sw->info.xfb_stride,
+                   ARRAY_SIZE(key->xfb_stride));
+
+      memcpy(&key->xfb_info, &sw->info.xfb_info,
+             nir_xfb_info_size(xfb_outputs));
+   }
+
+   return hk_meta_shader(dev, kind, key, result);
+}
+
+struct hk_api_shader *
+hk_get_conservative_gs(struct hk_device *dev, const struct hk_shader *sw,
+                       uint64_t per_vertex, VkResult *result)
+{
+   return hk_get_passthrough_gs(dev, HK_META_GS_CONSERVATIVE, MESA_PRIM_TRIANGLES,
+                                sw, per_vertex, 0, result);
+}
+
 static void
 hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
@@ -23068,40 +23132,9 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       const uint64_t per_vertex =
          hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
             ->info.fs.per_vertex_inputs;
-      struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
-      size_t key_size = poly_passthrough_gs_key_size(0);
-      struct poly_passthrough_gs_key *key = alloca(key_size);
-      *key = (struct poly_passthrough_gs_key){
-         .prim = MESA_PRIM_TRIANGLES,
-         .outputs = rast_sw->b.info.outputs & ~per_vertex,
-         .clip_distance_array_size = rast_sw->info.clip_distance_array_size,
-         .cull_distance_array_size = rast_sw->info.cull_distance_array_size,
-         .vertex_indices = per_vertex != 0,
-         .barycentrics =
-            (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
-            (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
-                ? 2
-                : 0),
-      };
-      for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-         unsigned num_comps = 0;
-         switch (i) {
-         case VARYING_SLOT_TESS_LEVEL_OUTER:
-         case VARYING_SLOT_TESS_LEVEL_INNER:
-         case VARYING_SLOT_BOUNDING_BOX1:
-            num_comps = 4;
-            break;
-         default:
-            num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-            break;
-         }
-         key->output_components[i] = num_comps ?: 4;
-         key->output_types[i] = nir_type_uint32;
-      }
-
       VkResult result;
-      struct hk_api_shader *cons = hk_meta_shader(
-         hk_cmd_buffer_device(cmd), HK_META_GS_CONSERVATIVE, key, &result);
+      struct hk_api_shader *cons = hk_get_conservative_gs(
+         hk_cmd_buffer_device(cmd), hk_rast_sw_gs_variant(gs), per_vertex, &result);
       if (!cons) {
          vk_command_buffer_set_error(&cmd->vk, result);
          return;
@@ -23180,64 +23213,16 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       return;
    }
 
-   /* Else, we need to bind a passthrough GS */
-   size_t key_size = poly_passthrough_gs_key_size(xfb_outputs);
-   struct poly_passthrough_gs_key *key = alloca(key_size);
-
-   *key = (struct poly_passthrough_gs_key){
-      .prim = u_decomposed_prim(hk_gs_in_prim(cmd)),
-      .outputs = last_sw->b.info.outputs,
-      .clip_distance_array_size = last_sw->info.clip_distance_array_size,
-      .cull_distance_array_size = last_sw->info.cull_distance_array_size,
-      .vertex_indices = per_vertex != 0,
-      .barycentrics =
-         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
-         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT) ? 2 : 0),
-   };
-
-   /* Nothing interpolates what the fragment shader reads per vertex: leave
-    * the words to the vertex indices, unless transform feedback captures
-    * them. */
-   if (!xfb_outputs)
-      key->outputs &= ~per_vertex;
-
-   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-      unsigned num_comps = 0;
-      switch (i) {
-         case VARYING_SLOT_TESS_LEVEL_OUTER:
-         case VARYING_SLOT_TESS_LEVEL_INNER:
-         case VARYING_SLOT_BOUNDING_BOX1:
-            num_comps = 4;
-            break;
-         default:
-            num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-            break;
-      }
-      key->output_components[i] = num_comps ?: 4;
-
-      /* We don't care about VS varying types in AGX, just set everything to
-       * uint32 to improve cache hits. */
-      key->output_types[i] = nir_type_uint32;
-   }
-
-   if (xfb_outputs) {
-      typed_memcpy(key->xfb_stride, last_sw->info.xfb_stride,
-                   ARRAY_SIZE(key->xfb_stride));
-
-      memcpy(&key->xfb_info, &last_sw->info.xfb_info,
-             nir_xfb_info_size(xfb_outputs));
-   }
-
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    perf_debug(cmd, "Binding passthrough GS for%s%s\n", xfb_outputs ? " XFB" : "",
               per_vertex ? " PerVertexKHR inputs" : "");
 
    VkResult result;
-   gs = hk_meta_shader(dev,
-                       conservative   ? HK_META_GS_CONSERVATIVE
-                       : line_stipple ? HK_META_GS_LINE_STIPPLE
-                                      : HK_META_GS_NATIVE,
-                       key, &result);
+   const enum hk_meta_gs_kind kind = conservative ? HK_META_GS_CONSERVATIVE
+                                    : line_stipple ? HK_META_GS_LINE_STIPPLE
+                                                   : HK_META_GS_NATIVE;
+   gs = hk_get_passthrough_gs(dev, kind, u_decomposed_prim(hk_gs_in_prim(cmd)),
+                              last_sw, per_vertex, xfb_outputs, &result);
    if (!gs) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
@@ -23287,40 +23272,9 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
    }
    const uint64_t per_vertex =
       hk_any_variant(cons_fs)->info.fs.per_vertex_inputs;
-   struct hk_shader *mesh_sw = hk_sw_mesh_variant(mesh);
-   size_t key_size = poly_passthrough_gs_key_size(0);
-   struct poly_passthrough_gs_key *key = alloca(key_size);
-   *key = (struct poly_passthrough_gs_key){
-      .prim = MESA_PRIM_TRIANGLES,
-      .outputs = mesh_sw->b.info.outputs & ~per_vertex,
-      .clip_distance_array_size = mesh_sw->info.clip_distance_array_size,
-      .cull_distance_array_size = mesh_sw->info.cull_distance_array_size,
-      .vertex_indices = per_vertex != 0,
-      .barycentrics =
-         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
-         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
-             ? 2
-             : 0),
-   };
-   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-      unsigned num_comps = 0;
-      switch (i) {
-      case VARYING_SLOT_TESS_LEVEL_OUTER:
-      case VARYING_SLOT_TESS_LEVEL_INNER:
-      case VARYING_SLOT_BOUNDING_BOX1:
-         num_comps = 4;
-         break;
-      default:
-         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-         break;
-      }
-      key->output_components[i] = num_comps ?: 4;
-      key->output_types[i] = nir_type_uint32;
-   }
-
    VkResult result;
    struct hk_api_shader *cons_gs =
-      hk_meta_shader(dev, HK_META_GS_CONSERVATIVE, key, &result);
+      hk_get_conservative_gs(dev, hk_sw_mesh_variant(mesh), per_vertex, &result);
    if (!cons_gs) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;

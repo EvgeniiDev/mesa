@@ -9,6 +9,7 @@
 #include "hk_early_reject.h"
 #include "hk_fs2cs.h"
 #include "hk_shader.h"
+#include "hk_prelink.h"
 #include "hk_vertex_scratch.h"
 #include "hk_nir_loop_bound.h"
 #include "hk_compute_pair.h"
@@ -24184,29 +24185,44 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
  */
 static void
 hk_meta_gs_key(struct hk_device *dev, const struct hk_internal_key *key,
-               cache_key out)
+               const struct poly_passthrough_gs_key *gs, cache_key out)
 {
-   static const char tag[] = "hk generated gs v1";
-   const struct vk_features *features = &dev->vk.enabled_features;
-   const uint32_t options[] = {
-      hk_shader_binary_version(dev->dev.chip),
-      hk_make_feature_key(features),
-      features->meshShader,
-      features->stippledBresenhamLines,
-      features->sparseResidencyBuffer,
-      features->legacyVertexAttributes,
-      features->rayTracingPositionFetch,
-      hk_sparse_bda_guarded(dev),
-   };
-
-   struct mesa_blake3 ctx;
    blake3_hash hash;
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   _mesa_blake3_update(&ctx, options, sizeof(options));
-   /* Exclude the process-local builder pointer in the header. */
-   _mesa_blake3_update(&ctx, key->key, key->key_size);
-   _mesa_blake3_final(&ctx, hash);
+   /* The no-XFB overestimate generator uses varyings and driver-owned
+    * parameters. Its global loads are not physical storage buffer derefs.
+    * hk_compile_meta_shader passes NULL features and fixed robustness, so
+    * key the effective lowering choices even on a feature-rich replay device.
+    */
+   if (agx_chip_g17_m5(dev->dev.chip) && !gs->xfb_info.output_count &&
+       key->key[0] == HK_META_GS_CONSERVATIVE) {
+      const struct hk_conservative_gs_profile profile = {
+         .binary_version = hk_shader_binary_version(dev->dev.chip),
+         .clip_m1_1 = hk_clip_m1_1(dev, hk_make_feature_key(NULL)),
+         .per_vertex = hk_may_meet_per_vertex(dev, NULL),
+         .native_rq = hk_native_rq_profile(dev),
+         .sparse_bda_guarded = hk_sparse_bda_guarded(dev),
+      };
+      hk_conservative_gs_hash(&profile, key->key, key->key_size, hash);
+   } else {
+      static const char tag[] = "hk generated gs v1";
+      const struct vk_features *features = &dev->vk.enabled_features;
+      const uint32_t options[] = {
+         hk_shader_binary_version(dev->dev.chip),
+         hk_make_feature_key(features),
+         features->meshShader,
+         features->stippledBresenhamLines,
+         features->sparseResidencyBuffer,
+         features->legacyVertexAttributes,
+         features->rayTracingPositionFetch,
+         hk_sparse_bda_guarded(dev),
+      };
+      struct mesa_blake3 ctx;
+      _mesa_blake3_init(&ctx);
+      _mesa_blake3_update(&ctx, tag, sizeof(tag));
+      _mesa_blake3_update(&ctx, options, sizeof(options));
+      _mesa_blake3_update(&ctx, key->key, key->key_size);
+      _mesa_blake3_final(&ctx, hash);
+   }
    disk_cache_compute_key(hk_device_physical(dev)->vk.disk_cache, hash,
                           sizeof(hash), out);
 }
@@ -24263,7 +24279,7 @@ hk_compile_meta_shader(struct hk_device *dev,
 
    cache_key key;
    if (cache) {
-      hk_meta_gs_key(dev, input, key);
+      hk_meta_gs_key(dev, input, gs, key);
       *out = hk_meta_gs_load(dev, key);
       if (*out)
          return VK_SUCCESS;
@@ -30295,6 +30311,21 @@ hk_prelink_promoted_graphics_pipeline(struct hk_device *dev,
       vk_gs ? container_of(vk_gs, struct hk_api_shader, vk) : NULL;
    struct hk_api_shader *fs =
       vk_fs ? container_of(vk_fs, struct hk_api_shader, vk) : NULL;
+
+   if (HK_PERF(dev, PRELINKGS) && agx_chip_g17_m5(dev->dev.chip) &&
+       !gs && !tes && hk_fs_sample_variant_ready(fs, 0)) {
+      const struct hk_shader *sw = hk_conservative_prelink_source(
+         info, vs, vk_mesh ? container_of(vk_mesh, struct hk_api_shader, vk) : NULL,
+         vk_task ? container_of(vk_task, struct hk_api_shader, vk) : NULL);
+      if (sw) {
+         /* The device kernel table owns the result. Draws recompute the
+          * key from the bound variants and retry any failed compilation.
+          */
+         VkResult ignored;
+         (void)hk_get_conservative_gs(
+            dev, sw, hk_any_variant(fs)->info.fs.per_vertex_inputs, &ignored);
+      }
+   }
 
    const bool need_vs = vs && p_atomic_read(&vs->prelink_pending);
    const bool need_fs = fs && p_atomic_read(&fs->prelink_pending);

@@ -1974,6 +1974,10 @@ const nir_shader_compiler_options *
 hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs);
 
+struct hk_api_shader *
+hk_get_conservative_gs(struct hk_device *dev, const struct hk_shader *sw,
+                       uint64_t per_vertex, VkResult *result);
+
 struct hk_api_shader *hk_meta_shader(struct hk_device *dev,
                                      enum hk_meta_gs_kind kind,
                                      const struct poly_passthrough_gs_key *gs,
