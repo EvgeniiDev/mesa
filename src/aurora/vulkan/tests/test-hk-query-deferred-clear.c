@@ -845,6 +845,46 @@ test_empty_clear_pass_folding(void)
    assert(hk_take_deferred_clears(&cmd, &mip_info, &copy, copy_col, &copy_z,
                                   &copy_s) == &mip_info);
 
+   /* The pending clear covers mip 1, layer 2. Neither a discard of a
+    * different mip nor a read of a different layer exposes the clear. */
+   VkImageMemoryBarrier2 other = safe_barriers[1];
+   other.image = hk_image_to_handle(&mip_img);
+   other.subresourceRange = (VkImageSubresourceRange){
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 2,
+      .levelCount = VK_REMAINING_MIP_LEVELS,
+      .layerCount = VK_REMAINING_ARRAY_LAYERS,
+   };
+   const VkDependencyInfo other_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &other,
+   };
+   assert(!hk_deferred_clear_barrier_flushes(&cmd, &other_dep));
+   assert(!hk_deferred_clear_note_barrier(&cmd, &other_dep));
+   other.oldLayout = other.newLayout;
+   other.subresourceRange.baseMipLevel = 0;
+   other.subresourceRange.layerCount = 2;
+   assert(!hk_deferred_clear_barrier_flushes(&cmd, &other_dep));
+   assert(!hk_deferred_clear_note_barrier(&cmd, &other_dep));
+
+   /* Range includes layer 2, ownership changes, or narrowing disabled. */
+   other.subresourceRange.layerCount = 3;
+   assert(hk_deferred_clear_barrier_flushes(&cmd, &other_dep));
+   other.subresourceRange.layerCount = 2;
+   other.dstQueueFamilyIndex = 1;
+   assert(hk_deferred_clear_barrier_flushes(&cmd, &other_dep));
+   other.dstQueueFamilyIndex = other.srcQueueFamilyIndex;
+   hk_defer_clear_multi_set_for_test(0);
+   assert(hk_deferred_clear_barrier_flushes(&cmd, &other_dep));
+   hk_defer_clear_multi_set_for_test(1);
+
+   /* A pass on layer 3 leaves the clear available for a later load. */
+   hk_flush_deferred_clears_for_render(&cmd, &mip_info);
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(cmd.state.deferred_clear[0].vdm_cs == cs2);
+   assert(!cmd.state.deferred_clear[0].non_att_visible);
+
    /* Exact match absorbs and drops cs2. */
    mip_att.imageView = hk_image_view_to_handle(&mip_view_srgb);
    taken = hk_take_deferred_clears(&cmd, &mip_info, &copy, copy_col, &copy_z,

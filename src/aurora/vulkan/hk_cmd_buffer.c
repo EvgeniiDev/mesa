@@ -12109,6 +12109,35 @@ hk_image_va_overlaps_buffer_barrier(const struct hk_image *image,
    return false;
 }
 
+/* A kept clear-only VDM covers one mip and layer of a non-sparse 2D
+ * image. Another subresource of that same image cannot alias it, even on
+ * ALIAS_BIT images. Keep depth and stencil coupled, and never compare
+ * subresource indices across different images. Subtracting the base also
+ * handles VK_REMAINING_* counts without overflowing an end index. */
+static bool
+hk_deferred_clear_disjoint(const struct hk_deferred_clear *e,
+                           uint32_t mip, uint32_t levels,
+                           uint32_t layer, uint32_t layers)
+{
+   if (!e->vdm_cs || !levels || !layers ||
+       (e->base_mip_level >= mip && e->base_mip_level - mip < levels &&
+        e->base_array_layer >= layer && e->base_array_layer - layer < layers))
+      return false;
+
+   return hk_defer_clear_multi_enabled() && !e->image->g17p_storage_decomp &&
+          !hk_image_va_unknown_or_external(e->image);
+}
+
+static bool
+hk_deferred_clear_misses_barrier(const struct hk_deferred_clear *e,
+                                 const VkImageMemoryBarrier2 *b)
+{
+   const VkImageSubresourceRange *r = &b->subresourceRange;
+   return !b->pNext && b->srcQueueFamilyIndex == b->dstQueueFamilyIndex &&
+          hk_deferred_clear_disjoint(e, r->baseMipLevel, r->levelCount,
+                                     r->baseArrayLayer, r->layerCount);
+}
+
 /* Mark pending deferred clears whose writes a pipeline barrier made visible
  * or WAW-ordered to non-attachment stages/accesses/layouts (even when the
  * barrier itself did not trigger an immediate flush). A subsequent disjoint
@@ -12174,6 +12203,8 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
          struct hk_deferred_clear *e = &cmd->state.deferred_clear[k];
          const struct hk_image *d_img = e->image;
          if (b_img == d_img) {
+            if (hk_deferred_clear_misses_barrier(e, b))
+               continue;
             if (non_local ||
                 (b->oldLayout != b->newLayout &&
                  !hk_deferred_clear_layout_att_only(b->newLayout, e->aspects))) {
@@ -12253,8 +12284,11 @@ hk_deferred_clear_barrier_flushes(const struct hk_cmd_buffer *cmd,
       const bool transfer = b->srcQueueFamilyIndex != b->dstQueueFamilyIndex;
 
       for (unsigned k = 0; k < cmd->state.deferred_clear_count; ++k) {
-         const struct hk_image *d_img = cmd->state.deferred_clear[k].image;
+         const struct hk_deferred_clear *e = &cmd->state.deferred_clear[k];
+         const struct hk_image *d_img = e->image;
          if (b_img == d_img) {
+            if (hk_deferred_clear_misses_barrier(e, b))
+               continue;
             if (transfer || b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
                return true;
             if ((d_img->vk.create_flags &
@@ -12563,8 +12597,15 @@ hk_deferred_clear_overlaps_att(const struct hk_deferred_clear *e,
       VK_FROM_HANDLE(hk_image_view, view, att->imageView);
       const struct hk_image *other =
          container_of(view->vk.image, struct hk_image, vk);
-      if (other == e->image || hk_images_va_overlap_exact(e->image, other))
+      if (other == e->image) {
+         if (!hk_deferred_clear_disjoint(e, view->vk.base_mip_level,
+                                         view->vk.level_count,
+                                         view->vk.base_array_layer,
+                                         view->vk.layer_count))
+            return true;
+      } else if (hk_images_va_overlap_exact(e->image, other)) {
          return true;
+      }
    }
 
    if (att->resolveMode != VK_RESOLVE_MODE_NONE &&
