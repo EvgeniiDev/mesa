@@ -66,6 +66,34 @@ hk_meta_gs_pack_key(uint8_t *dst, enum hk_meta_gs_kind kind,
    return p - dst;
 }
 
+struct hk_conservative_gs_profile {
+   uint32_t binary_version;
+   bool clip_m1_1;
+   bool per_vertex;
+   bool native_rq;
+   bool sparse_bda_guarded;
+};
+
+/* Hash named scalars, never structure padding or the process-local builder.
+ * The packed data starts with the generator byte.
+ */
+static inline void
+hk_conservative_gs_hash(const struct hk_conservative_gs_profile *profile,
+                        const uint8_t *packed, size_t size, blake3_hash hash)
+{
+   static const char tag[] = "hk m5 conservative gs v2";
+   const uint32_t options[] = {
+      profile->binary_version, profile->clip_m1_1, profile->per_vertex,
+      profile->native_rq, profile->sparse_bda_guarded,
+   };
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_update(&ctx, options, sizeof(options));
+   _mesa_blake3_update(&ctx, packed, size);
+   _mesa_blake3_final(&ctx, hash);
+}
+
 /* Bind the whole record to its lookup key before the binary reader can
  * allocate or upload shader code.
  */

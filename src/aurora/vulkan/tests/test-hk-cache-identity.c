@@ -128,7 +128,9 @@ main(void)
     * prelink option is runtime-only, including in combination with a
     * code-generating option.
     */
-   setenv("BRL_PRELINK", "fragment,unusedr8", 1);
+   setenv("BRL_PRELINK", "conservative", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   setenv("BRL_PRELINK", "fragment,unusedr8,conservative", 1);
    CHECK(hk_codegen_env_hash() == env_base);
    setenv("BRL_PRELINK_EXTRA", "1", 1);
    CHECK(hk_codegen_env_hash() != env_base);
