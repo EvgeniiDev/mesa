@@ -22,6 +22,8 @@ hk_prelink_flags(void)
        "Also prelink masked unused color slots with R8 UNORM during replay"},
       {"conservative", HK_PERF_PRELINKGS,
        "Precompile the conservative geometry shader for overestimate pipelines"},
+      {"sparse", HK_PERF_PRELINKSPARSE,
+       "Compile M5 sparse-buffer guards before the first residency buffer"},
       DEBUG_NAMED_VALUE_END};
    return debug_get_flags_option("BRL_PRELINK", options, 0);
 }

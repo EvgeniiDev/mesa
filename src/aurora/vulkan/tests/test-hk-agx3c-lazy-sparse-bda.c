@@ -35,11 +35,13 @@
 #include "aurora/vulkan/hk_agx3c_acceleration_structure.h"
 #include "aurora/vulkan/hk_nir_lower_image_view_min_lod.h"
 #include "aurora/vulkan/hk_physical_device.h"
+#include "aurora/vulkan/hk_prelink.h"
 #include "aurora/vulkan/hk_shader.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/blob.h"
+#include "util/disk_cache.h"
 
 #define CHECK(x)                                                               \
    do {                                                                        \
@@ -608,7 +610,146 @@ check_direct_refit(struct hk_device *dev)
 }
 
 static void
-check_chip(enum agx_chip chip)
+init_device(struct hk_device *dev, struct hk_physical_device *pdev)
+{
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.shader_ops = &hk_device_shader_ops;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.robustness_state = vk_robustness_disabled;
+   dev->vk.enabled_features.bufferDeviceAddress = true;
+   dev->dev = pdev->dev;
+   u_rwlock_init(&dev->shader_binary_cache.lock);
+}
+
+static void
+check_sparse_import_refused(struct hk_device *dev, const struct blob *blob)
+{
+   struct blob_reader reader;
+   blob_reader_init(&reader, blob->data, blob->size);
+   struct vk_shader *shader = NULL;
+   CHECK(hk_device_shader_ops.deserialize(
+            &dev->vk, &reader, hk_shader_binary_version(dev->dev.chip),
+            &dev->vk.alloc, &shader) == VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   CHECK(!shader);
+}
+
+static void
+compute_hash(struct hk_device *dev, blake3_hash hash)
+{
+   hk_device_shader_ops.hash_state(dev->vk.physical, NULL,
+                                   &dev->vk.enabled_features,
+                                   VK_SHADER_STAGE_COMPUTE_BIT, hash);
+}
+
+static void
+check_prelink(struct hk_device *dev, const blake3_hash deferred,
+              const blake3_hash guarded, const struct blob *deferred_blob,
+              const struct blob *guarded_blob, bool disk)
+{
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   struct hk_device *sibling = calloc(1, sizeof(*sibling));
+   CHECK(sibling);
+   init_device(sibling, pdev);
+
+   setenv("BRL_PRELINK", "conservative,sparse", 1);
+   pdev->prelink = hk_prelink_flags();
+   unsetenv("BRL_PRELINK");
+
+   if (disk) {
+      CHECK(getenv("MESA_SHADER_CACHE_DIR"));
+      pdev->vk.disk_cache = disk_cache_create("HK_SPARSE", "prelink", 0);
+      CHECK(pdev->vk.disk_cache);
+   }
+
+   CHECK(hk_sparse_bda_mode_for_features(pdev, NULL) == HK_SPARSE_BDA_DISABLED);
+   blake3_hash key, disabled;
+   compute_hash(sibling, disabled);
+   CHECK(memcmp(disabled, deferred, sizeof(key)) != 0);
+   CHECK(memcmp(disabled, guarded, sizeof(key)) != 0);
+   sibling->vk.enabled_features.sparseBinding = true;
+   compute_hash(sibling, key);
+   CHECK(!memcmp(key, disabled, sizeof(key)));
+   sibling->vk.enabled_features.sparseBinding = false;
+   compute_hash(dev, key);
+   CHECK(!memcmp(key, deferred, sizeof(key)));
+
+   dev->vk.enabled_features.sparseBinding = true;
+   compute_hash(dev, key);
+   CHECK(!memcmp(key, guarded, sizeof(key)));
+   struct hk_api_shader *eager = compile_compute(dev, build_bda_compute_shader());
+   CHECK(eager->sparse_bda_guarded && !eager->sparse_bda_source);
+   struct blob blob;
+   serialize_shader(dev, eager, &blob);
+   CHECK(blob.size == guarded_blob->size);
+   CHECK(!memcmp(blob.data, guarded_blob->data, blob.size));
+   blob_finish(&blob);
+   hk_api_shader_destroy(&dev->vk, &eager->vk, &dev->vk.alloc);
+
+   struct blob_reader reader;
+   struct vk_shader *shader = NULL;
+   const uint32_t version = hk_shader_binary_version(dev->dev.chip);
+   blob_reader_init(&reader, guarded_blob->data, guarded_blob->size);
+   CHECK(hk_device_shader_ops.deserialize(&dev->vk, &reader, version,
+                                          &dev->vk.alloc, &shader) == VK_SUCCESS);
+   CHECK(shader);
+   CHECK(container_of(shader, struct hk_api_shader, vk)->sparse_bda_guarded);
+   hk_api_shader_destroy(&dev->vk, shader, &dev->vk.alloc);
+   CHECK(!p_atomic_read(&pdev->sparse_bda_residency));
+
+   /* Recheck an already cached binary without the eager option. */
+   pdev->prelink = 0;
+   check_sparse_import_refused(dev, guarded_blob);
+
+   /* Neither sparse binary belongs on the sibling, even after recall. */
+   for (unsigned latched = 0; latched <= 1; latched++) {
+      pdev->prelink = 0;
+      if (disk) {
+         /* Reopen after eager compilation, then after a simulated first
+          * buffer. Only the second run may find a residency marker.
+          */
+         if (latched) {
+            p_atomic_set(&pdev->sparse_bda_residency, 1);
+            hk_sparse_bda_residency_remember(pdev);
+         }
+         disk_cache_destroy(pdev->vk.disk_cache);
+         pdev->vk.disk_cache = disk_cache_create("HK_SPARSE", "prelink", 0);
+         CHECK(pdev->vk.disk_cache);
+         p_atomic_set(&pdev->sparse_bda_residency, 0);
+         hk_sparse_bda_residency_recall(pdev);
+         CHECK(p_atomic_read(&pdev->sparse_bda_residency) == latched);
+      } else {
+         p_atomic_set(&pdev->sparse_bda_residency, latched);
+      }
+
+      compute_hash(dev, key);
+      CHECK(!memcmp(key, latched ? guarded : deferred, sizeof(key)));
+      pdev->prelink = HK_PERF_PRELINKSPARSE;
+      compute_hash(dev, key);
+      CHECK(!memcmp(key, guarded, sizeof(key)));
+      compute_hash(sibling, key);
+      CHECK(!memcmp(key, disabled, sizeof(key)));
+      struct hk_api_shader *plain =
+         compile_compute(sibling, build_bda_compute_shader());
+      CHECK(!plain->sparse_bda_guarded && !plain->sparse_bda_source);
+      hk_api_shader_destroy(&sibling->vk, &plain->vk, &sibling->vk.alloc);
+      check_sparse_import_refused(sibling, deferred_blob);
+      check_sparse_import_refused(sibling, guarded_blob);
+   }
+   if (pdev->vk.disk_cache) {
+      disk_cache_destroy(pdev->vk.disk_cache);
+      pdev->vk.disk_cache = NULL;
+   }
+   hk_shader_binary_cache_finish(sibling);
+   free(sibling);
+   p_atomic_set(&pdev->sparse_bda_residency, 0);
+   dev->vk.enabled_features.sparseBinding = false;
+   pdev->prelink = 0;
+}
+
+static void
+check_chip(enum agx_chip chip, bool disk)
 {
    struct hk_instance *instance = calloc(1, sizeof(*instance));
    struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
@@ -638,15 +779,8 @@ check_chip(enum agx_chip chip)
    memset(&pdev->vk.supported_features, 1, sizeof(pdev->vk.supported_features));
    memset(&pdev->vk.supported_extensions, 1, sizeof(pdev->vk.supported_extensions));
 
-   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
-   dev->vk.base.device = &dev->vk;
-   dev->vk.shader_ops = &hk_device_shader_ops;
-   dev->vk.physical = &pdev->vk;
-   dev->vk.alloc = *vk_default_allocator();
-   dev->vk.robustness_state = vk_robustness_disabled;
+   init_device(dev, pdev);
    dev->vk.enabled_features.sparseResidencyBuffer = true;
-   dev->vk.enabled_features.bufferDeviceAddress = true;
-   dev->dev = pdev->dev;
 
    /* 1. Cache key differs across sparse_bda_residency 0 -> 1. */
    blake3_hash hash_unguarded, hash_guarded;
@@ -718,6 +852,9 @@ check_chip(enum agx_chip chip)
       &dev->vk, &reader, hk_shader_binary_version(chip), &dev->vk.alloc,
       &deser_vk);
    CHECK(res == VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT && deser_vk == NULL);
+
+   check_prelink(dev, hash_unguarded, hash_guarded, &unguarded_blob,
+                 &guarded_blob, disk);
 
    /* Deserialize unguarded shader on unguarded device, then upgrade its twin. */
    blob_reader_init(&reader, unguarded_blob.data, unguarded_blob.size);
@@ -960,6 +1097,7 @@ check_chip(enum agx_chip chip)
    hk_api_shader_destroy(&dev->vk, &deser_unguarded->vk, &dev->vk.alloc);
    hk_api_shader_destroy(&dev->vk, &fresh_guarded->vk, &dev->vk.alloc);
    hk_api_shader_destroy(&dev->vk, &unguarded->vk, &dev->vk.alloc);
+   hk_shader_binary_cache_finish(dev);
    free_fake_bos();
    free(dev);
    free(pdev);
@@ -1409,6 +1547,13 @@ check_g17p_lazy_sparse(bool soft_fault)
    dev->vk.enabled_features.sparseResidencyBuffer = true;
    dev->vk.enabled_features.bufferDeviceAddress = true;
    dev->dev = pdev->dev;
+
+   pdev->prelink = HK_PERF_PRELINKSPARSE;
+   dev->vk.enabled_features.sparseBinding = true;
+   CHECK(hk_sparse_bda_mode_for_features(pdev, &dev->vk.enabled_features) ==
+         HK_SPARSE_BDA_DEFERRED);
+   dev->vk.enabled_features.sparseBinding = false;
+   pdev->prelink = 0;
 
    /* 1. Cache key differentiates sparse_bda_residency 0 -> 1 on G17P. */
    blake3_hash hash_unguarded, hash_guarded;
@@ -2094,13 +2239,13 @@ check_native_lazy_border_late_layouts(enum agx_chip chip)
 static void
 check_g17s_residency(void)
 {
-   check_chip(AGX_CHIP_G17S);
+   check_chip(AGX_CHIP_G17S, false);
 }
 
 static void
 check_g17g_residency(void)
 {
-   check_chip(AGX_CHIP_G17G);
+   check_chip(AGX_CHIP_G17G, false);
 }
 
 static void
@@ -2151,6 +2296,12 @@ main(int argc, char **argv)
    /* Meson schedules the groups separately. A direct run still checks all. */
    bool ran = false;
    glsl_type_singleton_init_or_ref();
+#ifdef ENABLE_SHADER_CACHE
+   if (argc == 2 && !strcmp(argv[1], "prelink")) {
+      check_chip(AGX_CHIP_G17C, true);
+      ran = true;
+   }
+#endif
    for (unsigned i = 0; i < ARRAY_SIZE(groups); ++i) {
       if (argc == 1 || (argc == 2 && !strcmp(argv[1], groups[i].name))) {
          groups[i].run();
@@ -2161,7 +2312,7 @@ main(int argc, char **argv)
    glsl_type_singleton_decref();
 
    if (!ran) {
-      fprintf(stderr, "Usage: %s [g17s|g17g|g17p|classic|border]\n", argv[0]);
+      fprintf(stderr, "Usage: %s [g17s|g17g|g17p|classic|border|prelink]\n", argv[0]);
       return EXIT_FAILURE;
    }
 

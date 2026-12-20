@@ -144,8 +144,13 @@ struct hk_physical_device {
     * demotions while shaders without matching sampling stay cached. */
    uint32_t min_lod_emulation_mask;
 
+   /* Snapshot before shader hashing. All logical devices see the same
+    * options, with eligibility checked against their own enabled features.
+    */
+   uint32_t prelink;
+
    /* Set once a device of this GPU creates a sparse-residency buffer
-    * (hk_CreateBuffer). M5 shaders compiled before then leave sparse-buffer
+    * (hk_CreateBuffer). By default, earlier M5 shaders leave sparse-buffer
     * guards out and are replaced by guarded twins when bound or
     * dispatched/drawn (hk_sparse_bda_twin); the shader cache key carries it. */
    uint32_t sparse_bda_residency;

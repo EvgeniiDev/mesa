@@ -1630,7 +1630,7 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
       container_of(device, struct hk_physical_device, vk);
    if (hk_device_lazy_sparse_bda(&pdev->dev)) {
       const uint32_t sparse_bda =
-         p_atomic_read(&pdev->sparse_bda_residency) != 0;
+         hk_sparse_bda_mode_for_features(pdev, features);
       _mesa_blake3_update(&blake3_ctx, &sparse_bda, sizeof(sparse_bda));
    }
 
@@ -12744,10 +12744,31 @@ hk_nir_has_long_texel_buffer_ops(const nir_shader *nir)
    return false;
 }
 
-static bool
-hk_sparse_bda_guarded(struct hk_device *dev)
+static enum hk_sparse_bda_mode
+hk_shader_sparse_bda_mode(const struct hk_device *dev)
 {
-   return p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency) != 0;
+   const struct hk_physical_device *pdev =
+      container_of(dev->vk.physical, struct hk_physical_device, vk);
+   return hk_sparse_bda_mode_for_features(pdev, &dev->vk.enabled_features);
+}
+
+static bool
+hk_sparse_bda_guarded(const struct hk_device *dev)
+{
+   return hk_shader_sparse_bda_mode(dev) == HK_SPARSE_BDA_GUARDED;
+}
+
+/* Imported deferred binaries still upgrade on first real use. Their twin
+ * source must never be used on a device without a residency map.
+ */
+static bool
+hk_sparse_bda_binary_compatible(const struct hk_device *dev, bool guarded,
+                                bool deferred)
+{
+   if (guarded)
+      return hk_sparse_bda_guarded(dev);
+
+   return !deferred || dev->vk.enabled_features.sparseResidencyBuffer;
 }
 
 static bool
@@ -27983,7 +28004,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       promote_long_texel = has_long_texel_source && long_texel_active;
    }
 
-   if (sparse_bda_guarded && !hk_sparse_bda_guarded(dev))
+   if (!hk_sparse_bda_binary_compatible(dev, sparse_bda_guarded,
+                                        has_sparse_bda_source))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 
    const bool need_promote =
@@ -28676,8 +28698,8 @@ hk_api_shader_matches_emulation(const struct hk_device *dev,
         ~obj->min_lod_emulated_mask) != 0)
       return false;
 
-   if (obj->sparse_bda_guarded &&
-       p_atomic_read(&pdev->sparse_bda_residency) == 0)
+   if (!hk_sparse_bda_binary_compatible(dev, obj->sparse_bda_guarded,
+                                        obj->sparse_bda_source != NULL))
       return false;
 
    const bool lod_bias_emu =
@@ -29754,7 +29776,7 @@ hk_fs2cs_disk_key(struct hk_device *dev, const nir_shader *nir,
    const uint32_t target[] = {
       0x01020304, /* Native byte order of the serialized shader. */
       hk_make_feature_key(&dev->vk.enabled_features),
-      hk_sparse_bda_guarded(dev),
+      hk_shader_sparse_bda_mode(dev),
       device.chip, device.encoding, device.soft_fault,
       device.needs_g13x_coherency, device.shader_quad_control, device.emit_agx3d,
    };

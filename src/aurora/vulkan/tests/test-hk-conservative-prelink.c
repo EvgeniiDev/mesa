@@ -28,6 +28,18 @@ test_prelink_options(void)
    CHECK(hk_prelink_flags() == HK_PERF_PRELINKGS);
    setenv("BRL_PRELINK", "fragment,conservative", 1);
    CHECK(hk_prelink_flags() == (HK_PERF_PRELINKFS | HK_PERF_PRELINKGS));
+   setenv("BRL_PRELINK", "sparse", 1);
+   CHECK(hk_prelink_flags() == HK_PERF_PRELINKSPARSE);
+   CHECK(!(HK_PERF_PRELINKSPARSE &
+           (HK_PERF_PRELINKFS | HK_PERF_PRELINKR8 | HK_PERF_PRELINKGS)));
+   setenv("BRL_PRELINK", "conservative,sparse", 1);
+   CHECK(hk_prelink_flags() == (HK_PERF_PRELINKGS | HK_PERF_PRELINKSPARSE));
+   setenv("BRL_PRELINK", "fragment,sparse", 1);
+   CHECK(hk_prelink_flags() == (HK_PERF_PRELINKFS | HK_PERF_PRELINKSPARSE));
+   setenv("BRL_PRELINK", "sparse_extra,invalid", 1);
+   CHECK(hk_prelink_flags() == 0);
+   setenv("BRL_PRELINK", "0", 1);
+   CHECK(hk_prelink_flags() == 0);
    unsetenv("BRL_PRELINK");
 }
 

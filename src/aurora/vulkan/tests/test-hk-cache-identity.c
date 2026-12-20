@@ -130,7 +130,9 @@ main(void)
     */
    setenv("BRL_PRELINK", "conservative", 1);
    CHECK(hk_codegen_env_hash() == env_base);
-   setenv("BRL_PRELINK", "fragment,unusedr8,conservative", 1);
+   setenv("BRL_PRELINK", "sparse", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   setenv("BRL_PRELINK", "fragment,unusedr8,conservative,sparse", 1);
    CHECK(hk_codegen_env_hash() == env_base);
    setenv("BRL_PRELINK_EXTRA", "1", 1);
    CHECK(hk_codegen_env_hash() != env_base);

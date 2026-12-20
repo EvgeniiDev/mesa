@@ -39,6 +39,7 @@
 #include "hk_agx3_vdm_decode.h"
 #include "hk_native_descriptor.h"
 #include "hk_nir_lower_mesh.h"
+#include "hk_prelink.h"
 #include "hk_private.h"
 #include "hk_queue.h"
 #include "hk_ray_tracing_core.h"
@@ -2137,7 +2138,7 @@ hk_codegen_env_hash(void)
          continue;
       const char *eq = strchr(*e, '=');
       const size_t name_len = eq ? (size_t)(eq - *e) : strlen(*e);
-      /* Offline prelinking only requests additional normal link keys. */
+      /* Prelinking only requests existing shader and link keys. */
       if (name_len == strlen("BRL_PRELINK") && !strncmp(*e, "BRL_PRELINK", name_len))
          continue;
       bool skip = false;
@@ -2942,6 +2943,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
           VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT) != 0;
    }
 
+   pdev->prelink = hk_prelink_flags();
    hk_physical_device_init_pipeline_cache(pdev);
 
    /* Prefer BRL_SYSMEM; fall back to legacy HK_SYSMEM when unset

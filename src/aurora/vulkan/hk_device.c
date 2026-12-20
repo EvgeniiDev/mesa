@@ -29,7 +29,6 @@
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
-#include "hk_prelink.h"
 
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/genxml/agx_pack.h"
@@ -1275,7 +1274,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    const char *perftest_env =
       os_get_option("BRL_PERFTEST") != NULL ? "BRL_PERFTEST" : "HK_PERFTEST";
    dev->perftest = debug_get_flags_option(perftest_env, hk_perf_options, 0);
-   dev->perftest |= hk_prelink_flags();
+   dev->perftest |= pdev->prelink;
    dev->dev.compute_timeout_ms = instance->drirc.misc.compute_timeout_ms;
 
    /* The default AGX2 CDM barrier word on this chip: the reduced 0x1ff on

@@ -754,6 +754,7 @@ enum hk_perftest {
    HK_PERF_PRELINKFS = BITFIELD_BIT(12),
    HK_PERF_PRELINKR8 = BITFIELD_BIT(13),
    HK_PERF_PRELINKGS = BITFIELD_BIT(14),
+   HK_PERF_PRELINKSPARSE = BITFIELD_BIT(15),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

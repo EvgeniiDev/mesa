@@ -2398,9 +2398,30 @@ test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
       dev.vk.enabled_features.nullDescriptor = false;
       check_hit(pch, ci);
 
+      /* A sibling's residency latch cannot change a non-sparse pipeline.
+       * On an eligible device prelink populates the real guarded entry.
+       */
       p_atomic_set(&pdev.sparse_bda_residency, 1);
-      check_refusal(pch, ci);
+      check_hit(pch, ci);
       p_atomic_set(&pdev.sparse_bda_residency, 0);
+      const enum agx_chip phys_chip = pdev.dev.chip;
+      pdev.dev.chip = dev.dev.chip;
+      dev.vk.enabled_features.sparseBinding = true;
+      dev.vk.enabled_features.sparseResidencyBuffer = true;
+      pdev.prelink = HK_PERF_PRELINKSPARSE;
+      check_refusal(pch, ci);
+      VkPipeline p;
+      ci.flags = 0;
+      CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+      destroy(p);
+      ci.flags = FAIL;
+      pdev.prelink = 0;
+      check_refusal(pch, ci);
+      p_atomic_set(&pdev.sparse_bda_residency, 1);
+      check_hit(pch, ci);
+      p_atomic_set(&pdev.sparse_bda_residency, 0);
+      dev.vk.enabled_features = saved_features;
+      pdev.dev.chip = phys_chip;
       check_hit(pch, ci);
 
       pdev.vk.properties.shaderBinaryUUID[0] ^= 0xff;

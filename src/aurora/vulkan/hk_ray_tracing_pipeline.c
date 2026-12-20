@@ -5460,7 +5460,7 @@ hk_rt_cache_key(struct hk_device *dev, const uint8_t *binary_key,
    if (!is_library && hk_device_lazy_sparse_bda(&dev->dev)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       const uint32_t sparse_bda =
-         p_atomic_read(&pdev->sparse_bda_residency) != 0;
+         hk_sparse_bda_mode_for_features(pdev, &dev->vk.enabled_features);
       _mesa_blake3_update(&hash, &sparse_bda, sizeof(sparse_bda));
    }
    if (!is_library && info->pLibraryInfo) {

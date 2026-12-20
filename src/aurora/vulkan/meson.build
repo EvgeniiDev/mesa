@@ -1536,6 +1536,11 @@ if with_tests
     test('hk_agx3c_lazy_sparse_bda_' + group, lazy_sparse_bda_test,
       args : [group], suite : ['asahi'])
   endforeach
+  if with_shader_cache
+    test('hk_sparse_prelink_disk_cache', prog_python,
+      args : [files('tests/test-hk-sparse-prelink.py'), lazy_sparse_bda_test],
+      suite : ['asahi'])
+  endif
   test('hk_late_desc_lazy_twin_patch', executable('hk_late_desc_lazy_twin_patch_test',
     files('tests/test-hk-late-desc-lazy-twin-patch.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
