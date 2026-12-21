@@ -21,6 +21,9 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
@@ -374,6 +377,9 @@ main()
    vec3 my_vertices[VERTICES];
    uint my_primitive = 0, my_primitive1 = 0, my_geometry_id = 0, my_type = 0;
    uint my_bad = 0;
+#if defined(HK_AGX3_LEAF_PAIRS) && !defined(HK_AGX3_REFIT)
+   bool my_paired = false;
+#endif
 #if !defined(HK_AGX3_REFIT_DIRECT)
    VOID_REF child_ir = 0ul;
 #if !defined(HK_AGX3_REFIT)
@@ -542,6 +548,7 @@ main()
 #else
          /* A pair names the internal node over its two triangles. */
          bool paired = (raw_off & HK_AGX3_LEAF_PAIR_OFFSET) != 0u;
+         my_paired = paired;
          REF(vk_ir_triangle_node) src = REF(vk_ir_triangle_node)(child_ir);
          REF(vk_ir_triangle_node) second = src;
          if (paired) {
@@ -587,6 +594,108 @@ main()
 #endif
       }
    }
+
+#if defined(HK_AGX3_LEAF_PAIRS) && !defined(HK_AGX3_REFIT)
+   /* Intra-leaf triangle pairing: the planner pairs immediate binary siblings,
+    * but cousins inside the same <= 8-record leaf cluster often share an edge
+    * as well. Pair any remaining unpaired triangles of the same geometry and
+    * opacity across the node's 8 subgroup lanes, then compact the surviving
+    * records down to `new_count <= count`. Both record and QTB layouts shrink
+    * within the already-allocated child_slot region, cutting hardware QTB and
+    * triangle intersection work per leaf visit. */
+   {
+      uint base_lane = gl_SubgroupInvocationID & ~7u;
+      uint early_bad = subgroupClusteredOr(my_bad, 4u);
+      early_bad |= subgroupShuffleXor(early_bad, 4u);
+      bool can_pair = mine && leaf && !my_paired && early_bad == 0u;
+      uint free_mask = (subgroupBallot(can_pair).x >> base_lane) & 0xffu;
+      uint alive_mask = (live && leaf) ? ((1u << count) - 1u) : 0u;
+      if (subgroupAny(bitCount(free_mask) >= 2u)) {
+         for (uint i = 0u; i < 7u; ++i) {
+            bool has_i = ((free_mask >> i) & 1u) != 0u;
+            if (!subgroupAny(has_i))
+               continue;
+            uint src_i = base_lane + i;
+            vec3 a[3];
+            a[0] = subgroupShuffle(my_vertices[0], src_i);
+            a[1] = subgroupShuffle(my_vertices[1], src_i);
+            a[2] = subgroupShuffle(my_vertices[2], src_i);
+            uint geom_i = subgroupShuffle(my_geometry_id, src_i);
+            uint type_i = subgroupShuffle(my_type, src_i);
+            uint edges = ~0u;
+            if (has_i && lane > i && ((free_mask >> lane) & 1u) != 0u &&
+                my_geometry_id == geom_i && my_type == type_i) {
+               vec3 b[3] = vec3[3](my_vertices[0], my_vertices[1], my_vertices[2]);
+               edges = hk_agx3_shared_edge(a, b);
+            }
+            uint match_mask =
+               (subgroupBallot(edges != ~0u).x >> base_lane) & 0xffu;
+            bool matched = has_i && match_mask != 0u;
+            uint j = matched ? uint(findLSB(match_mask)) : 0u;
+            uint src_j = base_lane + j;
+            vec3 bj[3];
+            bj[0] = subgroupShuffle(my_vertices[0], src_j);
+            bj[1] = subgroupShuffle(my_vertices[1], src_j);
+            bj[2] = subgroupShuffle(my_vertices[2], src_j);
+            uint ej = subgroupShuffle(edges, src_j);
+            uint prim_j = subgroupShuffle(my_primitive, src_j);
+            if (matched) {
+               if (lane == i) {
+                  arrange_pair(my_vertices, my_primitive, my_primitive1, bj, ej,
+                               prim_j);
+                  my_lo = min(min(my_vertices[0], my_vertices[1]),
+                              min(my_vertices[2], my_vertices[3]));
+                  my_hi = max(max(my_vertices[0], my_vertices[1]),
+                              max(my_vertices[2], my_vertices[3]));
+               }
+               free_mask &= ~((1u << i) | (1u << j));
+               alive_mask &= ~(1u << j);
+            }
+         }
+         uint new_count = (live && leaf) ? uint(bitCount(alive_mask)) : count;
+         bool need_compact = live && leaf && new_count < count;
+         if (subgroupAny(need_compact)) {
+            uint src_lane = lane;
+            if (need_compact && lane < new_count) {
+               uint m = alive_mask;
+               for (uint k = 0u; k < lane; ++k)
+                  m &= m - 1u;
+               src_lane = uint(findLSB(m));
+            }
+            uint src_inv = base_lane + src_lane;
+            vec3 cv0 = subgroupShuffle(my_vertices[0], src_inv);
+            vec3 cv1 = subgroupShuffle(my_vertices[1], src_inv);
+            vec3 cv2 = subgroupShuffle(my_vertices[2], src_inv);
+            vec3 cv3 = subgroupShuffle(my_vertices[3], src_inv);
+            vec3 clo = subgroupShuffle(my_lo, src_inv);
+            vec3 chi = subgroupShuffle(my_hi, src_inv);
+            uint cprim0 = subgroupShuffle(my_primitive, src_inv);
+            uint cprim1 = subgroupShuffle(my_primitive1, src_inv);
+            uint cgeom = subgroupShuffle(my_geometry_id, src_inv);
+            uint ctype = subgroupShuffle(my_type, src_inv);
+            if (need_compact) {
+               count = new_count;
+               mine = lane < count;
+               if (mine) {
+                  my_vertices[0] = cv0;
+                  my_vertices[1] = cv1;
+                  my_vertices[2] = cv2;
+                  my_vertices[3] = cv3;
+                  my_lo = clo;
+                  my_hi = chi;
+                  my_primitive = cprim0;
+                  my_primitive1 = cprim1;
+                  my_geometry_id = cgeom;
+                  my_type = ctype;
+               } else {
+                  my_lo = vec3(INFINITY);
+                  my_hi = vec3(-INFINITY);
+               }
+            }
+         }
+      }
+   }
+#endif
 
    /* Reductions over each QTB block's four lanes (children 0-3 and 4-7; a node
     * of four or fewer has one block), then combine the two quads with a single
