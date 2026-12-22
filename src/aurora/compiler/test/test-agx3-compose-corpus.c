@@ -201,7 +201,10 @@ test_hardening(void)
                                       NULL) != -1 ||
        agx3_decode(NULL, out, 2, AGX3_MN_nop, fields) != -1 ||
        agx3_decode(&agx3b_table, NULL, 2, AGX3_MN_nop, fields) != -1 ||
-       agx3_decode(&agx3b_table, out, 2, AGX3_MN_nop, NULL) != -1) {
+       agx3_decode(&agx3b_table, out, 2, AGX3_MN_nop, NULL) != -1 ||
+       agx3_decode_form(NULL, (uint32_t)nop_form, out, 2, fields) ||
+       agx3_decode_form(&agx3b_table, (uint32_t)nop_form, NULL, 2, fields) ||
+       agx3_decode_form(&agx3b_table, (uint32_t)nop_form, out, 2, NULL)) {
       fprintf(stderr, "FAIL NULL pointer guard\n");
       fail++;
    }
@@ -364,7 +367,12 @@ test_hardening(void)
       uint8_t raw[2] = { 0x00, 0x00 };
       if (agx3_decode(&custom, raw, 2, AGX3_MN_nop, canary) != -1 ||
           agx3_decode(&agx3b_table, raw, 3, AGX3_MN_NONE, canary) != -1 ||
-          agx3_decode(&agx3b_table, raw, 2, AGX3_MN_COUNT, canary) != -1) {
+          agx3_decode(&agx3b_table, raw, 2, AGX3_MN_COUNT, canary) != -1 ||
+          agx3_decode_form(&custom, 0, raw, 2, canary) ||
+          agx3_decode_form(&custom, 1, raw, 2, canary) ||
+          agx3_decode_form(&agx3b_table, (uint32_t)nop_form, raw, 3, canary) ||
+          agx3_decode_form(&agx3b_table, agx3b_table.num_forms, raw, 2,
+                           canary)) {
          fprintf(stderr, "FAIL invalid decode unexpectedly succeeded\n");
          fail++;
       }
@@ -443,13 +451,51 @@ test_hardening(void)
    return fail;
 }
 
+/* agx3_decode_form() decodes as one form only: on each corpus instruction
+ * it agrees with agx3_decode() over the whole table, which returns the first
+ * form that decodes. That form decodes the bytes to the same fields, every
+ * form before it fails, and a failure leaves the fields untouched. */
+static unsigned
+test_decode_form(void)
+{
+   unsigned fail = 0;
+   for (size_t i = 0; i < agx3_compose_corpus_case_count; ++i) {
+      const struct agx3_compose_corpus_case *c = &agx3_compose_corpus_cases[i];
+      const agx3_table *t = c->enc == 0 ? &agx3b_table : &agx3c_table;
+      uint64_t want[AGX3_MAX_FIELDS] = {0}, got[AGX3_MAX_FIELDS];
+      const int32_t form = agx3_decode(t, c->bytes, c->nbytes, AGX3_MN_NONE,
+                                       want);
+      bool ok = form >= 0;
+      for (uint32_t j = 0; ok && j <= (uint32_t)form; ++j) {
+         for (unsigned k = 0; k < AGX3_MAX_FIELDS; ++k)
+            got[k] = UINT64_C(0xdeadbeef00000000) | k;
+         const bool decoded =
+            agx3_decode_form(t, j, c->bytes, c->nbytes, got);
+         if (j < (uint32_t)form) {
+            ok = !decoded;
+            for (unsigned k = 0; ok && k < AGX3_MAX_FIELDS; ++k)
+               ok = got[k] == (UINT64_C(0xdeadbeef00000000) | k);
+         } else {
+            ok = decoded && !memcmp(got, want, sizeof(want));
+         }
+      }
+      if (!ok) {
+         if (fail < 8)
+            fprintf(stderr, "FAIL decode_form case %zu: %s.ep%d (agx3%c)\n",
+                    i, c->mnemonic, c->ep, c->enc == 0 ? 'b' : 'c');
+         fail++;
+      }
+   }
+   return fail;
+}
+
 int
 main(int argc, char **argv)
 {
    if (argc > 1)
       return bench((unsigned)atoi(argv[1]));
 
-   unsigned pass = 0, fail = test_hardening();
+   unsigned pass = 0, fail = test_hardening() + test_decode_form();
 
    const agx3_table *tables[] = {&agx3b_table, &agx3c_table, &agx3d_table};
    for (unsigned table = 0; table < 3; ++table) {

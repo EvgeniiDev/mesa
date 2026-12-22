@@ -49,6 +49,10 @@ struct hk_agx3_g17p_graphics_program_desc {
    uint32_t compiler_d;
    bool fragment;
    bool writes_sample_mask;
+   /* The imported fragment owns both low pixel classes in addition to RT0. */
+   bool owns_pixel_class_1;
+   /* agx3_g17p_graphics_program_desc::owns_pixel_classes */
+   bool owns_pixel_classes;
    uint8_t colour_classes;
    struct agx_ioto_g17p_imageblock imageblock;
    bool preloaded_root;
@@ -82,9 +86,14 @@ struct hk_agx3_g17p_graphics_program_desc {
  * a fragment program's own worst case is seventeen. hk_cmd_buffer.c static-asserts
  * this derivation against the collector.
  */
-/* Honeykrisp has a fixed nineteen-range collector and a matching cache key.
- * Gallium needs a larger budget in the shared program composer. */
-#define HK_AGX3_G17P_GRAPHICS_MAX_RANGES 19u
+/* Honeykrisp's collector and launch caches are fixed arrays of this many
+ * ranges. The plain collector needs nineteen; a native Apple stage
+ * (hk_isim_ranges.h) publishes its pointer table and one range per load, as
+ * many as its uniform file holds. What bounds it is the loader patch plan:
+ * HK_G17P_PATCH_MAX_RANGES (hk_agx3b_patch.h), the most ranges every layout
+ * of which fits its relocation table. The shared composer takes up to
+ * AGX3_G17P_GRAPHICS_MAX_RANGES; hk_cmd_buffer.c asserts both. */
+#define HK_AGX3_G17P_GRAPHICS_MAX_RANGES 28u
 
 struct hk_agx3_g17p_graphics_program {
    uint8_t bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];

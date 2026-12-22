@@ -468,7 +468,11 @@ render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b,
       return "attachment set";
    }
    if (eot_changes) {
+      /* The packet takes the larger primary and secondary storage sizes,
+       * but retains the first member's per-tile allocation. */
       if (a->tile_resources.stage != b->tile_resources.stage ||
+          a->tile_resources.threadgroup_bytes !=
+             b->tile_resources.threadgroup_bytes ||
           a->tile_resources.imageblock_bytes !=
              b->tile_resources.imageblock_bytes ||
           a->tile_resources.multisample_bytes !=

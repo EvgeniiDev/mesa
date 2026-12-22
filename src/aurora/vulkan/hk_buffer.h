@@ -199,6 +199,23 @@ hk_sparse_buffer_unmapped(const struct agx_device *dev)
    return agx_sparse_unmapped_alias(dev);
 }
 
+/* Whether a store to an unbound page of the buffer is dropped by a soft
+ * fault. The page has no memory, but the data can stay in the cache under its
+ * address, where a later load finds it instead of the zero that
+ * residencyNonResidentStrict promises, until a cache flush drops it. The
+ * weak CDM ordering record alone does not (hk_CmdPipelineBarrier2()).
+ *
+ * Binding-only sparse buffers must be fully bound before the device uses
+ * them, and every access to a sparse image or texel buffer already takes the
+ * flush. */
+static inline bool
+hk_buffer_drops_unbound_stores(const struct hk_device *dev,
+                               const struct hk_buffer *buffer)
+{
+   return hk_sparse_buffer_unmapped(&dev->dev) && buffer->va != NULL &&
+          (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
+}
+
 /* Chips that lazily specialize sparse-buffer shader guards until the first
  * VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT buffer is created on the device.
  * M5 (AGX3C) defers physical BDA loads, SSBO store/atomic guards, and

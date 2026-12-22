@@ -25,6 +25,7 @@
 #include "hk_physical_device.h"
 #include "hk_sampler.h"
 #include "hk_sync.h"
+#include "hk_isim_heaps.h"
 #include "aurora/compiler/agx_nir.h"
 
 #include "util/cache_ops.h"
@@ -954,6 +955,14 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
    uint8_t *span_start = NULL;
    size_t span_size = 0;
 
+   /* Without a sampler, every null element of the binding has the same bytes:
+    * a bindless array nulled whole packs them once. */
+   const bool image_only =
+      descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+      descriptor_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+   uint8_t null_desc[HK_MAX_DESCRIPTOR_SIZE];
+   size_t null_size = 0;
+
    for (uint32_t i = 0; i < count; ++i) {
       if (available == 0 || i > UINT32_MAX - first_elem)
          break;
@@ -962,8 +971,21 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
          data ? (const void *)((const uint8_t *)data + i * data_stride) : NULL;
       const uint32_t elem = first_elem + i;
       size_t written = 0;
+      const bool null_image =
+         image_only && (!info || info->imageView == VK_NULL_HANDLE);
 
-      if (!agx3_fast ||
+      if (null_image && null_size == 0) {
+         null_size = write_sampled_image_view_desc_general(
+            layout, binding_layout, generation, native, tex_size, direct_copy,
+            NULL, elem, descriptor_type, null_desc, sizeof(null_desc));
+      }
+
+      if (null_image && null_size > 0) {
+         if (null_size <= available) {
+            memcpy(dst, null_desc, null_size);
+            written = null_size;
+         }
+      } else if (!agx3_fast ||
           !write_sampled_image_view_desc_agx3_single(
              generation, layout->native_sampler_indices,
              layout->border_swizzle_from_image,
@@ -1184,10 +1206,23 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
       if (write_count == 0)
          return;
 
+      /* Every null element has the same bytes: pack them once. */
+      uint8_t null_desc[HK_MAX_DESCRIPTOR_SIZE];
+      bool has_null = false;
+
       for (uint32_t i = 0; i < write_count; ++i) {
          const VkDescriptorImageInfo *info =
             data ? (const void *)((const uint8_t *)data + i * data_stride)
                  : NULL;
+         if (!info || info->imageView == VK_NULL_HANDLE) {
+            if (!has_null) {
+               write_storage_image_view_desc_one(&ctx, NULL, null_desc,
+                                                 write_size);
+               has_null = true;
+            }
+            memcpy(dst + (size_t)i * stride, null_desc, write_size);
+            continue;
+         }
          write_storage_image_view_desc_one(
             &ctx, info, dst + (size_t)i * stride, write_size);
       }
@@ -1616,9 +1651,23 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
       if (write_count == 0)
          return;
 
+      /* Every null element has the same bytes: pack them once. */
+      uint8_t null_desc[HK_MAX_DESCRIPTOR_SIZE];
+      bool has_null = false;
+
       for (uint32_t i = 0; i < write_count; ++i) {
          const VkBufferView *bview =
             (const void *)((const uint8_t *)data + i * data_stride);
+         if (*bview == VK_NULL_HANDLE) {
+            if (!has_null) {
+               write_buffer_view_desc_one(
+                  generation, native, tex_size, pbe_size, can_use_view, stride,
+                  write_size, VK_NULL_HANDLE, storage, null_desc, write_size);
+               has_null = true;
+            }
+            memcpy(dst + (size_t)i * stride, null_desc, write_size);
+            continue;
+         }
          write_buffer_view_desc_one(
             generation, native, tex_size, pbe_size, can_use_view, stride,
             write_size, *bview, storage, dst + (size_t)i * stride, write_size);
@@ -1684,6 +1733,9 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
          &src->layout->binding[copy->srcBinding];
       const struct hk_descriptor_set_binding_layout *dst_binding_layout =
          &dst->layout->binding[copy->dstBinding];
+
+      if (unlikely(__atomic_load_n(&dst->isim_heaps, __ATOMIC_ACQUIRE)))
+         hk_isim_heaps_copy(dst, copy->dstBinding);
 
       bool updated = false;
 
@@ -1969,6 +2021,9 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          continue;
       }
 
+      if (unlikely(__atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE)))
+         hk_isim_heaps_write(set, write);
+
       last_set = set;
    }
    hk_desc_publish_batch_finish(&batch);
@@ -2202,6 +2257,10 @@ hk_descriptor_set_destroy(struct hk_device *dev,
    if (set->layout)
       vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
    free(set->storage_backings);
+   if (set->isim_heaps) {
+      hk_isim_heaps_destroy(dev, set->isim_heaps);
+      set->isim_heaps = NULL;
+   }
 
    if (can_recycle) {
       vk_object_base_finish(&set->base);
@@ -2708,6 +2767,9 @@ hk_descriptor_set_write_template(
 {
    if (!set || !set->layout || !template || !data)
       return false;
+
+   if (unlikely(__atomic_load_n(&set->isim_heaps, __ATOMIC_ACQUIRE)))
+      hk_isim_heaps_break(set->isim_heaps);
 
    struct hk_desc_publish_batch batch = {0};
    struct hk_desc_publish_batch *publish_batch =

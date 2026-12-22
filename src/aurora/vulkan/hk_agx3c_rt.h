@@ -208,7 +208,22 @@ struct hk_m5_rt {
    uint32_t pool_B;
    uint64_t default_program;
    uint64_t default_control;
+   /* The table for Apple-compiled kernels (hk_m5_rt_build_apple_tri_program()),
+    * same geometry as pool; NULL when it could not be built. */
+   struct agx_bo *apple_pool;
+   uint64_t apple_default_program;
+   /* Same controls as apple_pool, with the P15/P16 candidate callback. */
+   struct agx_bo *apple_query_pool;
 };
+
+/* RIA3 static triangle intersectors. Compact rays keep the hit in the
+ * packet. Instance rays use the full warp, ending in 32 compressed pointers.
+ * Both share the Apple table and can execute in the same compute command. */
+#define HK_M5_RT_APPLE_DRIVER_B   72u
+#define HK_M5_RT_APPLE_QUERY_B   244u
+#define HK_M5_RT_APPLE_INSTANCE_B 2112u
+static_assert(HK_M5_RT_APPLE_INSTANCE_B + 32 * 6 == 32 * HK_M5_RT_APPLE_DRIVER_B,
+              "RIA3 committed instance pointers fill the driver payload");
 
 /* Threads in one clique of the SCS layout. */
 #define HK_M5_RT_CLIQUE_THREADS 32u
@@ -265,6 +280,22 @@ hk_m5_rt_pack_layout(const struct hk_m5_rt_layout *l)
    return (uint64_t)l->depth | ((uint64_t)l->levels << 16) |
           ((uint64_t)l->cliques << 24) | ((uint64_t)l->user_B << 32) |
           ((uint64_t)l->driver_B << 48);
+}
+
+static inline uint64_t
+hk_m5_rt_apple_layout(const struct hk_m5_rt *rt)
+{
+   struct hk_m5_rt_layout layout = rt->layout;
+   layout.driver_B = HK_M5_RT_APPLE_DRIVER_B;
+   return hk_m5_rt_pack_layout(&layout);
+}
+
+static inline uint64_t
+hk_m5_rt_apple_query_layout(const struct hk_m5_rt *rt)
+{
+   struct hk_m5_rt_layout layout = rt->layout;
+   layout.driver_B = HK_M5_RT_APPLE_QUERY_B;
+   return hk_m5_rt_pack_layout(&layout);
 }
 
 static inline bool
@@ -326,6 +357,11 @@ uint64_t hk_m5_rt_upload_entry(struct hk_device *dev,
 nir_shader *hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt);
 nir_shader *hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt);
 nir_shader *hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt);
+/* The triangle and other callbacks for Apple-compiled G17S kernels, which keep
+ * RIA3's ray-packet layout (hk_agx3c_rt.c). */
+nir_shader *hk_m5_rt_build_apple_tri_program(const struct hk_m5_rt *rt);
+nir_shader *hk_m5_rt_build_apple_query_program(const struct hk_m5_rt *rt);
+nir_shader *hk_m5_rt_build_apple_nop_program(const struct hk_m5_rt *rt);
 
 static inline uint32_t
 hk_m5_rt_s10_stride_shift(const struct hk_m5_rt *rt)
@@ -375,7 +411,9 @@ hk_m5_rt_s10_config_for_thresh(uint32_t thresh, uint32_t *stride_shift_out,
       *thresh_out = thresh;
 }
 
-/* Copy the device's intersector fields into a compute submit. */
+/* Copy the device's intersector fields into a compute submit, with the
+ * table of Apple-compiled kernels when apple is set. */
 void hk_m5_rt_fill_compute(const struct hk_device *dev,
-                           struct drm_asahi_cmd_compute_with_prior *cmd);
+                           struct drm_asahi_cmd_compute_with_prior *cmd,
+                           bool apple);
 

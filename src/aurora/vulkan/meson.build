@@ -298,6 +298,81 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+  test(
+    'hk_isim_ranges',
+    executable(
+      'hk_isim_ranges_test',
+      files('tests/test-hk-isim-ranges.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_mesautil, idep_vulkan_runtime_headers],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'hk_isim_stream',
+    executable(
+      'hk_isim_stream_test',
+      files('tests/test-hk-isim-stream.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'hk_isim_functions',
+    executable(
+      'hk_isim_functions_test',
+      files('tests/test-hk-isim-functions.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_mesautil],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'hk_isim_tile',
+    executable(
+      'hk_isim_tile_test',
+      files('tests/test-hk-isim-tile.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_nir_headers, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'hk_isim_halves',
+    executable(
+      'hk_isim_halves_test',
+      files('tests/test-hk-isim-halves.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_nir_headers, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'hk_isim_linked_rt',
+    executable(
+      'hk_isim_linked_rt_test',
+      files('tests/test-hk-isim-linked-rt.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_nir_headers, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'hk_gen1_apple_ift',
+    executable(
+      'hk_gen1_apple_ift_test',
+      files('tests/test-hk-gen1-apple-ift.c', '../lib/agx_scs_layout.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
 
   test(
     'hk_gen1_query_state',
@@ -321,6 +396,11 @@ if with_tests
 
   test('hk_image_store_forward', executable('hk_image_store_forward_test',
     files('tests/test-hk-image-store-forward.c', 'hk_nir_forward_image_stores.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
+
+  test('hk_mesh_launch', executable('hk_mesh_launch_test',
+    files('tests/test-hk-mesh-launch.c'),
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
 
@@ -1111,7 +1191,7 @@ if with_tests
       include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
         inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
       dependencies : [hk_deps],
-      link_with : [libasahi_lib, libasahi_compiler],
+      link_with : [libasahi_lib, libasahi_layout, libasahi_compiler],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],
@@ -1124,7 +1204,7 @@ if with_tests
       include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
         inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
       dependencies : [hk_deps],
-      link_with : [libasahi_lib, libasahi_compiler],
+      link_with : [libasahi_lib, libasahi_layout, libasahi_compiler],
       link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
         '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
         '-Wl,--wrap=agx_compile_shader_nir'],
@@ -2900,7 +2980,7 @@ if with_tests
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps],
-    link_with : [libasahi_lib],
+    link_with : [libasahi_lib, libasahi_layout],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
 

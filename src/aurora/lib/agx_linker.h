@@ -532,6 +532,11 @@ struct agx_fs_epilog_key {
     * target whose write mask selects none of its channels is neither loaded
     * nor stored. Set by the driver; zero elsewhere. */
    uint8_t g18_native_mixed;
+
+   /* Order this program before and after every colour access of the pixel, not
+    * only those under the pixel classes of its own attachments
+    * (agx_fs_epilog_order_pass_clear()). */
+   bool order_all_colour;
 };
 
 static inline enum agx_epilog_clear_fill
@@ -590,6 +595,46 @@ void agx_fs_epilog_apply_device_policy(enum agx_chip chip,
 struct agx_device;
 void agx_fs_epilog_apply_device_policy_dev(const struct agx_device *dev,
                                            struct agx_fs_epilog_key *key);
+
+/* A fragment that stores no colour, depth, stencil, coverage or memory needs no
+ * epilog that loads the attachments and stores them back where the hardware
+ * leaves the tile alone (agx_chip_colour_free_fragments()). Without the tile
+ * accesses the linker marks the program no_op and sets the tag-write disable;
+ * depth, stencil and visibility stay with the ISP.
+ *
+ * The accesses are not merely slow. They are ordered by the pixel classes this
+ * compiler gives each attachment, and an imported program may hold another
+ * class while it writes the same attachment. The epilog then loads the value
+ * from before that write and stores it over the new one.
+ *
+ * Returns whether the key now links without preserving stores. */
+bool agx_fs_epilog_drop_empty_preserve(enum agx_chip chip,
+                                       const struct agx_shader_info *main,
+                                       const struct agx_fs_prolog_key *prolog,
+                                       struct agx_fs_epilog_key *epilog);
+
+/* For a clear that is drawn at the start of a render pass. The programs of
+ * this compiler take the pixel classes of the attachments they write, and those
+ * go by position in tile memory: pair 0 is the attachment at the lowest offset.
+ * (An attachment alone in the pass goes by its number.) A clear without that
+ * one does not hold pair 0, and a program of another compiler, which may be
+ * ordered on pair 0 alone, does not wait for it. Sets order_all_colour for such
+ * a clear. */
+void agx_fs_epilog_order_pass_clear(enum agx_chip chip,
+                                    struct agx_fs_epilog_key *epilog);
+
+/* The native AGX3 path keeps those loads and stores, so their order has to hold
+ * against every program that wrote an attachment, whichever pixel classes it
+ * held: agx_fs_shader_key's order_all_colour. True for an epilog without a
+ * colour of its own; one that has a colour comes with a main part from this
+ * compiler, and takes the rule only if the key asks for it. */
+static inline bool
+agx_fs_epilog_orders_all_colour(enum agx_chip chip,
+                                const struct agx_fs_epilog_key *key)
+{
+   return key->order_all_colour ||
+          (agx_chip_native_agx3(chip) && !key->link.loc_written);
+}
 
 /* Depth/stencil exports run tests in the epilog just like alpha-to-coverage
  * can discard there. Forced-early main shaders have already run those tests. */

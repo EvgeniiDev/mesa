@@ -47,6 +47,18 @@ TYPE(hk_bvh_header, 4);
 #define HK_SOFT_PROP_INSTANCE_COUNT     2
 #define HK_SOFT_PROP_VALUE              3
 
+struct hk_isim_instance_args {
+   uint64_t descriptors, stride, instances, tlas, size, error, blases;
+   uint64_t m5_blas_ids;
+   uint32_t count, blas_count, user_id, pass;
+   /* A word that says whether some triangle can reach a traversal non-opaque,
+    * or zero. Each blases[] address then has HK_ISIM_BLAS_* in its low bits. */
+   uint64_t mark;
+};
+
+#define HK_ISIM_BLAS_TRIANGLES 1u /* it has triangles */
+#define HK_ISIM_BLAS_FILTERED 2u  /* some of them are not opaque */
+
 struct hk_soft_copy_args {
    uint64_t src;
    uint64_t dst;
@@ -404,6 +416,8 @@ struct hk_m5_leaf_batch_args {
    REF(uint32_t) bases;
    uint32_t count;
    uint32_t padding;
+   /* As hk_agx3_leaf_args::box_offsets, for every task. */
+   REF(uint32_t) box_offsets;
 };
 
 /* Direct-to-native in-place M5 triangle BLAS refit
@@ -711,6 +725,9 @@ struct hk_agx3_leaf_args {
     * instead of reading them back from the envelope header. */
    uint32_t leaf_bound;
    uint32_t padding;
+   /* M5: a Metal intersection function table offset for each bounding-box
+    * geometry, or zero for a Vulkan build, whose offsets are all zero. */
+   REF(uint32_t) box_offsets;
 };
 
 /* Node jobs per encoding workgroup, eight lanes each. */

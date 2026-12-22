@@ -1421,6 +1421,8 @@ agx_cleanup_partial_device(struct agx_device *dev, unsigned initialized)
       glsl_type_singleton_decref();
    }
 
+   for (unsigned i = 0; dev->range_heaps_initialized && i < AGX_VA_RANGES; ++i)
+      util_vma_heap_finish(&dev->range_heap[i]);
    if (dev->replay_heap_initialized)
       util_vma_heap_finish(&dev->replay_heap);
    if (dev->extra_heap_initialized)
@@ -2170,6 +2172,8 @@ agx_close_device(struct agx_device *dev)
    util_sparse_array_finish(&dev->bo_map);
    agxdecode_destroy_context(dev->agxdecode);
 
+   for (unsigned i = 0; dev->range_heaps_initialized && i < AGX_VA_RANGES; ++i)
+      util_vma_heap_finish(&dev->range_heap[i]);
    if (dev->replay_heap_initialized)
       util_vma_heap_finish(&dev->replay_heap);
    if (dev->extra_heap_initialized)

@@ -15,6 +15,7 @@
 
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
+#include "util/bitset.h"
 #include "agx_bg_eot.h"
 #include "agx_pack.h"
 #include "agx_scratch.h"
@@ -173,6 +174,11 @@ struct hk_device {
     * and host imports that may alias. hk_cdm_alias_scope() asks for memory
     * scope while it is not 0. */
    uint32_t alias_live;
+
+   /* Live sparse residency buffers whose unbound pages are left unmapped
+    * (hk_buffer_drops_unbound_stores()), atomic. While it is not 0, a pure
+    * SSBO dependency needs the cache flush (hk_CmdPipelineBarrier2()). */
+   uint32_t unbound_store_buffers;
 
    /* Monotonic counter incremented atomically whenever a buffer is first bound
     * to an hk_device_memory that already has an image binding. Checked at
@@ -341,6 +347,12 @@ struct hk_device {
     * updated after command recording. Other generations keep inline state.
     */
    struct hk_descriptor_table sampled_images;
+   /* The sampled_images indices that hold a view created as a 2D array
+    * (VK_IMAGE_VIEW_TYPE_2D_ARRAY). Apple's tables keep those 2D arrays:
+    * Metal binds a texture2d_array only to a Type2DArray texture, and its
+    * code samples it with a layer. Other 2D arrays of one layer are hk's own
+    * lowering of a 2D view, which the tables undo. */
+   BITSET_DECLARE(isim_array_views, HK_MAX_DESCRIPTORS);
 
    /* VK_EXT_descriptor_buffer texel-buffer textures (hk_buffer_view.c),
     * NULL unless the device enables descriptorBuffer. */
@@ -432,6 +444,26 @@ struct hk_device {
    } g17p_compute_program_cache;
 
    struct hk_code_heap code_heap;
+
+   /* Metal-indexed texture and sampler heaps of iSim argument-buffer
+    * pipelines and their constant sampler mirrors (hk_isim_heap.h),
+    * allocated on first use. */
+   struct {
+      simple_mtx_t lock;
+      struct agx_bo *bo;
+      uint8_t *map;
+      unsigned mirror_count;
+      /* A consumer placed a resource; one offered a sampler index below
+       * ISIM_HEAP_FIRST_SAMPLER. Heap-mode draws need the first and not
+       * the second (isim_heap_address()). */
+      bool placed, low_sampler;
+      struct {
+         uint64_t constants[16];
+         unsigned count;
+         struct agx_bo *bo;
+         uint8_t *map;
+      } mirrors[64];
+   } isim_heap;
 
    /* Kernel-maintained copy of this VM's sticky status
     * (DRM_ASAHI_FEATURE_VM_STATUS_MIRROR). NULL: query per check instead. */
@@ -1048,3 +1080,27 @@ void hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
  * agx_bo_unreference(). */
 struct agx_bo *hk_code_alloc(struct hk_device *dev, size_t size,
                              uint32_t *offset);
+
+/* Release the iSim argument-buffer heaps (hk_isim_heap.h). */
+void hk_isim_heap_finish(struct hk_device *dev);
+
+static inline void
+hk_isim_array_view_mark(struct hk_device *dev, uint32_t index, bool array)
+{
+   if (index >= HK_MAX_DESCRIPTORS)
+      return;
+   BITSET_WORD *w = &dev->isim_array_views[BITSET_BITWORD(index)];
+   if (array)
+      __atomic_fetch_or(w, BITSET_BIT(index), __ATOMIC_RELEASE);
+   else
+      __atomic_fetch_and(w, ~BITSET_BIT(index), __ATOMIC_RELEASE);
+}
+
+static inline bool
+hk_isim_array_view(const struct hk_device *dev, uint32_t index)
+{
+   return index && index < HK_MAX_DESCRIPTORS &&
+          (__atomic_load_n(&dev->isim_array_views[BITSET_BITWORD(index)],
+                           __ATOMIC_ACQUIRE) &
+           BITSET_BIT(index));
+}

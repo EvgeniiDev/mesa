@@ -48,7 +48,8 @@ agx_fs_epilog_apply_device_policy(enum agx_chip chip,
 
    const bool g17p = agx_chip_native_agx3(chip);
    /* G18 coverage also dirties color during depth-only or fully masked draws.
-    * Preserve the previous tile value while executing the other side effects.
+    * Preserve the previous tile value while executing the other side effects,
+    * unless the program is empty: see agx_fs_epilog_drop_empty_preserve().
     */
    key->preserve_zero_mask = g17p || agx_chip_hal300_path(chip);
    key->sample_loop_mrt = agx_chip_is_agx3d(chip) && key->nr_samples > 1;
@@ -91,6 +92,74 @@ agx_fs_epilog_apply_device_policy_dev(const struct agx_device *dev,
    agx_fs_epilog_apply_device_policy(dev->chip, key);
    key->blend_dst_first =
       agx_chip_native_agx3(dev->chip) && !agx_dev_native_graphics_preamble(dev);
+}
+
+bool
+agx_fs_epilog_drop_empty_preserve(enum agx_chip chip,
+                                  const struct agx_shader_info *main,
+                                  const struct agx_fs_prolog_key *prolog,
+                                  struct agx_fs_epilog_key *epilog)
+{
+   if (!agx_chip_colour_free_fragments(chip))
+      return false;
+
+   /* The main part: no tile store, memory write or coverage update. Its colour
+    * exports would be stored by the epilog. */
+   if (!main->tag_write_disable || epilog->link.loc_written)
+      return false;
+
+   /* The prolog: every use of it updates the coverage or counts invocations. */
+   if (prolog->statistics || prolog->run_zs_tests ||
+       prolog->cull_distance_size || prolog->polygon_stipple ||
+       prolog->line_stipple || prolog->api_sample_mask != 0xff)
+      return false;
+
+   /* The epilog's own coverage, depth and stencil. The main part's discard is
+    * among them when it only exports its mask. Spilled attachments keep their
+    * software tail, which stores every partition. */
+   if (epilog->link.write_z || epilog->link.write_s ||
+       epilog->link.sample_mask_after_force_early ||
+       epilog->link.sample_shading || epilog->blend.alpha_to_coverage ||
+       epilog->defer_api_sample_mask || epilog->native_spills ||
+       epilog->clear_fill_rt)
+      return false;
+
+   epilog->preserve_zero_mask = false;
+   epilog->preserve_rt = 0;
+   return true;
+}
+
+void
+agx_fs_epilog_order_pass_clear(enum agx_chip chip,
+                               struct agx_fs_epilog_key *epilog)
+{
+   /* A clear of depth or stencil alone has no colour to order. */
+   if (!agx_chip_agx3_path(chip) || !epilog->link.loc_written)
+      return;
+
+   const struct agx_tilebuffer_layout tib =
+      agx_fs_epilog_tilebuffer_layout(epilog);
+   /* A spilling pass has no fragment of another compiler. */
+   if (agx_tilebuffer_spills(&tib))
+      return;
+
+   int lowest = -1;
+   unsigned count = 0;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(tib.logical_format); ++rt) {
+      if (tib.logical_format[rt] == PIPE_FORMAT_NONE)
+         continue;
+      if (lowest < 0 || tib._offset_B[rt] < tib._offset_B[lowest])
+         lowest = rt;
+      ++count;
+   }
+   if (lowest < 0)
+      return;
+
+   const int location = epilog->remap[lowest];
+   epilog->order_all_colour =
+      (count == 1 && lowest > 0) || location < 0 ||
+      !(epilog->link.loc_written & BITFIELD_BIT(location)) ||
+      !epilog->blend.rt[lowest].colormask;
 }
 
 bool

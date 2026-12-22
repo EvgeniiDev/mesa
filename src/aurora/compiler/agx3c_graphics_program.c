@@ -47,7 +47,14 @@ g17g_graphics_program_generate(
         stage != AGX_IOTO_G17G_PROGRAM_COMPUTE &&
         stage != AGX_IOTO_G17G_PROGRAM_VERTEX &&
         stage != AGX_IOTO_G17G_PROGRAM_FRAGMENT &&
-        stage != AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT) ||
+        stage != AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT &&
+        stage != AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT &&
+        stage != AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT) ||
+       (desc->owns_pixel_class_1 &&
+        (stage != AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT ||
+         !desc->fragment || desc->colour_classes != 1)) ||
+       (desc->owns_pixel_classes != (stage == AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT) ||
+        (desc->owns_pixel_classes && (!desc->fragment || !desc->colour_classes))) ||
        !desc->nr_gprs || desc->nr_gprs > 256 ||
        desc->scratch_size > UINT16_MAX * 4u ||
        !desc->compiler_d_valid ||
@@ -65,28 +72,12 @@ g17g_graphics_program_generate(
        (desc->colour_classes & ~7u) ||
        (!desc->fragment && desc->colour_classes) ||
 
-       (desc->fragment &&
-        ((desc->imageblock.sample_size_B > 248 ||
-          (desc->imageblock.sample_size_B & 7)) ||
-         (desc->imageblock.nr_samples != 1 &&
-          desc->imageblock.nr_samples != 2 &&
-          desc->imageblock.nr_samples != 4 &&
-          desc->imageblock.nr_samples != 8) ||
-         (desc->imageblock.tile_size_px != 32 * 32 &&
-          desc->imageblock.tile_size_px != 32 * 16 &&
-          desc->imageblock.tile_size_px != 16 * 16) ||
-         desc->imageblock.nr_samples * desc->imageblock.tile_size_px > 2048 ||
-         desc->imageblock.sample_size_B * desc->imageblock.nr_samples *
-            desc->imageblock.tile_size_px > 65536)) ||
+       (stage != AGX_IOTO_G17G_PROGRAM_COMPUTE &&
+        (desc->imageblock.tile_w_px || desc->imageblock.tile_h_px)) ||
        !agx3_g17g_graphics_program_bound(chip, desc->uniform_ranges,
                                           desc->uniform_range_count, &bound))
       return false;
 
-
-   static const uint8_t speclm[2][AGX_IOTO_SPECLM_SIZE] = {
-      {0x07,0x00,0x00,0x0c,0x00,0x00,0x00,0x00},
-      {0x17,0x00,0x00,0x2c,0x00,0x00,0x18,0x08},
-   };
    struct agx_ioto_state ldshdr = {0}, spectpr = {0};
    ldshdr.f[0] = desc->shader_va;
 
@@ -105,37 +96,14 @@ g17g_graphics_program_generate(
    struct agx_ioto_state_tail_output tail = {
       .length = AGX_IOTO_STATE_TAIL_TYPE0_SIZE,
    };
-   /* Original LdShdrTransformFragment skips encodeImageBlockData when the
-    * allocation is zero and emits the no-imageblock form, including for
-    * fragment tile programs. Nonzero strides are rounded to eight bytes;
-    * they need not be powers of two (native stride24 emits byte7=0x18). */
-   memcpy(tail.bytes,
-          speclm[desc->fragment && desc->imageblock.sample_size_B != 0],
-          AGX_IOTO_SPECLM_SIZE);
-   if (desc->threadgroup_memory_size_B) {
+   const bool compute_block = stage == AGX_IOTO_G17G_PROGRAM_COMPUTE &&
+                              desc->imageblock.sample_size_B;
+   if ((compute_block && desc->imageblock.nr_samples != 1) ||
+       !agx_ioto_m5_speclm_build(
+          chip, desc->fragment || compute_block ? &desc->imageblock : NULL,
+          desc->threadgroup_memory_size_B, tail.bytes, AGX_IOTO_SPECLM_SIZE))
+      return false;
 
-      struct agx_ioto_state shared = {0};
-      shared.f[0] = 3;
-      shared.f[1] = 165;
-      shared.f[18] = desc->threadgroup_memory_size_B;
-      shared.f[24] = 1;
-      if (!agx_ioto_state_pack_speclm(chip, &shared, tail.bytes,
-                                       AGX_IOTO_SPECLM_SIZE))
-         return false;
-   }
-   if (desc->fragment && desc->imageblock.sample_size_B) {
-
-      tail.bytes[7] = (uint8_t)desc->imageblock.sample_size_B;
-      tail.bytes[3] = desc->imageblock.tile_size_px == 16 * 16 ? 0xac :
-                      desc->imageblock.tile_size_px == 32 * 16 ? 0x1c : 0x2c;
-      tail.bytes[6] = desc->imageblock.tile_size_px == 16 * 16 ? 0x10 : 0x18;
-   }
-   if (desc->fragment) {
-      /* Sample count and tile geometry occupy independent SpecLM fields. */
-      const unsigned samples = desc->imageblock.nr_samples;
-      tail.bytes[6] |= (samples == 8 ? 3u : samples == 4 ? 2u :
-                           samples == 2 ? 1u : 0u) << 6;
-   }
    if (!agx_ioto_state_pack_ldshdr(
           chip, &ldshdr, tail.bytes + AGX_IOTO_SPECLM_SIZE,
           AGX_IOTO_LDSHDR_SIZE) ||
@@ -264,6 +232,8 @@ agx3_g17g_graphics_program_generate(
    const enum agx_ioto_g17g_program_stage stage =
       !desc                      ? AGX_IOTO_G17G_PROGRAM_VERTEX
       : !desc->fragment          ? AGX_IOTO_G17G_PROGRAM_VERTEX
+      : desc->owns_pixel_classes ? AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT
+      : desc->owns_pixel_class_1 ? AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT
       : desc->writes_sample_mask ? AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT
                                  : AGX_IOTO_G17G_PROGRAM_FRAGMENT;
    return desc && g17g_graphics_program_generate(chip, desc, stage, program, NULL);
@@ -330,6 +300,8 @@ agx3_g17g_graphics_program_template_generate(
       return false;
    const enum agx_ioto_g17g_program_stage stage =
       !desc->fragment ? AGX_IOTO_G17G_PROGRAM_VERTEX
+      : desc->owns_pixel_classes ? AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT
+      : desc->owns_pixel_class_1 ? AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT
       : desc->writes_sample_mask ? AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT
                                  : AGX_IOTO_G17G_PROGRAM_FRAGMENT;
    return g17g_graphics_program_generate(chip, desc, stage,
@@ -366,7 +338,8 @@ agx3_g17g_vertex_inline_imm_program_generate(
 {
    if (!agx_chip_g17_m5(chip) || !desc || !uniform_halfs || !program ||
        dword_count == 0 || dword_count > AGX3_INLINE_IMM_MAX_DWORDS ||
-       desc->fragment || desc->writes_sample_mask || desc->colour_classes ||
+       desc->fragment || desc->writes_sample_mask || desc->owns_pixel_class_1 ||
+       desc->owns_pixel_classes || desc->colour_classes ||
        desc->preloaded_root || desc->constant_program.code_size ||
        desc->preshader || desc->threadgroup_memory_size_B ||
        !desc->shader_binary_size || !desc->nr_gprs || desc->nr_gprs > 256 ||

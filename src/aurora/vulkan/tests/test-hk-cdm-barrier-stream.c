@@ -1157,6 +1157,26 @@ test_agx3_war_and_layout_barrier_flushes(void)
 
       f.dev.host_alias.dynamic = false;
 
+      /* While a sparse buffer that drops stores to unbound pages lives, the
+       * weak record would leave such a store readable in the cache: the same
+       * barrier flushes, and is weak again once the buffer is gone. */
+      p_atomic_set(&f.dev.unbound_store_buffers, 1);
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.weak_barrier_end == NULL);
+      assert(f.cs.pending_ssbo_barrier_end == NULL);
+      assert(!f.cs.pending_ssbo_image_flush);
+      assert(f.cs.stats.flushes == 1);
+      if (agx_chip_cdm_wide_visibility(chips[ci].chip))
+         assert(((uint32_t *)f.cs.current)[-1] == 0x600215feu);
+
+      p_atomic_set(&f.dev.unbound_store_buffers, 0);
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      assert((f.cs.strong_flush_end == NULL) == weak_ssbo_chip);
+
       util_dynarray_fini(&f.cmd.alias_sites);
       simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
       fixture_fini(&f);

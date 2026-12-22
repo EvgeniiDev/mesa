@@ -22,10 +22,6 @@ graphics_state_tail(const struct agx3_g17p_graphics_program_desc *desc,
    if (!desc || !tail || desc->shader_binary_size == 0 || !desc->nr_gprs)
       return false;
 
-   static const uint8_t vertex_speclm[AGX_IOTO_SPECLM_SIZE] = {
-      0x77, 0x00, 0x2a, 0x41, 0x00, 0x00, 0x00, 0x00,
-   };
-
    const uint64_t padded_shader_size =
       ((uint64_t)desc->shader_binary_size + 63) & ~UINT64_C(63);
    const uint64_t fetch_span = padded_shader_size >> 7;
@@ -41,30 +37,14 @@ graphics_state_tail(const struct agx3_g17p_graphics_program_desc *desc,
    struct agx_ioto_state_tail_output staged = {
       .length = AGX_IOTO_STATE_TAIL_TYPE0_SIZE,
    };
-   if (desc->fragment) {
-      if (!agx_ioto_g17p_fragment_speclm_build(
-             &desc->imageblock, staged.bytes, AGX_IOTO_SPECLM_SIZE))
-         return false;
-   } else {
-      memcpy(staged.bytes, vertex_speclm, AGX_IOTO_SPECLM_SIZE);
-   }
-   if (desc->threadgroup_memory_size_B) {
-      if (desc->fragment || desc->threadgroup_memory_size_B > 32768)
-         return false;
+   if (desc->threadgroup_memory_size_B > 32768 ||
+       (desc->fragment && desc->threadgroup_memory_size_B) ||
+       !agx_ioto_g17p_speclm_build(
+          desc->fragment ? &desc->imageblock : NULL,
+          ALIGN_POT(desc->threadgroup_memory_size_B, 64), staged.bytes,
+          AGX_IOTO_SPECLM_SIZE))
+      return false;
 
-      struct agx_ioto_state_tail local = {
-         .type = AGX_IOTO_STATE_TAIL_TYPE0,
-      };
-      local.speclm.f[18] = ALIGN_POT(desc->threadgroup_memory_size_B, 64);
-      local.speclm.f[24] = 1;
-      local.ldshdr.f[0] = desc->shader_va;
-      local.ldshdr.f[23] = 1;
-      struct agx_ioto_state_tail_output packed;
-      if (!agx_ioto_state_tail_pack(AGX_CHIP_G17P, &local, &packed))
-         return false;
-      memcpy(staged.bytes, packed.bytes, AGX_IOTO_SPECLM_SIZE);
-      staged.bytes[3] |= UINT8_C(0x40);
-   }
    uint8_t *spectpr_out =
       staged.bytes + AGX_IOTO_SPECLM_SIZE + AGX_IOTO_LDSHDR_SIZE;
    static const struct agx_ioto_state zero_spectpr;
@@ -226,6 +206,10 @@ graphics_program_write_unpublished(
    if (!output || !written_out || !agx_chip_native_agx3(chip) || !desc ||
        (desc->writes_sample_mask && !desc->fragment) ||
        (!desc->fragment && desc->colour_classes) ||
+       (desc->owns_pixel_class_1 &&
+        (!desc->fragment || desc->colour_classes != 1)) ||
+       (desc->owns_pixel_classes &&
+        (!desc->fragment || desc->owns_pixel_class_1 || !desc->colour_classes)) ||
        (desc->colour_classes &
         ~BITFIELD_MASK(AGX3_G17P_MAX_COLOUR_PARTITIONS)) ||
        desc->uniform_range_count > AGX3_G17P_GRAPHICS_MAX_RANGES ||
@@ -244,6 +228,8 @@ graphics_program_write_unpublished(
       !desc->fragment ? 0 : desc->colour_classes ? desc->colour_classes : 1;
    const enum agx_ioto_g17p_program_stage stage =
       !desc->fragment ? AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE :
+      desc->owns_pixel_classes ? AGX_IOTO_G17P_PROGRAM_OWNED_FRAGMENT :
+      desc->owns_pixel_class_1 ? AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT :
       desc->writes_sample_mask ? AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT :
                                 AGX_IOTO_G17P_PROGRAM_FRAGMENT;
 
@@ -254,7 +240,8 @@ graphics_program_write_unpublished(
    size_t written = 0;
    size_t generated_relocation_count = 0;
    if (!desc->uniform_range_count) {
-      if (desc->preshader) {
+      if (desc->preshader || desc->owns_pixel_class_1 ||
+          desc->owns_pixel_classes) {
          if (!agx_ioto_g17p_program_compose_with_preshader(
                 desc->program_va, NULL, 0, NULL, 0, &tail, stage, colour_classes,
                 desc->preshader, output, capacity, &written))
@@ -324,7 +311,8 @@ graphics_program_write_unpublished(
 
       if (!body_generated ||
           copy_offset > body_size ||
-          !(desc->preshader
+          !(desc->preshader || desc->owns_pixel_class_1 ||
+                  desc->owns_pixel_classes
                ? agx_ioto_g17p_program_compose_with_preshader(
                     desc->program_va, body, copy_offset, body + copy_offset,
                     body_size - copy_offset, &tail, stage, colour_classes,
@@ -424,7 +412,8 @@ agx3_g17p_vertex_inline_imm_program_generate(
 {
    if (!agx_chip_native_agx3(chip) || !desc || !uniform_halfs || !program ||
        dword_count == 0 || dword_count > AGX3_INLINE_IMM_MAX_DWORDS ||
-       desc->fragment || desc->writes_sample_mask || desc->colour_classes ||
+       desc->fragment || desc->writes_sample_mask || desc->owns_pixel_class_1 ||
+       desc->owns_pixel_classes || desc->colour_classes ||
        desc->preloaded_root || desc->constant_program.code_size ||
        desc->preshader || desc->threadgroup_memory_size_B ||
        !desc->nr_gprs || desc->nr_gprs > 256)
@@ -554,6 +543,8 @@ graphics_program_shape_equal(
        a->preloaded_root != b->preloaded_root ||
        a->patchable != b->patchable ||
        a->writes_sample_mask != b->writes_sample_mask ||
+       a->owns_pixel_class_1 != b->owns_pixel_class_1 ||
+       a->owns_pixel_classes != b->owns_pixel_classes ||
        a->colour_classes != b->colour_classes ||
        a->imageblock.sample_size_B != b->imageblock.sample_size_B ||
        a->imageblock.nr_samples != b->imageblock.nr_samples ||
@@ -820,6 +811,7 @@ g18g_graphics_program_generate(
         (desc->fragment || desc->threadgroup_memory_size_B < 256 ||
          desc->threadgroup_memory_size_B > 32768 ||
          (desc->threadgroup_memory_size_B & 63))) ||
+       desc->owns_pixel_class_1 || desc->owns_pixel_classes ||
        desc->colour_classes > 7 ||
        (!desc->fragment && desc->colour_classes) ||
        /* Admitted imageblock shapes: 32x32 1x with 0 (depth-only) or 8-byte

@@ -12,6 +12,7 @@
 #include "hk_queue.h"
 #include "hk_native_write_class.h"
 #include "hk_acceleration_structure.h"
+#include "aurora/compiler/agx3_rt_gen1_default.h"
 #include "hk_buffer.h"
 
 #include "agx_bg_eot.h"
@@ -915,7 +916,14 @@ hk_queue_emit_absorbed_timestamps(struct hk_device *dev,
 bool
 hk_attachmentless_render(const struct hk_cs *cs)
 {
-   if (cs->tib.sample_size_B != 0 || cs->cr.process_empty_tiles ||
+   /* A multisample layout reserves one empty sample without any colour
+    * attachment (agx_build_tilebuffer_layout_with_limits()), so its
+    * sample_size_B is no attachment: vkd3d-proton's multisample passes
+    * without render targets must be sized from their draws too. A
+    * single-sample layout with storage keeps counting as one.
+    */
+   if ((cs->tib.sample_size_B != 0 && cs->tib.nr_samples <= 1) ||
+       cs->cr.process_empty_tiles ||
        cs->cr.depth.buffer || cs->cr.depth.meta ||
        cs->cr.stencil.buffer || cs->cr.stencil.meta)
       return false;
@@ -7799,8 +7807,13 @@ check_ts_aliases:
                header.size=sizeof(cmd);
                cmd.scs_layout = hk_gen1_ray_query_scs_layout_for(
                   dev, !cs->gen1_native_rq_compact);
-               cmd.intersection_pool=dev->gen1_rq_ift->va->addr;
-               cmd.intersection_pool_bytes=0x4000;
+               cmd.intersection_pool = dev->gen1_rq_ift->va->addr +
+                  (cs->gen1_apple_rq ? AGX3_RT_GEN1_IFT_BYTES : 0);
+               if (cs->gen1_apple_ift) {
+                  assert(cs->gen1_apple_rq);
+                  cmd.intersection_pool = cs->gen1_apple_ift;
+               }
+               cmd.intersection_pool_bytes = AGX3_RT_GEN1_IFT_BYTES;
                cmd.intersection_first=1;cmd.intersection_count=112;
                cmd.intersection_default_program=UINT64_C(0x10010020000);
                cmd.intersection_default_control=UINT64_C(0x16000000000);
@@ -7808,7 +7821,15 @@ check_ts_aliases:
             assert(!cs->m5_native_rq || dev->m5_rt.enabled);
             if (cs->m5_native_rq && dev->m5_rt.enabled) {
                header.size = sizeof(cmd);
-               hk_m5_rt_fill_compute(dev, &cmd);
+               hk_m5_rt_fill_compute(dev, &cmd, cs->m5_rq_apple);
+               if (cs->m5_apple_query) {
+                  assert(cs->m5_rq_apple && dev->m5_rt.apple_query_pool);
+                  cmd.intersection_pool = dev->m5_rt.apple_query_pool->va->addr;
+                  cmd.scs_layout = hk_m5_rt_apple_query_layout(&dev->m5_rt);
+               } else if (cs->m5_apple_ift) {
+                  assert(cs->m5_rq_apple);
+                  cmd.intersection_pool = cs->m5_apple_ift;
+               }
             }
             if (queue->sync.exact_prior) {
                header.size = sizeof(cmd);

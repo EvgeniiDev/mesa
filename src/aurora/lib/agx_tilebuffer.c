@@ -1312,10 +1312,12 @@ agx_g17p_rt0_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
    const enum agx_g17p_mrt_layout mrt = agx_g17p_classify_mrt(tib);
    const bool raw32 = mrt == AGX_G17P_MRT_RGBA32 ||
                      mrt == AGX_G17P_MRT_R32_QUAD;
-   /* A multisample tile of a 16-byte sample fits only 16x16. */
+   /* A multisample tile of a 16-byte sample fits only 16x16. The programs
+    * name pixels and the program entry and render command name the tile, so a
+    * caller may ask for 16x16 with a small sample too. */
    if (tib->tile_size != 32 * 32 && tib->tile_size != 32 * 16 &&
        !((mrt == AGX_G17P_MRT_RGBA32 || mrt == AGX_G17P_MRT_MIXED ||
-          tib->nr_samples > 1) &&
+          tib->nr_samples > 1 || agx_tilebuffer_asks_16x16(tib)) &&
          tib->tile_size == 16 * 16))
       return false;
 

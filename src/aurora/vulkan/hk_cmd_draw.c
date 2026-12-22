@@ -3242,8 +3242,9 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       ((key->tib.nr_samples == 2 && key->tib.tile_size == 32 * 32) ||
        (key->tib.nr_samples == 4 && key->tib.tile_size == 32 * 16) ||
        (key->tib.nr_samples == 8 && key->tib.tile_size == 16 * 16));
-   const bool single_sample = key->tib.nr_samples == 1 &&
-                              key->tib.tile_size == 32 * 32;
+   const bool single_sample = (key->tib.nr_samples == 1 &&
+                               key->tib.tile_size == 32 * 32) ||
+                              agx_tilebuffer_asks_16x16(&key->tib);
    /* Four raw 32-bit color lanes use the native 16-byte tile stride. */
    const bool sample_stride = key->tib.sample_size_B == 8 ||
       (single_sample && key->tib.sample_size_B == 16);
@@ -5065,6 +5066,10 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
        (render->flags & (VK_RENDERING_SUSPENDING_BIT |
                          VK_RENDERING_RESUMING_BIT)))
       return "rendering flags";
+
+   /* Its tile is the application's, and a later pass has its own. */
+   if (render->isim_tile_pass)
+      return "Metal tile properties";
 
    /* In-tilebuffer rendering without resolves. Multisample continuation
     * keeps the existing per-sample partial store and reload programs. */
@@ -7232,21 +7237,67 @@ hk_agx2_color_resolve_mask(const struct hk_device *dev,
    return mask;
 }
 
+#include "hk_isim_tile.h"
+#include "hk_isim_tile_size.h"
+
+/* Why a Metal pass with explicit tile properties is refused for this layout,
+ * or NULL after applying it. */
+static const char *
+hk_isim_tile_pass_apply(struct hk_device *dev, struct hk_rendering_state *render,
+                        const struct isim_tile_pass *pass, uint32_t layer_count)
+{
+   struct agx_tilebuffer_layout *tib = &render->tilebuffer;
+   const uint32_t pixels = pass->side * pass->side;
+   const unsigned slots = isim_block_slots(pass->imageblock_B);
+   /* Without an explicit imageblock the pass only asks for smaller tiles than
+    * it would get, which any layout that fits them takes. */
+   if (!pass->imageblock_B) {
+      if ((pass->side != 16 && pass->side != 32) || render->view_mask ||
+          layer_count != 1 || tib->nr_samples > 1 || tib->layered ||
+          agx_tilebuffer_spills(tib) || tib->tile_size < pixels)
+         return "unsupported tile size for this layout";
+      tib->max_samples_per_tile = tib->tile_size = pixels;
+      agx_tilebuffer_pack_usc(tib);
+      render->isim_tile_pass = true;
+      return NULL;
+   }
+   if ((pass->side != 16 && pass->side != 32) || render->view_mask ||
+       layer_count != 1 || !slots || render->color_att_count <= slots ||
+       tib->nr_samples != 1 || tib->layered || agx_tilebuffer_spills(tib) ||
+       tib->tile_size < pixels || agx_g17p_classify_mrt(tib) != AGX_G17P_MRT_MIXED)
+      return "unsupported explicit imageblock layout";
+   const unsigned colours = render->color_att_count - slots;
+   for (unsigned i = 0; i < slots; i++) {
+      if (!(render->active_color_mask & BITFIELD_BIT(colours + i)) ||
+          tib->logical_format[colours + i] !=
+             isim_block_format(isim_block_slot_B(pass->imageblock_B, i)))
+         return "unsupported explicit imageblock attachment";
+   }
+   /* Keep the raster-sample budget in the link key too, so the pass,
+    * BG/EOT, fragment linker and firmware all use the requested tile. */
+   tib->max_samples_per_tile = tib->tile_size = pixels;
+   agx_tilebuffer_pack_usc(tib);
+   render->isim_tile_pass = true;
+   render->isim_imageblock_B = pass->imageblock_B;
+   return NULL;
+}
+
 static void
 hk_begin_rendering(VkCommandBuffer commandBuffer,
-                   const VkRenderingInfo *pRenderingInfo)
+                   const VkRenderingInfo *pRenderingInfo,
+                   const struct isim_tile_pass *tile)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
 
-   if (unlikely(cmd->suspended_pass.valid) &&
+   if (!tile && unlikely(cmd->suspended_pass.valid) &&
        hk_agx3_resume_suspended_pass(cmd, pRenderingInfo))
       return;
 
    hk_render_pack_begin(cmd, pRenderingInfo);
 
-   if (unlikely(cmd->pass_merge.valid) &&
+   if (!tile && unlikely(cmd->pass_merge.valid) &&
        hk_m5_pass_merge_begin(cmd, pRenderingInfo))
       return;
 
@@ -7417,6 +7468,15 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       !agx_chip_agx3_path(dev->dev.chip) ||
          !hk_agx3_g17p_single_layer_rendering(render->view_mask, layer_count),
       g17p_wide_ms_to_memory, hk_resident_attachments(dev, render));
+
+   if (tile) {
+      const char *why = hk_isim_tile_pass_apply(dev, render, tile, layer_count);
+      if (why) {
+         mesa_loge("isim: %s", why);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+   }
 
    const bool suspending_or_resuming =
       (render->flags & (VK_RENDERING_SUSPENDING_BIT |
@@ -8335,9 +8395,10 @@ hk_cmd_note_alias_fd_image_view(struct hk_cmd_buffer *cmd, VkImageView _iview)
    }
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
-                     const VkRenderingInfo *pRenderingInfo)
+static void
+hk_begin_rendering_with_layout(VkCommandBuffer commandBuffer,
+                               const VkRenderingInfo *pRenderingInfo,
+                               const struct isim_tile_pass *tile)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
@@ -8368,7 +8429,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       /* Before the pass records anything: what the pass may take from a depth
        * layer that holds one value, and what its attachments write. */
       hk_zclear_begin_rendering(cmd, pRenderingInfo);
-      hk_begin_rendering(commandBuffer, pRenderingInfo);
+      hk_begin_rendering(commandBuffer, pRenderingInfo, tile);
       cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
       return;
    }
@@ -8379,7 +8440,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * Under VK_KHR_unified_image_layouts (VK_IMAGE_LAYOUT_GENERAL),
     * hk_take_deferred_clears() otherwise keeps the empty VDM alongside a
     * second full-screen render pass. */
-   if (hk_pass_merge_unified_ext_enabled() && cmd->pass_merge.valid &&
+   if (!tile && hk_pass_merge_unified_ext_enabled() && cmd->pass_merge.valid &&
        hk_deferred_clears_owned_by_vdm_unexposed(cmd, cmd->pass_merge.cs) &&
        hk_m5_pass_merge_begin_ex(cmd, pRenderingInfo, true)) {
       hk_render_pack_begin(cmd, pRenderingInfo);
@@ -8398,8 +8459,15 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       cmd, pRenderingInfo, &info, color, &depth, &stencil);
    hk_flush_deferred_clears_for_render(cmd, taken);
    hk_zclear_begin_rendering(cmd, taken);
-   hk_begin_rendering(commandBuffer, taken);
+   hk_begin_rendering(commandBuffer, taken, tile);
    cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                     const VkRenderingInfo *pRenderingInfo)
+{
+   hk_begin_rendering_with_layout(commandBuffer, pRenderingInfo, NULL);
 }
 
 static inline bool
@@ -11295,9 +11363,15 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
       .secondary = true,
       .no_stop = !stop,
    };
-   if (builder == build_g17p_fs_epilog)
-      backend_key.g17p_emrt =
-         ((const struct agx_fs_epilog_key *)key->key)->native_spills;
+   if (builder == build_g17p_fs_epilog) {
+      const struct agx_fs_epilog_key *epilog =
+         (const struct agx_fs_epilog_key *)key->key;
+      backend_key.g17p_emrt = epilog->native_spills;
+   }
+   if (builder == build_g17p_fs_epilog || builder == agx_nir_fs_epilog ||
+       builder == build_g18_msaa4_fs_epilog)
+      backend_key.fs.order_all_colour = agx_fs_epilog_orders_all_colour(
+         dev->dev.chip, (const struct agx_fs_epilog_key *)key->key);
    if (agx_chip_native_mixed_epilog(dev->dev.chip) &&
        (builder == agx_nir_fs_epilog || builder == build_g17p_fs_epilog ||
         builder == build_g18_msaa4_fs_epilog))
@@ -12804,6 +12878,8 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    struct agx_shader_key key = shader->g17p_mono_key;
    key.fs.nr_samples = samples;
    key.fs.generated_blend = !shader->b.info.reads_tib;
+   key.fs.order_all_colour =
+      agx_fs_epilog_orders_all_colour(dev->dev.chip, ekey);
    if (inline_samples)
       key.fs.inside_sample_loop = false;
    key.no_stop = false;
@@ -13516,6 +13592,55 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    return linked;
 }
 
+#include "hk_isim.h"
+
+/* Whether a draw's state is what Apple compiled an imported stage for: its
+ * program is complete, so no prolog or epilog can make up a difference. */
+static bool
+isim_link_compatible(bool fragment, const struct hk_shader_info *info, const void *key)
+{
+   if (!fragment) {
+      const struct hk_fast_link_key_vs *vs = key;
+      return vs->prolog.hw && !vs->prolog.adjacency;
+   }
+
+   const struct hk_fast_link_key_fs *fs = key;
+   const struct agx_fs_epilog_key *e = &fs->epilog;
+   const struct isim_recipe *r = isim_recipe_for(info->isim_recipe);
+   /* Apple compiled the sample count, alpha-to-coverage and alpha-to-one
+    * into the program (record PIXEL); the draw must match them. */
+   if (!r || fs->prolog.statistics || fs->prolog.line_stipple ||
+       e->nr_samples != r->samples || e->api_sample_mask != BITFIELD_MASK(r->samples) ||
+       e->native_spills || e->blend.logicop_enable ||
+       e->blend.alpha_to_coverage != !!(r->flags & ISIM_RECIPE_ALPHA_TO_COVERAGE) ||
+       e->blend.alpha_to_one != !!(r->flags & ISIM_RECIPE_ALPHA_TO_ONE))
+      return false;
+   /* With record TILES the link moves Apple's tile accesses to this
+    * pass's layout (isim_link_tiles), so a slot the fragment has no
+    * attachment for, or leaves unwritten where the pass has none, is
+    * free. Other recipes carry code placed for exactly their formats. */
+   const bool apple = r->apple_tiles;
+   for (unsigned rt = 0; rt < (apple ? ISIM_MAX_RTS : 2); ++rt) {
+      const unsigned format = rt < r->rt_count ? r->formats[rt] : PIPE_FORMAT_NONE;
+      const unsigned mask = rt < r->rt_count ? r->masks[rt] : 0;
+      /* Nor does one that stores no colour mind an attachment it has no
+       * slot for (isim_link_tiles sees that it reaches none). */
+      if (((apple || (!r->classes && rt >= r->rt_count)) &&
+           format == PIPE_FORMAT_NONE) ||
+          (!mask && e->rt_formats[rt] == PIPE_FORMAT_NONE))
+         continue;
+      /* Apple's fragment stores exactly the masked channels of the
+       * format (none for a no-op blend), so the API mask must agree on
+       * every channel the format has. */
+      const unsigned channels = BITFIELD_MASK(util_format_get_nr_components(format));
+      if (e->rt_formats[rt] != format ||
+          (mask && (e->remap[rt] != rt || (e->preserve_rt & BITFIELD_BIT(rt)))) ||
+          (mask && ((e->blend.rt[rt].colormask ^ mask) & channels)))
+         return false;
+   }
+   return true;
+}
+
 static __attribute__((noinline)) struct hk_linked_shader *
 hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
                         void *key, uint32_t key_hash, bool key_hash_valid,
@@ -13540,6 +13665,25 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
       linked = ent->data;
       if (promote_fast)
          hk_shader_fast_link_promote_locked(shader, linked);
+   } else if (shader->info.isim_monolithic) {
+      const bool fs = shader->info.stage == MESA_SHADER_FRAGMENT;
+      /* An Apple fragment's colour tile accesses follow this pass's layout. */
+      struct agx_shader_part part;
+      const int tiles =
+         !isim_link_compatible(fs, &shader->info, key) ? -1
+         : fs
+            ? isim_link_tiles(shader, &((const struct hk_fast_link_key_fs *)key)->epilog, &part)
+            : 0;
+      linked = tiles >= 0 ? hk_fast_link_part(dev, fs, shader, tiles ? &part : NULL,
+                                              NULL, NULL, 0, NULL)
+                          : NULL;
+      if (tiles > 0)
+         free(part.binary);
+      if (linked) {
+         linked->fs_color_written = fs ? shader->b.info.color_rts_written : 0;
+         hk_shader_fast_link_publish_locked_hashed(
+            shader, linked, key, key_size, key_hash, promote_fast);
+      }
    } else {
       if (shader->info.stage == MESA_SHADER_VERTEX)
          linked = hk_get_fast_linked_locked_vs(dev, shader, key, key_hash,
@@ -13984,6 +14128,22 @@ hk_compute_vp_scissor_rects(const struct vk_dynamic_graphics_state *dyn,
    }
 }
 
+/* A Metal tile dispatch launches a thread for every pixel of each tile,
+ * including the padded part of an edge tile. Its own viewport and scissor
+ * are already rounded in isim_cmd_dispatch_tile. Use that size only for
+ * raster coverage. The attachment, load/store and render dimensions keep
+ * their original bounds.
+ */
+static VkExtent2D
+hk_viewport_clip_extent(const struct hk_graphics_state *gfx,
+                        const struct vk_dynamic_graphics_state *dyn)
+{
+   if (unlikely(gfx->isim_tile_dispatch && gfx->shaders_write_memory))
+      return dyn->vp.scissors[0].extent;
+
+   return (VkExtent2D){gfx->render.cr.width, gfx->render.cr.height};
+}
+
 static void
 hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 {
@@ -14009,8 +14169,8 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    unsigned minx[HK_MAX_VIEWPORTS] = {0}, miny[HK_MAX_VIEWPORTS] = {0};
    unsigned maxx[HK_MAX_VIEWPORTS] = {0}, maxy[HK_MAX_VIEWPORTS] = {0};
 
-   hk_compute_vp_scissor_rects(dyn, cmd->state.gfx.render.cr.width,
-                               cmd->state.gfx.render.cr.height, count, minx,
+   const VkExtent2D extent = hk_viewport_clip_extent(&cmd->state.gfx, dyn);
+   hk_compute_vp_scissor_rects(dyn, extent.width, extent.height, count, minx,
                                miny, maxx, maxy);
 
    /* Upload a hardware scissor for each viewport, whether there's a
@@ -14832,16 +14992,17 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
       state->depth_bias_clamp_raw = fui(dyn->rs.depth_bias.clamp);
    }
 
+   const VkExtent2D extent = hk_viewport_clip_extent(gfx, dyn);
    for (unsigned i = 0; i < state->viewport_count; ++i) {
       const VkViewport *v = &dyn->vp.viewports[i];
       unsigned minx = MIN2(v->x, v->x + v->width);
       unsigned miny = MIN2(v->y, v->y + v->height);
       unsigned maxx = MAX2(v->x, v->x + v->width);
       unsigned maxy = MAX2(v->y, v->y + v->height);
-      minx = MIN2(minx, render->cr.width);
-      miny = MIN2(miny, render->cr.height);
-      maxx = MIN2(maxx, render->cr.width);
-      maxy = MIN2(maxy, render->cr.height);
+      minx = MIN2(minx, extent.width);
+      miny = MIN2(miny, extent.height);
+      maxx = MIN2(maxx, extent.width);
+      maxy = MIN2(maxy, extent.height);
       if (i < dyn->vp.scissor_count) {
          const VkRect2D *s = &dyn->vp.scissors[i];
          minx = MAX2(minx, s->offset.x);
@@ -16548,11 +16709,11 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          cf && cf->nr_bindings >= 1 && cf->nr_bindings <= 3
             ? &cf->bindings[cf->nr_bindings - 1] : NULL;
       /* Native HAL300 uses the same 4-byte VIT rows and interpolation-count
-       * groups as Neo. Precomputed on linked->m5_cf_general_varyings_ok. */
+       * groups as Neo, 16-bit groups included (iSim vertex programs).
+       * Precomputed on linked->m5_cf_general_varyings_ok. */
       const bool general_varyings = vertex_layout && linked &&
          linked->m5_cf_general_varyings_ok &&
-         gfx->varyings && hk_g17p_smooth_varyings_supported(cmd, linked) &&
-         gfx->linked_varyings.counts_16.opaque[0] == 0;
+         gfx->varyings && hk_g17p_smooth_varyings_supported(cmd, linked);
       bool color_varying = !general_varyings && vertex_layout &&
          components <= 8 && components && color &&
          color->slot != VARYING_SLOT_POS && gfx->varyings &&
@@ -16822,6 +16983,17 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       fields.layer_output = layer_word;
       fields.clip_distance_words = clip_words;
       fields.needs_primitive_id = gfx->generate_primitive_id;
+      /* Only imported Metal mesh programs have per-primitive records on M5
+       * (Vulkan mesh shaders put per-primitive words on vertices,
+       * agx_nir_agx3c_mesh.c). As on HAL200 (hk_g17p_draw_state()), the
+       * primitive coefficient is then the record's word offset in its page. */
+      if (hw_vs->info.stage == MESA_SHADER_MESH &&
+          hw_vs->info.uvs.mesh_primitive_page) {
+         fields.mesh_primitive_words =
+            DIV_ROUND_UP(hw_vs->info.mesh.primitive_stride_B, 4);
+         fields.mesh_primitive_address =
+            hw_vs->info.mesh.primitive_stride_B != 0;
+      }
       fields.object_type = gfx->object_type == AGX_OBJECT_TYPE_POINT_SPRITE_UV01
                            ? AGX_PPP_HAL300_POINTS
                            : gfx->object_type == AGX_OBJECT_TYPE_LINE
@@ -17327,7 +17499,8 @@ static inline bool
 hk_g17p_fs_may_read_only_early_reject(const struct hk_device *dev,
                                       const struct hk_shader *fs)
 {
-   return agx_chip_agx3_path(dev->dev.chip) && fs &&
+   /* A complete Metal program has no prolog to run the early test in. */
+   return agx_chip_agx3_path(dev->dev.chip) && fs && !fs->info.isim_monolithic &&
           fs->b.info.writes_sample_mask && !fs->info.fs.static_tests &&
           !fs->b.info.early_fragment_tests && !fs->info.fs.writes_memory &&
           fs->b.info.depth_layout == FRAG_DEPTH_LAYOUT_UNCHANGED &&
@@ -17971,6 +18144,9 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       }
    }
 
+   agx_fs_epilog_drop_empty_preserve(dev->dev.chip, &fs->b.info, &key->prolog,
+                                     &key->epilog);
+
    /* Single-sample G18 word-MRT and raw32-MRT layouts whose formats all belong
     * to the native1130 set share the exact same tile layout (offsets and sample
     * size) as native1130. When a draw carries a partial or empty write mask
@@ -18046,6 +18222,11 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          memcpy(key->local_read.ia_to_rt, ia_to_rt, sizeof(ia_to_rt));
       }
    }
+
+   /* Every fragment of the pass comes after the clear that begins it, also one
+    * that another compiler has ordered on other pixel classes. */
+   if (in->cmd && in->cmd->in_begin_rendering_clear)
+      agx_fs_epilog_order_pass_clear(dev->dev.chip, &key->epilog);
 
    /* Epilog constant clear-fill: when an opaque partial-MRT shader leaves
     * LOAD_OP_CLEAR attachment(s) untouched on the first stream of a pass and
@@ -18806,6 +18987,30 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
       ++slot;
    }
 
+   /* iSim stages read their buffers through ranges rederived from gfx->vb
+    * whenever their program is relaunched (HK_G17P_RANGE_SOURCE_VB/_ISIM),
+    * never from the root. Their VAs and sizes are still mirrored into the
+    * attribute bases and clamps they read nothing else from: a move then
+    * dirties those categories, which relaunches the vertex program, and
+    * gives the root new bytes, which relaunches a fragment program that
+    * declares vertex-input reads (HK_ROOT_READS_VERTEX_INPUT). */
+   if (unlikely(sw_vs->info.isim_recipe)) {
+      const struct isim_recipe *r = isim_recipe_for(sw_vs->info.isim_recipe);
+      for (unsigned i = 0; i < r->buffers; ++i) {
+         const uint32_t clamp = MIN2(UINT32_MAX, gfx->vb[i].range);
+         /* The bound stride, which a dynamic-stride layout's attribute-stride
+          * words and element count follow (HK_ISIM_RANGE_ATTRIBUTE_STRIDE):
+          * a change dirties the root, which relaunches the vertex program. */
+         const uint32_t stride = dyn->vi_binding_strides[i];
+         base_changed |= desc->root.draw.attrib_base[i] != gfx->vb[i].addr;
+         clamp_changed |= desc->root.draw.attrib_clamps[i] != clamp;
+         stride_changed |= desc->root.draw.attrib_strides[i] != stride;
+         desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
+         desc->root.draw.attrib_clamps[i] = clamp;
+         desc->root.draw.attrib_strides[i] = stride;
+      }
+   }
+
    if (stride_changed)
       hk_root_mark_dirty(desc);
    else if (base_changed || clamp_changed)
@@ -19093,6 +19298,10 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_root_mark_dirty(desc);
       }
    }
+   /* An Apple fragment reads its depth-range table outside the root. */
+   if (unlikely(fs && fs->info.isim_depth_range) &&
+       (IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT)))
+      hk_root_mark_dirty(desc);
 
    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
       const float clip_z_coeff =
@@ -19577,7 +19786,10 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
               !hw_vs->info.mesh.max_primitives ||
               hw_vs->info.mesh.max_primitives > 256 ||
               hw_vs->b.info.local_size > 32768 ||
-              hw_vs->b.info.has_preamble || object->b.info.has_preamble)) {
+              /* Only an imported mesh program's loader runs its constant
+               * program (hk_g17p_publish_mesh_loader()). */
+              (hw_vs->b.info.has_preamble && !hw_vs->info.isim_monolithic) ||
+              object->b.info.has_preamble)) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
@@ -19603,6 +19815,17 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                    hw_vs->info.mesh.max_primitives, hw_vs->info.uvs.size)) {
                vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
                return;
+            }
+            /* A Metal mesh program with per-primitive records reads its
+             * workgroup's record page from SR64/SR65. As on gen1, the page
+             * size in words is tail[3]; with 0 every workgroup of the draw
+             * shares one page and the last writer's records win. */
+            if (agx_chip_g17_m5(dev->dev.chip) &&
+                hw_vs->info.uvs.mesh_primitive_page) {
+               state.raw_tail[3] =
+                  DIV_ROUND_UP(hw_vs->info.mesh.g17p_storage_B, 4);
+               /* gen1's primitive-record bit (hk_g17p_fill_mesh_state()). */
+               state.raw_prefix[1] |= 0x80;
             }
          }
          if (agx_chip_g17_m5(dev->dev.chip)) {
@@ -19921,6 +20144,9 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    bool check_vp_root =
       any_dyn_dirty && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   /* The slow path rebuilds an Apple fragment's depth-range table. */
+   if (unlikely(check_vp_root && fs->info.isim_depth_range))
+      return false;
    bool emit_vp_payload =
       check_vp_root ||
       (any_dyn_dirty && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
@@ -22513,7 +22739,8 @@ hk_agx3_direct_draw_fast_shaders_supported(const struct hk_shader *hw_vs,
                                            const struct hk_linked_shader *linked_vs)
 {
    return hw_vs && hw_vs == sw_vs && linked_vs && !linked_vs->sw_indexing &&
-          !hw_vs->b.info.uses_draw_id;
+          !hw_vs->b.info.uses_draw_id &&
+          !hw_vs->info.isim_monolithic;
 }
 
 /* Arm the cached steady-state direct-draw emitter after a standard direct draw
@@ -23748,6 +23975,10 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
 
       check_vp_root =
          dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      /* The slow path rebuilds an Apple fragment's depth-range table. */
+      if (unlikely(check_vp_root && hk_bound_fs(cmd) &&
+                   hk_bound_fs(cmd)->info.isim_depth_range))
+         return false;
       emit_vp_payload =
          check_vp_root ||
          (dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
@@ -24290,6 +24521,40 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
        (draw_.b.count[0] == 0 || draw_.b.count[1] == 0))
       return;
 
+   const struct hk_api_shader *vs_obj = cmd->state.gfx.shaders[MESA_SHADER_VERTEX];
+   if (unlikely(vs_obj && vs_obj->variants[HK_VS_VARIANT_HW].info.isim_monolithic)) {
+      const struct hk_shader_info *vs = &vs_obj->variants[HK_VS_VARIANT_HW].info;
+      const struct isim_recipe *r = isim_recipe_for(vs->isim_recipe);
+      /* A post-tessellation vertex program runs only behind the hardware
+       * tessellator (isim_cmd_draw_patches). */
+      if (r && r->tess) {
+         mesa_loge("isim: a post-tessellation pipeline draws only patches");
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      /* A pipeline that does not name the explicit imageblock leaves it
+       * alone (every imported fragment is a translucent one, which hides
+       * nothing earlier), and has no colour of its own in its slots. */
+      const unsigned block_B = r ? r->imageblock_B : 0;
+      const struct hk_rendering_state *render = &cmd->state.gfx.render;
+      if (block_B != render->isim_imageblock_B &&
+          !(r && !block_B &&
+            r->rt_count + isim_block_slots(render->isim_imageblock_B) <=
+               render->color_att_count)) {
+         mesa_loge("isim: the pipeline has an explicit imageblock of %u bytes, the pass of %u",
+                   block_B, render->isim_imageblock_B);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      /* A tile pipeline runs only as a tile dispatch (hk_isim_tile.h). */
+      if (r && r->tile != cmd->state.gfx.isim_tile_dispatch) {
+         mesa_loge(r->tile ? "isim: a tile pipeline runs only by tile dispatch"
+                           : "isim: tile dispatch without a tile pipeline");
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+   }
+
    /* This draw consumes the dirty state the cached direct draw relies on
     * seeing; it re-arms at the end if it is a plain direct draw. */
    hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
@@ -24750,6 +25015,451 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw)
    hk_draw_impl(cmd, draw_id, draw, NULL);
 }
 
+#include "agx_vdm_tessellate_core.h"
+#include "hk_isim_tess.h"
+
+#define ISIM_PATCH_RECORDS_LENGTH                                              \
+   (AGX_VDM_TESSELLATION_STATE_LENGTH + AGX_VDM_TESSELLATE_DIRECT_LENGTH)
+
+/* The two VDM records of a Metal patch draw: the tessellation state, then the
+ * direct Tessellate record. Returns why the draw is refused, or NULL. The
+ * factor bound covers both readings of a constant step (patch 0 or the first
+ * patch of the draw). */
+static const char *
+isim_patch_records(struct hk_cmd_buffer *cmd, const struct isim_patch_draw *d,
+                   uint64_t *factor_start, uint64_t *factor_end,
+                   uint8_t out[ISIM_PATCH_RECORDS_LENGTH])
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (!d || d->version != ISIM_PATCH_DRAW_VERSION)
+      return "unknown patch draw version";
+   const struct hk_api_shader *vs_obj = gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_shader_info *vs =
+      vs_obj ? &vs_obj->variants[HK_VS_VARIANT_HW].info : NULL;
+   const struct isim_recipe *r =
+      vs && vs->isim_monolithic ? isim_recipe_for(vs->isim_recipe) : NULL;
+   if (!r || !r->tess)
+      return "the bound pipeline has no post-tessellation vertex program";
+   if (gfx->shaders[MESA_SHADER_GEOMETRY] ||
+       gfx->shaders[MESA_SHADER_TESS_EVAL] || gfx->shaders[MESA_SHADER_MESH])
+      return "geometry, Vulkan tessellation or mesh stages are bound";
+   if (!agx_vdm_tessellate_direct_target_supported(dev->dev.chip))
+      return "this GPU has no witnessed VDM Tessellate record";
+   if (d->partition > AGX_VDM_TESSELLATION_PARTITION_FRACTIONAL_EVEN ||
+       d->step > AGX_VDM_TESSELLATION_STEP_PER_PATCH_AND_PER_INSTANCE ||
+       d->winding > 1 || d->max_factor < 1 || d->max_factor > 64 ||
+       (d->partition == AGX_VDM_TESSELLATION_PARTITION_FRACTIONAL_ODD &&
+        d->max_factor < 2))
+      return "invalid tessellation state";
+   if (d->format != 0)
+      return "only half tessellation factors (MTLTessellationFactorFormatHalf)";
+   if (d->control_point_index_type)
+      return "control-point index buffers are not imported";
+   /* As for HAL200 direct draws, the program adds the base instance from the
+    * draw parameters (source 45) and the record's stays 0. Where the factor
+    * address steps per instance, whether it counts from the base instance is
+    * unwitnessed. */
+   if (d->base_instance && (d->step & 2))
+      return "a nonzero base instance with per-instance tessellation factors";
+   if (!(d->scale >= 0.0f) || !(d->scale <= 65504.0f))
+      return "tessellation factor scale outside the half range";
+   if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                       cmd->conditional_meta))
+      return "conditional rendering";
+   if (gfx->descriptors.root.draw.pipeline_stats_flags ||
+       hk_prims_generated_addr(cmd, 0))
+      return "pipeline statistics or primitives-generated queries are active";
+
+   VK_FROM_HANDLE(hk_buffer, buf, d->factor_buffer);
+   if (!buf || d->factor_offset >= buf->vk.size || (d->factor_offset & 3) ||
+       (d->instance_stride & 3) ||
+       d->instance_stride / 4 > UINT32_C(0x7ffff))
+      return "invalid tessellation factor buffer binding";
+   /* MTLQuadTessellationFactorsHalf: 4 edge + 2 inside halves;
+    * MTLTriangleTessellationFactorsHalf: 3 edge + 1 inside. */
+   const uint64_t record = r->tess == ISIM_TESS_QUAD ? 12 : 8;
+   const uint64_t range = buf->vk.size - d->factor_offset;
+   const uint64_t last_patch =
+      (uint64_t)d->patch_start +
+      ((d->step & 1) && d->patch_count ? d->patch_count - 1 : 0);
+   const uint64_t last_instance =
+      (d->step & 2) && d->instance_count ? d->instance_count - 1 : 0;
+   const uint64_t need =
+      last_patch * record + last_instance * d->instance_stride + record;
+   if (need > range)
+      return "the tessellation factor buffer is too small for the draw";
+   const uint64_t words = MIN2(range, (uint64_t)UINT32_MAX * 4) / 4;
+   /* Apple's [[stage_in]] fetch of control points and per-patch data is
+    * indexed by the patch ID and unchecked: every bound buffer must hold the
+    * last drawn patch. A layout of dynamic stride (ISIM_TESS_BIND_STRIDE)
+    * holds its elements per patch at the stride the runtime binds for its
+    * buffer, the one its AttributeStride words read (isim_bind_stride). */
+   const uint64_t patches = (uint64_t)d->patch_start + d->patch_count;
+   for (unsigned k = 0; k < r->tess_layouts; k++) {
+      const unsigned b = r->tess_bindings[k];
+      const struct hk_addr_range *vb = &gfx->vb[b];
+      if (b >= r->buffers || !vb->addr || (vb->addr & 3))
+         return "a stage_in buffer does not hold the drawn patches";
+      const uint64_t per =
+         r->tess_patch_bytes[k] >= ISIM_TESS_BIND_STRIDE
+            ? (uint64_t)(r->tess_patch_bytes[k] - ISIM_TESS_BIND_STRIDE) *
+                 cmd->vk.dynamic_graphics_state.vi_binding_strides[b]
+            : r->tess_patch_bytes[k];
+      if (vb->range < patches * per)
+         return "a stage_in buffer does not hold the drawn patches";
+   }
+
+   const uint64_t va = hk_buffer_address(buf, d->factor_offset, true);
+   *factor_start = va;
+   *factor_end = va + need;
+
+   const struct agx_vdm_tessellation_state_info state = {
+      .partition = (enum agx_vdm_tessellation_partition)d->partition,
+      .counterclockwise = d->winding,
+      .max_factor = (uint8_t)d->max_factor,
+      .quads = r->tess == ISIM_TESS_QUAD,
+      .float_factors = false,
+      .step = (enum agx_vdm_tessellation_step)d->step,
+      .program_flag = false,
+      .scale_half = _mesa_float_to_half(d->scale),
+   };
+   const struct agx_vdm_tessellate_direct_info draw = {
+      .factor_buffer = va,
+      .patch_count = d->patch_count,
+      .instance_count = d->instance_count,
+      .base_patch = d->patch_start,
+      .base_instance = 0,
+      .instance_stride_word = d->instance_stride / 4,
+      .factor_buffer_size_minus_one = (uint32_t)(words - 1),
+   };
+   struct agx_vdm_tessellate_direct direct;
+   if (!words ||
+       !agx_vdm_tessellation_state_pack(dev->dev.chip, &state, out) ||
+       !agx_vdm_tessellate_direct_pack(dev->dev.chip, &draw, &direct) ||
+       direct.length != AGX_VDM_TESSELLATE_DIRECT_LENGTH)
+      return "the tessellation records do not encode";
+   memcpy(out + AGX_VDM_TESSELLATION_STATE_LENGTH, direct.bytes, direct.length);
+   return NULL;
+}
+
+/* A Metal patch draw (drawPatches) with the bound native isim pipeline. The
+ * state is flushed as for a draw (the post-tessellation program is the
+ * hardware vertex shader), then the stream gets the draw-state selector after
+ * a fresh bind tail, the tessellation state and the Tessellate record in
+ * place of an Index List. */
+PUBLIC VkResult
+isim_cmd_draw_patches(VkCommandBuffer commandBuffer,
+                      const struct isim_patch_draw *d)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   uint8_t records[ISIM_PATCH_RECORDS_LENGTH];
+   uint64_t factor_start = 0, factor_end = 0;
+   const char *why =
+      isim_patch_records(cmd, d, &factor_start, &factor_end, records);
+   if (why) {
+      mesa_loge("isim: patch draw refused: %s", why);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return vk_command_buffer_get_record_result(&cmd->vk);
+   if (!d->patch_count || !d->instance_count)
+      return VK_SUCCESS;
+
+   hk_agx3_direct_draw_fast_drop(gfx);
+   hk_xfer_check_draw(cmd, factor_start, factor_end);
+   hk_g17p_note_depth_use(cmd);
+
+   /* The draw parameters the program reads: base instance (source 45). */
+   struct agx_draw draw = {
+      .b = agx_3d(3, d->instance_count, 1),
+      .start = 0,
+      .start_instance = d->base_instance,
+   };
+   bool robust = false, tail = false;
+   struct hk_cs *cs =
+      hk_flush_gfx_state(cmd, 0, &draw, &robust, &tail, NULL, NULL);
+   if (!cs || vk_command_buffer_has_error(&cmd->vk))
+      return vk_command_buffer_has_error(&cmd->vk)
+                ? vk_command_buffer_get_record_result(&cmd->vk)
+                : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (robust) {
+      mesa_loge("isim: patch draw refused: index robustness");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   if (unlikely(!gfx->render.first_draw_seen))
+      hk_g17p_note_first_draw(cmd, cs, draw);
+
+   /* The tessellator's output count is not known here. */
+   cs->g17p_primitive_bound = UINT64_MAX;
+
+   uint8_t *out = cs->current;
+   const size_t size = (tail ? 4 : 0) + sizeof(records);
+   if ((size_t)((uint8_t *)cs->end - out) < size) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   if (tail) {
+      uint32_t draw_state_offset;
+      if (!hk_g17p_draw_state_offset(cmd, cs, &draw_state_offset)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+      memcpy(out, &draw_state_offset, sizeof(draw_state_offset));
+      out += sizeof(draw_state_offset);
+   }
+   memcpy(out, records, sizeof(records));
+   cs->current = out + sizeof(records);
+
+   cs->stats.calls++;
+   hk_upload_stat(cmd, draws, 1);
+   if (unlikely(hk_attachmentless_render(cs)))
+      hk_note_attachmentless_draws(cmd, cs, 1);
+   hk_note_pre_raster_images_ex(cmd, cs, false);
+   hk_m5_note_render_resources(cmd, cs);
+   if (unlikely(dev->frame_anatomy)) {
+      hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
+      hk_frame_anatomy_note_vs(cs, hk_bound_hw_vs(gfx));
+      hk_frame_anatomy_note_m5_fragment(cs);
+   }
+   cs->stats.cmds++;
+   return VK_SUCCESS;
+}
+
+/* An explicit imageblock starts a pass as zero. A pass that resumes (form TC)
+ * loads what it stored. */
+static bool
+isim_block_attachments_ok(const VkRenderingInfo *info, unsigned bytes)
+{
+   const unsigned slots = isim_block_slots(bytes);
+   if (!info->pColorAttachments || info->colorAttachmentCount <= slots)
+      return false;
+   for (unsigned i = info->colorAttachmentCount - slots; i < info->colorAttachmentCount; i++) {
+      const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
+      const uint32_t *clear = a->clearValue.color.uint32;
+      if (a->resolveImageView != VK_NULL_HANDLE ||
+          (a->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+           (a->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+            clear[0] || clear[1] || clear[2] || clear[3])))
+         return false;
+   }
+   return true;
+}
+
+PUBLIC void
+isim_cmd_begin_imageblock_word(VkCommandBuffer commandBuffer,
+                               const VkRenderingInfo *info, uint32_t side)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (!info || !side || info->flags || !isim_block_attachments_ok(info, 4)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   const struct isim_tile_pass pass = {
+      .version = ISIM_TILE_PASS_BLOCK_VERSION, .side = side, .imageblock_B = 4,
+   };
+   hk_begin_rendering_with_layout(commandBuffer, info, &pass);
+}
+
+PUBLIC void
+isim_cmd_begin_tile_pass(VkCommandBuffer commandBuffer,
+                         const VkRenderingInfo *info,
+                         const struct isim_tile_pass *pass)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct isim_tile_pass block = pass ? *pass : (struct isim_tile_pass){0};
+   bool ok = info && !info->flags && !block.threadgroup_B && block.side;
+   if (block.version == ISIM_TILE_PASS_VERSION) {
+      ok &= block.imageblock_B <= 1;
+      block.imageblock_B *= 4;
+   } else {
+      ok &= block.version == ISIM_TILE_PASS_BLOCK_VERSION;
+   }
+   ok &= !block.imageblock_B || isim_block_slots(block.imageblock_B);
+   if (!ok || (block.imageblock_B &&
+               !isim_block_attachments_ok(info, block.imageblock_B))) {
+      mesa_loge("isim: unsupported tile pass");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   hk_begin_rendering_with_layout(commandBuffer, info, &block);
+}
+
+/* What one tile dispatch draws. */
+struct hk_isim_tile_launch {
+   uint32_t w, h; /* the pass's tile */
+   bool strip;
+   bool helper; /* works on pixels, whatever the tile */
+};
+
+/* Why a tile dispatch with the bound pipeline is refused, or NULL. */
+static const char *
+isim_tile_dispatch_check(struct hk_cmd_buffer *cmd,
+                         const struct isim_tile_dispatch *d,
+                         struct hk_isim_tile_launch *launch)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_rendering_state *render = &gfx->render;
+   if (!d || (d->version != ISIM_TILE_DISPATCH_VERSION &&
+              d->version != ISIM_TILE_DISPATCH_ARGUMENTS_VERSION))
+      return "unknown tile dispatch version";
+   const struct hk_api_shader *vs_obj = gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_shader_info *vs =
+      vs_obj ? &vs_obj->variants[HK_VS_VARIANT_HW].info : NULL;
+   const struct isim_recipe *r =
+      vs && vs->isim_monolithic ? isim_recipe_for(vs->isim_recipe) : NULL;
+   if (!r || !r->tile)
+      return "the bound pipeline has no tile function";
+   launch->strip = r->tile_strip;
+   launch->helper = r->tile_helper;
+   if (gfx->shaders[MESA_SHADER_GEOMETRY] ||
+       gfx->shaders[MESA_SHADER_TESS_EVAL] || gfx->shaders[MESA_SHADER_MESH])
+      return "geometry, Vulkan tessellation or mesh stages are bound";
+   if (!render->cr.width || !render->cr.height)
+      return "no render pass";
+   /* A layered pass needs its tiles drawn once for each layer, and the
+    * worker's vertex program writes no layer. */
+   if (render->layer_count > 1 || render->view_mask)
+      return "a layered or multiview render pass";
+   if (MAX2(render->tilebuffer.nr_samples, 1) != 1)
+      return "a multisampled render pass";
+   /* One fragment runs one thread, so the thread grid has to be the pass's
+    * tile. tile_size counts its pixels, and the hardware has tiles of 32x32,
+    * 32x16 and 16x16 (agx_tilebuffer_set_drm_cmd). */
+   const unsigned size = render->tilebuffer.tile_size;
+   launch->w = size >= 32 * 16 ? 32 : 16;
+   launch->h = size <= 32 * 16 ? 16 : 32;
+   if (!launch->helper && (d->width != launch->w || d->height != launch->h))
+      return "threadsPerTile is not the pass's tile size";
+   /* Keep partial storage dispatches restricted to a complete, single
+    * colour surface without depth or stencil. A render area inside a larger
+    * attachment cannot use the attachment extent as its tile grid.
+    */
+   if (launch->helper) {
+      /* Its draw covers the area from the attachments' corner. */
+      if (render->area.offset.x || render->area.offset.y)
+         return "a render area away from the attachments' corner";
+   } else if (gfx->shaders_write_memory &&
+       (render->cr.width % launch->w || render->cr.height % launch->h) &&
+       (!r->tile_strip || render->area.offset.x || render->area.offset.y ||
+        render->area.extent.width != render->cr.width ||
+        render->area.extent.height != render->cr.height ||
+        render->color_att_count != 1 || !render->color_att[0].iview ||
+        render->color_att[0].vk_format != VK_FORMAT_B8G8R8A8_UNORM ||
+        render->depth_att.iview || render->stencil_att.iview ||
+        launch->w != 32 || launch->h != 32))
+      return "partial tile stores require a supported strip and a full BGRA8 pass with 32x32 tiles";
+   if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                       cmd->conditional_meta))
+      return "conditional rendering";
+   if (gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE)
+      return "a visibility result is counted";
+   if (gfx->descriptors.root.draw.pipeline_stats_flags ||
+       hk_prims_generated_addr(cmd, 0))
+      return "pipeline statistics or primitives-generated queries are active";
+   return NULL;
+}
+
+/* A Metal tile dispatch (dispatchThreadsPerTile:) with the bound native isim
+ * tile pipeline: its covering geometry drawn over the framebuffer rounded up
+ * to whole tiles (hk_isim_tile.h), no depth, stencil, bias, culling or
+ * discard, one fragment per pixel. The draw goes through hk_draw_impl() like
+ * any other, so it is ordered with the pass's draws by pixel classes (the
+ * tile function owns its pixels); the application's dynamic state is restored
+ * after it as hk_meta_end() does. */
+PUBLIC VkResult
+isim_cmd_dispatch_tile(VkCommandBuffer commandBuffer,
+                       const struct isim_tile_dispatch *d)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_isim_tile_launch launch = {0};
+   const char *why = isim_tile_dispatch_check(cmd, d, &launch);
+   if (why) {
+      if (d && launch.w)
+         mesa_loge("isim: tile dispatch {%u, %u} refused: %s (tile %ux%u)",
+                   d->width, d->height, why, launch.w, launch.h);
+      else
+         mesa_loge("isim: tile dispatch refused: %s", why);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return vk_command_buffer_get_record_result(&cmd->vk);
+
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const struct vk_dynamic_graphics_state saved = *dyn;
+   /* A helper needs a thread for each pixel, none past them. */
+   const uint32_t w = launch.helper ? gfx->render.cr.width
+                                    : ALIGN_POT(gfx->render.cr.width, launch.w);
+   const uint32_t h = launch.helper ? gfx->render.cr.height
+                                    : ALIGN_POT(gfx->render.cr.height, launch.h);
+
+   /* State that could keep a fragment of the grid from running is switched
+    * off. The draw latches all of it at once, so the order of these lines
+    * means nothing. */
+#define ISIM_TILE_SET(STATE, field, value)                                     \
+   do {                                                                        \
+      dyn->field = (value);                                                    \
+      BITSET_SET(dyn->set, MESA_VK_DYNAMIC_##STATE);                           \
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_##STATE);                         \
+   } while (0)
+   ISIM_TILE_SET(VP_VIEWPORT_COUNT, vp.viewport_count, 1);
+   ISIM_TILE_SET(VP_VIEWPORTS, vp.viewports[0],
+                 ((VkViewport){0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f}));
+   ISIM_TILE_SET(VP_SCISSOR_COUNT, vp.scissor_count, 1);
+   ISIM_TILE_SET(VP_SCISSORS, vp.scissors[0],
+                 ((VkRect2D){{0, 0}, {w, h}}));
+   ISIM_TILE_SET(DR_ENABLE, dr.enable, false);
+   ISIM_TILE_SET(RS_RASTERIZER_DISCARD_ENABLE, rs.rasterizer_discard_enable,
+                 false);
+   ISIM_TILE_SET(RS_POLYGON_MODE, rs.polygon_mode, VK_POLYGON_MODE_FILL);
+   ISIM_TILE_SET(RS_CULL_MODE, rs.cull_mode, VK_CULL_MODE_NONE);
+   ISIM_TILE_SET(RS_DEPTH_BIAS_ENABLE, rs.depth_bias.enable, false);
+   ISIM_TILE_SET(FSR, fsr.fragment_size, ((VkExtent2D){1, 1}));
+   dyn->fsr.combiner_ops[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+   dyn->fsr.combiner_ops[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+   ISIM_TILE_SET(MS_SAMPLE_MASK, ms.sample_mask,
+                 BITFIELD_MASK(MESA_VK_MAX_SAMPLES));
+   ISIM_TILE_SET(DS_DEPTH_TEST_ENABLE, ds.depth.test_enable, false);
+   ISIM_TILE_SET(DS_DEPTH_WRITE_ENABLE, ds.depth.write_enable, false);
+   ISIM_TILE_SET(DS_DEPTH_BOUNDS_TEST_ENABLE, ds.depth.bounds_test.enable,
+                 false);
+   ISIM_TILE_SET(DS_STENCIL_TEST_ENABLE, ds.stencil.test_enable, false);
+   /* An oversized triangle lost a corner of the padded grid on G15S
+    * (115 stores on 64x48). Keep the strip's vertices on the actual
+    * grid corners and never issue a fourth vertex to a v1 program.
+    */
+   ISIM_TILE_SET(IA_PRIMITIVE_TOPOLOGY, ia.primitive_topology,
+                 launch.strip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+                              : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   ISIM_TILE_SET(IA_PRIMITIVE_RESTART_ENABLE, ia.primitive_restart_enable,
+                 false);
+#undef ISIM_TILE_SET
+   dyn->generation++;
+
+   /* A strip has the grid's four corners, a list one oversized triangle. */
+   const uint32_t vertices = launch.strip ? 4 : 3;
+   gfx->isim_tile_dispatch = true;
+   hk_draw(cmd, 0, (struct agx_draw){.b = agx_3d(vertices, 1, 1)});
+   gfx->isim_tile_dispatch = false;
+   /* Never replay the tile pipeline through the cached direct draw. */
+   hk_agx3_direct_draw_fast_drop(gfx);
+
+   /* The generation moves on, never back (hk_meta_end()); everything the
+    * application set is emitted again. */
+   const uint64_t generation = dyn->generation;
+   *dyn = saved;
+   dyn->generation = generation + 1;
+   memcpy(dyn->dirty, dyn->set, sizeof(dyn->set));
+
+   return vk_command_buffer_has_error(&cmd->vk)
+             ? vk_command_buffer_get_record_result(&cmd->vk)
+             : VK_SUCCESS;
+}
+
 /* Populate the chip-specific G17P mesh VDM state template for hw_vs. */
 static bool
 hk_g17p_fill_mesh_state(const struct hk_shader *hw_vs, uint64_t object_program,
@@ -25152,7 +25862,8 @@ hk_g17p_queue_mesh_skip_link(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * takes exactly the launches it needs, one in GPU memory emits compact
  * continuation launches 1..9 and queues a batched pre-graphics skip-link job
  * so grids fitting launch 0 (<= 524,287 workgroups, Y <= 65,535) execute only
- * launch 0 on the GPU. */
+ * launch 0 on the GPU. An imported mesh program's draw is always one launch
+ * of the whole grid, up to HK_MESH_ONE_LAUNCH_WGS (hk_isim_mesh.h). */
 static void
 hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
                   const uint32_t *cpu_grid, uint32_t draw_id,
@@ -25167,13 +25878,16 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
    const bool conditional = hk_conditional_render_is_active(
       &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
 
-   const struct hk_mesh_info *mesh_info =
-      &hk_main_mesh_variant(gfx->shaders[MESA_SHADER_MESH])->info.mesh;
+   const struct hk_shader *mesh =
+      hk_main_mesh_variant(gfx->shaders[MESA_SHADER_MESH]);
+   const struct hk_mesh_info *mesh_info = &mesh->info.mesh;
+   const bool one_launch = mesh->info.isim_monolithic;
    gfx->mesh.grid = grid;
    /* A grid that fits one launch goes out as it is (hk_mesh_launch_whole()). */
    const bool whole = cpu_grid &&
-      (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] <= HK_MESH_LAUNCH_WGS &&
-      cpu_grid[1] <= HK_MESH_LAUNCH_MAX_Y;
+      hk_mesh_launch_fits(cpu_grid[0], cpu_grid[1], cpu_grid[2],
+                          one_launch ? HK_MESH_ONE_LAUNCH_WGS
+                                     : HK_MESH_LAUNCH_WGS);
    /* hk_g17p_mesh_rows() branches on mesh_whole before reading mesh_grid_addr,
     * but lower_descriptors marks the grid load ACCESS_CAN_SPECULATE so keep a
     * valid mapped address in mesh_grid_addr once initialized. */
@@ -25191,8 +25905,8 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
       desc->root.mesh_whole = whole;
       hk_root_mark_dirty(desc);
    }
-   const uint32_t launches = !cpu_grid ? HK_MESH_LAUNCHES_MAX
-      : whole ? 1
+   const uint32_t launches = one_launch || whole ? 1
+      : !cpu_grid ? HK_MESH_LAUNCHES_MAX
       : DIV_ROUND_UP((uint64_t)cpu_grid[1] * cpu_grid[2],
                      hk_mesh_launch_rows(cpu_grid[0]));
    const uint64_t pred_addr = conditional ? cmd->state.conditional.address : 0;
@@ -29089,3 +29803,5 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
    out->size = 8;
    return true;
 }
+
+#include "hk_isim_draw.h"

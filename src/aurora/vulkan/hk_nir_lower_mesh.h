@@ -32,6 +32,25 @@ hk_mesh_launch_rows(uint32_t x)
    return (per / slices) * slices;
 }
 
+/* The most mesh workgroups one gen1 launch runs: on G17P a launch of 2^20 or
+ * more runs none (G15S and G16G are taken to match). HK_MESH_LAUNCH_WGS keeps
+ * Borealis' own launches a power of two below that, and its programs rebuild
+ * their workgroup ID from the launch; a program that takes its workgroup
+ * position from the hardware alone, as an imported Apple mesh program does
+ * (hk_isim_mesh.h), sees the right position only in a launch of the whole
+ * grid, so its draw is one launch of at most this many. */
+#define HK_MESH_ONE_LAUNCH_WGS ((1u << 20) - 1)
+
+/* Whether an x by y by z grid of mesh workgroups goes out as one launch of at
+ * most `limit` workgroups as it is: y within HK_MESH_LAUNCH_MAX_Y. An empty
+ * grid fits. */
+static inline bool
+hk_mesh_launch_fits(uint32_t x, uint32_t y, uint32_t z, uint32_t limit)
+{
+   const uint64_t xy = (uint64_t)x * y;
+   return y <= HK_MESH_LAUNCH_MAX_Y && xy <= limit && xy * z <= limit;
+}
+
 /* M5 task (object) shaders on G17S. taskShader is a required feature of
  * VK_EXT_mesh_shader. The native object->mesh record
  * (child grid and payload at the SR62/SR63 payload address) needs the kernel

@@ -365,6 +365,77 @@ agx_ioto_state_pack_spectpr(enum agx_chip chip,
       AGX_IOTO_SPECTPR_SIZE, agx_ioto_state_encode_spectpr);
 }
 
+/* Geometry lives outside the anonymous fields exposed by the state packer.
+ * Set the imageblock fields after packing shared memory. Replacing
+ * an imageblock header with a shared-only header would clear f25, even if
+ * the caller restored the stride and geometry afterwards. This is a record
+ * encoder only. The program builder still owns stage and storage admission.
+ */
+bool
+agx_ioto_m5_speclm_build(enum agx_chip chip,
+                         const struct agx_ioto_g17p_imageblock *imageblock,
+                         uint32_t shared_B, void *output, size_t capacity)
+{
+   if (!output || capacity < AGX_IOTO_SPECLM_SIZE || !agx_chip_g17_m5(chip) ||
+       shared_B > 32768 || (shared_B & 63))
+      return false;
+
+   /* Keep the no-resource fast path for ordinary vertex and fragment
+    * shaders. The packer splits f18 across the first two 16-bit words.
+    */
+   uint8_t staged[AGX_IOTO_SPECLM_SIZE] = {0x07, 0, 0, 0x0c};
+   if (shared_B) {
+      struct agx_ioto_state shared = {0};
+      shared.f[0] = 3;
+      shared.f[1] = 165;
+      shared.f[18] = shared_B;
+      shared.f[24] = 1;
+      if (!agx_ioto_state_pack_speclm(chip, &shared, staged, sizeof(staged)))
+         return false;
+   }
+
+   if (imageblock) {
+      const unsigned stride = imageblock->sample_size_B;
+      const unsigned samples = imageblock->nr_samples;
+      const unsigned area = imageblock->tile_size_px;
+
+      const unsigned w = imageblock->tile_w_px, h = imageblock->tile_h_px;
+      const bool explicit_size = w || h;
+      if ((stride & 7) ||
+          (samples != 1 && samples != 2 && samples != 4 && samples != 8) ||
+          (explicit_size
+              ? (!w || !h || !stride || samples != 1 ||
+                 !area || agx_ioto_compute_imageblock_tile_px(w, h) != area)
+              : (area != 32 * 32 && area != 32 * 16 && area != 16 * 16)) ||
+          samples * area > 2048 || stride * samples * area > 65536)
+         return false;
+
+      /* Without an allocation the record keeps its no-imageblock form.
+       * Compute kernels can specify the sides independently. Their geometry
+       * index is ordered
+       * by log2(width), then log2(height), up to 1024 pixels per tile.
+       */
+      if (stride) {
+         unsigned index = area == 16 * 16 ? 42 : area == 32 * 16 ? 49 : 50;
+         if (explicit_size) {
+            const unsigned lw = (unsigned)__builtin_ctz(w);
+            index = (unsigned)__builtin_ctz(h);
+            for (unsigned i = 0; i < lw; ++i)
+               index += 11 - i;
+         }
+         staged[0] |= 0x10; /* f25, imageblock enable */
+         staged[3] = ((index & 0xf) << 4) | 0x0c;
+         staged[6] = (index >> 4) << 3;
+         staged[7] = stride;
+      }
+      staged[6] |= (samples == 8 ? 3u : samples == 4 ? 2u :
+                    samples == 2 ? 1u : 0u) << 6;
+   }
+
+   memcpy(output, staged, sizeof(staged));
+   return true;
+}
+
 /* The two-bit sample selector inside the SPECLM word. On G17P the imageblock
  * description carries log2(samples) beside the eight-byte stride, and the
  * SPECLM instruction holds that code in word 1 bits 7..8 through the table
@@ -382,8 +453,24 @@ agx_ioto_g17p_fragment_speclm_build(
    const struct agx_ioto_g17p_imageblock *imageblock, void *output,
    size_t capacity)
 {
-   if (!imageblock || !output || capacity < AGX_IOTO_SPECLM_SIZE)
+   return imageblock &&
+          agx_ioto_g17p_speclm_build(imageblock, 0, output, capacity);
+}
+
+bool
+agx_ioto_g17p_speclm_build(
+   const struct agx_ioto_g17p_imageblock *imageblock, uint32_t shared_B,
+   void *output, size_t capacity)
+{
+   if (!output || capacity < AGX_IOTO_SPECLM_SIZE || shared_B > 32768 ||
+       (shared_B & 63))
       return false;
+
+   static const struct agx_ioto_g17p_imageblock empty = {
+      .tile_size_px = 32 * 32,
+   };
+   if (!imageblock)
+      imageblock = &empty;
 
    const uint32_t samples = imageblock->nr_samples;
    const uint32_t sample_size_B = imageblock->sample_size_B;
@@ -436,6 +523,62 @@ agx_ioto_g17p_fragment_speclm_build(
       memcpy(staged + 2, &word1, sizeof(word1));
    }
 
+   /* The seed already carries the opaque geometry and f25 in bits 0..6
+    * of the second dword. Enable f24 at bit 7 and encode f18 in units of
+    * 64 bytes at bits 8..17, preserving the complete first dword.
+    */
+   if (shared_B) {
+      uint32_t tail = agx_load_le32(staged + 4);
+      agx_store_le32(staged + 4, tail | 0x80u | ((shared_B >> 6) << 8));
+   }
+
+   memcpy(output, staged, sizeof(staged));
+   return true;
+}
+
+/* A compute tile's geometry in the SPECLM record: word 1 bits 14-15 and word
+ * 2 bits 0-5, with word 2 bit 6 set, as the 32x32, 32x16 and 16x16 seeds of
+ * agx_ioto_g17p_fragment_speclm_build() carry them. The fields are opaque
+ * codes, not the sides; each of these tiles' codes is measured exact with
+ * block-slice stores of an imageblock of its size on G15S, G16G and G17P
+ * (mtlvk's block_writes). Index: [log2(w) - 3][log2(h) - 3]. */
+static const struct {
+   uint8_t word1_hi; /* word 1 bits 14-15, as byte 3 bits 6-7 */
+   uint8_t word2_lo; /* word 2 bits 0-7, as byte 4 */
+} agx_ioto_g17p_compute_tiles[3][3] = {
+   /* 8 wide: 8, 16, 32 tall */
+   {{0x40, 0x5d}, {0x40, 0x45}, {0x00, 0x55}},
+   /* 16 wide */
+   {{0x00, 0x59}, {0x00, 0x41}, {0x40, 0x49}},
+   /* 32 wide */
+   {{0x40, 0x53}, {0x00, 0x43}, {0x40, 0x4b}},
+};
+
+bool
+agx_ioto_g17p_compute_speclm_build(uint8_t sample_size_B, unsigned tile_w_px,
+                                   unsigned tile_h_px, void *output,
+                                   size_t capacity)
+{
+   if (!output || capacity < AGX_IOTO_SPECLM_SIZE || !sample_size_B ||
+       (sample_size_B & 7) || (sample_size_B >> 3) > 31 ||
+       !tile_w_px || !tile_h_px ||
+       !agx_ioto_compute_imageblock_tile_px(tile_w_px, tile_h_px) ||
+       (uint32_t)sample_size_B * tile_w_px * tile_h_px >
+          AGX_NATIVE_TILE_BUFFER_48K_BYTES)
+      return false;
+
+   const unsigned x = (unsigned)__builtin_ctz(tile_w_px) - 3;
+   const unsigned y = (unsigned)__builtin_ctz(tile_h_px) - 3;
+   uint8_t staged[AGX_IOTO_SPECLM_SIZE] = {
+      0x77, 0x00, 0x2a, agx_ioto_g17p_compute_tiles[x][y].word1_hi,
+      agx_ioto_g17p_compute_tiles[x][y].word2_lo, 0x00, 0x00, 0x00,
+   };
+   uint16_t word1;
+   memcpy(&word1, staged + 2, sizeof(word1));
+   word1 &= ~UINT16_C(0x3f80);
+   word1 |= (uint16_t)((sample_size_B >> 3) << 9);
+   word1 |= (uint16_t)agx_ioto_g17p_speclm_sample_bits(1);
+   memcpy(staged + 2, &word1, sizeof(word1));
    memcpy(output, staged, sizeof(staged));
    return true;
 }
@@ -590,15 +733,9 @@ agx_ioto_g17p_runtime_compute_tail_build_shared(
                                                   &staged))
       return false;
 
-   /* Encode `(bytes << 2) | 0x80` in the second SPECLM dword via byte-size
-    * f18 and enable f24 (supports up to 32 KiB threadgroup memory). */
-   struct agx_ioto_state speclm = {0};
-   speclm.f[18] = threadgroup_memory_size_B;
-   speclm.f[24] = 1;
-   if (!agx_ioto_state_pack_speclm(AGX_CHIP_G17P, &speclm, staged.bytes,
-                                    AGX_IOTO_SPECLM_SIZE))
+   if (!agx_ioto_g17p_speclm_build(NULL, threadgroup_memory_size_B,
+                                     staged.bytes, AGX_IOTO_SPECLM_SIZE))
       return false;
-   staged.bytes[3] |= UINT8_C(0x40);
 
    *output = staged;
    return true;

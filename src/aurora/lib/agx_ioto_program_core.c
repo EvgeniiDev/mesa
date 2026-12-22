@@ -714,12 +714,30 @@ agx_ioto_g17p_program_compose_with_preshader(
       break;
    case AGX_IOTO_G17P_PROGRAM_FRAGMENT:
    case AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT:
+   case AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT:
       if (!g17p_fragment_pixrel_compose(
-             colour_classes,
-             stage == AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT, pixrel))
+             colour_classes, stage != AGX_IOTO_G17P_PROGRAM_FRAGMENT, pixrel))
          return false;
+      /* This form consumes 7 and 8, then releases 2, 1 and 12. The loader
+       * releases the complement (GPU_METADATA_2 field 1 = 0x2f0). */
+      if (stage == AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT) {
+         if (colour_classes != 1)
+            return false;
+         pixrel[3] &= ~2u;
+      }
       protocol = pixrel;
       protocol_size = sizeof(pixrel);
+      break;
+   case AGX_IOTO_G17P_PROGRAM_OWNED_FRAGMENT:
+      /* __GPU_METADATA_2 root field 1 absent: the loader releases nothing.
+       * The fragment opens with one PIXWAIT for the gate and every class and
+       * its final PIXREL releases them (mask 0x3ff).
+       * No PIXREL record, so no class is released twice. */
+      if (!colour_classes ||
+          colour_classes >= (1u << FRAGMENT_COLOUR_PARTITIONS))
+         return false;
+      protocol = NULL;
+      protocol_size = 0;
       break;
    default:
       return false;
@@ -1061,6 +1079,8 @@ agx_ioto_m5_resource_program_compose_classes(
        (stage != AGX_IOTO_G17G_PROGRAM_VERTEX &&
         stage != AGX_IOTO_G17G_PROGRAM_FRAGMENT &&
         stage != AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT &&
+        stage != AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT &&
+        stage != AGX_IOTO_G17G_PROGRAM_OWNED_FRAGMENT &&
         stage != AGX_IOTO_G17G_PROGRAM_EOT &&
         stage != AGX_IOTO_G17G_PROGRAM_BACKGROUND &&
         stage != AGX_IOTO_G17G_PROGRAM_COMPUTE &&
@@ -1083,11 +1103,15 @@ agx_ioto_m5_resource_program_compose_classes(
 
    const size_t prefix_size = AGX_IOTO_STATE_TAIL_TYPE0_SIZE +
                              AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE;
+   /* An owned fragment's loader releases nothing (root field 1 absent): it
+    * keeps the fragment profile and ends without PIXREL, as EOT does. */
    const bool pixel_release = stage == AGX_IOTO_G17G_PROGRAM_FRAGMENT ||
                               stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT ||
+                              stage == AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT ||
                               stage == AGX_IOTO_G17G_PROGRAM_BACKGROUND;
    if (stage == AGX_IOTO_G17G_PROGRAM_FRAGMENT ||
-       stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT) {
+       stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT ||
+       stage == AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT) {
       /* HAL300 PIXREL for 0x2ff with the shader's colour classes
        * removed. Sparse targets retain their own class pair. */
       static const uint8_t release[8][6] = {
@@ -1105,6 +1129,12 @@ agx_ioto_m5_resource_program_compose_classes(
        * bit 0, encoded as bit 3 of the first PIXREL byte. */
       if (stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT)
          base[prefix_size] &= ~8u;
+      /* HAL300 puts bits 0 and 1 of the release mask at bits 3 and 4. */
+      if (stage == AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT) {
+         if (colour_classes != 1)
+            return false;
+         base[prefix_size] &= ~24u;
+      }
    }
    if (stage == AGX_IOTO_G17G_PROGRAM_BACKGROUND) {
 

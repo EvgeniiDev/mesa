@@ -40,6 +40,9 @@
 #include "hk_native_sampler.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
+#include "hk_isim_compute_abi.h"
+#include "hk_isim_ift.h"
+#include "aurora/compiler/agx3_rt_gen1_default.h"
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 #include "aurora/genxml/agx3_cmdstream.h"
@@ -118,6 +121,9 @@ hk_g17p_cs_upload_tex_pointers(struct hk_cmd_buffer *cmd,
 #define HK_G17P_LOADER_MAX_SHAPES  4u
 static_assert(HK_G17P_COMPUTE_MAX_RANGES <= HK_G17P_PATCH_MAX_RANGES,
               "patch plan capacity");
+static_assert(HK_G17P_LOADER_MAX_SHAPES + 2u * AGX3_UNIFORM_DMA_MAX_SPANS <=
+                 HK_G17P_COMPUTE_MAX_RANGES,
+              "an ordinary kernel's ranges");
 
 /* The uniform loader of a G17P launch, composed once per program, uniform
  * layout and address shape (hk_g17p_patch.h); each launch copies it with its
@@ -134,6 +140,7 @@ struct hk_g17p_loader {
    uint32_t compiler_d;
    uint32_t threadgroup_memory_size_B;
    uint16_t imageblock_stride_B;
+   uint8_t imageblock_tile_w_px, imageblock_tile_h_px;
    uint32_t constant_program_size;
    uint16_t nr_gprs;
    bool compiler_d_valid;
@@ -178,6 +185,26 @@ hk_m5_compute_program_desc_set_device(
    desc->usc_clusters = dev->dev.params.num_clusters_total;
 }
 
+/* An M5 kernel's imageblock: one block of single-sample texels in the tile
+ * of hk_shader_info::isim_imageblock_tile (32x32 for every other kernel), as
+ * the native AGX3 launch describes it (agx3_compute_program.c). Strides and
+ * tiles the program builder cannot encode leave fields it refuses. */
+static struct agx_ioto_g17p_imageblock
+hk_m5_compute_imageblock(const struct hk_shader *s)
+{
+   const unsigned stride = ALIGN_POT((unsigned)s->b.info.imageblock_stride, 8u);
+   if (!stride)
+      return (struct agx_ioto_g17p_imageblock){0};
+   return (struct agx_ioto_g17p_imageblock){
+      .sample_size_B = stride <= 248 ? (uint8_t)stride : 1,
+      .nr_samples = 1,
+      .tile_size_px = agx_ioto_compute_imageblock_tile_px(
+         s->info.isim_imageblock_tile[0], s->info.isim_imageblock_tile[1]),
+      .tile_w_px = s->info.isim_imageblock_tile[0],
+      .tile_h_px = s->info.isim_imageblock_tile[1],
+   };
+}
+
 static bool
 hk_m5_compute_program_generate(const struct hk_device *dev,
                                struct agx3_g17p_graphics_program_desc *desc,
@@ -206,6 +233,7 @@ hk_m5_loader_matches(const struct hk_m5_compute_loader *l,
        a->scratch_size != d->scratch_size || a->nr_gprs != d->nr_gprs ||
        a->compiler_d_valid != d->compiler_d_valid || a->compiler_d != d->compiler_d ||
        a->threadgroup_memory_size_B != d->threadgroup_memory_size_B ||
+       memcmp(&a->imageblock, &d->imageblock, sizeof(a->imageblock)) ||
        a->uniform_range_count != d->uniform_range_count ||
        d->fragment || d->writes_sample_mask || d->colour_classes ||
        d->preloaded_root || d->patchable ||
@@ -341,6 +369,8 @@ hk_g17p_loader_matches(const struct hk_g17p_loader *l,
        l->compiler_d != d->compiler_d ||
        l->threadgroup_memory_size_B != d->threadgroup_memory_size_B ||
        l->imageblock_stride_B != d->imageblock_stride_B ||
+       l->imageblock_tile_w_px != d->imageblock_tile_w_px ||
+       l->imageblock_tile_h_px != d->imageblock_tile_h_px ||
        l->launch_sources.ti_spill_bytes != d->launch_sources.ti_spill_bytes ||
        l->launch_sources.ti_largest_ipr_bytes !=
           d->launch_sources.ti_largest_ipr_bytes ||
@@ -403,6 +433,8 @@ hk_g17p_loader_create(struct hk_device *dev,
       .compiler_d = desc->compiler_d,
       .threadgroup_memory_size_B = desc->threadgroup_memory_size_B,
       .imageblock_stride_B = desc->imageblock_stride_B,
+      .imageblock_tile_w_px = desc->imageblock_tile_w_px,
+      .imageblock_tile_h_px = desc->imageblock_tile_h_px,
       .constant_program_size = desc->constant_program.code_size,
       .nr_gprs = desc->nr_gprs,
       .compiler_d_valid = desc->compiler_d_valid,
@@ -1482,6 +1514,9 @@ hk_g17p_compute_uniform_ranges(
                                s->info.agx3_indexed_sampler_valid)))
       return false;
 
+   if (unlikely(s->info.isim_compute))
+      return hk_isim_compute_ranges(cmd, s, ranges, range_count);
+
    /* Ordinary compute pipelines, including meta, publish their uniform DMA
     * spans here on chips with direct compute uniform DMA (native AGX3 and
     * AGX3D+HAL300). Geometry, tessellation and other compute-stage programs
@@ -1714,6 +1749,8 @@ hk_g17p_linked_program_desc(const struct hk_device *dev, struct hk_shader *s,
       .threadgroup_memory_size_B =
          hk_shared_bytes(s),
       .imageblock_stride_B = s->b.info.imageblock_stride,
+      .imageblock_tile_w_px = s->info.isim_imageblock_tile[0],
+      .imageblock_tile_h_px = s->info.isim_imageblock_tile[1],
       .launch_sources = launch_sources,
       .ldshdr_f1 = kind,
       .constant_program = constant_program,
@@ -1742,6 +1779,112 @@ hk_g17p_build_compute_program_raw(
                               out);
 }
 
+/* Whether an Apple-compiled ray-tracing kernel has linked intersection
+ * functions, which its command launches from a table of its own. */
+static bool
+hk_isim_links_intersection(const struct hk_shader *s)
+{
+   if (!s || !s->b.info.uses_ray_traversal || !s->info.isim_compute)
+      return false;
+   const struct isim_compute *c = isim_compute_for(s->info.isim_compute);
+   return c && c->ntables;
+}
+
+/* This dispatch's copy of the Apple intersection table, with the kernel's
+ * linked leaf in every slot of its class, or 0. The leaf is a complete
+ * program with registers and uniforms of its own, so it gets its own USC
+ * program. The copy belongs to the command: nothing else changes it. */
+static uint64_t
+hk_isim_bind_ift(struct hk_cmd_buffer *cmd, struct hk_shader *s)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct isim_compute *c = isim_compute_for(s->info.isim_compute);
+   static_assert(HK_M5_RT_POOL_B == HK_ISIM_IFT_BYTES && HK_M5_RT_BLOCK_B == 128 &&
+                 HK_M5_RT_FIRST_BLOCK == 1 && HK_M5_RT_TRI_SLOT_BASE == 0 &&
+                 HK_M5_RT_AABB_SLOT_BASE == 64 * 8 &&
+                 HK_M5_RT_TRI_SLOT_COUNT == HK_ISIM_IFT_CLASS_ENTRIES &&
+                 HK_M5_RT_AABB_SLOT_COUNT == HK_ISIM_IFT_CLASS_ENTRIES &&
+                 AGX3_RT_GEN1_IFT_BYTES == HK_ISIM_IFT_BYTES, "intersection table layout");
+   const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+   struct agx_bo *source = m5 ? dev->m5_rt.apple_pool : dev->gen1_rq_ift;
+   const uint8_t *table = source ? agx_bo_map(source) : NULL;
+   if (!c || !c->ntables || !s->bo || !table)
+      return 0;
+   if (!m5)
+      table += AGX3_RT_GEN1_IFT_BYTES; /* the second table: Apple's packets */
+
+   /* The bound table: a word per function, then 31 buffer addresses
+    * (tests/metal/native/rt_layout.md). Bound addresses are pushed 2^31 low. */
+   const struct isim_intersection_leaf *leaf = &c->leaf;
+   const unsigned slot = isim_cs_buffer(c, c->tables[0]) - c->buffers;
+   uint64_t buffers;
+   memcpy(&buffers, (uint8_t *)cmd->state.cs.descriptors.root.push + 8 * slot, 8);
+   buffers += (UINT64_C(1) << 31) + 8 * c->nfunc;
+   if ((buffers & 7) || buffers > (UINT64_C(1) << 48) - 8 * 31)
+      return 0;
+
+   const uint64_t shader = hk_shader_code_va(s) + c->size - leaf->size;
+   const uint64_t literals = hk_pool_upload(cmd, leaf->literals, leaf->literal_bytes, 16);
+   struct hk_ioto_reservation r;
+   uint64_t program;
+   if (!literals)
+      return 0;
+   if (m5) {
+      const uint64_t base = dev->m5_rt.stacks_end;
+      struct agx3_ioto_uniform_range ranges[2 + ISIM_CS_MAX_LEAF_BUFFERS];
+      ranges[0] = (struct agx3_ioto_uniform_range){
+         .address = hk_pool_upload(cmd, &base, sizeof(base), 8), .size_halfs = 4,
+      };
+      for (unsigned i = 0; i < leaf->nbuf; i++) {
+         ranges[1 + i] = (struct agx3_ioto_uniform_range){
+            .start_halfs = 4 * (i + 1), .size_halfs = 4,
+            .address = buffers + 8 * leaf->buffers[i],
+         };
+      }
+      ranges[1 + leaf->nbuf] = (struct agx3_ioto_uniform_range){
+         .start_halfs = 4 * (leaf->nbuf + 1), .size_halfs = leaf->literal_bytes / 2,
+         .address = literals,
+      };
+      struct agx3_g17p_graphics_program out;
+      if (!ranges[0].address ||
+          !hk_cmd_reserve_ioto_program(cmd, sizeof(out.bytes), "M5 intersection function", &r))
+         return 0;
+      const struct agx3_g17p_graphics_program_desc desc = {
+         .program_va = r.va,
+         .shader_va = shader,
+         .shader_binary_size = leaf->size, .nr_gprs = leaf->gprs,
+         .compiler_d_valid = true, .compiler_d = 0,
+         .uniform_ranges = ranges, .uniform_range_count = 2 + leaf->nbuf,
+         .usc_clusters = dev->dev.params.num_clusters_total,
+      };
+      if (!agx3_g17g_compute_program_generate(dev->dev.chip, &desc, &out))
+         return 0;
+      memcpy(r.map, out.bytes, out.length);
+      program = hk_cmd_publish_ioto_program(cmd, &r, out.length);
+   } else {
+      uint8_t out[HK_ISIM_GEN1_LEAF_BYTES];
+      size_t length;
+      if (!hk_cmd_reserve_ioto_program(cmd, sizeof(out), "GEN1 intersection function", &r) ||
+          !hk_isim_gen1_leaf_program(leaf, r.va, shader, buffers, literals, out, &length))
+         return 0;
+      memcpy(r.map, out, length);
+      program = hk_cmd_publish_ioto_program(cmd, &r, length);
+   }
+   if (!program)
+      return 0;
+
+   struct agx_ptr pool = hk_pool_alloc(cmd, HK_ISIM_IFT_BYTES, HK_ISIM_IFT_BYTES);
+   if (!pool.cpu || (pool.gpu & (HK_ISIM_IFT_BYTES - 1)))
+      return 0;
+   uint8_t copy[HK_ISIM_IFT_BYTES];
+   memcpy(copy, table, sizeof(copy));
+   if (!hk_isim_ift_launch(copy, leaf->triangles, program))
+      return 0;
+   memcpy(pool.cpu, copy, sizeof(copy));
+   hk_cmd_buffer_retain_bo(cmd, s->bo);
+   return pool.gpu;
+}
+
 static bool
 hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               struct hk_shader *s,
@@ -1763,6 +1906,7 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              kind == AGX3_G17P_GRID_HELPER_LDSHDR_F1);
    const bool cache_eligible =
       !internal_graphics && !s->b.info.uses_ray_traversal &&
+      !s->info.isim_compute &&
       kind != AGX3_G17P_GRID_HELPER_LDSHDR_F1 &&
       cmd->state.cs.descriptors.push_dirty == 0;
    struct hk_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;
@@ -1869,7 +2013,30 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return false;
    }
 
-   if(s->b.info.uses_ray_traversal && hk_cmd_buffer_device(cmd)->gen1_native_rq) {
+   if (s->b.info.uses_ray_traversal && s->info.isim_compute) {
+      /* Apple-compiled ray tracing: hk_isim_compute_ranges() put the runtime
+       * words in the kernel's own pointer table. Only the kick is left: the
+       * matching SCS layout and the Apple intersection programs. */
+      const bool compact = s->info.agx3b_gen1_rq_compact;
+      if (!cs || !dev->gen1_native_rq || !dev->gen1_rq_instances ||
+          (!compact && !dev->gen1_rq_candidates) ||
+          (cs->gen1_native_rq &&
+           (!cs->gen1_apple_rq || cs->gen1_native_rq_compact != compact))) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return false;
+      }
+      if (hk_isim_links_intersection(s)) {
+         /* A command of its own (hk_cmd_buffer_agx3b_rq_profile_cs()). */
+         cs->gen1_apple_ift = cs->gen1_native_rq ? 0 : hk_isim_bind_ift(cmd, s);
+         if (!cs->gen1_apple_ift) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return false;
+         }
+      }
+      cs->gen1_native_rq = true;
+      cs->gen1_native_rq_compact = compact;
+      cs->gen1_apple_rq = true;
+   } else if(s->b.info.uses_ray_traversal && hk_cmd_buffer_device(cmd)->gen1_native_rq) {
       struct hk_device *dev=hk_cmd_buffer_device(cmd);
       if((internal_graphics && !dev->gen1_native_graphics_rq) ||
          range_count>=HK_G17P_COMPUTE_MAX_RANGES) {
@@ -1890,7 +2057,8 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       const bool rq_compact =
          s->info.agx3b_gen1_rq_compact && dev->gen1_rq_instances;
-      if (!cs || (cs->gen1_native_rq && cs->gen1_native_rq_compact != rq_compact)) {
+      if (!cs || (cs->gen1_native_rq &&
+                  (cs->gen1_apple_rq || cs->gen1_native_rq_compact != rq_compact))) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
@@ -2710,7 +2878,7 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       return;
    cs = hk_cmd_buffer_m5_window_cs(cmd, target, cs, false,
                                    prog->b.workgroup.x * prog->b.workgroup.y *
-                                      prog->b.workgroup.z);
+                                      prog->b.workgroup.z, false, false);
    if (!cs)
       return;
    if (unlikely(cs->pending_indirect.size))
@@ -3013,6 +3181,15 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
 }
 
 
+static bool
+hk_m5_apple_query(const struct hk_shader *s)
+{
+   if (!s->b.info.uses_ray_traversal || !s->info.isim_compute)
+      return false;
+   const struct isim_compute *c = isim_compute_for(s->info.isim_compute);
+   return c && c->rt_driver_bytes == ISIM_CS_RT_M5_QUERY_BYTES;
+}
+
 __attribute__((hot)) void
 hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                       struct hk_shader *s, struct agx_grid grid,
@@ -3038,6 +3215,18 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!agx_is_indirect(grid) &&
        (!grid.count[0] || !grid.count[1] || !grid.count[2]))
       return;
+
+   /* Apple-compiled ray queries (hk_isim_compute.h) keep RIA3's ray-packet
+    * layout: hk_isim_compute_ranges() puts their runtime words in their own
+    * pointer table, and their command binds the Apple table
+    * (hk_m5_rt_fill_compute()). One command binds one table. */
+   const bool rq_apple = s->b.info.uses_ray_traversal && s->info.isim_compute;
+   const bool query = hk_m5_apple_query(s);
+   if (s->b.info.uses_ray_traversal &&
+       ((rq_apple && !dev->m5_rt.apple_pool) ||
+        (query && !dev->m5_rt.apple_query_pool) ||
+        (cs->m5_native_rq && (cs->m5_rq_apple != rq_apple || cs->m5_apple_query != query))))
+      goto refused;
 
    if (s->b.info.uses_matrix16) {
       if (!(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX))
@@ -3076,7 +3265,14 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !hk_m5_compute_uniform_dma_ranges(cmd, s, root, ranges,
                                          ARRAY_SIZE(ranges), &count))
       goto refused;
-   if (s->b.info.uses_ray_traversal && dev->m5_rt.enabled) {
+   uint64_t ift = 0;
+   if (rq_apple && hk_isim_links_intersection(s)) {
+      /* A command of its own (hk_cmd_buffer_m5_window_cs()). */
+      ift = cs->m5_native_rq ? 0 : hk_isim_bind_ift(cmd, s);
+      if (!ift)
+         goto refused;
+   }
+   if (s->b.info.uses_ray_traversal && dev->m5_rt.enabled && !rq_apple) {
       if (!dev->m5_rt.as_table_uniform || count >= ARRAY_SIZE(ranges))
          goto refused;
       ranges[count++] = (struct agx3_ioto_uniform_range){
@@ -3109,6 +3305,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                          (uint32_t)s->b.info.agx3_preamble_staging_halfs * 2),
       .threadgroup_memory_size_B = s->b.info.local_size
          ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u)) : 0,
+      .imageblock = hk_m5_compute_imageblock(s),
    };
    if (s->b.info.has_preamble) {
       if (internal || !s->bo || !s->bo->va ||
@@ -3222,6 +3419,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               desc.threadgroup_memory_size_B,
                               local[0] * local[1] * local[2]);
       cs->m5_native_rq |= s->b.info.uses_ray_traversal;
+      if (s->b.info.uses_ray_traversal)
+         cs->m5_rq_apple = rq_apple;
+      cs->m5_apple_query |= query;
+      cs->m5_apple_ift |= ift;
       cs->stats.cmds++;
       return;
    }
@@ -3341,6 +3542,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                            desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
    cs->m5_native_rq |= s->b.info.uses_ray_traversal;
+   if (s->b.info.uses_ray_traversal)
+      cs->m5_rq_apple = rq_apple;
+   cs->m5_apple_query |= query;
+   cs->m5_apple_ift |= ift;
    cs->stats.cmds++;
    return;
 refused:
@@ -4570,6 +4775,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .compiler_d_valid = s->b.info.agx3_staging_known,
          .compiler_d = compiler_d,
          .threadgroup_memory_size_B = threadgroup_bytes,
+         .imageblock = g18 ? (struct agx_ioto_g17p_imageblock){0}
+                           : hk_m5_compute_imageblock(s),
       };
       struct agx3_g17p_graphics_program program;
       bool generated = false;
@@ -7533,7 +7740,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    }
    cs = hk_cmd_buffer_agx3b_rq_profile_cs(
       cmd, &cmd->current_cs.cs, cs, selected->b.info.uses_ray_traversal,
-      selected->info.agx3b_gen1_rq_compact);
+      selected->info.agx3b_gen1_rq_compact, selected->info.isim_compute != 0,
+      hk_isim_links_intersection(selected));
    if (!cs) {
       cmd->state.cs.lazy_unsplit_local[0] = 0;
       cmd->state.cs.lazy_unsplit_local[1] = 0;
@@ -7555,7 +7763,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    cs = hk_cmd_buffer_m5_window_cs(cmd, &cmd->current_cs.cs, cs,
                                    selected->b.info.uses_ray_traversal ||
                                       cmd->m5_rt_capture,
-                                   m5_window_threads);
+                                   m5_window_threads, hk_m5_apple_query(selected),
+                                   hk_isim_links_intersection(selected));
    if (!cs) {
       cmd->state.cs.lazy_unsplit_local[0] = 0;
       cmd->state.cs.lazy_unsplit_local[1] = 0;

@@ -276,6 +276,21 @@ struct hk_shader_info {
    bool agx3b_gen1_rq_compact;
    /* HK_ROOT_READS_* classes of root bytes the shader may read. */
    uint8_t agx3_root_reads;
+   /* A complete Metal program from Apple's compiler (hk_isim_render.h), with
+    * its own ID fetch or pixel export. Do not splice Mesa prologs or epilogs
+    * into its text. isim_recipe, or isim_compute for a kernel, is its recipe. */
+   bool isim_monolithic;
+   bool isim_owns_class_1;
+   /* The fragment owns every pixel class (ISIM_RECIPE_OWNS_PIXEL): its
+    * loader has no PIXREL. */
+   bool isim_owns_pixel;
+   uint16_t isim_compute; /* hk_isim_compute.h recipe id */
+   /* The tile an isim compute kernel's imageblock is laid out in, width
+    * and height in pixels; 0 by 0 is the 32x32 tile (isim_create_compute_tile). */
+   uint8_t isim_imageblock_tile[2];
+   /* The fragment reads ISIM_LOAD_DEPTH_RANGE: rebuild it when viewports change. */
+   bool isim_depth_range;
+   uint16_t isim_recipe;
    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
     * Non-constant dynamic-buffer indexing sets HK_ROOT_READS_DYNAMIC_BUFFERS. */
    uint64_t agx3_dynbuf_reads;
@@ -1737,7 +1752,7 @@ bool hk_tes_ray_queries_in_compute(const struct hk_device *dev);
 /* Lower a G17P task shader, after hk_lower_nir(), to the compute kernel of
  * the software task stage. */
 void hk_g17p_lower_task_kernel(nir_shader *nir);
-nir_shader *hk_build_predicated_mesh_object(enum agx_chip chip);
+nir_shader *hk_build_predicated_mesh_object(enum agx_chip chip, bool one_launch);
 nir_shader *hk_build_task_mesh_object(enum agx_chip chip);
 
 /* Lower provably non-overflowing 32-bit scalar uadd_sat(term, k) to iadd.nuw. */

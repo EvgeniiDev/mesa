@@ -426,6 +426,33 @@ test_m5_window(void)
      hk_pack_plan(members, 2, &window, runs, &packed, &total) == 1 &&
         runs[0].count == 2);
 
+   first_cs(big)->m5_max_workgroup_threads = 32;
+   first_cs(big)->m5_native_rq = true;
+   first_cs(big)->m5_rq_apple = true;
+   first_cs(big)->m5_apple_query = true;
+   hk_pack_describe_submit(members, device(), &q->sync, rq_fits_big, 3,
+                           terminate, false);
+   T("M5 window: native and Apple callback pools stay apart",
+     runs_are(runs, hk_pack_plan(members, 3, &window, runs, &packed, &total),
+              1, (unsigned[]){0}, (unsigned[]){2}));
+   first_cs(rq)->m5_rq_apple = true;
+   T("M5 window: a plain member cannot join two different Apple layouts",
+     runs_are(runs, hk_pack_plan(members, 3, &window, runs, &packed, &total),
+              1, (unsigned[]){0}, (unsigned[]){2}));
+   first_cs(rq)->m5_apple_query = true;
+   T("M5 window: identical Apple query layouts can share a packet",
+     runs_are(runs, hk_pack_plan(members, 3, &window, runs, &packed, &total),
+              1, (unsigned[]){0}, (unsigned[]){3}));
+   first_cs(rq)->m5_apple_query = first_cs(big)->m5_apple_query = false;
+   first_cs(big)->m5_apple_ift = 0x10000004000ull;
+   T("M5 window: a command's own intersection table stays apart",
+     runs_are(runs, hk_pack_plan(members, 3, &window, runs, &packed, &total),
+              1, (unsigned[]){0}, (unsigned[]){2}));
+   first_cs(rq)->m5_apple_ift = 0x10000008000ull;
+   T("M5 window: two commands with their own tables stay apart",
+     runs_are(runs, hk_pack_plan(members, 3, &window, runs, &packed, &total),
+              1, (unsigned[]){0}, (unsigned[]){2}));
+
    T("M5 window: the rule itself",
      hk_m5_rt_window_holds(0, true, 1024) &&
         hk_m5_rt_window_holds(768, false, 1024) &&

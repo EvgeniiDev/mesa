@@ -24,6 +24,7 @@
 #include "aurora/compiler/agx3_rt_gen1_instance_push.h"
 #include "aurora/compiler/agx3_rt_gen1_clique.h"
 #include "aurora/compiler/agx3_rt_gen1_runtime_tables.h"
+#include "hk_gen1_apple_ift.h"
 #include "util/u_dl.h"
 #include "util/cache_ops.h"
 #include "hk_agx3_as_layout.h"
@@ -56,6 +57,10 @@ static const uint32_t encode_spv[] = {
 
 static const uint32_t write_spv[] = {
 #include "bvh/hk_bvh_write.spv.h"
+};
+
+static const uint32_t isim_instances_spv[] = {
+#include "bvh/hk_isim_instances.spv.h"
 };
 
 static const uint32_t soft_copy_spv[] = {
@@ -801,6 +806,33 @@ hk_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR h
    vk_common_DestroyAccelerationStructureKHR(device, handle, alloc);
 }
 
+/* The GEN1 id of the structure whose image starts at address, when its
+ * traversal base is the image itself (a 16 KiB-aligned structure). Apple's
+ * compiled ray-tracing code takes an AS as this id, reads the base from the
+ * AS table and loads the structure's bounds from base + 80: a window base
+ * (hk_gen1_as_window_assign()) holds only a forwarding node there, so a
+ * structure with one gets UINT32_MAX. 0 if no structure starts there. */
+uint32_t
+hk_gen1_as_id_at(struct hk_device *dev, uint64_t address)
+{
+   uint32_t id = 0;
+   if (!dev->g17p_native_as || !dev->gen1_as_lock_ready || !address)
+      return 0;
+   simple_mtx_lock(&dev->gen1_as_lock);
+   uint32_t index = 0;
+   util_dynarray_foreach(&dev->gen1_ases, struct hk_gen1_as_slot, slot) {
+      if (slot->as && hk_gen1_as_bound_va(slot->as) == address) {
+         id = slot->base == address &&
+                    !(address % LIBAGX_GEN1_AS_BASE_ALIGNMENT)
+                 ? hk_gen1_as_index_to_id(index) : UINT32_MAX;
+         break;
+      }
+      ++index;
+   }
+   simple_mtx_unlock(&dev->gen1_as_lock);
+   return id;
+}
+
 uint64_t
 hk_gen1_upload_as_table(struct hk_cmd_buffer *cmd)
 {
@@ -809,7 +841,7 @@ hk_gen1_upload_as_table(struct hk_cmd_buffer *cmd)
 }
 
 static_assert(sizeof(struct hk_agx3_leaf_job) == 64, "native node job ABI");
-static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");
+static_assert(sizeof(struct hk_agx3_leaf_args) == 48, "native node push ABI");
 static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "native envelope job ABI");
 static_assert(sizeof(struct hk_agx3_envelope_args) == 64, "native envelope push ABI");
 /* The GEN1 layout: the plan state, then the node encoding dispatch arguments
@@ -3934,7 +3966,7 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    if (!dev->gen1_rq_code_alias) goto fail;
    dev->gen1_rq_code = agx_bo_create(&dev->dev, 11108352, 0x4000,
       AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK, "Gen1 ray query programs");
-   dev->gen1_rq_ift = agx_bo_create(&dev->dev, 0x4000, 0x4000,
+   dev->gen1_rq_ift = agx_bo_create(&dev->dev, 2 * AGX3_RT_GEN1_IFT_BYTES, 0x4000,
       AGX_BO_WRITEBACK, "Gen1 intersection table");
    if (!dev->gen1_rq_code || !dev->gen1_rq_ift) goto fail;
    uint8_t *code = agx_bo_map(dev->gen1_rq_code);
@@ -4059,9 +4091,11 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
           !hk_gen1_rq_generated_slot_matches(code, rows, slot, body, body_length, table, table_length))
          goto fail;
    }
+   if (!hk_gen1_apple_ift(code, rows, ift))
+      goto fail;
    if (util_has_cache_ops()) {
       util_flush_range(code, 11108352);
-      util_flush_range(ift, 0x4000);
+      util_flush_range(ift, 2 * AGX3_RT_GEN1_IFT_BYTES);
    }
    for (unsigned i = 0; i < AGX3_RT_GEN1_RUNTIME_MAP_ROWS; i++) {
       uint64_t *r = dev->gen1_rq_maps + 3 * i;
@@ -4450,6 +4484,163 @@ hk_CmdBuildAccelerationStructuresKHR(
 
    hk_cmd_build_acceleration_structures(commandBuffer, infoCount, pInfos,
                                         ppBuildRangeInfos, NULL, NULL);
+}
+
+/* A build or update of a bounding-box structure with a Metal intersection
+ * function table offset for each geometry. Vulkan has no such offset, so the
+ * M5 encoder reads them from this call's array into the leaf records. The
+ * other chips' records have no known place for one. */
+PUBLIC VkResult
+isim_cmd_build_boxes(VkCommandBuffer commandBuffer,
+                     const VkAccelerationStructureBuildGeometryInfoKHR *info,
+                     const VkAccelerationStructureBuildRangeInfoKHR *ranges,
+                     const uint32_t *offsets);
+
+PUBLIC VkResult
+isim_cmd_build_boxes(VkCommandBuffer commandBuffer,
+                     const VkAccelerationStructureBuildGeometryInfoKHR *info,
+                     const VkAccelerationStructureBuildRangeInfoKHR *ranges,
+                     const uint32_t *offsets)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!dev->m5_native_as || !info || !ranges ||
+       !offsets || !info->geometryCount || !info->pGeometries ||
+       info->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   for (uint32_t i = 0; i < info->geometryCount; ++i) {
+      if (info->pGeometries[i].geometryType != VK_GEOMETRY_TYPE_AABBS_KHR ||
+          offsets[i] >= 1u << 24)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+
+   const uint64_t array =
+      hk_pool_upload(cmd, offsets, sizeof(*offsets) * info->geometryCount, 4);
+   if (!array)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   cmd->state.isim_box_offsets = array;
+   hk_CmdBuildAccelerationStructuresKHR(commandBuffer, 1, info, &ranges);
+   cmd->state.isim_box_offsets = 0;
+   return cmd->vk.record_result;
+}
+
+/* The runtime reserves a VkAccelerationStructureInstanceKHR array in its
+ * scratch range, separate from the KHR scratch. It keeps every BLAS alive
+ * and checks the GPU validation word when the command buffer retires. */
+PUBLIC VkResult
+isim_cmd_build_instances(VkCommandBuffer commandBuffer,
+                         const VkAccelerationStructureBuildGeometryInfoKHR *info,
+                         const VkAccelerationStructureBuildRangeInfoKHR *range,
+                         uint64_t descriptors, uint64_t stride, uint32_t user_id,
+                         const uint64_t *blases, uint32_t blas_count, uint64_t error);
+
+/* The same, and sets the word at mark if a triangle of some instance can reach
+ * a traversal non-opaque: only the GPU sees the instances' options. kinds has
+ * the HK_ISIM_BLAS_* bits of each structure. */
+PUBLIC VkResult
+isim_cmd_build_marked_instances(VkCommandBuffer commandBuffer,
+                                const VkAccelerationStructureBuildGeometryInfoKHR *info,
+                                const VkAccelerationStructureBuildRangeInfoKHR *range,
+                                uint64_t descriptors, uint64_t stride, uint32_t user_id,
+                                const uint64_t *blases, uint32_t blas_count, uint64_t error,
+                                const uint8_t *kinds, uint64_t mark);
+
+PUBLIC VkResult
+isim_cmd_build_instances(VkCommandBuffer commandBuffer,
+                         const VkAccelerationStructureBuildGeometryInfoKHR *info,
+                         const VkAccelerationStructureBuildRangeInfoKHR *range,
+                         uint64_t descriptors, uint64_t stride, uint32_t user_id,
+                         const uint64_t *blases, uint32_t blas_count, uint64_t error)
+{
+   return isim_cmd_build_marked_instances(commandBuffer, info, range, descriptors, stride,
+                                          user_id, blases, blas_count, error, NULL, 0);
+}
+
+PUBLIC VkResult
+isim_cmd_build_marked_instances(VkCommandBuffer commandBuffer,
+                                const VkAccelerationStructureBuildGeometryInfoKHR *info,
+                                const VkAccelerationStructureBuildRangeInfoKHR *range,
+                                uint64_t descriptors, uint64_t stride, uint32_t user_id,
+                                const uint64_t *blases, uint32_t blas_count, uint64_t error,
+                                const uint8_t *kinds, uint64_t mark)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool m5 = dev->m5_native_as && agx_chip_g17_m5(dev->dev.chip);
+   if ((!dev->gen1_rq_instances && !m5) || !info || !range || !range->primitiveCount ||
+       info->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ||
+       info->geometryCount != 1 || !info->pGeometries ||
+       info->pGeometries->geometryType != VK_GEOMETRY_TYPE_INSTANCES_KHR ||
+       !descriptors || user_id > 1 || stride < 64 + 4 * user_id || stride % 4 ||
+       !blases || !blas_count || blas_count > UINT32_MAX / 8 || !error ||
+       !kinds != !mark)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dstAccelerationStructure);
+   struct hk_isim_instance_args args = {
+      .descriptors = descriptors, .stride = stride,
+      .instances = info->pGeometries->geometry.instances.data.deviceAddress,
+      .tlas = hk_as_native_va(dst), .size = dst->size,
+      .error = error, .count = range->primitiveCount,
+      .blas_count = blas_count, .user_id = user_id, .mark = mark,
+   };
+   const uint32_t id = m5 ? hk_m5_as_id_at(dev, args.tlas)
+                          : hk_gen1_as_id_at(dev, args.tlas);
+   if (!args.instances || !id || id == UINT32_MAX ||
+       args.size < 192 + 16ull * args.count)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (m5) {
+      /* The KHR builder needs Vulkan addresses. RIA3 needs M5 table IDs,
+       * including in the original-order pointer pairs. Resolve the live
+       * mappings now, then match them to the GPU-built records in pass 1.
+       * A pending binding or an image rounded up to 1 KiB cannot be used. */
+      struct agx_ptr ids = hk_pool_alloc(cmd, 4 * blas_count, 4);
+      if (!ids.cpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      for (uint32_t i = 0; i < blas_count; ++i) {
+         const uint32_t blas_id = hk_m5_as_id_at(dev, blases[i]);
+         if (!blas_id || blas_id == UINT32_MAX)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+         ((uint32_t *)ids.cpu)[i] = blas_id;
+      }
+      args.m5_blas_ids = ids.gpu;
+   }
+   struct agx_ptr table = hk_pool_alloc(cmd, 8 * blas_count, 8);
+   if (!table.cpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   for (uint32_t i = 0; i < blas_count; ++i) {
+      if (blases[i] & 3 || (kinds && kinds[i] > 3))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      ((uint64_t *)table.cpu)[i] = blases[i] | (kinds ? kinds[i] : 0);
+   }
+   args.blases = table.gpu;
+
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+   VkResult result = get_pipeline_spv(dev, "hk-isim-instances", isim_instances_spv,
+                                      sizeof(isim_instances_spv), sizeof(args),
+                                      &pipeline, &layout);
+   if (result != VK_SUCCESS)
+      return result;
+
+   hk_copy_pending_drain(cmd);
+   for (args.pass = 0; args.pass < 2; ++args.pass) {
+      struct hk_meta_save save;
+      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+      vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                 0, sizeof(args), &args);
+      hk_cmd_dispatch_unaligned(commandBuffer, args.count, 1, 1);
+      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      if (!args.pass) {
+         vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+         hk_CmdBuildAccelerationStructuresKHR(commandBuffer, 1, info, &range);
+         vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+      }
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return cmd->vk.record_result;
+   }
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL

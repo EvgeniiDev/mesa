@@ -10,8 +10,8 @@
  * memory or barriers, CPU readback or global allocation.
  *
  * Procedural leaves pack 48-byte bounding-box records in the child region
- * (marker 0x18, min at +4, max at +16, geometry id/opaque bit at +28,
- * primitive id at +32; root word0 bits 5..7 class 4 = 48-byte stride).
+ * (marker 0x18 under Metal's intersection function table offset, min at +4,
+ * max at +16, geometry id/opaque bit at +28, primitive id at +32; root word0 bits 5..7 class 4 = 48-byte stride).
  */
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -187,11 +187,20 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
    uint word = 0u;
    uint high = 0u;
    /* Word0 bits 5..7 select record stride (class 5 = 64B triangle, class 7 =
-    * 128B instance, class 4 = 48B AABB). Non-QTB leaves have slot capacity 0
-    * and must use indexed lane mode (bit 0); count mode rejects capacity 0
-    * and breaks multi-AABB clusters. */
+    * 128B instance, class 4 = 48B AABB). A triangle leaf adds its QTB block
+    * capacity in bits 1..4, and its records follow the blocks. An AABB leaf
+    * has no blocks: capacity 0, records packed from the child slot.
+    *
+    * AABB leaves leave bit 0 clear. Measured on M5 (G17S) with Metal-compiled
+    * intersection functions: 0x80 returns the right record with 1, 2, 5 and
+    * 100 AABBs when the ray starts in the structure, and with 1 and 5 behind
+    * an instance. 0x81 hits behind an instance, but misses every AABB when
+    * the ray starts in the structure. A nonzero capacity (0x82, or the AABB
+    * count) fails in both places. An October 2026 test with 0x80 saw
+    * record 0 for every lane; it ran a different set of intersection
+    * programs, and which difference mattered is not known. */
    if (t == 0)
-      word = (instances ? 0xe1u : aabbs ? 0x81u : 0xa0u) |
+      word = (instances ? 0xe1u : aabbs ? 0x80u : 0xa0u) |
              (leaf ? capacity << 1 : 0u) | (exponent.x << 8);
    else if (t <= 3)
       word = floatBitsToUint(base[t - 1u]) >> 16;
@@ -370,6 +379,7 @@ main()
    args.status = task.status;
    args.counts = 0ul;
    args.leaf_bound = 0u;
+   args.box_offsets = batch.box_offsets;
    uint jobs = DEREF(INDEX(uint32_t, batch.bases, lo + 1)) - first;
    uint id = w - first;
 #else
@@ -564,7 +574,11 @@ main()
        * the relative pointer stays zero. */
       uint64_t record = children + uint64_t(lane) * uint64_t(HK_AGX3_M5_AABB_RECORD_B);
       uvec3 lo_bits = floatBitsToUint(my_lo), hi_bits = floatBitsToUint(my_hi);
-      store128(record, uvec4(0x18u, lo_bits));
+      uint header = 0x18u;
+      if (uint64_t(args.box_offsets) != 0ul)
+         header |= DEREF(INDEX(uint32_t, args.box_offsets,
+                               my_geometry_id & 0x3fffffffu)) << 8;
+      store128(record, uvec4(header, lo_bits));
       store128(record + 16ul, uvec4(hi_bits, my_geometry_id));
       store128(record + 32ul, uvec4(my_primitive, 0u, 0u, 0u));
    } else if (mine && leaf) {

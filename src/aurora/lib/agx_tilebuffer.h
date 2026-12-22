@@ -91,6 +91,17 @@ struct agx_tilebuffer_layout {
    struct agx_usc_shared_packed usc;
 };
 
+/* Whether the caller asked for the 16x16 tile of one small single-sampled
+ * layout, which the allocator picks only for samples too large for more: its
+ * raster-sample budget is that tile. Metal lets a pass name its tile size. */
+static inline bool
+agx_tilebuffer_asks_16x16(const struct agx_tilebuffer_layout *layout)
+{
+   return layout->nr_samples == 1 && layout->sample_size_B == 8 &&
+          !layout->layered && layout->tile_size == 16 * 16 &&
+          layout->max_samples_per_tile == 16 * 16;
+}
+
 static inline void
 agx_tilebuffer_set_drm_cmd(struct drm_asahi_cmd_render *c,
                            const struct agx_tilebuffer_layout *layout)

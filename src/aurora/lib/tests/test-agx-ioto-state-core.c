@@ -555,12 +555,170 @@ test_g17p_fragment_speclm(void)
    return 0;
 }
 
+/* Compare every allocation against the field encoder previously used by
+ * graphics_state_tail and the runtime compute builder. With an imageblock,
+ * exactly the same shared bits must be added to the fragment record.
+ */
+static int
+test_g17p_shared_speclm(void)
+{
+   static const struct agx_ioto_g17p_imageblock shapes[] = {
+      AGX_IOTO_G17P_IMAGEBLOCK_8B_1X_32X32,
+      {.sample_size_B = 24, .nr_samples = 4, .tile_size_px = 32 * 16},
+      {.sample_size_B = 16, .nr_samples = 2, .tile_size_px = 16 * 16},
+   };
+   uint8_t expected[8], out[8], image[8];
+
+   for (unsigned n = 0; n <= 32768; n += 64) {
+      struct agx_ioto_state shared = {0};
+      shared.f[18] = n;
+      shared.f[24] = n != 0;
+      CHECK(agx_ioto_state_pack_speclm(AGX_CHIP_G17P, &shared, expected,
+                                        sizeof(expected)));
+      expected[3] |= 0x40;
+      CHECK(agx_ioto_g17p_speclm_build(NULL, n, out, sizeof(out)));
+      CHECK(!memcmp(out, expected, sizeof(out)));
+      ++valid_encodes;
+
+      if (n >= 256) {
+         struct agx_ioto_state_tail_output tail;
+         CHECK(agx_ioto_g17p_runtime_compute_tail_build_shared(
+            0x1000, AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_GRID_HELPER, n, &tail));
+         CHECK(!memcmp(tail.bytes, expected, sizeof(expected)));
+         ++valid_encodes;
+      }
+
+      for (unsigned i = 0; i < ARRAY_SIZE(shapes); ++i) {
+         CHECK(agx_ioto_g17p_fragment_speclm_build(&shapes[i], image, sizeof(image)));
+         CHECK(agx_ioto_g17p_speclm_build(&shapes[i], n, out, sizeof(out)));
+         for (unsigned j = 4; j < sizeof(image); ++j)
+            image[j] |= expected[j];
+         CHECK(!memcmp(out, image, sizeof(out)));
+         ++valid_encodes;
+      }
+   }
+
+   const unsigned invalid[] = {1, 63, 65, 32769, 32832, UINT32_MAX};
+   for (unsigned i = 0; i < ARRAY_SIZE(invalid); ++i) {
+      memset(out, 0xa5, sizeof(out));
+      CHECK(!agx_ioto_g17p_speclm_build(&shapes[0], invalid[i], out, sizeof(out)));
+      for (unsigned j = 0; j < sizeof(out); ++j)
+         CHECK(out[j] == 0xa5);
+      ++buffer_preserving_rejections;
+   }
+   CHECK(!agx_ioto_g17p_fragment_speclm_build(NULL, out, sizeof(out)));
+   CHECK(!agx_ioto_g17p_speclm_build(NULL, 0, NULL, sizeof(out)));
+   CHECK(!agx_ioto_g17p_speclm_build(NULL, 0, out, sizeof(out) - 1));
+   for (unsigned j = 0; j < sizeof(out); ++j)
+      CHECK(out[j] == 0xa5);
+   ++buffer_preserving_rejections;
+   null_rejections += 2;
+   return 0;
+}
+
+/* Compare the imageblock fields with the previous M5 program builder across
+ * every byte stride. The combined cases check field composition only. They
+ * do not authorize a tile stage with barriers or shared memory.
+ */
+static int
+test_m5_speclm(void)
+{
+   const unsigned areas[] = {256, 512, 1024, 768};
+   const unsigned shared[] = {0, 64, 192, 256, 1984, 2048, 4096, 32768,
+                              1, 63, 32769, 65536};
+   uint8_t out[8];
+
+   for (unsigned a = 0; a < ARRAY_SIZE(areas); ++a) {
+      const unsigned area = areas[a];
+      for (unsigned samples = 0; samples <= 9; ++samples) {
+         for (unsigned stride = 0; stride < 256; ++stride) {
+            const struct agx_ioto_g17p_imageblock ib = {
+               .sample_size_B = stride, .nr_samples = samples, .tile_size_px = area,
+            };
+            const bool valid =
+               (area == 256 || area == 512 || area == 1024) &&
+               (samples == 1 || samples == 2 || samples == 4 || samples == 8) &&
+               !(stride & 7) && stride <= 248 && samples * area <= 2048 &&
+               stride * samples * area <= 65536;
+
+            for (unsigned i = 0; i < ARRAY_SIZE(shared); ++i) {
+               const unsigned n = shared[i];
+               const bool ok = valid && n <= 32768 && !(n & 63);
+               memset(out, 0xa5, sizeof(out));
+               CHECK(agx_ioto_m5_speclm_build(AGX_CHIP_G17S, &ib, n, out,
+                                               sizeof(out)) == ok);
+               if (!ok) {
+                  for (unsigned j = 0; j < sizeof(out); ++j)
+                     CHECK(out[j] == 0xa5);
+                  ++buffer_preserving_rejections;
+                  continue;
+               }
+
+               uint8_t expected[8] = {stride ? 0x17 : 7, 0, 0, 0x0c};
+               if (stride) {
+                  expected[3] = area == 256 ? 0xac : area == 512 ? 0x1c : 0x2c;
+                  expected[6] = area == 256 ? 0x10 : 0x18;
+                  expected[7] = stride;
+               }
+               expected[6] |= samples == 8 ? 0xc0 : samples == 4 ? 0x80 :
+                              samples == 2 ? 0x40 : 0;
+               if (n) {
+                  expected[0] |= 8;
+                  expected[1] = (n >> 3) & 0xff;
+                  expected[2] = (n >> 8) & 0xf8;
+               }
+               CHECK(!memcmp(out, expected, sizeof(out)));
+               ++valid_encodes;
+            }
+         }
+      }
+   }
+
+   /* Compute kernels can have equal areas with different orientations. */
+   static const uint8_t indices[3][3] = {
+      {33, 34, 35}, {41, 42, 43}, {48, 49, 50},
+   };
+   for (unsigned x = 0; x < 3; ++x) {
+      for (unsigned y = 0; y < 3; ++y) {
+         struct agx_ioto_g17p_imageblock ib = {
+            .sample_size_B = 8, .nr_samples = 1, .tile_size_px = 64u << (x + y),
+            .tile_w_px = 8u << x, .tile_h_px = 8u << y,
+         };
+         const unsigned code = indices[x][y];
+         const uint8_t expected[] = {
+            0x1f, 0, 0x10, ((code & 15) << 4) | 0x0c, 0, 0, (code >> 4) << 3, 8,
+         };
+         CHECK(agx_ioto_m5_speclm_build(AGX_CHIP_G17S, &ib, 4096, out, sizeof(out)));
+         CHECK(!memcmp(out, expected, sizeof(out)));
+         ++valid_encodes;
+         ib.tile_size_px++;
+         CHECK(!agx_ioto_m5_speclm_build(AGX_CHIP_G17S, &ib, 4096, out, sizeof(out)));
+         CHECK(!memcmp(out, expected, sizeof(out)));
+         ++buffer_preserving_rejections;
+      }
+   }
+
+   const uint8_t mesh[8] = {0x0f, 0x18, 0, 0x0c};
+   CHECK(agx_ioto_m5_speclm_build(AGX_CHIP_G17S, NULL, 192, out, sizeof(out)));
+   CHECK(!memcmp(out, mesh, sizeof(out)));
+   CHECK(!agx_ioto_m5_speclm_build(AGX_CHIP_G17P, NULL, 0, out, sizeof(out)));
+   CHECK(!agx_ioto_m5_speclm_build(AGX_CHIP_G17S, NULL, 0, out, 7));
+   CHECK(!agx_ioto_m5_speclm_build(AGX_CHIP_G17S, NULL, 0, NULL, sizeof(out)));
+   CHECK(!memcmp(out, mesh, sizeof(out)));
+   ++valid_encodes;
+   buffer_preserving_rejections += 2;
+   ++null_rejections;
+   return 0;
+}
+
 int
 main(void)
 {
    CHECK(test_g17p_compiler_ldshdr_differential() == 0);
    CHECK(test_g17p_compiler_spectpr_differential() == 0);
    CHECK(test_g17p_fragment_speclm() == 0);
+   CHECK(test_g17p_shared_speclm() == 0);
+   CHECK(test_m5_speclm() == 0);
    printf("agx_ioto_state_core: %llu valid_encodes, "
           "%llu buffer_preserving_rejections, %llu null_rejections, "
           "0 mismatches\n",

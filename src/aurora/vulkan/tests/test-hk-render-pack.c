@@ -836,6 +836,17 @@ test_boundary(void)
    b->render_pack.tail = false;
    T("final-member colour resolve boundary packs over whole attachments",
      !boundary(a, b));
+   bs->tile_resources.threadgroup_bytes = 4096;
+   T("final resolve cannot add threadgroup storage to the packet",
+     boundary(a, b));
+   as->tile_resources.threadgroup_bytes = 4096;
+   T("final resolve can share the same threadgroup allocation",
+     !boundary(a, b));
+   bs->tile_resources.threadgroup_bytes = 2048;
+   T("final resolve refuses unequal nonzero threadgroup allocations",
+     boundary(a, b));
+   as->tile_resources.threadgroup_bytes = bs->tile_resources.threadgroup_bytes = 4096;
+   as->tile_resources.threadgroup_bytes = bs->tile_resources.threadgroup_bytes = 0;
    as->cr.whole_attachments = bs->cr.whole_attachments = false;
    T("final-member colour resolve refuses partial render areas",
      boundary(a, b));

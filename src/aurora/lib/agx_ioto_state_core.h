@@ -66,10 +66,53 @@ struct agx_ioto_g17p_imageblock {
    uint8_t sample_size_B;
    uint8_t nr_samples;
    uint16_t tile_size_px;
+   /* A compute kernel's tile, width and height in pixels, where they are
+    * not the one geometry of tile_size_px (0 by 0): see
+    * agx_ioto_compute_imageblock_tile_px(). Fragment programs leave them 0. */
+   uint8_t tile_w_px, tile_h_px;
 };
 
 #define AGX_IOTO_G17P_IMAGEBLOCK_8B_1X_32X32                                \
    { .sample_size_B = 8, .nr_samples = 1, .tile_size_px = 32 * 32 }
+
+/* The tile area of a compute kernel's imageblock laid out in a tile of w by
+ * h pixels (0 by 0: the 32x32 tile), or 0 for a geometry Mesa does not lay
+ * out: each side 8, 16 or 32 pixels, every one of them measured exact with
+ * block-slice stores (mtlvk's block_writes). A block-slice store writes its
+ * whole tile, so a kernel that stores slices of a smaller imageblock needs
+ * the tile of its imageblock's own size. */
+static inline uint16_t
+agx_ioto_compute_imageblock_tile_px(unsigned w, unsigned h)
+{
+   if (!w && !h)
+      return 32 * 32;
+   if ((w == 8 || w == 16 || w == 32) && (h == 8 || h == 16 || h == 32))
+      return (uint16_t)(w * h);
+   return 0;
+}
+
+/* Build the SPECLM record of a compute kernel's imageblock on HAL200 (G15S,
+ * G16G, G17P): sample_size_B bytes of one sample per pixel in a tile of
+ * tile_w_px by tile_h_px pixels (agx_ioto_compute_imageblock_tile_px(), not
+ * 0 by 0). Leaves `output` unchanged on failure. */
+bool agx_ioto_g17p_compute_speclm_build(uint8_t sample_size_B,
+                                        unsigned tile_w_px,
+                                        unsigned tile_h_px, void *output,
+                                        size_t capacity);
+
+/* M5 SPECLM fields. Pass NULL for stages without an imageblock. The
+ * caller validates stage eligibility. Failure leaves output unchanged.
+ */
+bool agx_ioto_m5_speclm_build(
+   enum agx_chip chip, const struct agx_ioto_g17p_imageblock *imageblock,
+   uint32_t shared_B, void *output, size_t capacity);
+
+/* HAL200 SPECLM fields. NULL selects the no-imageblock form. This
+ * describes a record, with stage and storage eligibility checked separately.
+ */
+bool agx_ioto_g17p_speclm_build(
+   const struct agx_ioto_g17p_imageblock *imageblock, uint32_t shared_B,
+   void *output, size_t capacity);
 
 /* Build the HAL200 fragment SPECLM record for `imageblock`, preserving opaque
  * tile-geometry bits. Leaves `output` unchanged on failure. */

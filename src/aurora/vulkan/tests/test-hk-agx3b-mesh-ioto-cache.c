@@ -449,14 +449,14 @@ static void
 test_g17p_mesh_object_nir_fastpath(void)
 {
    assert_object_whole_fastpath(
-      hk_build_predicated_mesh_object(AGX_CHIP_G17P),
+      hk_build_predicated_mesh_object(AGX_CHIP_G17P, false),
       "predicated_mesh_object_g17p");
    assert_object_whole_fastpath(
       hk_build_task_mesh_object(AGX_CHIP_G17P),
       "task_mesh_object_g17p");
 
    /* Non-gen1 mesh chips keep a valid passthrough predicated object. */
-   nir_shader *m5 = hk_build_predicated_mesh_object(AGX_CHIP_G17S);
+   nir_shader *m5 = hk_build_predicated_mesh_object(AGX_CHIP_G17S, false);
    CHECK(m5 != NULL);
    nir_validate_shader(m5, "predicated_mesh_object_g17s");
    ralloc_free(m5);

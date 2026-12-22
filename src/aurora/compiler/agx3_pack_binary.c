@@ -701,6 +701,9 @@ agx3_try_uniform_float(struct util_dynarray *emission,
    const bool half = I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL ||
                      I->op == AGX_OPCODE_HFMA;
    const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   /* The uniform forms narrow to nearest even only. */
+   if (I->round_toward_zero)
+      return 0;
    if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || (m5 && half) ||
        (!half && I->op != AGX_OPCODE_FADD && I->op != AGX_OPCODE_FMUL &&
         I->op != AGX_OPCODE_FFMA))
@@ -769,7 +772,8 @@ agx3_try_float_modifier(struct util_dynarray *emission,
    const bool is_add = I->op == AGX_OPCODE_FADD;
    const bool is_mul = I->op == AGX_OPCODE_FMUL;
    const bool is_fma = I->op == AGX_OPCODE_FFMA;
-   if (!is_add && !is_mul && !is_fma)
+   /* The modifier forms narrow to nearest even only. */
+   if ((!is_add && !is_mul && !is_fma) || I->round_toward_zero)
       return 0;
 
    bool has_mod = I->saturate;
@@ -6225,12 +6229,14 @@ agx3_emit_normflt(struct util_dynarray *emission, enum agx_isa_encoding enc,
  * side effects. `last` sets the end-of-sequence bit, which Apple puts on the
  * final release of the whole fragment program.
  */
-static uint32_t agx3_g17p_colour_writeout(uint32_t writeout, unsigned pair);
+static uint32_t agx3_g17p_colour_writeout(uint32_t writeout, unsigned pair,
+                                          bool all);
 
 static bool
 agx3_emit_pixel(struct util_dynarray *emission, enum agx_isa_encoding enc,
                 const agx_instr *I, uint16_t wait_mask, bool last,
-                unsigned colour_pair, struct agx3_colour_link_info *link, size_t initial_size)
+                unsigned colour_pair, bool all_colour,
+                struct agx3_colour_link_info *link, size_t initial_size)
 {
    if (I->nr_dests != 0 || I->nr_srcs != 0 ||
        (last && I->op != AGX_OPCODE_SIGNAL_PIX))
@@ -6238,7 +6244,8 @@ agx3_emit_pixel(struct util_dynarray *emission, enum agx_isa_encoding enc,
 
    uint8_t bytes[AGX3_PIXEL_MAX_LENGTH];
    uint8_t len = 0;
-   uint32_t writeout = agx3_g17p_colour_writeout(I->writeout, colour_pair);
+   uint32_t writeout =
+      agx3_g17p_colour_writeout(I->writeout, colour_pair, all_colour);
    if (I->op == AGX_OPCODE_WAIT_PIX && (writeout & 4) && link) {
       if (link->rt_query_write_acquired) {
          if (writeout != 12) return false;
@@ -10848,12 +10855,17 @@ agx3_g17p_lone_colour_pair(agx_context *ctx, unsigned *pair)
 }
 
 /* The IR's colour wait/release masks (8 read, 4 write, 12 both) name class
- * pair 0; move them to `pair`. Depth/coverage class 1 is unaffected. */
+ * pair 0; move them to `pair`. Depth/coverage class 1 is unaffected.
+ * `all` (agx_fs_shader_key::order_all_colour) holds pair 0 as well, from the
+ * first wait to the release; the write wait after a read wait stays with the
+ * attachment's own pair. */
 static uint32_t
-agx3_g17p_colour_writeout(uint32_t writeout, unsigned pair)
+agx3_g17p_colour_writeout(uint32_t writeout, unsigned pair, bool all)
 {
    if (!pair || !writeout || (writeout & ~UINT32_C(0xc)))
       return writeout;
+   if (all && writeout != 4)
+      return 0xc | (0xc << (2 * pair));
    return writeout << (2 * pair);
 }
 
@@ -14535,8 +14547,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    /* The valid G17P colour-only corpus has one class-12 wait/store bracket.
     * Multi-RT shaders instead select read/write classes by sorted tile
     * partition and release each partition in descending order. */
-   const struct agx3_g17p_mrt_protocol g17p_mrt =
-      agx3_g17p_mrt_protocol(ctx);
+   struct agx3_g17p_mrt_protocol g17p_mrt = agx3_g17p_mrt_protocol(ctx);
+   if (g17p_mrt.valid && ctx->key->fs.order_all_colour) {
+      /* Pair 0 is held to the end even without an access of its own. */
+      g17p_mrt.classes |= 1;
+      g17p_mrt.combined_classes |= 12;
+   }
    ctx->agx3_g18_mixed_protocol = g17p_mrt.valid && g17p_mrt.native_mixed;
    const bool g17p_multi_background = agx3_g17p_multi_background_protocol(ctx);
    const unsigned g17p_msaa_background_targets =
@@ -14679,7 +14695,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    ctx->agx3_colour_link.colour_classes =
       g17p_mrt.valid ? g17p_mrt.classes
                      : (g17p_colour_protocol || g17p_blend_protocol
-                           ? BITFIELD_BIT(g17p_lone_pair)
+                           ? BITFIELD_BIT(g17p_lone_pair) |
+                                (ctx->key->fs.order_all_colour ? 1 : 0)
                            : 0);
    ctx->agx3_colour_link.straight_line = list_length(&ctx->blocks) == 1;
    agx_foreach_instr_global(ctx, entry_I) {
@@ -16818,7 +16835,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (!agx3_persp_mul_encode(enc, &desc, bytes, &len))
                   AGX3_REFUSE(I);
             } else if (I->op == AGX_OPCODE_FADD) {
-               if (I->nr_srcs != 2)
+               if (I->nr_srcs != 2 || I->round_toward_zero)
                   AGX3_REFUSE(I);
                const bool flip = I->src[0].type == AGX_INDEX_IMMEDIATE ||
                                  I->src[0].type == AGX_INDEX_UNIFORM;
@@ -18230,7 +18247,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             const size_t release_at = emission->size;
             if (!agx3_emit_pixel(emission, enc, I, wait,
                                  final_release || I == g17p_final_release,
-                                 g17p_lone_pair, &ctx->agx3_colour_link, initial_size))
+                                 g17p_lone_pair, ctx->key->fs.order_all_colour,
+                                 &ctx->agx3_colour_link, initial_size))
                AGX3_REFUSE(I);
             if (zs_loop_release && emission->size - release_at == AGX3_PIXEL_MAX_LENGTH) {
                ctx->agx3_colour_link.zs_loop_release = true;
@@ -18526,8 +18544,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                const bool acquire_class =
                   !shared || partition == (load ? g17p_mrt.shared_load_first
                                                 : g17p_mrt.shared_first);
+               /* agx_fs_shader_key::order_all_colour: pair 0 goes back with the
+                * last store, not with that of its own attachment. */
                const bool release_class =
-                  !shared || partition == g17p_mrt.shared_last;
+                  !shared || (ctx->key->fs.order_all_colour
+                                 ? last
+                                 : partition == g17p_mrt.shared_last);
                /* No leading-store f13 hint on a payload a later attachment
                 * reuses (it reads back as zero on G17P); the hint stays on
                 * unique payloads. */
@@ -18551,6 +18573,22 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   } else {
                      ctx->agx3_colour_link.rt_query_wait_unsupported = true;
                   }
+               }
+               /* The first access opens every pair at once. Without this a
+                * load of partition 1 or 2 comes before the wait on pair 0,
+                * and so before the end of a fragment that wrote the
+                * partition under pair 0. The later waits stay. A ray query
+                * before the epilog holds pair 0's write class already. */
+               if (ctx->key->fs.order_all_colour && !g17p_mrt_acquired &&
+                   !ctx->agx3_colour_link.rt_query_write_acquired) {
+                  if (!acquire_class)
+                     AGX3_REFUSE(I);
+                  if (shared && (acquire & 4)) {
+                     ctx->agx3_colour_link.rt_query_wait_count = 0;
+                     ctx->agx3_colour_link.rt_query_wait_unsupported = true;
+                  }
+                  query_acquire = g17p_mrt.combined_classes;
+                  g17p_mrt_acquired = true;
                }
                if (acquire_class &&
                    (!agx3_pixel_wait(enc, query_acquire, store_waits ? 0 : wait,
@@ -18576,8 +18614,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                          agx3_g18_msaa4_tile_shader(ctx),
                                          ctx->key->dev.emit_agx3d)) ||
                    (!load && release_class &&
-                    (!agx3_pixel_release(enc, combined_class, last, 0, bytes,
-                                        &len) ||
+                    (!agx3_pixel_release(enc,
+                                         last && ctx->key->fs.order_all_colour
+                                            ? combined_class | 12
+                                            : combined_class,
+                                         last, 0, bytes, &len) ||
                      !agx3_append(emission, bytes, len))))
                   AGX3_REFUSE(I);
                continue;
@@ -18593,7 +18634,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   g17p_colour_open = true;
                }
                if (!agx3_emit_pixel(emission, enc, g17p_deferred_write, 0,
-                                    false, g17p_lone_pair, &ctx->agx3_colour_link, initial_size))
+                                    false, g17p_lone_pair,
+                                    ctx->key->fs.order_all_colour,
+                                    &ctx->agx3_colour_link, initial_size))
                   AGX3_REFUSE(I);
             }
             if (I->op == AGX_OPCODE_ST_TILE && g17g_deferred_write) {
@@ -18601,7 +18644,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (!agx3_pixel_colour_entry(enc, entry, &entry_len) ||
                    !agx3_append(emission, entry, entry_len) ||
                    !agx3_emit_pixel(emission, enc, g17g_deferred_write, 0,
-                                    false, 0, &ctx->agx3_colour_link,
+                                    false, 0, false, &ctx->agx3_colour_link,
                                     initial_size))
                   AGX3_REFUSE(I);
             }
@@ -18641,7 +18684,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                uint8_t release_len = 0;
                if (!g17p_colour_open ||
                    !agx3_pixel_release(
-                      enc, agx3_g17p_colour_writeout(0xc, g17p_lone_pair),
+                      enc,
+                      agx3_g17p_colour_writeout(0xc, g17p_lone_pair,
+                                                ctx->key->fs.order_all_colour),
                       true, 0, release, &release_len) ||
                    !agx3_append(emission, release, release_len))
                   AGX3_REFUSE(I);
@@ -18861,7 +18906,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             }
             if (g17p_deferred_zs_wait && !interleaved_zs &&
                 !agx3_emit_pixel(emission, enc, g17p_deferred_zs_wait, 0, false,
-                                 0, &ctx->agx3_colour_link, initial_size))
+                                 0, false, &ctx->agx3_colour_link,
+                                 initial_size))
                AGX3_REFUSE(I);
             g17p_deferred_zs_wait = NULL;
 
@@ -18997,7 +19043,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                       bytes, &len) ||
                 !agx3_append(emission, bytes, len) ||
                 !agx3_emit_pixel(emission, enc, g17p_deferred_zs_wait, 0,
-                                 false, 0, &ctx->agx3_colour_link, initial_size))
+                                 false, 0, false, &ctx->agx3_colour_link,
+                                 initial_size))
                AGX3_REFUSE(I);
             const struct agx3_zs_desc d = {
                .value = 0, .value_kill = true, .slot = 1, .wait_mask = 1,
@@ -23300,8 +23347,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (I->saturate)
                value = CLAMP(value, 0.0f, 1.0f);
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-            if (!agx3_alu_mov16(enc, I->dest[0].value,
-                                _mesa_float_to_half(value), 0, bytes, &len) ||
+            const uint16_t half = I->round_toward_zero
+                                     ? _mesa_float_to_float16_rtz(value)
+                                     : _mesa_float_to_half(value);
+            if (!agx3_alu_mov16(enc, I->dest[0].value, half, 0, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
@@ -23317,7 +23366,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             const agx_index src = I->src[swap ? 1 : 0];
             const agx_index zero = I->src[swap ? 0 : 1];
             if (agx3_src_is_register(src) && !src.memory && !src.abs &&
-                (!src.neg || !I->saturate) &&
+                (!src.neg || (!I->saturate && !I->round_toward_zero)) &&
                 (!src.kill || src.discard) && src.size == AGX_SIZE_32 &&
                 agx_channels(src) == 1 &&
                 zero.type == AGX_INDEX_IMMEDIATE && zero.value == 0x80 &&
@@ -23327,19 +23376,30 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   .dest_cache = I->dest[0].cache, .wait_mask = wait,
                };
                uint8_t bytes[AGX3_FALU_MOD_MAX_LENGTH], len;
-               /* -x is exactly -0.0 - x. */
+               /* -x is exactly -0.0 - x. f2f16_rtz sets field 15, which
+                * only the longest form leaves free. */
                const bool encoded =
-                  src.neg ? agx3_falu_narrow_imm_sub_f32(
-                               enc, I->dest[0].value, 0x80, src.value,
-                               &runtime, bytes, &len)
-                          : agx3_falu_narrow_f32(enc, I->dest[0].value,
-                                                 src.value, I->saturate,
-                                                 &runtime, bytes, &len);
+                  I->round_toward_zero
+                     ? !ctx->key->dev.emit_agx3d &&
+                          agx3_falu_narrow_f32_rtz(enc, I->dest[0].value,
+                                                   src.value, I->saturate,
+                                                   &runtime, bytes, &len)
+                  : src.neg ? agx3_falu_narrow_imm_sub_f32(
+                                 enc, I->dest[0].value, 0x80, src.value,
+                                 &runtime, bytes, &len)
+                            : agx3_falu_narrow_f32(enc, I->dest[0].value,
+                                                   src.value, I->saturate,
+                                                   &runtime, bytes, &len);
                if (!encoded || !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
                continue;
             }
          }
+
+         /* Every other form of this add narrows to nearest even, so refuse a
+          * toward-zero narrowing the two paths above did not take. */
+         if (I->op == AGX_OPCODE_FADD && I->round_toward_zero)
+            AGX3_REFUSE(I);
 
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              (I->op == AGX_OPCODE_F2BF_AGX3 ||

@@ -1027,9 +1027,490 @@ test_g18g_msaa_native_spills(void)
    return true;
 }
 
+/* Tile accesses of the epilog a key builds, and what the backend makes of it. */
+static bool
+empty_fragment_epilog(enum agx_chip chip, const struct agx_fs_epilog_key *key,
+                      bool order_all_colour, unsigned *loads, unsigned *stores,
+                      struct agx_shader_part *part)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "empty fragment epilog");
+   if (key->nr_samples > 1)
+      agx_nir_fs_epilog_g17p(&b, key);
+   else
+      agx_nir_fs_epilog(&b, key);
+
+   *loads = *stores = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            *loads += op == nir_intrinsic_load_local_pixel_agx;
+            *stores += op == nir_intrinsic_store_local_pixel_agx;
+         }
+      }
+   }
+
+   if (key->nr_samples > 1) {
+      agx_preprocess_nir(b.shader);
+      agx_nir_lower_g17p_tile_samples(b.shader, key->nr_samples);
+   } else {
+      agx_nir_lower_g17p_1x_tile_samples(b.shader);
+      agx_preprocess_nir(b.shader);
+   }
+   struct agx_shader_key backend_key = {
+      .dev.encoding = agx_chip_isa_encoding(chip),
+      .dev.chip = chip,
+      .secondary = true,
+      .no_preamble = true,
+      .fs.nr_samples = key->nr_samples > 1 ? key->nr_samples : 0,
+      .fs.order_all_colour = order_all_colour,
+   };
+   /* As in the driver, the place in tile memory selects the class pair. */
+   const struct agx_tilebuffer_layout tib =
+      agx_fs_epilog_tilebuffer_layout(key);
+   for (unsigned rt = 0; rt < ARRAY_SIZE(tib.logical_format); ++rt) {
+      if (tib.logical_format[rt] != PIPE_FORMAT_NONE && !tib.spilled[rt])
+         BITSET_SET(backend_key.g17p_tile_partitions, tib._offset_B[rt]);
+   }
+   if (BITSET_COUNT(backend_key.g17p_tile_partitions) < 2)
+      BITSET_ZERO(backend_key.g17p_tile_partitions);
+   memset(part, 0, sizeof(*part));
+   const bool ok = agx_compile_shader_nir(b.shader, &backend_key, part);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* A draw without a fragment function in a pass with two colours: only depth and
+ * stencil. Its program must not touch the tile where the hardware can leave it
+ * alone, and must go on storing it back everywhere else. */
+static bool
+test_empty_fragment(void)
+{
+   static const enum pipe_format formats[][2] = {
+      {PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16_FLOAT},
+      {PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R10G10B10A2_UNORM},
+      {PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16B16A16_FLOAT},
+      {PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM},
+      {PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R8_UNORM},
+   };
+   static const struct {
+      enum agx_chip chip;
+      bool colour_free;
+   } chips[] = {
+      {AGX_CHIP_G17G, true},
+      {AGX_CHIP_G17S, true},
+      {AGX_CHIP_G17P, false},
+   };
+   const struct agx_shader_info empty_main = {.tag_write_disable = true};
+   const struct agx_fs_prolog_key no_prolog = {.api_sample_mask = 0xff};
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+         struct agx_fs_epilog_key key = {.nr_samples = 1};
+         agx_fs_epilog_apply_device_policy(chips[c].chip, &key);
+         memset(key.remap, -1, sizeof(key.remap));
+         for (unsigned rt = 0; rt < 2; ++rt) {
+            key.remap[rt] = rt;
+            key.rt_formats[rt] = formats[f][rt];
+            key.blend.rt[rt].mode = blend_mode(false);
+         }
+
+         for (unsigned pass = 0; pass < 2; ++pass) {
+            const bool dropped =
+               pass && agx_fs_epilog_drop_empty_preserve(
+                          chips[c].chip, &empty_main, &no_prolog, &key);
+            const unsigned accesses = dropped ? 0 : 2;
+            unsigned loads, stores;
+            struct agx_shader_part part;
+            const bool ok = empty_fragment_epilog(
+               chips[c].chip, &key,
+               agx_fs_epilog_orders_all_colour(chips[c].chip, &key), &loads,
+               &stores, &part);
+            const unsigned classes = part.info.agx3_colour_link.colour_classes;
+            free(part.binary);
+            if (!ok || (pass && dropped != chips[c].colour_free) ||
+                loads != accesses || stores != accesses ||
+                part.info.tag_write_disable != dropped ||
+                (classes == 0) != dropped) {
+               fprintf(stderr,
+                       "%s empty fragment, formats %u, pass %u: compiled %d, "
+                       "%u loads, %u stores, tag-write disable %d, classes "
+                       "%#x\n",
+                       agx_chip_name(chips[c].chip), f, pass, ok, loads, stores,
+                       part.info.tag_write_disable, classes);
+               return false;
+            }
+         }
+      }
+   }
+
+   /* Whatever still has an effect per fragment keeps the stores. */
+   struct {
+      struct agx_shader_info main;
+      struct agx_fs_prolog_key prolog;
+      struct agx_fs_epilog_key epilog;
+   } keep[17];
+   for (unsigned i = 0; i < ARRAY_SIZE(keep); ++i) {
+      memset(&keep[i], 0, sizeof(keep[i]));
+      keep[i].main = empty_main;
+      keep[i].prolog = no_prolog;
+      agx_fs_epilog_apply_device_policy(AGX_CHIP_G17S, &keep[i].epilog);
+   }
+   unsigned n = 0;
+   keep[n++].main.tag_write_disable = false; /* memory, coverage, tile */
+   keep[n++].epilog.link.loc_written = 0x2;
+   keep[n++].prolog.api_sample_mask = 0x5;
+   keep[n++].prolog.statistics = true;
+   keep[n++].prolog.run_zs_tests = true;
+   keep[n++].prolog.cull_distance_size = 1;
+   keep[n++].prolog.polygon_stipple = true;
+   keep[n++].prolog.line_stipple = true;
+   keep[n++].epilog.link.write_z = 1;
+   keep[n++].epilog.link.write_s = 1;
+   keep[n++].epilog.link.sample_mask_after_force_early = true;
+   keep[n++].epilog.link.sample_shading = 1;
+   keep[n++].epilog.blend.alpha_to_coverage = true;
+   keep[n++].epilog.defer_api_sample_mask = true;
+   keep[n++].epilog.native_spills = true;
+   keep[n++].epilog.clear_fill_rt = AGX_EPILOG_CLEAR_FILL_ZERO;
+   for (unsigned i = 0; i < n; ++i) {
+      keep[i].epilog.preserve_rt = 0x2;
+      if (agx_fs_epilog_drop_empty_preserve(AGX_CHIP_G17S, &keep[i].main,
+                                            &keep[i].prolog, &keep[i].epilog) ||
+          !keep[i].epilog.preserve_zero_mask ||
+          keep[i].epilog.preserve_rt != 0x2) {
+         fprintf(stderr, "a fragment with effects lost its stores (%u)\n", i);
+         return false;
+      }
+   }
+
+   /* A disabled colour write stores nothing either. */
+   keep[n].epilog.preserve_rt = 0x3;
+   if (!agx_fs_epilog_drop_empty_preserve(AGX_CHIP_G17S, &keep[n].main,
+                                          &keep[n].prolog, &keep[n].epilog) ||
+       keep[n].epilog.preserve_zero_mask || keep[n].epilog.preserve_rt) {
+      fprintf(stderr, "a disabled colour write keeps an empty fragment busy\n");
+      return false;
+   }
+   return true;
+}
+
+static struct agx_fs_epilog_key
+empty_fragment_key(enum agx_chip chip, const enum pipe_format formats[4],
+                   unsigned samples)
+{
+   struct agx_fs_epilog_key key = {.nr_samples = samples};
+   agx_fs_epilog_apply_device_policy(chip, &key);
+   memset(key.remap, -1, sizeof(key.remap));
+   for (unsigned rt = 0; rt < 4; ++rt) {
+      if (formats[rt] == PIPE_FORMAT_NONE)
+         continue;
+      key.remap[rt] = rt;
+      key.rt_formats[rt] = formats[rt];
+      key.blend.rt[rt].mode = blend_mode(false);
+      key.preserve_rt |= BITFIELD_BIT(rt);
+   }
+   return key;
+}
+
+/* Where the reload stays, its first wait takes pixel class pair 0 with the
+ * attachments' own pairs, and only its last release gives pair 0 back: a
+ * fragment of another compiler may write any attachment under pair 0. Nothing
+ * else of the program changes. Several samples share one wait and one release
+ * of every pair, which already has pair 0 if attachment 0 is there. The M5
+ * parts do not take the rule. */
+static bool
+test_empty_fragment_order(void)
+{
+   static const struct {
+      enum pipe_format formats[4];
+      uint32_t own;     /* the first wait without the rule */
+      uint32_t all;     /* and with it; 0: the same program */
+      uint32_t release; /* the last release, where it changes too */
+      bool early;       /* pair 0 goes back before it without the rule */
+      uint8_t samples;
+   } passes[] = {
+      {{PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_FORMAT_R16G16_FLOAT}, 32, 60},
+      {{PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16_FLOAT}, 32, 60},
+      {{PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R8_UNORM}, 32, 60},
+      /* Attachment 0 at the higher offset, on pair 1. */
+      {{PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16_FLOAT}, 32, 60},
+      {{PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16_FLOAT,
+        PIPE_FORMAT_B8G8R8A8_UNORM}, 128, 252},
+      {{PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM,
+        PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM}, 8, 252},
+      /* The attachment at offset 0 needs no store, so the last store is not
+       * on pair 0. */
+      {{PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R8_UNORM,
+        PIPE_FORMAT_R32_UINT, PIPE_FORMAT_R8G8B8A8_SRGB}, 8, 252, 48, true},
+      {{PIPE_FORMAT_NONE, PIPE_FORMAT_B8G8R8A8_UNORM}, 32, 60, 48},
+      {{PIPE_FORMAT_NONE, PIPE_FORMAT_NONE, PIPE_FORMAT_B8G8R8A8_UNORM}, 128,
+       204, 192},
+      {{PIPE_FORMAT_B8G8R8A8_UNORM}},
+      {{PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_FORMAT_R16G16_FLOAT}, 60, 60, 60,
+       false, 4},
+      {{PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16_FLOAT,
+        PIPE_FORMAT_B8G8R8A8_UNORM}, 252, 252, 252, false, 4},
+      {{PIPE_FORMAT_NONE, PIPE_FORMAT_B8G8R8A8_UNORM}, 48, 60, 48, false, 4},
+      {{PIPE_FORMAT_NONE, PIPE_FORMAT_B8G8R8A8_UNORM}, 48, 60, 48, false, 2},
+   };
+   static const enum agx_chip native[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                          AGX_CHIP_G17P};
+   const struct agx_fs_epilog_key none = {0};
+   const struct agx_fs_epilog_key colour = {.link.loc_written = 2};
+   if (agx_fs_epilog_orders_all_colour(AGX_CHIP_G17S, &none) ||
+       agx_fs_epilog_orders_all_colour(AGX_CHIP_G17G, &none) ||
+       agx_fs_epilog_orders_all_colour(AGX_CHIP_G17P, &colour)) {
+      fprintf(stderr, "the order rule reaches a program it is not for\n");
+      return false;
+   }
+
+   for (unsigned v = 0; v < ARRAY_SIZE(native) * ARRAY_SIZE(passes); ++v) {
+      const enum agx_chip chip = native[v / ARRAY_SIZE(passes)];
+      const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
+      const unsigned p = v % ARRAY_SIZE(passes);
+      struct agx_fs_epilog_key key = empty_fragment_key(
+         chip, passes[p].formats, MAX2(passes[p].samples, 1));
+
+      struct agx_shader_part before, after;
+      unsigned loads, stores;
+      bool ok = agx_fs_epilog_orders_all_colour(chip, &key);
+      ok &= empty_fragment_epilog(chip, &key, false, &loads, &stores, &before);
+      ok &= empty_fragment_epilog(chip, &key, true, &loads, &stores, &after);
+      unsigned size = before.info.main_size;
+
+      /* Rewrite the first wait and the last release of the program without
+       * the rule, and take out a release of pair 0 between them; the result
+       * has to be the program with it. */
+      uint8_t from[AGX3_PIXEL_MAX_LENGTH], to[AGX3_PIXEL_MAX_LENGTH];
+      uint8_t len = 0, to_len = 0;
+      int wait_at = -1, early_at = -1, release_at = -1;
+      if (ok && passes[p].all) {
+         ok &= agx3_pixel_wait(enc, passes[p].own, 0, from, &len) &&
+               agx3_pixel_wait(enc, passes[p].all, 0, to, &to_len) &&
+               len == to_len;
+         for (unsigned i = 0; ok && wait_at < 0 && i + len <= size; i += 2) {
+            if (!memcmp(before.binary + i, from, len)) {
+               memcpy(before.binary + i, to, len);
+               wait_at = i;
+            }
+         }
+         ok &= wait_at >= 0;
+      }
+      if (ok && passes[p].early) {
+         ok &= agx3_pixel_release(enc, 12, false, 0, from, &len);
+         for (unsigned i = wait_at; ok && early_at < 0 && i + len <= size;
+              i += 2) {
+            if (!memcmp(before.binary + i, from, len)) {
+               size -= len;
+               memmove(before.binary + i, before.binary + i + len, size - i);
+               early_at = i;
+            }
+         }
+         ok &= early_at >= 0;
+      }
+      if (ok && passes[p].release) {
+         ok &= agx3_pixel_release(enc, passes[p].release, true, 0, from,
+                                  &len) &&
+               agx3_pixel_release(enc, passes[p].all & (passes[p].release | 12),
+                                  true, 0, to, &to_len) &&
+               len == to_len;
+         for (unsigned i = wait_at; ok && i + len <= size; i += 2) {
+            if (!memcmp(before.binary + i, from, len)) {
+               memcpy(before.binary + i, to, len);
+               release_at = i;
+            }
+         }
+         ok &= release_at >= 0;
+      }
+      ok &= size == after.info.main_size &&
+            !memcmp(before.binary, after.binary, size) &&
+            (after.info.agx3_colour_link.colour_classes & 1);
+      free(before.binary);
+      free(after.binary);
+      if (!ok) {
+         fprintf(stderr,
+                 "%s order of an empty fragment, pass %u: %u and %u bytes, "
+                 "wait at %d, early release at %d, last release at %d, "
+                 "classes %#x\n",
+                 agx_chip_name(chip), p, size, after.info.main_size, wait_at,
+                 early_at, release_at,
+                 after.info.agx3_colour_link.colour_classes);
+         return false;
+      }
+   }
+
+   /* Every pass compiles with the rule at one, two and four samples, also
+    * behind a depth or a stencil write, without a longer program, and tells
+    * the linker about pair 0. A pass with attachment 0 alone is on pair 0
+    * anyway: the rule changes nothing. */
+   for (unsigned v = 0;
+        v < ARRAY_SIZE(native) * ARRAY_SIZE(passes) * 3 * 4; ++v) {
+      const unsigned p = v % ARRAY_SIZE(passes);
+      const unsigned form = v / ARRAY_SIZE(passes);
+      const enum agx_chip chip = native[form / (3 * 4)];
+      const unsigned samples = 1 << (form % 3), zs = form / 3 % 4;
+      if (passes[p].samples)
+         continue;
+      struct agx_fs_epilog_key key =
+         empty_fragment_key(chip, passes[p].formats, samples);
+      key.link.write_z = zs & 1;
+      key.link.write_s = zs >> 1;
+
+      struct agx_shader_part before, after;
+      unsigned loads, stores;
+      const bool without = empty_fragment_epilog(chip, &key, false, &loads,
+                                                 &stores, &before);
+      const bool with = empty_fragment_epilog(chip, &key, true, &loads,
+                                              &stores, &after);
+      const unsigned classes = after.info.agx3_colour_link.colour_classes;
+      const bool same =
+         without && with && before.info.main_size == after.info.main_size &&
+         !memcmp(before.binary, after.binary, after.info.main_size) &&
+         classes == before.info.agx3_colour_link.colour_classes;
+      const bool longer = after.info.main_size > before.info.main_size;
+      free(before.binary);
+      free(after.binary);
+      if (!without || !with || !loads || !stores || longer ||
+          (passes[p].all ? !(classes & 1) : !same)) {
+         fprintf(stderr,
+                 "%s empty fragment, pass %u, %u samples, depth/stencil write "
+                 "%u: compiled %d without the rule and %d with it, %u loads, "
+                 "%u stores, longer %d, same %d, classes %#x\n",
+                 agx_chip_name(chip), p, samples, zs, without, with, loads,
+                 stores, longer, same, classes);
+         return false;
+      }
+   }
+
+   return true;
+}
+
+/* A clear drawn at the start of a pass takes pair 0 as well where it leaves out
+ * the attachment that is on it: in its first wait and its last release, and
+ * nowhere else. Any other clear stays as it is. */
+static bool
+test_pass_clear_order(void)
+{
+   static const struct {
+      enum pipe_format formats[4];
+      uint8_t cleared;
+      uint32_t wait;    /* the first wait without the rule; 0: not for it */
+      uint32_t release; /* the last release without it */
+      uint8_t samples;
+   } passes[] = {
+      /* RG16Float is at offset 0 beside BGRA8Unorm, and behind RGBA16Float. */
+      {{PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16_FLOAT}, 0x1, 48, 48, 1},
+      {{PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16_FLOAT}, 0x2, 0, 0, 1},
+      {{PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16_FLOAT}, 0x3, 0, 0, 1},
+      {{PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16_FLOAT}, 0x1, 0, 0,
+       1},
+      {{PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16_FLOAT}, 0x2, 48, 48,
+       1},
+      {{PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16_FLOAT}, 0x2, 48, 48,
+       4},
+      {{PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16_FLOAT}, 0x1, 48, 48, 4},
+      {{PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM,
+        PIPE_FORMAT_B8G8R8A8_UNORM}, 0x6, 192, 48, 1},
+      {{PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM,
+        PIPE_FORMAT_B8G8R8A8_UNORM}, 0x4, 192, 192, 1},
+      {{PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM,
+        PIPE_FORMAT_B8G8R8A8_UNORM}, 0x5, 0, 0, 1},
+      {{PIPE_FORMAT_NONE, PIPE_FORMAT_B8G8R8A8_UNORM}, 0x2, 48, 48, 1},
+      {{PIPE_FORMAT_B8G8R8A8_UNORM}, 0x1, 0, 0, 1},
+      /* Depth or stencil alone. */
+      {{PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16_FLOAT}, 0x0, 0, 0, 1},
+   };
+   static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                         AGX_CHIP_G17P, AGX_CHIP_G17G,
+                                         AGX_CHIP_G17S};
+
+   for (unsigned v = 0; v < ARRAY_SIZE(chips) * ARRAY_SIZE(passes); ++v) {
+      const enum agx_chip chip = chips[v / ARRAY_SIZE(passes)];
+      const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
+      const unsigned p = v % ARRAY_SIZE(passes);
+      struct agx_fs_epilog_key key =
+         empty_fragment_key(chip, passes[p].formats, passes[p].samples);
+      key.preserve_rt = 0;
+      key.link.loc_written = key.link.size_32 = passes[p].cleared;
+      for (unsigned rt = 0; rt < 4; ++rt)
+         key.blend.rt[rt].colormask =
+            passes[p].cleared & BITFIELD_BIT(rt) ? BITFIELD_MASK(4) : 0;
+
+      const bool colour_free =
+         agx_chip_native_agx3(chip) && !passes[p].cleared;
+      bool ok = agx_fs_epilog_orders_all_colour(chip, &key) == colour_free;
+      agx_fs_epilog_order_pass_clear(chip, &key);
+      ok &= key.order_all_colour == !!passes[p].wait &&
+            agx_fs_epilog_orders_all_colour(chip, &key) ==
+               (key.order_all_colour || colour_free);
+      if (!ok || !passes[p].wait) {
+         if (ok)
+            continue;
+         fprintf(stderr, "%s clear %u: wrong choice of the order rule (%d)\n",
+                 agx_chip_name(chip), p, key.order_all_colour);
+         return false;
+      }
+
+      struct agx_shader_part before, after;
+      unsigned loads, stores;
+      ok &= empty_fragment_epilog(chip, &key, false, &loads, &stores, &before);
+      ok &= empty_fragment_epilog(chip, &key, true, &loads, &stores, &after);
+      const unsigned size = before.info.main_size;
+      const unsigned was = before.info.agx3_colour_link.colour_classes;
+      const unsigned is = after.info.agx3_colour_link.colour_classes;
+      const uint32_t all =
+         (is & 1 ? 12 : 0) | (is & 2 ? 48 : 0) | (is & 4 ? 192 : 0);
+      int wait_at = -1, release_at = -1;
+      if (ok) {
+         uint8_t from[AGX3_PIXEL_MAX_LENGTH], to[AGX3_PIXEL_MAX_LENGTH];
+         uint8_t len = 0, to_len = 0;
+         ok &= agx3_pixel_wait(enc, passes[p].wait, 0, from, &len) &&
+               agx3_pixel_wait(enc, all, 0, to, &to_len) && len == to_len;
+         for (unsigned i = 0; ok && wait_at < 0 && i + len <= size; i += 2) {
+            if (!memcmp(before.binary + i, from, len)) {
+               memcpy(before.binary + i, to, len);
+               wait_at = i;
+            }
+         }
+         ok &= agx3_pixel_release(enc, passes[p].release, true, 0, from,
+                                  &len) &&
+               agx3_pixel_release(enc, passes[p].release | 12, true, 0, to,
+                                  &to_len) && len == to_len;
+         for (unsigned i = 0; ok && i + len <= size; i += 2) {
+            if (!memcmp(before.binary + i, from, len)) {
+               memcpy(before.binary + i, to, len);
+               release_at = i;
+            }
+         }
+      }
+      ok &= wait_at >= 0 && release_at > wait_at && stores && !loads &&
+            size == after.info.main_size && is == (was | 1) && !(was & 1) &&
+            !memcmp(before.binary, after.binary, size);
+      free(before.binary);
+      free(after.binary);
+      if (!ok) {
+         fprintf(stderr,
+                 "%s clear %u: %u and %u bytes, wait at %d, release at %d, "
+                 "classes %#x and %#x, %u loads, %u stores\n",
+                 agx_chip_name(chip), p, size, after.info.main_size, wait_at,
+                 release_at, was, is, loads, stores);
+         return false;
+      }
+   }
+   return true;
+}
+
 int
 main(void)
 {
+   if (!test_empty_fragment() || !test_empty_fragment_order() ||
+       !test_pass_clear_order())
+      return 1;
+
    if (!test_r11g11b10_mrt_layout())
       return 1;
 

@@ -12,6 +12,7 @@
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/compiler/agx3_graphics_program.h"
+#include "aurora/compiler/agx3_scs_core.h"
 #include "compiler/spirv/spirv.h"
 #include <string.h>
 #include "nir_builder.h"
@@ -444,7 +445,27 @@ check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
           name, chip == AGX_CHIP_G17C ? "g17c" : "g17s",
           part.info.main_size, part.info.nr_gprs, threads,
           part.info.scratch_size, part.info.ra_spill_ops, program.length);
-   if (!strcmp(name, "tri")) {
+   if (!strcmp(name, "apple_tri")) {
+      /* Match the three ldscs halfwords of the static RIA3 getters. The
+       * last lane ends immediately before the first saved level record. */
+      unsigned halves = 0;
+      size_t end = part.info.main_offset + part.info.main_size;
+      for (size_t pc = part.info.main_offset; pc < end; pc += 2) {
+         for (unsigned n = 2; n <= AGX3_SCS_MAX_LENGTH && pc + n <= end; n += 2) {
+            struct agx3_scs_desc d;
+            if (!agx3_scs_decode_store(AGX_ISA_ENCODING_AGX3C, part.binary + pc, n, &d) ||
+                d.byte_offset < 2112 || d.byte_offset > 2117)
+               continue;
+            CHECK(d.address_kind == AGX3_SCS_ADDRESS_REGISTER_BASE);
+            CHECK(d.width == AGX3_MEM_W16 && d.component_mask == 1);
+            CHECK(!(d.byte_offset & 1));
+            halves |= 1u << ((d.byte_offset - 2112) / 2);
+         }
+      }
+      CHECK(halves == 7);
+   }
+   if (!strcmp(name, "tri") || !strcmp(name, "apple_tri") ||
+       !strcmp(name, "apple_query")) {
       CHECK(part.info.nr_gprs <= 104);
       CHECK(threads == 1024);
       CHECK(part.info.scratch_size == 0);
@@ -3829,7 +3850,10 @@ main(void)
              check_callback_chip("tri", AGX_CHIP_G17S, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback_chip("tri", AGX_CHIP_G17C, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
-             check_callback("nop", hk_m5_rt_build_nop_program(&rt));
+             check_callback("nop", hk_m5_rt_build_nop_program(&rt)) &&
+             check_callback("apple_tri", hk_m5_rt_build_apple_tri_program(&rt)) &&
+             check_callback("apple_query", hk_m5_rt_build_apple_query_program(&rt)) &&
+             check_callback("apple_nop", hk_m5_rt_build_apple_nop_program(&rt));
    glsl_type_singleton_decref();
    if (!ok)
       return 1;

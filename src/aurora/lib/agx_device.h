@@ -187,6 +187,9 @@ void agx_drm_bo_close(struct agx_device *dev, uint32_t handle);
 #define AGX_PLACEMENT_LIGHT (1u << 29)
 #define AGX_PLACEMENT_HEAVY (1u << 30)
 
+/* Address ranges besides the common one, for threads to choose from. */
+#define AGX_VA_RANGES 4
+
 struct agx_device {
    /* Optional allocator for linked executables: returns a referenced BO with
     * the allocation at *offset. Without it, each program gets its own BO. */
@@ -265,6 +268,10 @@ struct agx_device {
    /* Native command-pool BO aliases with representable 32-bit context offsets.
     * Protected by vma_lock like the other heaps. */
    struct util_vma_heap g17p_vdm_alias_heap;
+   /* Address ranges of threads that ask for their own (agx_va_use_range()):
+    * subheaps of main_heap, range N at N - 1. Protected by vma_lock. */
+   struct util_vma_heap range_heap[AGX_VA_RANGES];
+   bool range_heaps_initialized;
    uint64_t main_heap_base;
    uint64_t main_heap_size;
    uint64_t extra_heap_size;
@@ -843,6 +850,16 @@ agx_dev_query_ti_spill(const struct agx_device *dev)
 {
    return agx_chip_query_ti_spill(dev->chip) || agx_dev_g15_spill_launch(dev);
 }
+
+/* From now on, addresses this thread allocates come from thread range `range`
+ * (1 to AGX_VA_RANGES), or from the common one (0), and so do not depend on
+ * what threads of other ranges allocate, and when. The first call for a device
+ * sets the ranges aside. A full range falls back to the common one. False, with
+ * nothing changed, if there is no such range. */
+bool agx_va_use_range(struct agx_device *dev, unsigned range);
+
+/* The range this thread allocates from on dev. */
+unsigned agx_va_thread_range(const struct agx_device *dev);
 
 struct agx_va *agx_va_alloc(struct agx_device *dev, uint64_t size_B,
                             uint64_t align_B, enum agx_va_flags flags,

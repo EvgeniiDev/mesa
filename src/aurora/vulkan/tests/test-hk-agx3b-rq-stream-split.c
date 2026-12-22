@@ -128,6 +128,43 @@ alloc_cdm_cs(struct hk_cmd_buffer *cmd, uint8_t *buf, size_t cap, size_t used,
    return cs;
 }
 
+/* Linked intersection functions launch from a table that belongs to one
+ * dispatch: no other traversal may join its command, before or after it. */
+static void
+test_agx3b_private_table_has_its_own_stream(void)
+{
+   struct fixture *f = &g_fixture;
+   fixture_init(f);
+
+   struct hk_cs *cs[3];
+   cs[0] = hk_cmd_buffer_get_cs(&f->cmd, true);
+   assert(cs[0] != NULL);
+   for (unsigned i = 0; i < 3; i++) {
+      cs[i]->gen1_native_rq = true;
+      cs[i]->gen1_native_rq_compact = true;
+      cs[i]->gen1_apple_rq = true;
+      cs[i]->gen1_apple_ift = i == 1 ? 0x10000004000ull : 0;
+      cs[i]->stats.cmds = 1;
+      cs[i]->stats.calls = 1;
+      cs[i]->current = (uint8_t *)cs[i]->start + 64;
+      /* Work that traces no rays may follow in the same command. */
+      assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs[i],
+                                               false, false, false, false) == cs[i]);
+      if (i == 2)
+         break;
+      cs[i + 1] = hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs[i],
+                                                    true, true, true, i == 0);
+      assert(cs[i + 1] != NULL && cs[i + 1] != cs[i]);
+      assert(cs[i + 1]->sync.dep[hk_sync_sq(cs[i])].cut == cs[i]);
+      assert(!cs[i + 1]->gen1_apple_ift);
+   }
+   hk_cmd_buffer_end_compute(&f->cmd);
+   hk_cmd_buffer_merge_control_streams(&f->cmd);
+   assert(list_length(&f->cmd.control_streams) == 3);
+
+   fixture_fini(f);
+}
+
 static void
 test_agx3b_rq_stream_split_and_sync_cut(void)
 {
@@ -145,15 +182,15 @@ test_agx3b_rq_stream_split_and_sync_cut(void)
 
    /* Same-profile compact dispatch and non-RQ dispatch stay in cs1. */
    assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs1,
-                                            true, true) == cs1);
+                                            true, true, false, false) == cs1);
    assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs1,
-                                            false, false) == cs1);
+                                            false, false, false, false) == cs1);
    assert(list_length(&f->cmd.control_streams) == 1);
 
    /* 2. Switching to a candidate 304B ray-query dispatch splits into cs2 with
     * an explicit sync cut waiting on cs1. */
    struct hk_cs *cs2 = hk_cmd_buffer_agx3b_rq_profile_cs(
-      &f->cmd, &f->cmd.current_cs.cs, cs1, true, false);
+      &f->cmd, &f->cmd.current_cs.cs, cs1, true, false, false, false);
    assert(cs2 != NULL && cs2 != cs1);
    assert(f->cmd.current_cs.cs == cs2);
    assert(list_length(&f->cmd.control_streams) == 2);
@@ -168,12 +205,12 @@ test_agx3b_rq_stream_split_and_sync_cut(void)
 
    /* Same-profile candidate dispatch stays in cs2. */
    assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs2,
-                                            true, false) == cs2);
+                                            true, false, false, false) == cs2);
    assert(list_length(&f->cmd.control_streams) == 2);
 
    /* 3. Switching back to compact 88B splits into cs3 waiting on cs2. */
    struct hk_cs *cs3 = hk_cmd_buffer_agx3b_rq_profile_cs(
-      &f->cmd, &f->cmd.current_cs.cs, cs2, true, true);
+      &f->cmd, &f->cmd.current_cs.cs, cs2, true, true, false, false);
    assert(cs3 != NULL && cs3 != cs2 && cs3 != cs1);
    assert(f->cmd.current_cs.cs == cs3);
    assert(list_length(&f->cmd.control_streams) == 3);
@@ -245,6 +282,18 @@ test_agx3b_rq_merge_control_streams_matrix(void)
    assert(a->gen1_native_rq && !a->gen1_native_rq_compact);
    assert(b->gen1_native_rq && b->gen1_native_rq_compact);
    fixture_fini(f);
+
+   /* A kick has one intersection pool even when the SCS strides agree. */
+   for (unsigned compact = 0; compact < 2; ++compact) {
+      fixture_init(f);
+      a = alloc_cdm_cs(&f->cmd, buf_a, sizeof(buf_a), 64, 1, true, compact);
+      b = alloc_cdm_cs(&f->cmd, buf_b, sizeof(buf_b), 64, 1, true, compact);
+      b->gen1_apple_rq = true;
+      hk_cmd_buffer_merge_control_streams(&f->cmd);
+      assert(list_length(&f->cmd.control_streams) == 2);
+      assert(!a->gen1_apple_rq && b->gen1_apple_rq);
+      fixture_fini(f);
+   }
 
    /* 3. [compact, compact] merge into one compact stream. */
    fixture_init(f);
@@ -396,6 +445,7 @@ int
 main(void)
 {
    test_agx3b_rq_stream_split_and_sync_cut();
+   test_agx3b_private_table_has_its_own_stream();
    test_agx3b_rq_merge_control_streams_matrix();
    test_agx3b_rq_indirect_contract();
    test_agx3b_rq_deserialize_requires_compact_state();

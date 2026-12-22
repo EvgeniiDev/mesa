@@ -59,7 +59,7 @@
  * leaf is the inner code with its block capacity in bits 1..3. */
 #define M5_NODE_INNER     0xa0u
 #define M5_NODE_INSTANCES 0xe1u
-#define M5_NODE_AABBS     0x81u
+#define M5_NODE_AABBS     0x80u
 #define M5_NODE_CAPACITY_SHIFT 1u
 #define M5_NODE_CAPACITY_MASK  0x7u
 

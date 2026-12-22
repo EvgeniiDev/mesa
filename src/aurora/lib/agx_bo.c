@@ -178,9 +178,11 @@ agx_bo_cache_advise_willneed(struct agx_device *dev, struct agx_bo *bo)
  * oversized BOs. */
 static bool
 agx_bo_cache_entry_fits(const struct agx_bo *entry, size_t size, size_t align,
-                        uint32_t flags)
+                        uint32_t flags, unsigned range)
 {
-   return entry->size >= size && entry->flags == flags &&
+   /* A cached BO keeps its address: one of another thread range is not for
+    * this thread. */
+   return (entry->va ? entry->va->range : 0) == range && entry->size >= size && entry->flags == flags &&
           entry->size <= 2 * size && align <= entry->align;
 }
 
@@ -206,6 +208,7 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
    const unsigned flag_bucket = agx_flag_bucket_index(flags);
 
    struct agx_bo *bo = NULL;
+   const unsigned range = agx_va_thread_range(dev);
 
    for (;;) {
       struct agx_bo *candidate = NULL;
@@ -216,7 +219,7 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
       for (unsigned b = first_bucket; b <= last_bucket && !candidate; ++b) {
          struct list_head *bucket = agx_bucket_at(dev, b, flag_bucket);
          list_for_each_entry_safe(struct agx_bo, entry, bucket, bucket_link) {
-            if (!agx_bo_cache_entry_fits(entry, size, align, flags))
+            if (!agx_bo_cache_entry_fits(entry, size, align, flags, range))
                continue;
 
             agx_bo_cache_remove_locked(dev, entry);
@@ -275,7 +278,8 @@ agx_bo_cache_has(struct agx_device *dev, size_t size, size_t align,
    for (unsigned b = first_bucket; b <= last_bucket && !found; ++b) {
       struct list_head *bucket = agx_bucket_at(dev, b, flag_bucket);
       list_for_each_entry(struct agx_bo, entry, bucket, bucket_link) {
-         if (agx_bo_cache_entry_fits(entry, size, align, flags)) {
+         if (agx_bo_cache_entry_fits(entry, size, align, flags,
+                                     agx_va_thread_range(dev))) {
             found = true;
             break;
          }

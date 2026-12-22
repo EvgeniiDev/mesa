@@ -6,8 +6,50 @@
 #include "agx_bo.h"
 #include "agx_device.h"
 
+static thread_local uint8_t agx_thread_range;
+
+unsigned
+agx_va_thread_range(const struct agx_device *dev)
+{
+   return dev->range_heaps_initialized ? agx_thread_range : 0;
+}
+
+bool
+agx_va_use_range(struct agx_device *dev, unsigned range)
+{
+   if (range > AGX_VA_RANGES)
+      return false;
+
+   simple_mtx_lock(&dev->vma_lock);
+   if (!dev->range_heaps_initialized) {
+      /* Most of the heap stays whole for the common range, where a range that
+       * is full goes on. */
+      const uint64_t align = 1ull << 30;
+      const uint64_t size = (dev->main_heap_size / 32) & ~(align - 1);
+      uint64_t base[AGX_VA_RANGES] = {0};
+      unsigned n = 0;
+      while (size && n < AGX_VA_RANGES &&
+             (base[n] = util_vma_heap_alloc(&dev->main_heap, size, align)))
+         ++n;
+      if (n == AGX_VA_RANGES) {
+         for (unsigned i = 0; i < n; ++i)
+            util_vma_heap_init(&dev->range_heap[i], base[i], size);
+         p_atomic_set(&dev->range_heaps_initialized, true);
+      } else {
+         while (n--)
+            util_vma_heap_free(&dev->main_heap, base[n], size);
+      }
+   }
+   const bool ok = dev->range_heaps_initialized;
+   simple_mtx_unlock(&dev->vma_lock);
+
+   if (ok)
+      agx_thread_range = range;
+   return ok;
+}
+
 static struct util_vma_heap *
-agx_vma_heap(struct agx_device *dev, enum agx_va_flags flags,
+agx_vma_heap(struct agx_device *dev, enum agx_va_flags flags, unsigned range,
              simple_mtx_t **lock_out)
 {
    if (flags & AGX_VA_USC) {
@@ -25,7 +67,7 @@ agx_vma_heap(struct agx_device *dev, enum agx_va_flags flags,
          return NULL;
       return &dev->replay_heap;
    }
-   return &dev->main_heap;
+   return range ? &dev->range_heap[range - 1] : &dev->main_heap;
 }
 
 struct agx_va *
@@ -57,7 +99,8 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
       return NULL;
 
    simple_mtx_t *lock = NULL;
-   struct util_vma_heap *heap = agx_vma_heap(dev, flags, &lock);
+   unsigned range = flags ? 0 : agx_va_thread_range(dev);
+   struct util_vma_heap *heap = agx_vma_heap(dev, flags, range, &lock);
    if (!heap)
       return NULL;
 
@@ -84,6 +127,10 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
             heap->alloc_high = false;
          addr = util_vma_heap_alloc(heap, size_B, align_B);
          heap->alloc_high = high;
+         if (addr == 0 && range) {
+            range = 0;
+            addr = util_vma_heap_alloc(&dev->main_heap, size_B, align_B);
+         }
          if (addr == 0 && allow_extra) {
             addr = util_vma_heap_alloc(&dev->extra_heap, size_B, align_B);
             if (addr != 0)
@@ -100,6 +147,7 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
 
    *va = (struct agx_va){
       .flags = flags,
+      .range = range,
       .size_B = size_B,
       .addr = addr,
    };
@@ -190,7 +238,7 @@ agx_va_free(struct agx_device *dev, struct agx_va *va, bool unbind)
 
    if (va->size_B > 0) {
       simple_mtx_t *lock = NULL;
-      struct util_vma_heap *heap = agx_vma_heap(dev, va->flags, &lock);
+      struct util_vma_heap *heap = agx_vma_heap(dev, va->flags, va->range, &lock);
       if (heap) {
          simple_mtx_lock(lock);
          util_vma_heap_free(heap, va->addr, va->size_B);

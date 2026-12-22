@@ -24,6 +24,7 @@ hk_bvh_includes = files(
 # family.
 hk_bvh_spv = []
 foreach s : [['encode.comp', 'hk_encode'], ['write.comp', 'hk_bvh_write'],
+             ['isim_instances.comp', 'hk_isim_instances'],
              ['soft_copy.comp', 'hk_bvh_soft_copy'],
              ['soft_refit.comp', 'hk_bvh_soft_refit_tri', '-DHK_SOFT_REFIT_TRI=1'],
              ['soft_refit.comp', 'hk_bvh_soft_refit_ir'],

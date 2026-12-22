@@ -54,6 +54,7 @@ agx_ppp_hal300_graphics_core_pack_g18g(
     * distances, culling and winding) are carried to G18G on the strength of
     * that shared layout, without a G18G capture of their own. */
    if (!agx_chip_hal300_records(chip) || !fields || !out ||
+       fields->mesh_primitive_words || fields->mesh_primitive_address ||
        !fields->fragment_program || fields->cull_mode > 3 ||
        fields->clip_distance_words > 8 || fields->viewport_count > 16 ||
        fields->polygon_mode > 2 ||
@@ -294,6 +295,8 @@ agx_ppp_hal300_graphics_core_pack(
       return agx_ppp_hal300_graphics_core_pack_g18g(chip, fields, out);
 
    if (!agx_chip_g17_m5(chip) || !fields || !out ||
+       fields->mesh_primitive_words > 0xffff ||
+       fields->mesh_primitive_address != (fields->mesh_primitive_words != 0) ||
        !fields->fragment_program || fields->cull_mode > 3 ||
        fields->clip_distance_words > 8 || fields->viewport_count > 16 ||
        fields->fragment_pass > 3 || fields->flat_shading_vertex > 2)
@@ -313,13 +316,19 @@ agx_ppp_hal300_graphics_core_pack(
 
    if (fields->general_varyings) {
       /* HAL300's native VSStateConfig and VIT producer retain the shared
-       * all-f32 UVS/CF ABI: up to max_user_words user words (124 API plus
-       * default Layer on M5), max_uvs_words total UVS words (including
-       * position, optional PointSize, packed layer/viewport, and up to 8 clip
-       * distances), and 127 coefficients. */
+       * UVS/CF ABI: up to max_user_words user words (124 API plus default
+       * Layer on M5), max_uvs_words total UVS words (including position,
+       * optional PointSize, packed layer/viewport, and up to 8 clip
+       * distances), and 127 coefficients. The user words are the 32-bit
+       * components, then each 16-bit group packed in pairs and padded to a
+       * word (agx_assign_uvs()). */
       const unsigned smooth = fields->varying_counts_32 & 0xff;
       const unsigned flat = (fields->varying_counts_32 >> 8) & 0xff;
       const unsigned linear = (fields->varying_counts_32 >> 16) & 0xff;
+      const unsigned words_16 =
+         ((fields->varying_counts_16 & 0xff) + 1) / 2 +
+         (((fields->varying_counts_16 >> 8) & 0xff) + 1) / 2 +
+         (((fields->varying_counts_16 >> 16) & 0xff) + 1) / 2;
       const uint32_t expected_output_select =
          (fields->point_size_output ? 0x40000 : 0) |
          (fields->layer_output ? 0x180000 : 0) |
@@ -330,8 +339,10 @@ agx_ppp_hal300_graphics_core_pack(
       if (fields->vertex_varying_components > max_user_words ||
           fields->fragment_varying_components >
              fields->vertex_varying_components ||
-          fields->varying_counts_16 || (fields->varying_counts_32 >> 24) ||
-          smooth + flat + linear != fields->vertex_varying_components ||
+          (fields->varying_counts_16 >> 24) ||
+          (fields->varying_counts_32 >> 24) ||
+          smooth + flat + linear + words_16 !=
+             fields->vertex_varying_components ||
           fields->uvs_words > max_uvs_words ||
           fields->uvs_words != 4 + fields->vertex_varying_components +
              fields->point_size_output + fields->layer_output +
@@ -467,7 +478,7 @@ agx_ppp_hal300_graphics_core_pack(
        0x00023020, 0x0001ffff},
       /* The viewport payload carries the count. Leave this OUTPUT word
        * zero, as in the single-viewport case. */
-      {0x0c280000, output_select, 0, 0, uvs_words},
+      {0x0c280000, output_select, fields->mesh_primitive_words, 0, uvs_words},
       {0x020000e0, control,
        face | fields->front_stencil_reference,
        face | fields->back_stencil_reference,
@@ -491,7 +502,8 @@ agx_ppp_hal300_graphics_core_pack(
 
       {0x00840002, 0,
        (fields->rasterizer_discard ? 0x00020080 : 0x80) |
-          (fields->needs_primitive_id ? 0x1000 : 0)},
+          (fields->needs_primitive_id ? 0x1000 : 0) |
+          (fields->mesh_primitive_address ? 0x2000 : 0)},
 
       {0x00800000, (fields->depth_clip_disable ? 0x800 : 0x400) |
                       ((fields->flat_shading_vertex + 1) << 7) |

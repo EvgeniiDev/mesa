@@ -1195,6 +1195,19 @@ agx_chip_hal300_path(enum agx_chip chip)
    return agx_chip_info(chip)->path == AGX_CHIP_PATH_HAL300;
 }
 
+/*
+ * Whether a draw can cover a pixel of a pass with colour attachments and leave
+ * its tile value alone with a fragment that has no tile access: HAL300's ISP
+ * record carries a colour-free form for that draw, next to the tag-write
+ * disable. The HAL200 record is built without that form, and its fragments go
+ * on loading every attachment and storing it back.
+ */
+static inline bool
+agx_chip_colour_free_fragments(enum agx_chip chip)
+{
+   return agx_chip_hal300_path(chip);
+}
+
 /* Either AGX3 path: native AGX3, the M5 parts or G18G. */
 static inline bool
 agx_chip_agx3_path(enum agx_chip chip)

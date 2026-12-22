@@ -16,8 +16,11 @@ agx3_rt_gen1_entry_generate(const struct agx3_rt_gen1_entry_desc *d,
        d->fetch_span < 1 || d->fetch_span > 3 ||
        d->uniform_count < 2 || d->uniform_count > AGX3_RT_GEN1_ENTRY_MAX_UNIFORMS ||
        (d->context48 ? (d->constant_dwords != 28 && d->constant_dwords != 32)
-                     : (d->constant_dwords < 2 || d->constant_dwords > 34 ||
-                        d->constant_dwords % 4 != 2)))
+                     : (d->constant_dwords < (d->leaf ? 1 : 2) || d->constant_dwords > 34 ||
+                        (!d->leaf && d->constant_dwords % 4 != 2))) ||
+       (d->leaf ? d->context48 || d->pointer_count > AGX3_RT_GEN1_ENTRY_MAX_POINTERS ||
+                     (d->pointer_count && !d->pointers)
+                : d->pointer_count))
       return false;
    for (unsigned i = 0; i < d->uniform_count; ++i) {
       if ((d->uniforms[i].uniform_half & 1) ||
@@ -26,14 +29,35 @@ agx3_rt_gen1_entry_generate(const struct agx3_rt_gen1_entry_desc *d,
           d->uniforms[i].register_half > 94)
          return false;
    }
+   const uint16_t base = d->context48 ? 28 : 24;
+   for (unsigned i = 0; i < d->pointer_count; ++i) {
+      const struct agx3_rt_gen1_pointer *p = &d->pointers[i];
+      /* Past the constants (whole vec4s), each pair of its own. */
+      if (!p->va || (p->va & 7) || (p->va >> 48) || (p->register_half & 3) ||
+          p->register_half < base + 8 * ((d->constant_dwords + 3) / 4) ||
+          p->register_half > 92)
+         return false;
+      for (unsigned j = 0; j < i; ++j) {
+         if (d->pointers[j].register_half == p->register_half)
+            return false;
+      }
+   }
    uint8_t staged[AGX3_RT_GEN1_ENTRY_MAX_SIZE] = {0};
    size_t used = 0;
-   const uint16_t base = d->context48 ? 28 : 24;
    const uint16_t dest[] = {8, base, base + 2};
    const uint32_t value[] = {0x6000, d->constants_va, d->constants_va >> 32};
    for (unsigned i = 0; i < 3; ++i) {
       struct agx3_encoded_ldimm imm;
       if (!agx3_pack_ldimm_u32(AGX_ISA_ENCODING_AGX3B, dest[i], value[i], &imm))
+         return false;
+      memcpy(staged + used, imm.bytes, imm.length);
+      used += imm.length;
+   }
+   for (unsigned i = 0; i < 2u * d->pointer_count; ++i) {
+      const struct agx3_rt_gen1_pointer *p = &d->pointers[i / 2];
+      struct agx3_encoded_ldimm imm;
+      if (!agx3_pack_ldimm_u32(AGX_ISA_ENCODING_AGX3B, p->register_half + 2 * (i & 1),
+                               (uint32_t)(p->va >> (32 * (i & 1))), &imm))
          return false;
       memcpy(staged + used, imm.bytes, imm.length);
       used += imm.length;
@@ -59,6 +83,19 @@ agx3_rt_gen1_entry_generate(const struct agx3_rt_gen1_entry_desc *d,
          KV(23, 1), KV(24, 1), KV(31, base), KV(38, 2), KV(39, 3),
          KV(42, c == 0), KV(54, 1), KV(73, (1u << words) - 1),
          KV(75, 2), KV(76, 16 * c),
+      };
+      if (!agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_lddev, 0,
+                            fields, sizeof(fields) / sizeof(fields[0]),
+                            NULL, 0, staged + used, &n))
+         return false;
+      used += n;
+   }
+   /* Each pointer over its own address pair, as the constants' first vec4. */
+   for (unsigned i = 0; i < d->pointer_count; ++i) {
+      const struct agx3_field_kv fields[] = {
+         KV(2, d->pointers[i].register_half), KV(9, 2), KV(10, 2), KV(12, 2),
+         KV(23, 1), KV(24, 1), KV(31, d->pointers[i].register_half), KV(38, 2), KV(39, 3),
+         KV(42, 1), KV(54, 1), KV(73, 3), KV(75, 2), KV(76, 0),
       };
       if (!agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_lddev, 0,
                             fields, sizeof(fields) / sizeof(fields[0]),

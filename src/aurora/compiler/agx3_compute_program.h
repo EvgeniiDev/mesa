@@ -35,9 +35,12 @@ struct agx3_g17p_compute_program_desc {
    uint32_t compiler_d;
    uint32_t threadgroup_memory_size_B;
    /* Bytes per pixel of the kernel's imageblock, or 0 without one. A compute
-    * imageblock is a 32x32 tile of one sample per pixel, the tile a 32x32
-    * workgroup stages for its block store. */
+    * imageblock is one sample per pixel, laid out in a tile of
+    * imageblock_tile_w_px by imageblock_tile_h_px pixels (0 by 0: 32 by 32),
+    * the tile its block-slice stores write whole
+    * (agx_ioto_compute_imageblock_tile_px()). */
    uint16_t imageblock_stride_B;
+   uint8_t imageblock_tile_w_px, imageblock_tile_h_px;
    struct agx3_cdm_direct_template_sources launch_sources;
    enum agx_ioto_g17p_compute_ldshdr_f1 ldshdr_f1;
    const struct agx_ioto_preshader_desc *preshader;

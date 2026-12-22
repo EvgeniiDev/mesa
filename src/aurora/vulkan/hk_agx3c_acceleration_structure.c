@@ -355,6 +355,39 @@ hk_m5_as_buffer_bound(struct hk_device *dev, struct vk_buffer *buffer)
    simple_mtx_unlock(&dev->m5_as_lock);
 }
 
+/* The M5 AS ID of the structure whose VkDeviceAddress is address, for RIA3
+ * kernels, which name a structure by its ID. The ID counts 16-byte entries of
+ * the device's AS table. An entry's first word is the address of the image,
+ * whose root bounds are at bytes 80 to 100. Bits 10 to 47 of the word count, so
+ * an image starts at a multiple of 1024 bytes. The table entry is the image
+ * address aligned up to 1024 bytes, so only a 1024-byte aligned structure has
+ * its image at its entry: any other one, and one still waiting for its buffer
+ * (a zero entry), gets UINT32_MAX. 0 if no published structure starts at
+ * address. */
+uint32_t
+hk_m5_as_id_at(struct hk_device *dev, uint64_t address)
+{
+   uint32_t id = 0;
+   if (!dev->m5_native_as || !address)
+      return 0;
+   simple_mtx_lock(&dev->m5_as_lock);
+   uint32_t index = 0;
+   util_dynarray_foreach(&dev->m5_ases, struct vk_acceleration_structure *, p) {
+      ++index;
+      if (*p && (*p)->driver_resource_id == index &&
+          vk_acceleration_structure_get_va(*p) == address) {
+         id = address % 1024 ? UINT32_MAX : index;
+         break;
+      }
+   }
+   util_dynarray_foreach(&dev->m5_pending_as_ids, uint32_t, pending) {
+      if (id && *pending == id)
+         id = UINT32_MAX;
+   }
+   simple_mtx_unlock(&dev->m5_as_lock);
+   return id;
+}
+
 static uint64_t
 hk_m5_upload_as_table_count(struct hk_cmd_buffer *cmd, unsigned *table_count)
 {
@@ -386,7 +419,7 @@ static_assert(sizeof(struct hk_bvh_header) == 64, "header format");
 static_assert(sizeof(struct hk_bvh_box_node) == 64, "node format");
 static_assert(sizeof(struct hk_agx3_leaf_job) == 64, "native node job ABI");
 /* The M5 node encoder uses counts to bound its last workgroup. */
-static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");
+static_assert(sizeof(struct hk_agx3_leaf_args) == 48, "native node push ABI");
 static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "native envelope job ABI");
 static_assert(sizeof(struct hk_agx3_envelope_args) == 64, "native envelope push ABI");
 static_assert(sizeof(struct hk_agx3_plan_node) == 16, "native planner node ABI");
@@ -721,6 +754,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          .job_count = args->node_bound,
          .counts = args->state,
          .leaf_bound = args->leaf_bound,
+         .box_offsets = cmd->state.isim_box_offsets,
       };
       vk_common_CmdPushConstants(command_buffer, layout[stage],
                                  VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -1767,6 +1801,7 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
    const struct hk_m5_leaf_batch_args nodes = {
       .tasks = hk_pool_upload(cmd, tasks, count * sizeof(*tasks), 8),
       .bases = bases.gpu, .count = count,
+      .box_offsets = cmd->state.isim_box_offsets,
    };
    free(tasks);
    result = nodes.tasks ? get_pipeline_spv(dev, "hk-agx3-node-encode-batched",

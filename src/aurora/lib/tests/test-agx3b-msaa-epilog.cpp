@@ -2219,3 +2219,324 @@ TEST(G17PMsaaEpilog, MonolithicLocalReadSampleGroupsIneligible)
       ralloc_free(b.shader);
    }
 }
+
+/*
+ * agx_nir_lower_g17p_tile_samples() intersects a dynamic tile mask with a
+ * fresh SR39 read unless the mask provably names only covered samples. The
+ * probed local-read epilog (agx_nir_unroll_g17p_samples_equiv) builds four
+ * mask shapes from one coverage read, all within the coverage; each must
+ * keep its form and cost no SR39 read. build_equiv_slow_path_masks() builds
+ * that slow path the way the unroll does, with the per-sample diffs read
+ * from exported values, and puts one tile access on the mask under test.
+ */
+enum equiv_slow_path_mask {
+   /* Pass 0's store: bcsel(sample 0 covered, eq0 & coverage, 0). */
+   EQUIV_MASK_EQ0_STORE,
+   /* The slow loop's load: rem & -rem over the remaining-samples phi. */
+   EQUIV_MASK_REMAINING_PICK,
+   /* The inner dedup scan's load: scan & -scan over the scan phi. */
+   EQUIV_MASK_SCAN_PICK,
+   /* The slow loop's store: the phi-of-phi union the inner scan builds. */
+   EQUIV_MASK_SCAN_UNION_STORE,
+};
+
+static nir_src *
+tile_access_mask(nir_intrinsic_instr *access)
+{
+   return access->intrinsic == nir_intrinsic_store_local_pixel_agx
+             ? &access->src[1]
+             : &access->src[0];
+}
+
+static nir_intrinsic_instr *
+equiv_mask_tile_access(nir_builder *b, nir_def *mask, bool store)
+{
+   if (store) {
+      return nir_store_local_pixel_agx(
+         b, nir_imm_vec4(b, 0.5f, 0.5f, 0.5f, 0.5f),
+         nir_iand_imm(b, mask, 0xff), nir_undef(b, 2, 16), .base = 0,
+         .write_mask = 0xf, .format = PIPE_FORMAT_R8_UNORM, .target = 0);
+   }
+   nir_def *v = nir_load_local_pixel_agx(b, 4, 32, mask, .base = 0,
+                                         .format = PIPE_FORMAT_R8_UNORM,
+                                         .target = 0);
+   return nir_def_as_intrinsic(v);
+}
+
+/* `start` replaces the coverage the slow path's remaining samples start
+ * from; NULL keeps coverage ^ eq0_mask. */
+static nir_shader *
+build_equiv_slow_path_masks(enum equiv_slow_path_mask which, nir_def **mask,
+                            nir_intrinsic_instr **access,
+                            nir_def *(*start)(nir_builder *b))
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "equiv slow-path masks");
+   nir_def *coverage =
+      nir_iand_imm(&b, nir_load_active_samples_agx(&b), 0xf);
+   nir_def *sample0 =
+      nir_iand_imm(&b, nir_load_active_samples_agx(&b), 0x1);
+
+   /* eq0: sample 0 plus each sample whose probed words match sample 0's. */
+   nir_def *diff1 = nir_load_exported_agx(&b, 1, 32, .base = 0);
+   nir_def *eq0 = nir_ior(
+      &b, nir_imm_intN_t(&b, 1, 16),
+      nir_bcsel(&b, nir_ieq_imm(&b, diff1, 0), nir_imm_intN_t(&b, 2, 16),
+                nir_imm_intN_t(&b, 0, 16)));
+   nir_def *eq0_mask =
+      nir_bcsel(&b, nir_ine_imm(&b, sample0, 0), nir_iand(&b, eq0, coverage),
+                nir_imm_intN_t(&b, 0, 16));
+   if (which == EQUIV_MASK_EQ0_STORE)
+      *access = equiv_mask_tile_access(&b, eq0_mask, true);
+
+   nir_variable *var_rem =
+      nir_local_variable_create(b.impl, glsl_uint16_t_type(), "equiv_rem");
+   nir_store_var(&b, var_rem,
+                 start ? start(&b) : nir_ixor(&b, coverage, eq0_mask), 1);
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *cur = nir_load_var(&b, var_rem);
+      nir_break_if(&b, nir_ieq_imm(&b, cur, 0));
+      nir_def *bit = nir_iand(&b, cur, nir_ineg(&b, cur));
+      nir_def *next_rem = nir_ixor(&b, cur, bit);
+      if (which == EQUIV_MASK_REMAINING_PICK)
+         *access = equiv_mask_tile_access(&b, bit, false);
+
+      nir_variable *var_store =
+         nir_local_variable_create(b.impl, glsl_uint16_t_type(), "equiv_sm");
+      nir_variable *var_nr =
+         nir_local_variable_create(b.impl, glsl_uint16_t_type(), "equiv_nr");
+      nir_store_var(&b, var_store, bit, 1);
+      nir_store_var(&b, var_nr, next_rem, 1);
+      nir_push_if(&b, nir_ine_imm(&b, next_rem, 0));
+      {
+         nir_variable *var_scan = nir_local_variable_create(
+            b.impl, glsl_uint16_t_type(), "equiv_scan");
+         nir_store_var(&b, var_scan, next_rem, 1);
+         nir_loop *scan_loop = nir_push_loop(&b);
+         {
+            nir_def *scan = nir_load_var(&b, var_scan);
+            nir_break_if(&b, nir_ieq_imm(&b, scan, 0));
+            nir_def *obit = nir_iand(&b, scan, nir_ineg(&b, scan));
+            nir_store_var(&b, var_scan, nir_ixor(&b, scan, obit), 1);
+            if (which == EQUIV_MASK_SCAN_PICK)
+               *access = equiv_mask_tile_access(&b, obit, false);
+            nir_def *odiff = nir_load_exported_agx(&b, 1, 32, .base = 1);
+            nir_def *same = nir_ieq_imm(&b, odiff, 0);
+            nir_def *sm = nir_load_var(&b, var_store);
+            nir_def *nr = nir_load_var(&b, var_nr);
+            nir_store_var(&b, var_store,
+                          nir_bcsel(&b, same, nir_ior(&b, sm, obit), sm), 1);
+            nir_store_var(&b, var_nr,
+                          nir_bcsel(&b, same, nir_ixor(&b, nr, obit), nr), 1);
+         }
+         nir_pop_loop(&b, scan_loop);
+      }
+      nir_pop_if(&b, NULL);
+      nir_store_var(&b, var_rem, nir_load_var(&b, var_nr), 1);
+      if (which == EQUIV_MASK_SCAN_UNION_STORE) {
+         *access = equiv_mask_tile_access(&b, nir_load_var(&b, var_store),
+                                          true);
+      }
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_validate_shader(b.shader, "equiv slow-path masks");
+   /* The mask as it stands once the loop variables are SSA. */
+   *mask = tile_access_mask(*access)->ssa;
+   return b.shader;
+}
+
+static unsigned
+count_sample_mask_reads(nir_shader *s)
+{
+   unsigned reads = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            reads += instr->type == nir_instr_type_intrinsic &&
+                     nir_instr_as_intrinsic(instr)->intrinsic ==
+                        nir_intrinsic_load_sample_mask;
+         }
+      }
+   }
+   return reads;
+}
+
+/* The mask keeps its form: no SR39 read, no progress, same SSA value. */
+static void
+expect_tile_mask_kept(enum equiv_slow_path_mask which)
+{
+   for (unsigned samples : {2u, 4u}) {
+      SCOPED_TRACE(testing::Message() << "samples " << samples);
+      nir_def *mask = NULL;
+      nir_intrinsic_instr *access = NULL;
+      nir_shader *s = build_equiv_slow_path_masks(which, &mask, &access, NULL);
+      EXPECT_FALSE(agx_nir_lower_g17p_tile_samples(s, samples));
+      EXPECT_FALSE(agx_nir_lower_g18_tile_samples(s, samples));
+      EXPECT_EQ(tile_access_mask(access)->ssa, mask);
+      EXPECT_EQ(count_sample_mask_reads(s), 0u);
+      ralloc_free(s);
+   }
+}
+
+/* The mask is intersected: one SR39 read, mask = u2u16(SR39) & mask, and a
+ * second run is a no-op. */
+static void
+expect_tile_mask_intersected(nir_shader *s, nir_intrinsic_instr *access,
+                             nir_def *mask, unsigned samples)
+{
+   EXPECT_TRUE(agx_nir_lower_g17p_tile_samples(s, samples));
+   EXPECT_EQ(count_sample_mask_reads(s), 1u);
+   nir_alu_instr *and_ = nir_def_as_alu_or_null(tile_access_mask(access)->ssa);
+   ASSERT_NE(and_, nullptr);
+   EXPECT_EQ(and_->op, nir_op_iand);
+   EXPECT_EQ(and_->src[1].src.ssa, mask);
+   nir_alu_instr *conv = nir_def_as_alu_or_null(and_->src[0].src.ssa);
+   ASSERT_NE(conv, nullptr);
+   EXPECT_EQ(conv->op, nir_op_u2u16);
+   nir_intrinsic_instr *read =
+      nir_def_as_intrinsic_or_null(conv->src[0].src.ssa);
+   ASSERT_NE(read, nullptr);
+   EXPECT_EQ(read->intrinsic, nir_intrinsic_load_sample_mask);
+   EXPECT_FALSE(agx_nir_lower_g17p_tile_samples(s, samples));
+   EXPECT_EQ(count_sample_mask_reads(s), 1u);
+}
+
+TEST_F(G17PMSAAEpilog, TileMaskEq0StoreWithinCoverageSkipsSR39)
+{
+   expect_tile_mask_kept(EQUIV_MASK_EQ0_STORE);
+}
+
+TEST_F(G17PMSAAEpilog, TileMaskRemainingPickWithinCoverageSkipsSR39)
+{
+   expect_tile_mask_kept(EQUIV_MASK_REMAINING_PICK);
+}
+
+TEST_F(G17PMSAAEpilog, TileMaskScanPickWithinCoverageSkipsSR39)
+{
+   expect_tile_mask_kept(EQUIV_MASK_SCAN_PICK);
+}
+
+TEST_F(G17PMSAAEpilog, TileMaskScanUnionStoreWithinCoverageSkipsSR39)
+{
+   expect_tile_mask_kept(EQUIV_MASK_SCAN_UNION_STORE);
+}
+
+/* The sample-group loop (agx_nir_unroll_g17p_samples_groups) loads with the
+ * remaining PIXINFO group word, shifted down a group per iteration, and
+ * stores to coverage & group. At up to four samples the word's sample bits
+ * are its low group, a set of covered samples: neither mask is touched. */
+static nir_shader *
+build_sample_group_loop(nir_intrinsic_instr **load, nir_def **load_mask)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "sample group masks");
+   nir_def *coverage = nir_load_active_samples_agx(&b);
+   nir_variable *groups =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "sample_groups");
+   nir_store_var(&b, groups,
+                 nir_u2u32(&b, nir_load_sample_groups_agx(&b, coverage)), 1);
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *remaining = nir_load_var(&b, groups);
+      nir_def *group = nir_u2u16(&b, remaining);
+      nir_def *v = nir_load_local_pixel_agx(&b, 4, 32, group, .base = 0,
+                                            .format = PIPE_FORMAT_R8_UNORM,
+                                            .target = 0);
+      *load = nir_def_as_intrinsic(v);
+      *load_mask = group;
+      nir_store_local_pixel_agx(&b, nir_fmul_imm(&b, v, 0.5f),
+                                nir_iand(&b, coverage, group),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8_UNORM, .target = 0);
+      nir_def *rest = nir_ushr_imm(&b, remaining, 4);
+      nir_store_var(&b, groups, rest, 1);
+      nir_break_if(&b, nir_ieq_imm(&b, rest, 0));
+   }
+   nir_pop_loop(&b, loop);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_validate_shader(b.shader, "sample group masks");
+   return b.shader;
+}
+
+TEST_F(G17PMSAAEpilog, TileMaskSampleGroupWordSkipsSR39)
+{
+   for (unsigned samples : {2u, 4u}) {
+      SCOPED_TRACE(testing::Message() << "samples " << samples);
+      nir_intrinsic_instr *load = NULL;
+      nir_def *load_mask = NULL;
+      nir_shader *s = build_sample_group_loop(&load, &load_mask);
+      EXPECT_FALSE(agx_nir_lower_g17p_tile_samples(s, samples));
+      EXPECT_EQ(load->src[0].ssa, load_mask);
+      EXPECT_EQ(count_sample_mask_reads(s), 0u);
+      ralloc_free(s);
+   }
+}
+
+static nir_def *
+equiv_start_from_exported_mask(nir_builder *b)
+{
+   return nir_load_exported_agx(b, 1, 16, .base = 7);
+}
+
+/* Masks that can name a sample outside the coverage are still intersected
+ * with SR39 on every part: what msaa_sample_mask_2x/4x need. */
+TEST_F(G17PMSAAEpilog, TileMaskOutsideCoverageKeepsSR39)
+{
+   /* -coverage alone: ineg is no subset of its operand. */
+   {
+      SCOPED_TRACE("ineg");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "ineg tile mask");
+      nir_def *coverage =
+         nir_iand_imm(&b, nir_load_active_samples_agx(&b), 0xf);
+      nir_def *mask = nir_ineg(&b, coverage);
+      nir_intrinsic_instr *store = equiv_mask_tile_access(&b, mask, true);
+      expect_tile_mask_intersected(b.shader, store, store->src[1].ssa, 4);
+      ralloc_free(b.shader);
+   }
+
+   /* The slow loop's pick, with the remaining samples started from an
+    * exported gl_SampleMask instead of the coverage. */
+   {
+      SCOPED_TRACE("exported loop");
+      nir_def *mask = NULL;
+      nir_intrinsic_instr *access = NULL;
+      nir_shader *s = build_equiv_slow_path_masks(
+         EQUIV_MASK_REMAINING_PICK, &mask, &access,
+         equiv_start_from_exported_mask);
+      expect_tile_mask_intersected(s, access, mask, 4);
+      ralloc_free(s);
+   }
+
+   /* A select with an exported gl_SampleMask on one arm. */
+   {
+      SCOPED_TRACE("exported select arm");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "select tile mask");
+      nir_def *coverage =
+         nir_iand_imm(&b, nir_load_active_samples_agx(&b), 0xf);
+      nir_def *exported = nir_load_exported_agx(&b, 1, 16, .base = 7);
+      nir_def *cond = nir_ine_imm(
+         &b, nir_load_exported_agx(&b, 1, 32, .base = 0), 0);
+      nir_def *mask = nir_bcsel(&b, cond, coverage, exported);
+      nir_intrinsic_instr *store = equiv_mask_tile_access(&b, mask, true);
+      expect_tile_mask_intersected(b.shader, store, store->src[1].ssa, 2);
+      ralloc_free(b.shader);
+   }
+
+   /* The group loop at eight samples: the second group lands on sample
+    * bits, so the load's group word is intersected (the store's
+    * coverage & group is not). */
+   {
+      SCOPED_TRACE("group word at 8 samples");
+      nir_intrinsic_instr *load = NULL;
+      nir_def *load_mask = NULL;
+      nir_shader *s = build_sample_group_loop(&load, &load_mask);
+      expect_tile_mask_intersected(s, load, load_mask, 8);
+      ralloc_free(s);
+   }
+}

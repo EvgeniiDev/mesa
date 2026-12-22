@@ -556,6 +556,14 @@ struct agx_fs_shader_key {
     * all-samples constant, at one and at several samples. 0 is one sample.
     */
    uint8_t nr_samples;
+
+   /* Order this fragment against every other colour access of the pixel, not
+    * only against those that hold the pixel classes of the same attachment.
+    * For an epilog that loads the attachments only to store them back
+    * (agx_fs_epilog_orders_all_colour()): a value it read too early goes over
+    * a newer one. Affects AGX3B; elsewhere it must be clear.
+    */
+   bool order_all_colour;
 };
 
 struct agx_device_key {
@@ -598,6 +606,25 @@ agx_device_key_set_target(struct agx_device_key *dev, enum agx_chip chip)
    dev->emit_agx3d = encoding == AGX_ISA_ENCODING_AGX3D;
    dev->chip = dev->emit_agx3d ? AGX_CHIP_G17G : chip;
    dev->encoding = dev->emit_agx3d ? AGX_ISA_ENCODING_AGX3C : encoding;
+}
+
+/*
+ * AGX3B (G15, G16, G17P) and AGX3C (G17G, G17S, G17C, G17D) narrow f32 to f16
+ * toward zero in one instruction: the f32add of exact -0.0 into a 16-bit
+ * destination, with field 15 set. Measured with this encoder on AGX3B
+ * hardware (G15S and G16G): field 15 = 1 rounds toward zero, field 15 = 0
+ * rounds to nearest even, and toggling field 15 alone flips the stored
+ * RGBA16Float values of toward-zero fragment outputs between the
+ * two. AGX3C takes the same field in its 12-byte f32add form, the only form
+ * that leaves it free there as on AGX3B (10 bytes). G18G
+ * (emit_agx3d) is not measured, so it keeps the software lowering.
+ */
+static inline bool
+agx_device_key_native_f2f16_rtz(const struct agx_device_key *dev)
+{
+   return (dev->encoding == AGX_ISA_ENCODING_AGX3B ||
+           dev->encoding == AGX_ISA_ENCODING_AGX3C) &&
+          !dev->emit_agx3d;
 }
 
 /*

@@ -9,6 +9,7 @@
  */
 #include "agx3_decode.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -120,13 +121,26 @@ pred_holds(const struct dec *d, const agx3_pred *p, uint64_t v)
    }
 }
 
+static struct dec_field *
+touch(struct dec *d, uint8_t *touched, unsigned field)
+{
+   struct dec_field *f = &d->f[field];
+   if (!touched[field]) {
+      touched[field] = 1;
+      f->known_mask = f->known_value = 0;
+      f->nluts = f->npreds = 0;
+   }
+   return f;
+}
+
 /* Field values that satisfy the deposits and predicates of d->nodes. */
 static bool
 solve(struct dec *d)
 {
    const agx3_table *t = d->t;
+   /* d->f[i] holds what this path says of field i once touched[i] is set:
+    * clearing only those keeps a path's cost to the fields it names. */
    uint8_t touched[AGX3_MAX_FIELDS] = {0};
-   memset(d->f, 0, sizeof(d->f));
 
    for (unsigned i = 0; i < d->nnodes; ++i) {
       const agx3_node *n = &t->nodes[d->nodes[i]];
@@ -135,11 +149,10 @@ solve(struct dec *d)
          if (!dec_pred_at(t, n->pred_off + k, &p) ||
              p.field >= AGX3_MAX_FIELDS)
             return false;
-         struct dec_field *f = &d->f[p.field];
+         struct dec_field *f = touch(d, touched, p.field);
          if (f->npreds == DEC_MAX_PREDS)
             return false;
          f->preds[f->npreds++] = n->pred_off + k;
-         touched[p.field] = 1;
       }
       if (n->cmd_n && !t->cmds)
          return false;
@@ -150,9 +163,8 @@ solve(struct dec *d)
              c->dst_shift >= 16 || c->width > 16u - c->dst_shift ||
              c->src_shift >= 64 || !word_at(d, c->word, &w))
             return false;
-         struct dec_field *f = &d->f[c->field];
+         struct dec_field *f = touch(d, touched, c->field);
          const uint64_t bits = ((uint64_t)w >> c->dst_shift) & wmask(c->width);
-         touched[c->field] = 1;
          if (c->lut_n) {
             if (!t->lutpool || f->nluts == DEC_MAX_LUTS)
                return false;
@@ -283,16 +295,55 @@ expand(struct dec *d)
    return false;
 }
 
+/* Whether d->data decodes as form `form`: the form's own constant bits, then
+ * its paths in agx3_table.py's order. */
+static bool
+decode_as(struct dec *d, uint32_t form)
+{
+   const agx3_form *fm = &d->t->forms[form];
+   if (fm->size != d->size || !fixed_ok(d, fm->node))
+      return false;
+   const agx3_node *root = &d->t->nodes[fm->node];
+   if (root->grp_n > DEC_MAX_PENDING)
+      return false;
+   d->form = form;
+   d->nnodes = 0;
+   d->nodes[d->nnodes++] = fm->node;
+   d->npending = 0;
+   for (unsigned k = root->grp_n; k-- > 0;)
+      d->pending[d->npending++] = root->grp_off + k;
+   return expand(d) && !d->aborted;
+}
+
+/* A decoder state with everything before its fields zeroed: solve() writes
+ * d->fields and the d->f entries a path touches before it reads them, so the
+ * ~40 KiB behind them need no clearing. */
+static struct dec *
+new_dec(void)
+{
+   struct dec *d = malloc(sizeof(*d));
+   if (d)
+      memset(d, 0, offsetof(struct dec, fields));
+   return d;
+}
+
+static bool
+decodable(const agx3_table *t, const uint8_t *data, unsigned size,
+          const uint64_t *fields)
+{
+   return t && t->forms && t->nodes && data && fields && size >= 2 &&
+          !(size & 1) && size <= 2 * AGX3_MAX_WORDS;
+}
+
 int32_t
 agx3_decode(const agx3_table *t, const uint8_t *data, unsigned size,
             enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS])
 {
-   if (!t || !t->forms || !t->nodes || !data || !fields || size < 2 ||
-       (size & 1) || size > 2 * AGX3_MAX_WORDS ||
+   if (!decodable(t, data, size, fields) ||
        (unsigned)mnemonic >= AGX3_MN_COUNT)
       return -1;
 
-   struct dec *d = calloc(1, sizeof(*d));
+   struct dec *d = new_dec();
    if (!d)
       return -1;
    d->t = t;
@@ -301,21 +352,9 @@ agx3_decode(const agx3_table *t, const uint8_t *data, unsigned size,
 
    int32_t result = -1;
    for (uint32_t form = 0; form < t->num_forms && !d->aborted; ++form) {
-      const agx3_form *fm = &t->forms[form];
-      if (fm->size != size || (mnemonic && fm->mnemonic != mnemonic))
+      if (mnemonic && t->forms[form].mnemonic != mnemonic)
          continue;
-      if (!fixed_ok(d, fm->node))
-         continue;
-      const agx3_node *root = &t->nodes[fm->node];
-      if (root->grp_n > DEC_MAX_PENDING)
-         continue;
-      d->form = form;
-      d->nnodes = 0;
-      d->nodes[d->nnodes++] = fm->node;
-      d->npending = 0;
-      for (unsigned k = root->grp_n; k-- > 0;)
-         d->pending[d->npending++] = root->grp_off + k;
-      if (expand(d) && !d->aborted) {
+      if (decode_as(d, form)) {
          memcpy(fields, d->fields, sizeof(d->fields));
          result = (int32_t)form;
          break;
@@ -323,4 +362,25 @@ agx3_decode(const agx3_table *t, const uint8_t *data, unsigned size,
    }
    free(d);
    return result;
+}
+
+bool
+agx3_decode_form(const agx3_table *t, uint32_t form, const uint8_t *data,
+                 unsigned size, uint64_t fields[AGX3_MAX_FIELDS])
+{
+   if (!decodable(t, data, size, fields) || form >= t->num_forms)
+      return false;
+
+   struct dec *d = new_dec();
+   if (!d)
+      return false;
+   d->t = t;
+   d->data = data;
+   d->size = size;
+
+   const bool ok = decode_as(d, form);
+   if (ok)
+      memcpy(fields, d->fields, sizeof(d->fields));
+   free(d);
+   return ok;
 }

@@ -90,6 +90,8 @@ enum agx_va_flags {
 
 struct agx_va {
    enum agx_va_flags flags;
+   /* The thread range the address is of (agx_va_use_range()), 0: none. */
+   uint8_t range;
    uint64_t addr;
    uint64_t size_B;
 

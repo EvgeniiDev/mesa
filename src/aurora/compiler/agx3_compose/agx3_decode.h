@@ -29,6 +29,17 @@ int32_t agx3_decode(const agx3_table *t, const uint8_t *data, unsigned size,
                     enum agx3_mnemonic mnemonic,
                     uint64_t fields[AGX3_MAX_FIELDS]);
 
+/*
+ * Decode `size` bytes as form `form` of table `t` only, as agx3_table.py's
+ * Decoder.decode(data, [form]) does: on success returns true and fills
+ * fields[]; false if no path of that form reproduces the bytes (or the path
+ * search hits its bound). A caller that must know whether bytes are exactly
+ * one instruction tries each candidate form with this (agx3_decode() stops
+ * at the first form that decodes).
+ */
+bool agx3_decode_form(const agx3_table *t, uint32_t form, const uint8_t *data,
+                      unsigned size, uint64_t fields[AGX3_MAX_FIELDS]);
+
 #ifdef __cplusplus
 }
 #endif

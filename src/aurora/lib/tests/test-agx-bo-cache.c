@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "c11/threads.h"
 #include "util/os_time.h"
 #include "agx_bo.h"
 #include "agx_device.h"
@@ -889,6 +890,96 @@ test_willneed_runs_outside_bo_cache_lock(void)
    agx_bo_unreference(&dev, reused);
    agx_bo_unreference(&dev, fresh);
    finish_mock_device(&dev);
+}
+
+struct range_thread {
+   struct agx_device *dev;
+   unsigned range;
+   unsigned rounds;
+   struct agx_bo *bo[8];
+};
+
+static int
+range_thread_run(void *data)
+{
+   struct range_thread *t = data;
+   assert(agx_va_thread_range(t->dev) == 0);
+   assert(agx_va_use_range(t->dev, t->range));
+   for (unsigned i = 0; i < t->rounds; ++i)
+      t->bo[i] = agx_bo_create(t->dev, 2 * MIB, 0, 0, "thread");
+   return 0;
+}
+
+/* What a thread of another range allocates, and whether it is before or after,
+ * moves no address of this one; and neither takes the other's cached BOs. */
+static void
+test_thread_ranges(void)
+{
+   uint64_t first[6] = {0}, theirs[8] = {0};
+
+   for (unsigned late = 0; late < 4; ++late) {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      mock.alloc_va = true;
+      dev.main_heap_size = UINT64_C(1) << 36;
+      assert(!agx_va_use_range(&dev, AGX_VA_RANGES + 1));
+      assert(agx_va_use_range(&dev, 0));
+
+      struct range_thread t = {.dev = &dev, .range = 2, .rounds = 8};
+      struct agx_bo *bo[6];
+      for (unsigned i = 0; i < ARRAY_SIZE(bo); ++i) {
+         if (i == late) {
+            thrd_t thread;
+            assert(thrd_create(&thread, range_thread_run, &t) == thrd_success);
+            thrd_join(thread, NULL);
+         }
+         bo[i] = agx_bo_create(&dev, 2 * MIB, 0, 0, "main");
+         assert(bo[i] && bo[i]->va->range == 0);
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(bo); ++i) {
+         if (late)
+            assert(bo[i]->va->addr == first[i]);
+         first[i] = bo[i]->va->addr;
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(t.bo); ++i) {
+         assert(t.bo[i]->va->range == 2);
+         if (late)
+            assert(t.bo[i]->va->addr == theirs[i]);
+         theirs[i] = t.bo[i]->va->addr;
+      }
+
+      /* Freed here, a BO stays its own range's. */
+      struct agx_bo *cached = t.bo[0];
+      agx_bo_unreference(&dev, cached);
+      assert(!agx_bo_cache_has(&dev, 2 * MIB, 0, 0));
+      struct agx_bo *own = agx_bo_create(&dev, 2 * MIB, 0, 0, "main");
+      assert(own != cached && own->va->range == 0);
+      agx_bo_unreference(&dev, own);
+      assert(agx_va_use_range(&dev, 2));
+      t.bo[0] = agx_bo_create(&dev, 2 * MIB, 0, 0, "thread");
+      assert(t.bo[0] == cached);
+
+      /* Fixed and special addresses never come from a thread range, and a
+       * full range goes on in the common one. */
+      struct agx_va *low = agx_va_alloc(&dev, MIB, AIL_PAGESIZE, AGX_VA_LOW, 0);
+      assert(low && low->range == 0);
+      agx_va_free(&dev, low, false);
+      const uint64_t most = dev.range_heap[1].free_size;
+      assert(most);
+      struct agx_va *spill = agx_va_alloc(&dev, most, AIL_PAGESIZE, 0, 0);
+      assert(spill && spill->range == 0);
+      agx_va_free(&dev, spill, false);
+      assert(agx_va_use_range(&dev, 0));
+
+      for (unsigned i = 0; i < ARRAY_SIZE(bo); ++i)
+         agx_bo_unreference(&dev, bo[i]);
+      for (unsigned i = 0; i < ARRAY_SIZE(t.bo); ++i)
+         agx_bo_unreference(&dev, t.bo[i]);
+      agx_bo_cache_evict_all(&dev);
+      for (unsigned i = 0; i < AGX_VA_RANGES; ++i)
+         util_vma_heap_finish(&dev.range_heap[i]);
+      finish_mock_device(&dev);
+   }
 }
 
 static void
@@ -2260,6 +2351,7 @@ main(int argc, char **argv)
    test_scratch_core_mask_and_bounds();
    test_scratch_va_and_null_guards();
    test_willneed_runs_outside_bo_cache_lock();
+   test_thread_ranges();
    test_usc_vma_lock_independent_of_main_vma_lock();
    test_extra_user_heap_spill_and_sparse_isolation();
    test_va_size_overflow_and_zero();

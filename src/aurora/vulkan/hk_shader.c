@@ -680,6 +680,13 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_copy_prop);
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
+      /* nir_opt_loop peels a loop with an unroll hint one iteration at a
+       * time while its exit condition folds. The peel that takes the exit
+       * leaves the rest of the loop behind an if that folds to the other
+       * side, with its counter already past the exit value. Remove it here,
+       * or the next round peels it again, and so on without end.
+       */
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
       if (agx_nir_has_loop(nir)) {
          nir_foreach_function_impl(impl, nir)
             hk_keep_ray_query_loops(&impl->body);
@@ -12008,14 +12015,17 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
    const bool position_fetch =
       dev->vk.enabled_features.rayTracingPositionFetch &&
       dev->gen1_vertex_directory != NULL;
-   /* Every stage uses the 304 B/thread candidate layout. The compact
-    * 88 B/thread Profile 1 layout (agx3b_nir_ray_query_can_use_compact_scs)
-    * stays unselected until it passes on hardware: on J516s (G15S) the ray
-    * tracing pipeline cases that newly qualify for it (TraceRay flags 0,
-    * promoted to Opaque|SkipAABBs with an empty proceed loop), such as
-    * dEQP-VK.ray_tracing_pipeline.acceleration_structures.update.*, fail
-    * with image mismatches and no GPU fault. */
-   const bool candidates = dev->gen1_rq_candidates;
+   /* Compute dispatches own a dedicated CDM kick whose SCS layout can be
+    * selected per dispatch without sharing per-core SCS[0x600c] across
+    * concurrent draws. Graphics stages stay on the 304 B/thread candidate
+    * layout so mixed render passes never race on SCS[0x600c]. Every AGX3B
+    * chip with Gen1 ray tracing allocates gen1_rq_compact_state and uses
+    * the compact 88 B/thread Profile 1 layout for eligible compute shaders. */
+   const bool compact = dev->gen1_rq_instances &&
+      agx_chip_gen1_rt(dev->dev.chip) &&
+      nir->info.stage == MESA_SHADER_COMPUTE &&
+      agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
+   const bool candidates = dev->gen1_rq_candidates && !compact;
    return (struct agx_gen1_ray_query_layout){
       .payload_uniform = candidates ? 118 : 124,
       .bvh_uniform = 96,
@@ -18918,10 +18928,28 @@ hk_mesh_launch_whole(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
    return nir_iand(b, fits, nir_ule_imm(b, y, HK_MESH_LAUNCH_MAX_Y));
 }
 
+/* Whether an x by y by z grid of any u32 counts, an indirect draw's
+ * included, goes out as one launch as it is (hk_mesh_launch_fits() at
+ * HK_MESH_ONE_LAUNCH_WGS). */
+static nir_def *
+hk_mesh_one_launch(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
+{
+   nir_def *xy = nir_imul(b, x, y);
+   nir_def *exact = nir_iand(b, nir_ieq_imm(b, nir_umul_high(b, x, y), 0),
+                             nir_ieq_imm(b, nir_umul_high(b, xy, z), 0));
+   nir_def *fits = nir_iand(b, exact, nir_ule_imm(b, nir_imul(b, xy, z),
+                                                  HK_MESH_ONE_LAUNCH_WGS));
+   return nir_iand(b, fits, nir_ule_imm(b, y, HK_MESH_LAUNCH_MAX_Y));
+}
+
 /* Parameter block addressed by the predicated object's uniform0 pointer.
- * The ordinary mesh-only object keeps its smaller native passthrough ABI. */
+ * The ordinary mesh-only object keeps its smaller native passthrough ABI.
+ * With one_launch (an imported mesh program's object, hk_isim_mesh.h), a
+ * gen1 object publishes the grid as it is when it fits one launch
+ * (hk_mesh_one_launch()) and nothing otherwise, never a launch's rows: the
+ * draw is that one launch (hk_draw_mesh_g17p()). */
 nir_shader *
-hk_build_predicated_mesh_object(enum agx_chip chip)
+hk_build_predicated_mesh_object(enum agx_chip chip, bool one_launch)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_TASK, &agx_nir_options, "native predicated mesh object");
@@ -18971,33 +18999,42 @@ hk_build_predicated_mesh_object(enum agx_chip chip)
          nir_def *x = nir_channel(&b, g, 0);
          nir_def *gy = nir_channel(&b, g, 1), *gz = nir_channel(&b, g, 2);
          nir_def *rows = nir_imul(&b, gy, gz);
-         /* A grid that fits one launch needs no divisions: publish it directly
-          * on launch 0 and zero on later launches. Only oversized grids take
-          * hk_mesh_launch_shape(). */
-         nir_push_if(&b, hk_mesh_launch_whole(&b, x, gy, gz))->control =
-            nir_selection_control_dont_flatten;
-         {
-            nir_def *any = nir_iand(&b, nir_ieq_imm(&b, launch, 0),
-                                    nir_ine_imm(&b, nir_imul(&b, x, rows), 0));
-            nir_def *wval = nir_bcsel(&b, nir_ieq_imm(&b, lane, 0), x,
-                                      nir_bcsel(&b, nir_ieq_imm(&b, lane, 1),
-                                                gy, gz));
+         nir_def *grid_val = nir_bcsel(&b, nir_ieq_imm(&b, lane, 0), x,
+                                       nir_bcsel(&b, nir_ieq_imm(&b, lane, 1),
+                                                 gy, gz));
+         /* The whole grid goes out on launch 0 only, and only with
+          * workgroups in it. */
+         nir_def *first = nir_iand(&b, nir_ieq_imm(&b, launch, 0),
+                                   nir_ine_imm(&b, nir_imul(&b, x, rows), 0));
+         if (one_launch) {
+            nir_def *any = nir_iand(&b, first,
+                                    hk_mesh_one_launch(&b, x, gy, gz));
             nir_store_var(&b, out_val,
-                          nir_bcsel(&b, any, wval, nir_imm_int(&b, 0)), 1);
+                          nir_bcsel(&b, any, grid_val, nir_imm_int(&b, 0)), 1);
+         } else {
+            /* A grid that fits one launch needs no divisions: publish it
+             * directly. Only oversized grids take hk_mesh_launch_shape(). */
+            nir_push_if(&b, hk_mesh_launch_whole(&b, x, gy, gz))->control =
+               nir_selection_control_dont_flatten;
+            {
+               nir_store_var(&b, out_val,
+                             nir_bcsel(&b, first, grid_val,
+                                       nir_imm_int(&b, 0)), 1);
+            }
+            nir_push_else(&b, NULL);
+            {
+               /* This launch's rows of the grid (hk_mesh_launch_shape()). */
+               struct hk_mesh_launch l =
+                  hk_mesh_launch_shape(&b, x, rows, launch);
+               nir_def *any = nir_ine_imm(&b, l.count, 0);
+               nir_def *sval = nir_bcsel(&b, nir_ieq_imm(&b, lane, 0), x,
+                                         nir_bcsel(&b, nir_ieq_imm(&b, lane, 1),
+                                                   l.y, l.z));
+               nir_store_var(&b, out_val,
+                             nir_bcsel(&b, any, sval, nir_imm_int(&b, 0)), 1);
+            }
+            nir_pop_if(&b, NULL);
          }
-         nir_push_else(&b, NULL);
-         {
-            /* This launch's rows of the grid (hk_mesh_launch_shape()). */
-            struct hk_mesh_launch l =
-               hk_mesh_launch_shape(&b, x, rows, launch);
-            nir_def *any = nir_ine_imm(&b, l.count, 0);
-            nir_def *sval = nir_bcsel(&b, nir_ieq_imm(&b, lane, 0), x,
-                                      nir_bcsel(&b, nir_ieq_imm(&b, lane, 1),
-                                                l.y, l.z));
-            nir_store_var(&b, out_val,
-                          nir_bcsel(&b, any, sval, nir_imm_int(&b, 0)), 1);
-         }
-         nir_pop_if(&b, NULL);
       }
       nir_pop_if(&b, NULL);
       nir_store_object_childcount_agx(&b, nir_load_var(&b, out_val));
@@ -21244,7 +21281,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          &obj->variants[HK_MESH_VARIANT_PREDICATED_OBJECT];
       nir_shader *object_nir = sw_task
          ? hk_build_task_mesh_object(dev->dev.chip)
-         : hk_build_predicated_mesh_object(dev->dev.chip);
+         : hk_build_predicated_mesh_object(dev->dev.chip, false);
       if (!object_nir) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, VK_ERROR_UNKNOWN);
@@ -27493,3 +27530,76 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
    s->usc.size = b.head - s->usc.data;
    return s;
 }
+
+/* iSim: import of shaders that Apple's compiler made (hk_isim_render.h). */
+#include "aurora/compiler/agx3_isel_core.h"
+#include "hk_isim_render.h"
+#include "hk_isim_mesh.h"
+
+PUBLIC VkResult
+isim_create_graphics_pipeline(VkDevice device, const VkGraphicsPipelineCreateInfo *info,
+                              const VkShaderEXT *stages, VkPipeline *out);
+
+PUBLIC VkResult
+isim_create_graphics_pipeline(VkDevice device, const VkGraphicsPipelineCreateInfo *info,
+                              const VkShaderEXT *stages, VkPipeline *out)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (dev->vk.shader_ops != &hk_device_shader_ops || !info || !stages || !out ||
+       info->stageCount || vk_graphics_pipeline_create_flags(info) ||
+       vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR) ||
+       vk_find_struct_const(info->pNext, GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) ||
+       vk_find_struct_const(info->pNext, PIPELINE_BINARY_INFO_KHR))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   struct vk_shader *shaders[3] = {NULL, NULL, NULL};
+   /* hk_isim_mesh.h: a mesh stage always comes with its fragment stage, and
+    * an object (task) stage with both, as stages[0..2]. Only then is
+    * stages[2] read. */
+   const struct vk_shader *s0 = vk_shader_from_handle(stages[0]);
+   const bool task = s0 && s0->stage == MESA_SHADER_TASK;
+   const mesa_shader_stage first = task ? MESA_SHADER_TASK
+                                   : s0 && s0->stage == MESA_SHADER_MESH && stages[1]
+                                      ? MESA_SHADER_MESH : MESA_SHADER_VERTEX;
+   const unsigned count = task ? 3 : 2;
+   for (unsigned i = 0; i < count; ++i) {
+      struct vk_shader *s = vk_shader_from_handle(stages[i]);
+      const mesa_shader_stage expected = i == count - 1 ? MESA_SHADER_FRAGMENT
+                                         : i ? MESA_SHADER_MESH : first;
+      if (!s || s->base.device != &dev->vk || s->ops != &hk_shader_ops ||
+          s->stage != expected ||
+          !container_of(s, struct hk_api_shader, vk)->variants[0].info.isim_monolithic ||
+          !s->pipeline.cache_obj.ops)
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      shaders[i] = s;
+      if (i == 0 && !stages[1]) {
+         const struct hk_shader_info *si =
+            &container_of(s, struct hk_api_shader, vk)->variants[0].info;
+         const struct isim_recipe *r = isim_recipe_for(si->isim_recipe);
+         if (!r || isim_recipe_fragment(r))
+            return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+         break;
+      }
+   }
+
+   return vk_create_graphics_pipeline(&dev->vk, NULL, info, NULL, shaders, out);
+}
+
+PUBLIC void
+isim_destroy_render(VkDevice device, const VkShaderEXT *stages);
+
+PUBLIC void
+isim_destroy_render(VkDevice device, const VkShaderEXT *stages)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   /* An object pipeline's stages are three (isim_create_graphics_pipeline). */
+   const struct vk_shader *s0 = vk_shader_from_handle(stages[0]);
+   const unsigned count = s0 && s0->stage == MESA_SHADER_TASK ? 3 : 2;
+   for (unsigned i = 0; i < count; ++i) {
+      struct vk_shader *s = vk_shader_from_handle(stages[i]);
+      if (s)
+         vk_shader_unref(&dev->vk, s);
+   }
+}
+
+#include "hk_isim_compute.h"

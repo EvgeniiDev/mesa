@@ -1309,6 +1309,11 @@ struct hk_render_registers {
 
 struct hk_rendering_state {
    VkRenderingFlagBits flags;
+   /* A Metal pass with its own tile properties (hk_isim_tile.h), and
+    * the bytes per pixel of its explicit imageblock, or 0. Never inferred just
+    * from the formats. */
+   bool isim_tile_pass;
+   uint8_t isim_imageblock_B;
 
    /* Reopened in-CB from a suspended instance (hk_agx3_resume_suspended_pass).
     * Begin-time direct-resolve setup was skipped while suspended, so late EOT
@@ -1553,6 +1558,15 @@ enum hk_g17p_range_source {
     * root + offset in full-root mode, or from a narrow 16-byte upload when
     * only blend constants changed. */
    HK_G17P_RANGE_SOURCE_BLEND_CONST = 10,
+   /* iSim native stages: bound vertex buffer launch->set[i] plus the fixed
+    * offset, while its address is 4-byte aligned and it covers the range
+    * (at least launch->descriptor_B[i] bytes); hk_isim_launch_address(). */
+   HK_G17P_RANGE_SOURCE_VB = 11,
+   /* iSim native stages: a table rebuilt from the draw state (vertex buffer
+    * addresses, set 1, push constants, draw parameters) and reused while its
+    * bytes are unchanged; kind in launch->set[i] (enum hk_isim_range_kind),
+    * its argument in launch->descriptor_B[i]. */
+   HK_G17P_RANGE_SOURCE_ISIM = 12,
    /* A split DMA's prefix guards the following constant zero-page tail.
     * A wholly out-of-bounds span has no prefix to perform that check. */
    HK_G17P_RANGE_SOURCE_BUFFER_PREFIX,
@@ -1629,6 +1643,10 @@ struct hk_g17p_launch {
    /* Fragment launch eligible for narrow 16-byte blend-constant upload bypass. */
    bool blend_const_bypass_ok;
    bool simple_sources;
+   /* Some range is HK_G17P_RANGE_SOURCE_VB or _ISIM: only
+    * hk_g17p_launch_replay_ex() and the root-bypass launches derive them, so
+    * the multi-draw and indirect templates refuse the launch. */
+   bool isim;
    /* These ranges must be checked even when the root is clean. */
    bool recheck_ranges;
    uint32_t root_src_mask;
@@ -1869,6 +1887,9 @@ struct hk_graphics_state {
    bool shaders_write_memory;
    /* A bound graphics program reads or writes a storage image. */
    bool shaders_use_storage_images;
+   /* isim_cmd_dispatch_tile() is drawing the bound tile pipeline, which no
+    * other draw may (hk_isim_tile.h). */
+   bool isim_tile_dispatch;
 
    struct hk_rendering_state render;
    struct hk_descriptor_state descriptors;
@@ -2433,6 +2454,12 @@ struct hk_compute_state {
    bool lazy_coalesced_local;
    bool lazy_split_local;
    bool lazy_in_threads;
+   /* isim_cmd_dispatch_threads(): Metal's exact grid, for the launch tables
+    * of an imported compute recipe (hk_isim_compute_ranges()). */
+   uint32_t isim_threads[3];
+   bool isim_threads_valid;
+   /* The divide table those recipes read, uploaded once per recording. */
+   uint64_t isim_divide;
 };
 
 /*
@@ -2793,10 +2820,21 @@ struct hk_cs {
    bool uses_sampler_heap;
    bool gen1_native_rq;
    bool gen1_native_rq_compact;
+   bool gen1_apple_rq; /* second intersection table in gen1_rq_ift */
+   /* Nonzero: this command's own copy of that table, whose triangle or
+    * bounding-box slots launch a kernel's linked intersection functions. */
+   uint64_t gen1_apple_ift;
    bool gen1_native_fragment_rq;
    bool gen1_native_vertex_rq;
    /* A dispatch drives the M5 intersector (hk_m5_rt). */
    bool m5_native_rq;
+   /* Its ray queries are Apple-compiled (hk_isim_compute.h) and take the
+    * Apple table (hk_m5_rt.apple_pool); one command binds one table. */
+   bool m5_rq_apple;
+   bool m5_apple_query; /* 244-byte RIA3 candidate queue */
+   /* Nonzero: this command's own copy of the Apple table, whose triangle or
+    * bounding-box slots launch a kernel's linked intersection functions. */
+   uint64_t m5_apple_ift;
    bool m5_matrix_ops;
    /* Threads of the largest workgroup an M5 launch of this stream runs
     * (hk_m5_compute_resources()). With m5_native_rq it stays within the SCS
@@ -3990,7 +4028,19 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          a->gen1_native_rq_compact = b->gen1_native_rq_compact;
       else
          a->gen1_native_rq_compact &= b->gen1_native_rq_compact;
+      assert(!a->gen1_native_rq || a->gen1_apple_rq == b->gen1_apple_rq);
+      a->gen1_apple_rq = b->gen1_apple_rq;
+      assert(!a->gen1_native_rq || (!a->gen1_apple_ift && !b->gen1_apple_ift));
+      a->gen1_apple_ift = b->gen1_apple_ift;
       a->gen1_native_rq = true;
+   }
+   if (b->m5_native_rq) {
+      assert(!a->m5_native_rq || a->m5_rq_apple == b->m5_rq_apple);
+      assert(!a->m5_native_rq || a->m5_apple_query == b->m5_apple_query);
+      assert(!a->m5_native_rq || (!a->m5_apple_ift && !b->m5_apple_ift));
+      a->m5_rq_apple = b->m5_rq_apple;
+      a->m5_apple_ift = b->m5_apple_ift;
+      a->m5_apple_query = b->m5_apple_query;
    }
    a->m5_native_rq |= b->m5_native_rq;
    a->m5_max_workgroup_threads =
@@ -4207,7 +4257,13 @@ struct hk_uploader {
    bool needs_clean;
 };
 
-#define HK_G17P_COMPUTE_MAX_RANGES (4u + 2u * AGX3_UNIFORM_DMA_MAX_SPANS)
+/* The uniform ranges of a compute-stage launch: as many as any uniform layout
+ * can have and still fit a patch plan for the 512-half uniform file
+ * (hk_agx3b_patch.h). An ordinary kernel needs root, texture pointers,
+ * promoted constants and the ray-query range plus two per uniform DMA span;
+ * an Apple-compiled kernel (hk_isim_compute_ranges()) lays its own out, and
+ * one of its blurs takes 17 ranges and its pointer table. */
+#define HK_G17P_COMPUTE_MAX_RANGES HK_G17P_PATCH_MAX_RANGES
 
 /* Materialization record for a G18G oversized-RT-stack launch recorded into a
  * VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT command buffer.  Each
@@ -4590,6 +4646,45 @@ struct hk_cmd_buffer {
    } draw_id_cache[16];
    bool used_draw_id_cache;
 
+   /* Per-recording iSim native range uploads (hk_isim_ranges.h). An upload
+    * keeps its bytes for the recording, so equal bytes under the same tag
+    * reuse its address and the launch replays without a new upload. */
+#define HK_ISIM_UPLOAD_CACHE 64u
+#define HK_ISIM_TABLE_CACHE 16u
+   struct hk_isim_cache {
+      /* Compiler literals, pointer tables and clamp words, keyed by the
+       * static recipe data they belong to, one each. */
+      struct hk_isim_upload_entry {
+         const void *tag;
+         uint64_t addr;
+         uint32_t size;
+         uint64_t data[16];
+      } upload[HK_ISIM_UPLOAD_CACHE];
+      /* Texture and sampler tables of a stage, keyed by set 1 (identity,
+       * address, update sequence) and the push-constant indices selecting
+       * their records. */
+      struct hk_isim_table_entry {
+         const void *stage;
+         const void *set;
+         uint64_t set_addr;
+         uint32_t seq;
+         uint64_t ids[16];
+         /* Textures, samplers, images (record IMAGES). */
+         uint64_t tables[3];
+      } table[HK_ISIM_TABLE_CACHE];
+      /* How the VB and ISIM ranges just collected for aux_shader derive from
+       * the draw state, for hk_g17p_launch_record(). */
+      const void *aux_shader;
+      struct hk_isim_range_aux {
+         uint64_t offset;
+         uint16_t arg;
+         uint8_t set;
+      } aux[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+      /* Slots of upload and table in use. */
+      uint8_t uploads, tables;
+      bool used;
+   } isim;
+
    /* Per-recording PPP record upload cache (M5 HAL300 graphics core records
     * and G15/G16/G17P HAL200 standalone FS/CULL records). Records live in
     * immutable command-pool VDM memory for the command buffer's lifetime, so
@@ -4663,6 +4758,10 @@ struct hk_cmd_buffer {
 
       /* Scoped around direct/indirect AS builds, including their meta blits. */
       bool as_build_recording;
+
+      /* Scoped around isim_cmd_build_boxes(): the intersection function
+       * table offset of each bounding-box geometry, or zero. */
+      uint64_t isim_box_offsets;
 
       /* Frame anatomy profiler only: HK_FA_AS_MODE_* bitmask of active M5 AS
        * build/update recording (zero when HK_FRAME_ANATOMY is unset). */
@@ -7087,11 +7186,14 @@ hk_cmd_split_compute_before_query_access(struct hk_cmd_buffer *cmd,
 static inline struct hk_cs *
 hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                            struct hk_cs *cs, bool drives_intersector,
-                           uint32_t threads)
+                           uint32_t threads, bool apple_query, bool private_table)
 {
    const uint32_t window =
       hk_m5_rt_window_threads(&hk_cmd_buffer_device(cmd)->m5_rt);
-   if (hk_m5_rt_window_holds(window, cs->m5_native_rq || drives_intersector,
+   /* A compute kick names one SCS layout and one immutable callback pool. */
+   if (!(drives_intersector && cs->m5_native_rq &&
+         (apple_query != cs->m5_apple_query || private_table || cs->m5_apple_ift)) &&
+       hk_m5_rt_window_holds(window, cs->m5_native_rq || drives_intersector,
                              MAX2(cs->m5_max_workgroup_threads, threads)))
       return cs;
 
@@ -7107,20 +7209,22 @@ hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
 /* The stream for an AGX3B compute ray-query launch, given the open stream
  * `cs` at *ptr. Each Gen1 CDM kick publishes one packed scs_layout, so when
- * adjacent dispatches switch between compact (88 B/thread) and candidate
- * (304 B/thread) profiles, end the open stream and open the next one waiting
+ * adjacent dispatches switch SCS profiles or intersection tables (native
+ * versus Apple), end the open stream and open the next one waiting
  * on it so the two kicks never share per-core SCS[0x600c] or overlap on
  * multi-channel compute. */
 static inline struct hk_cs *
 hk_cmd_buffer_agx3b_rq_profile_cs(struct hk_cmd_buffer *cmd,
                                   struct hk_cs **ptr, struct hk_cs *cs,
                                   bool uses_ray_traversal,
-                                  bool shader_rq_compact)
+                                  bool shader_rq_compact, bool apple,
+                                  bool private_table)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool rq_compact = shader_rq_compact && dev->gen1_rq_instances;
    if (!uses_ray_traversal || !dev->gen1_native_rq || !cs->gen1_native_rq ||
-       cs->gen1_native_rq_compact == rq_compact)
+       (cs->gen1_native_rq_compact == rq_compact && cs->gen1_apple_rq == apple &&
+        !private_table && !cs->gen1_apple_ift))
       return cs;
 
    hk_cmd_buffer_end_compute_internal(cmd, ptr);
@@ -7752,6 +7856,8 @@ bool hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
                         struct agx3_ioto_uniform_range *ranges,
                         size_t max_ranges, size_t *count_io,
                         uint8_t *sources);
+bool hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+                            struct agx3_ioto_uniform_range *ranges, size_t *count);
 bool hk_g17p_graphics_uniform_ranges(
    struct hk_cmd_buffer *cmd, struct hk_shader *s,
    const struct hk_linked_shader *linked, uint64_t root_ptr,
@@ -7868,6 +7974,11 @@ bool hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
                                    unsigned context_words, bool profile,
                                    bool candidates,
                                    struct agx3_ioto_uniform_range *range);
+/* The runtime words an Apple-compiled GEN1 ray-tracing compute kernel reads
+ * at the head of its pointer table (hk_gen1_query_state.c). */
+#define HK_GEN1_RQ_APPLE_WORDS 21u
+bool hk_gen1_rq_apple_words(struct hk_cmd_buffer *cmd, const uint16_t local[3],
+                            bool candidates, uint64_t words[HK_GEN1_RQ_APPLE_WORDS]);
 
 void hk_g17p_prewarm_linked_compute_shader(struct hk_device *dev,
                                             struct hk_shader *s,

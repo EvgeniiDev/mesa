@@ -220,6 +220,45 @@ TEST(Tilebuffer, G17PUnorm8MultisampleLayouts)
    }
 }
 
+TEST(Tilebuffer, G17PAskedFor16x16)
+{
+   /* Only a layout whose raster-sample budget is a 16x16 tile, which a pass
+    * that names its tile size sets, keeps that tile with a small sample. */
+   const enum pipe_format format = PIPE_FORMAT_B8G8R8A8_UNORM;
+   struct agx_tilebuffer_layout tib =
+      agx_build_tilebuffer_layout(&format, 1, 1, false);
+   EXPECT_EQ(tib.tile_size, 32 * 32);
+   EXPECT_FALSE(agx_tilebuffer_asks_16x16(&tib));
+   EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&tib));
+
+   tib.tile_size = 16 * 16;
+   for (unsigned budget : {0u, 512u, 1024u, 2048u}) {
+      tib.max_samples_per_tile = budget;
+      EXPECT_FALSE(agx_tilebuffer_asks_16x16(&tib)) << budget;
+      EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&tib)) << budget;
+   }
+
+   tib.max_samples_per_tile = 16 * 16;
+   EXPECT_TRUE(agx_tilebuffer_asks_16x16(&tib));
+   EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&tib));
+   struct drm_asahi_cmd_render cmd = {};
+   agx_tilebuffer_set_drm_cmd(&cmd, &tib);
+   EXPECT_EQ(cmd.utile_width_px, 16);
+   EXPECT_EQ(cmd.utile_height_px, 16);
+
+   struct agx_tilebuffer_layout bad = tib;
+   bad.sample_size_B = 16;
+   EXPECT_FALSE(agx_tilebuffer_asks_16x16(&bad));
+   EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&bad));
+   bad = tib;
+   bad.layered = true;
+   EXPECT_FALSE(agx_tilebuffer_asks_16x16(&bad));
+   EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&bad));
+   bad = tib;
+   bad.spilled[0] = true;
+   EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&bad));
+}
+
 TEST(Tilebuffer, G17PDualRenderTargets)
 {
    enum pipe_format wboit[AGX_MAX_RENDER_TARGETS] = {

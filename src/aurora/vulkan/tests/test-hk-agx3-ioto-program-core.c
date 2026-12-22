@@ -1667,6 +1667,80 @@ test_g17p_single_layer_rt0_layout(void)
 }
 
 static int
+test_fragment_dual_class_external_program(void)
+{
+   /* The layout of an imported fragment, not its shader: ten pointers
+    * consume u0..39, with u8..15 imported through TPS. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+   };
+   const uint64_t live[AGX3_CPROG_INPUT_WORDS] = {UINT64_C(0xff00)};
+   struct agx3_cprog_inputs inputs;
+   CHECK(agx3_cprog_inputs_init(live, &inputs));
+   CHECK(inputs.count == 8 && inputs.storage_bytes == 32);
+   const struct agx3_ioto_uniform_range ranges[] = {
+      {.start_halfs = 0, .size_halfs = 40, .address = 0x20000},
+   };
+   const uint8_t code[4608] = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); i++) {
+      const enum agx_chip chip = chips[i];
+      const bool m5 = agx_chip_g17_m5(chip);
+      const uint8_t classic_release[] = {7, 2, 0x54, 0xf0, 2, 0};
+      const uint8_t m5_release[] = {0x87, 0x17, 0, 4, 0, 0};
+      const uint8_t *release = m5 ? m5_release : classic_release;
+      struct hk_agx3_g17p_graphics_program_desc desc = {
+         .program_va = UINT64_C(0x10000040000),
+         .shader_va = UINT64_C(0x100000003c0),
+         .shader_binary_size = m5 ? 170624 : 179456,
+         .nr_gprs = m5 ? 222 : 192,
+         .scratch_size = m5 ? 16 : 48,
+         .compiler_d_valid = true,
+         .compiler_d = m5 ? 304 : 368,
+         .fragment = true,
+         .colour_classes = 1,
+         .owns_pixel_class_1 = true,
+         .uniform_ranges = ranges,
+         .uniform_range_count = ARRAY_SIZE(ranges),
+         .imageblock = AGX_IOTO_G17P_IMAGEBLOCK_8B_1X_32X32,
+         .usc_clusters = 4,
+         .cprog_inputs = &inputs,
+         .patchable = true,
+      };
+      const size_t padded_size = m5 ? 4416 : sizeof(code);
+      CHECK(hk_agx3_g17p_constant_program_from_binary(
+         code, padded_size, 0, m5 ? 4358 : 4586, UINT64_C(0x10000090000),
+         padded_size, &desc.constant_program));
+      desc.constant_program.request_prelude = true;
+      struct hk_agx3_g17p_graphics_program program;
+      CHECK(hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
+      struct agx3_g17p_graphics_program_template cached;
+      CHECK(hk_agx3_g17p_graphics_program_template_generate(chip, &desc, &cached));
+      CHECK(cached.program.length == program.length);
+      CHECK(!memcmp(cached.program.bytes, program.bytes, program.length));
+      size_t off = cached.constant_suffix_offset;
+      CHECK(off >= 6 && off + 12 == program.length);
+      CHECK(!memcmp(program.bytes + off - 6, release, 6));
+      struct agx_ioto_preshader_output suffix;
+      CHECK(agx_ioto_constant_program_emit(
+         chip, &desc.constant_program, desc.program_va + off, &suffix));
+      CHECK(suffix.mode == AGX_IOTO_PRESHADER_MODE_EXTERNAL &&
+            suffix.length == 12 && suffix.branch_offset == 2);
+      CHECK(!memcmp(program.bytes + off, suffix.bytes, suffix.length));
+      /* A pass-type change cannot give either class back to the loader. */
+      desc.writes_sample_mask = true;
+      CHECK(hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
+      CHECK(!memcmp(cached.program.bytes, program.bytes, program.length));
+      desc.colour_classes = 2;
+      CHECK(!hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
+      desc.writes_sample_mask = false;
+      desc.colour_classes = 0;
+      desc.fragment = false;
+      CHECK(!hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
+   }
+   return 0;
+}
+
+static int
 test_coverage_initial_pixel_dependencies(void)
 {
    const struct agx3_ioto_uniform_range root = {
@@ -2617,6 +2691,213 @@ test_compute_imageblock_stride_truncation(void)
    return 0;
 }
 
+/* An imageblock kernel with threadgroup memory (isim CT): the program is the
+ * imageblock-only one with the threadgroup fields of SPECLM added (the enable,
+ * word 2 bit 7, and the size in 64-byte units, word 2 bits 8-15 and word 3
+ * bits 0-1), and nothing else changed. */
+static int
+test_compute_imageblock_threadgroup_memory(void)
+{
+   struct agx3_cdm_direct_template_sources sources;
+   CHECK(agx3_cdm_direct_template_sources_compute(false, false, false, &sources));
+
+   const struct agx3_ioto_uniform_range range = {
+      .start_halfs = 0,
+      .size_halfs = 8,
+      .address = UINT64_C(0x10000020000),
+   };
+   const struct agx3_g17p_compute_program_desc base = {
+      .program_va = UINT64_C(0x100000b0000),
+      .shader_va = UINT64_C(0x10000000100),
+      .uniform_ranges = &range,
+      .uniform_range_count = 1,
+      .shader_binary_size = 96,
+      .nr_gprs = 8,
+      .compiler_d_valid = true,
+      .compiler_d = 32,
+      .launch_sources = sources,
+      .ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
+      .imageblock_stride_B = 4,
+   };
+   struct agx3_g17p_compute_program block, both;
+   memset(&block, 0, sizeof(block));
+   memset(&both, 0, sizeof(both));
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &base, &block));
+   struct agx3_g17p_compute_program_desc desc = base;
+   desc.threadgroup_memory_size_B = 1024;
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &desc, &both));
+
+   /* The block's own SPECLM (8-byte samples in a 32x32 layout) in the program. */
+   const struct agx_ioto_g17p_imageblock ib = {
+      .sample_size_B = 8, .nr_samples = 1, .tile_size_px = 32 * 32,
+   };
+   uint8_t speclm[AGX_IOTO_SPECLM_SIZE];
+   CHECK(agx_ioto_g17p_fragment_speclm_build(&ib, speclm, sizeof(speclm)));
+   size_t at = SIZE_MAX;
+   for (size_t i = 0; i + sizeof(speclm) <= sizeof(block.bytes); i++) {
+      if (!memcmp(block.bytes + i, speclm, sizeof(speclm))) {
+         CHECK(at == SIZE_MAX);
+         at = i;
+      }
+   }
+   CHECK(at != SIZE_MAX);
+   CHECK(speclm[5] == 0 && !(speclm[4] & 0x80) && !(speclm[6] & 3));
+   for (size_t i = 0; i < sizeof(block.bytes); i++) {
+      if (i == at + 4)
+         CHECK(both.bytes[i] == (block.bytes[i] | 0x80));
+      else if (i == at + 5)
+         CHECK(both.bytes[i] == 1024 / 64);
+      else
+         CHECK(both.bytes[i] == block.bytes[i]);
+   }
+   return 0;
+}
+
+/* A kernel's imageblock in a tile of each side 8, 16 or 32 pixels (a
+ * block-slice store of an imageblock of that size): the program is the 32x32
+ * one with that tile's SPECLM in place of the 32x32 one, and nothing else
+ * changed. Any other tile, or a tile without an imageblock, is refused. */
+static int
+test_compute_imageblock_tiles(void)
+{
+   struct agx3_cdm_direct_template_sources sources;
+   CHECK(agx3_cdm_direct_template_sources_compute(false, false, false, &sources));
+
+   const struct agx3_ioto_uniform_range range = {
+      .start_halfs = 0,
+      .size_halfs = 8,
+      .address = UINT64_C(0x10000020000),
+   };
+   const struct agx3_g17p_compute_program_desc base = {
+      .program_va = UINT64_C(0x100000b0000),
+      .shader_va = UINT64_C(0x10000000100),
+      .uniform_ranges = &range,
+      .uniform_range_count = 1,
+      .shader_binary_size = 96,
+      .nr_gprs = 8,
+      .compiler_d_valid = true,
+      .compiler_d = 32,
+      .launch_sources = sources,
+      .ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
+      .imageblock_stride_B = 8,
+   };
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); c++) {
+      struct agx3_g17p_compute_program square, tiled;
+      memset(&square, 0, sizeof(square));
+      CHECK(agx3_g17p_compute_program_generate(chips[c], &base, &square));
+      const struct agx_ioto_g17p_imageblock square_ib = {
+         .sample_size_B = 8, .nr_samples = 1, .tile_size_px = 32 * 32,
+      };
+      uint8_t square_lm[AGX_IOTO_SPECLM_SIZE];
+      CHECK(agx_ioto_g17p_fragment_speclm_build(&square_ib, square_lm,
+                                                sizeof(square_lm)));
+      size_t at = SIZE_MAX;
+      for (size_t i = 0; i + sizeof(square_lm) <= square.length; i++) {
+         if (!memcmp(square.bytes + i, square_lm, sizeof(square_lm))) {
+            CHECK(at == SIZE_MAX);
+            at = i;
+         }
+      }
+      CHECK(at != SIZE_MAX);
+
+      /* 32 by 32 spelled out is the 0 by 0 default. */
+      struct agx3_g17p_compute_program_desc desc = base;
+      desc.imageblock_tile_w_px = 32;
+      desc.imageblock_tile_h_px = 32;
+      memset(&tiled, 0, sizeof(tiled));
+      CHECK(agx3_g17p_compute_program_generate(chips[c], &desc, &tiled));
+      CHECK(tiled.length == square.length &&
+            !memcmp(tiled.bytes, square.bytes, square.length));
+
+      /* 8-byte samples: word 1 = 0x032a plus the tile's bits 14-15 (byte 3),
+       * word 2 = the tile's code (byte 4). The 32x16 and 16x16 ones are the
+       * fragment seeds of their areas. */
+      static const struct {
+         uint8_t w, h, byte3, byte4;
+      } sizes[] = {
+         {8, 8, 0x43, 0x5d},   {8, 16, 0x43, 0x45},  {8, 32, 0x03, 0x55},
+         {16, 8, 0x03, 0x59},  {16, 16, 0x03, 0x41}, {16, 32, 0x43, 0x49},
+         {32, 8, 0x43, 0x53},  {32, 16, 0x03, 0x43},
+      };
+      for (unsigned s = 0; s < ARRAY_SIZE(sizes); s++) {
+         desc = base;
+         desc.imageblock_tile_w_px = sizes[s].w;
+         desc.imageblock_tile_h_px = sizes[s].h;
+         memset(&tiled, 0, sizeof(tiled));
+         CHECK(agx3_g17p_compute_program_generate(chips[c], &desc, &tiled));
+         const uint8_t lm[AGX_IOTO_SPECLM_SIZE] = {
+            0x77, 0x00, 0x2a, sizes[s].byte3, sizes[s].byte4, 0x00, 0x00, 0x00,
+         };
+         if (sizes[s].w == 32 || (sizes[s].w == 16 && sizes[s].h == 16)) {
+            const struct agx_ioto_g17p_imageblock ib = {
+               .sample_size_B = 8, .nr_samples = 1,
+               .tile_size_px = sizes[s].w * sizes[s].h,
+            };
+            uint8_t seed[AGX_IOTO_SPECLM_SIZE];
+            if (sizes[s].h != 8) {
+               CHECK(agx_ioto_g17p_fragment_speclm_build(&ib, seed, sizeof(seed)));
+               CHECK(!memcmp(seed, lm, sizeof(lm)));
+            }
+         }
+         CHECK(memcmp(lm, square_lm, sizeof(lm)));
+         CHECK(tiled.length == square.length);
+         CHECK(!memcmp(tiled.bytes + at, lm, sizeof(lm)));
+         CHECK(!memcmp(tiled.bytes, square.bytes, at));
+         CHECK(!memcmp(tiled.bytes + at + sizeof(lm),
+                       square.bytes + at + sizeof(lm),
+                       square.length - at - sizeof(lm)));
+      }
+
+      /* No tile Mesa lays out: a side under 8 or past 32, or only one side;
+       * and a tile without an imageblock. */
+      static const uint8_t refused[][2] = {
+         {4, 4}, {32, 4}, {4, 32}, {64, 16}, {16, 64}, {16, 0}, {0, 16},
+      };
+      for (unsigned s = 0; s < ARRAY_SIZE(refused); s++) {
+         desc = base;
+         desc.imageblock_tile_w_px = refused[s][0];
+         desc.imageblock_tile_h_px = refused[s][1];
+         memset(&tiled, 0xa5, sizeof(tiled));
+         const struct agx3_g17p_compute_program before = tiled;
+         CHECK(!agx3_g17p_compute_program_generate(chips[c], &desc, &tiled));
+         CHECK(!memcmp(&tiled, &before, sizeof(tiled)));
+      }
+      desc = base;
+      desc.imageblock_stride_B = 0;
+      desc.imageblock_tile_w_px = 16;
+      desc.imageblock_tile_h_px = 16;
+      CHECK(!agx3_g17p_compute_program_generate(chips[c], &desc, &tiled));
+
+      /* Wider samples patch only the stride into word 1 (16 bytes: 2 << 9). */
+      desc = base;
+      desc.imageblock_stride_B = 16;
+      desc.imageblock_tile_w_px = 16;
+      desc.imageblock_tile_h_px = 32;
+      memset(&tiled, 0, sizeof(tiled));
+      CHECK(agx3_g17p_compute_program_generate(chips[c], &desc, &tiled));
+      static const uint8_t wide[AGX_IOTO_SPECLM_SIZE] = {
+         0x77, 0x00, 0x2a, 0x45, 0x49, 0x00, 0x00, 0x00,
+      };
+      CHECK(!memcmp(tiled.bytes + at, wide, sizeof(wide)));
+   }
+
+   /* The builder alone: every tile Mesa lays out, and the 48 KiB bound. */
+   uint8_t out[AGX_IOTO_SPECLM_SIZE];
+   for (unsigned w = 8; w <= 32; w *= 2) {
+      for (unsigned h = 8; h <= 32; h *= 2)
+         CHECK(agx_ioto_g17p_compute_speclm_build(8, w, h, out, sizeof(out)));
+   }
+   CHECK(agx_ioto_g17p_compute_speclm_build(48, 32, 32, out, sizeof(out)));
+   CHECK(!agx_ioto_g17p_compute_speclm_build(56, 32, 32, out, sizeof(out)));
+   CHECK(!agx_ioto_g17p_compute_speclm_build(12, 16, 16, out, sizeof(out)));
+   CHECK(!agx_ioto_g17p_compute_speclm_build(0, 16, 16, out, sizeof(out)));
+   CHECK(!agx_ioto_g17p_compute_speclm_build(8, 0, 0, out, sizeof(out)));
+   return 0;
+}
+
 static int
 test_compute_relocation_transactional_guards(void)
 {
@@ -2733,6 +3014,10 @@ main(int argc, char **argv)
          return test_indexed_storage_va_wrap();
       if (strcmp(argv[1], "--check-compute-imageblock") == 0)
          return test_compute_imageblock_stride_truncation();
+      if (strcmp(argv[1], "--check-compute-imageblock-threadgroup") == 0)
+         return test_compute_imageblock_threadgroup_memory();
+      if (strcmp(argv[1], "--check-compute-imageblock-tiles") == 0)
+         return test_compute_imageblock_tiles();
       if (strcmp(argv[1], "--check-compute-reloc") == 0)
          return test_compute_relocation_transactional_guards();
       fprintf(stderr, "unknown argument: %s\n", argv[1]);
@@ -2745,6 +3030,7 @@ main(int argc, char **argv)
        test_g17p_graphics_root_requirement() ||
        test_g17p_compute_program_va_independent() ||
        test_g17p_compute_large_cprog_inputs() ||
+       test_fragment_dual_class_external_program() ||
        test_coverage_initial_pixel_dependencies() ||
        test_g17p_precompiled_fill_program() ||
        test_g17p_dynamic_compute_program() ||
@@ -2758,6 +3044,8 @@ main(int argc, char **argv)
        test_live_set_count_overflow_wrap() || test_root_range_bounds_and_va() ||
        test_rodata_and_blend_va_bounds() || test_indexed_storage_va_wrap() ||
        test_compute_imageblock_stride_truncation() ||
+       test_compute_imageblock_threadgroup_memory() ||
+       test_compute_imageblock_tiles() ||
        test_compute_relocation_transactional_guards())
       return 1;
 
