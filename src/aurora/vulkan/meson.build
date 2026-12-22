@@ -117,6 +117,8 @@ hk_files = files(
   'hk_rt_dedup.c',
   'hk_rt_dedup.h',
   'hk_rt_inlining.c',
+  'hk_rt_sbt_match.c',
+  'hk_rt_sbt_match.h',
   'hk_ray_tracing_core.h',
   'hk_ray_tracing_pipeline.c',
   'hk_ray_tracing_pipeline.h',
@@ -1315,6 +1317,12 @@ if with_tests
     suite : ['asahi'])
   test('hk_rt_dedup', executable('hk_rt_dedup_test',
     files('tests/test-hk-rt-dedup.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'])
+  test('hk_rt_sbt_match', executable('hk_rt_sbt_match_test',
+    files('tests/test-hk-rt-sbt-match.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],

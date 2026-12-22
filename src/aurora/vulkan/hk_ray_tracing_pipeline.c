@@ -25,10 +25,10 @@
  *
  *  - On all chips, a stage that several groups name (a hit group with and
  *    without an any-hit shader commonly share one closest-hit) is inlined once
- *    per call site, guarded by the disjunction of the groups' handle tests,
- *    instead of once per group.  This is pure NIR control flow with no
- *    chip-specific encoding requirement; the shader record pointer is loaded
- *    from the SBT entry before the group dispatch.
+ *    per call site, guarded by one range test per run of the groups' handles
+ *    (hk_rt_sbt_match.c), instead of once per group.  This is pure NIR control
+ *    flow with no chip-specific encoding requirement; the shader record pointer
+ *    is loaded from the SBT entry before the group dispatch.
  *
  * The one real divergence is how the trace-rays record reaches the shader.
  * lavapipe binds it as an internal SSBO; hk has no internal descriptor set, so
@@ -41,6 +41,7 @@
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_rt_dedup.h"
 #include "hk_rt_inlining.h"
+#include "hk_rt_sbt_match.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "aurora/lib/agx_bo.h"
 
@@ -1148,9 +1149,9 @@ hk_rt_collect_stage_calls(struct hk_rt_compiler *compiler,
    return count;
 }
 
-/* Build the disjunction of handle tests matching `call` at the current cursor
- * so tests for later branches are only evaluated inside earlier `else` blocks
- * and neither the handle nor unmatched conditions stay live inside stage
+/* Build the test for the handles of the groups matching `call` at the current
+ * cursor so tests for later branches are only evaluated inside earlier `else`
+ * blocks and neither the handle nor unmatched conditions stay live inside stage
  * bodies. */
 static nir_def *
 hk_rt_stage_call_cond(nir_builder *b, struct hk_rt_compiler *compiler,
@@ -1158,7 +1159,8 @@ hk_rt_stage_call_cond(nir_builder *b, struct hk_rt_compiler *compiler,
                       mesa_shader_stage stage_filter,
                       const struct hk_rt_stage_call *call)
 {
-   nir_def *cond = NULL;
+   uint32_t handles[compiler->pipeline->group_count];
+   uint32_t count = 0;
 
    for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
       const struct hk_ray_tracing_group *group = compiler->pipeline->groups + i;
@@ -1179,11 +1181,10 @@ hk_rt_stage_call_cond(nir_builder *b, struct hk_rt_compiler *compiler,
       if (stage != call->stage || ahit != call->ahit)
          continue;
 
-      nir_def *test = nir_ieq_imm(b, handle, group->handle.index);
-      cond = cond ? nir_ior(b, cond, test) : test;
+      handles[count++] = group->handle.index;
    }
 
-   return cond ? cond : nir_imm_false(b);
+   return hk_rt_handle_is_any_of(b, handle, handles, count);
 }
 
 /* Cap `if / else if` nesting depth per chain so synthetic pipelines with
