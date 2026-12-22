@@ -8,6 +8,8 @@
 #define HK_TEXTURE_FLAG_COMBINED_BIAS  (1u << 3)
 #define HK_TEXTURE_FLAG_CLAMP_TO_1_ALT (1u << 6)
 #define HK_TEXTURE_FLAG_NO_MINMAX      (1u << 7)
+/* The shader already applies this sample's Gen4 sampler LOD bias. */
+#define HK_TEXTURE_FLAG_GEN4_BIAS_DONE (1u << 8)
 
 /* A sample's sampler, when the shader's pipeline layout fixes it (an
  * immutable sampler). */
@@ -21,8 +23,9 @@ struct hk_known_sampler_bias {
    bool nearest_mip_adjustment_only;
 };
 
-/* Optional data for hk_lower_g17p_sampler_bias(): `known` returns true and
- * fills `out` for a sample whose sampler is known. */
+/* Optional data for hk_lower_g17p_sampler_bias() and
+ * hk_nir_lower_gen4_sampler_bias(): `known` returns true and fills `out` for a
+ * sample whose sampler is known. */
 struct hk_sampler_bias_lookup {
    bool (*known)(const nir_tex_instr *tex, const void *state,
                  struct hk_known_sampler_bias *out);

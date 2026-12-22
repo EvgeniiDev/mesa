@@ -15,6 +15,7 @@
 #include "aurora/genxml/agx_pack.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_builtin_builder.h"
+#include "util/half_float.h"
 #include "util/log.h"
 #include "util/u_dynarray.h"
 
@@ -337,19 +338,123 @@ hk_nir_tex_needs_lod_bias(const nir_tex_instr *tex)
    return true;
 }
 
-bool
-hk_nir_has_lod_bias_ops(const nir_shader *nir)
+/* The LOD bias of a sample's Gen4 sampler, if the shader can apply it as a
+ * constant. The trigger scan and the lowering must agree on this: a sample the
+ * scan leaves out never gets a biased twin. */
+static bool
+gen4_constant_lod_bias(const nir_tex_instr *tex,
+                       const struct hk_sampler_bias_lookup *lookup,
+                       float *out)
+{
+   struct hk_known_sampler_bias known;
+   if (!lookup || !lookup->known(tex, lookup->state, &known))
+      return false;
+
+   /* Round like hk_sampler::lod_bias_fp16, which the descriptor holds. */
+   float bias = _mesa_half_to_float(_mesa_float_to_half(known.bias));
+   const bool level_zero = hk_tex_level_is_zero(tex);
+   if (known.nearest_mip_adjustment_only && level_zero)
+      bias = 0.0f;
+
+   /* An AGX3B cube comparison takes a bias or a nonzero level only from a
+    * register (g17p_sample_shape()), so keep loading the bias for those. */
+   if (tex->is_shadow && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
+       (tex->op == nir_texop_txb ||
+        (tex->op == nir_texop_txl && !level_zero) ||
+        ((tex->op == nir_texop_tex || tex->op == nir_texop_txl) &&
+         bias != 0.0f)))
+      return false;
+
+   *out = bias;
+   return true;
+}
+
+uint8_t
+hk_nir_gen4_lod_bias_trigger_mask(const nir_shader *nir,
+                                  const struct hk_sampler_bias_lookup *lookup)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex &&
-                hk_nir_tex_needs_lod_bias(nir_instr_as_tex(instr)))
-               return true;
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            float bias;
+            if (hk_nir_tex_needs_lod_bias(tex) &&
+                !gen4_constant_lod_bias(tex, lookup, &bias))
+               return HK_LOD_BIAS_EMU_ALL;
          }
       }
    }
-   return false;
+
+   return 0;
+}
+
+/* Add a sampler's fp16 LOD bias to a sample, as nir_lower_tex's
+ * lower_sampler_lod_bias() does. */
+static void
+add_sampler_lod_bias(nir_builder *b, nir_tex_instr *tex, nir_def *bias)
+{
+   if (tex->op == nir_texop_txd) {
+      nir_def *ddx = nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_ddx));
+      nir_def *ddy = nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_ddy));
+      nir_def *scale = nir_fexp2(b, nir_f2f32(b, bias));
+
+      nir_tex_instr_add_src(tex, nir_tex_src_ddx, nir_fmul(b, ddx, scale));
+      nir_tex_instr_add_src(tex, nir_tex_src_ddy, nir_fmul(b, ddy, scale));
+   } else if (tex->op == nir_texop_tex) {
+      tex->op = nir_texop_txb;
+      nir_tex_instr_add_src(tex, nir_tex_src_bias, bias);
+   } else {
+      nir_tex_src_type src =
+         tex->op == nir_texop_txl ? nir_tex_src_lod : nir_tex_src_bias;
+
+      nir_def *orig = nir_steal_tex_src(tex, src);
+      if (orig)
+         bias = nir_fadd(b, bias, nir_f2f16(b, orig));
+
+      nir_tex_instr_add_src(tex, src, bias);
+   }
+}
+
+static bool
+lower_gen4_sampler_bias_tex(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct hk_sampler_bias_lookup *lookup = data;
+   if (!hk_nir_tex_needs_lod_bias(tex) ||
+       (tex->backend_flags & HK_TEXTURE_FLAG_GEN4_BIAS_DONE))
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   float constant;
+   if (gen4_constant_lod_bias(tex, lookup, &constant)) {
+      /* A zero bias leaves the sample as it is. */
+      if (constant != 0.0f)
+         add_sampler_lod_bias(b, tex, nir_imm_float16(b, constant));
+   } else if (lookup && lookup->immutable_only) {
+      return false;
+   } else {
+      add_sampler_lod_bias(
+         b, tex,
+         nir_build_texture_query(b, tex, nir_texop_lod_bias, 1,
+                                 nir_type_float16, false, false));
+   }
+
+   tex->backend_flags |= HK_TEXTURE_FLAG_GEN4_BIAS_DONE;
+   return true;
+}
+
+/* Apply the LOD bias of Gen4 samplers, whose hardware state has no field for
+ * it. The bias of an immutable sampler becomes a constant, and a zero one costs
+ * nothing. Any other sampler's bias is loaded from its descriptor, or with
+ * `immutable_only` left to hk_nir_lower_lod_bias_post_desc(). Run this before
+ * the early texture lowering, so that a minimum LOD clamps the biased level. */
+bool
+hk_nir_lower_gen4_sampler_bias(nir_shader *nir,
+                               const struct hk_sampler_bias_lookup *lookup)
+{
+   return nir_shader_tex_pass(nir, lower_gen4_sampler_bias_tex,
+                              nir_metadata_control_flow, (void *)lookup);
 }
 
 static bool
@@ -576,7 +681,8 @@ lower_lod_bias_post_desc_tex(
    const struct hk_sampled_image_descriptor_layout *native, unsigned delta_B,
    unsigned clamp0_delta_B, struct util_dynarray *cache)
 {
-   if (!hk_nir_tex_needs_lod_bias(tex))
+   if (!hk_nir_tex_needs_lod_bias(tex) ||
+       (tex->backend_flags & HK_TEXTURE_FLAG_GEN4_BIAS_DONE))
       return false;
 
    const int handle_idx =
@@ -619,25 +725,8 @@ lower_lod_bias_post_desc_tex(
    if (tex->op == nir_texop_lod && descriptor_generation == 9 &&
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0) {
       lower_gen9_post_desc_biased_lod_query(b, tex, bias, bias_addr, native);
-   } else if (tex->op == nir_texop_txd) {
-      nir_def *ddx = nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_ddx));
-      nir_def *ddy = nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_ddy));
-      nir_def *scale = nir_fexp2(b, nir_f2f32(b, bias));
-
-      nir_tex_instr_add_src(tex, nir_tex_src_ddx, nir_fmul(b, ddx, scale));
-      nir_tex_instr_add_src(tex, nir_tex_src_ddy, nir_fmul(b, ddy, scale));
-   } else if (tex->op == nir_texop_tex) {
-      tex->op = nir_texop_txb;
-      nir_tex_instr_add_src(tex, nir_tex_src_bias, bias);
    } else {
-      nir_tex_src_type src =
-         tex->op == nir_texop_txl ? nir_tex_src_lod : nir_tex_src_bias;
-
-      nir_def *orig = nir_steal_tex_src(tex, src);
-      if (orig)
-         bias = nir_fadd(b, bias, nir_f2f16(b, orig));
-
-      nir_tex_instr_add_src(tex, src, bias);
+      add_sampler_lod_bias(b, tex, bias);
    }
 
    return true;
@@ -947,8 +1036,9 @@ hk_nir_clear_combined_bias_flags(nir_shader *nir)
             if (instr->type != nir_instr_type_tex)
                continue;
             nir_tex_instr *tex = nir_instr_as_tex(instr);
-            const unsigned clear =
-               HK_TEXTURE_FLAG_COMBINED_BIAS | HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
+            const unsigned clear = HK_TEXTURE_FLAG_COMBINED_BIAS |
+                                   HK_TEXTURE_FLAG_CLAMP_TO_1_ALT |
+                                   HK_TEXTURE_FLAG_GEN4_BIAS_DONE;
             if (tex->backend_flags & clear) {
                tex->backend_flags &= ~clear;
                impl_progress = true;
