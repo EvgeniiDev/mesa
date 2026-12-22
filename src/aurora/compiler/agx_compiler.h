@@ -92,6 +92,9 @@ bool agx_rt_budget_hopeless(const struct agx_shader_info *info);
 bool agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
                                       const struct agx_shader_info *trial,
                                       unsigned default_budget);
+bool agx_rt_straight_spill_only_adds_loads(const struct agx_shader_info *current,
+                                           const struct agx_shader_info *trial,
+                                           unsigned default_budget);
 bool agx_m5_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
                                          const struct agx_shader_info *trial);
 bool agx_m5_sample_batch_worthwhile(const struct agx_shader_info *current,
@@ -807,6 +810,8 @@ typedef struct {
    bool uniforms_written;
    /* The spiller reloaded a value by repeating its device load */
    bool spilled_by_load;
+   /* Spill device loads like any other value instead of repeating them. */
+   bool no_load_repeat;
    unsigned scratch_size_B;
    /* The input mask/compact ranks are frozen before native import selection.
     * Later DCE may remove a read without changing this external interface. */

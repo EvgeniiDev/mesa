@@ -1501,6 +1501,18 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
    bad.device_loads = 900;
    EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
 
+   /* Only a trial that has nothing else wrong with it is worth compiling again
+    * without repeated loads. */
+   const unsigned budget = AGX_M5_RT_DEFAULT_REGISTER_BUDGET;
+   EXPECT_TRUE(agx_rt_straight_spill_only_adds_loads(&wide, &bad, budget));
+   EXPECT_FALSE(agx_rt_straight_spill_only_adds_loads(&wide, &narrow, budget));
+   bad.ra_spill_ops = bad.stats.instrs / 64 + 1;
+   EXPECT_FALSE(agx_rt_straight_spill_only_adds_loads(&wide, &bad, budget));
+   bad.ra_spill_ops = narrow.ra_spill_ops;
+   bad.stats.native = wide.stats.native + wide.stats.native / 16 + 1;
+   EXPECT_FALSE(agx_rt_straight_spill_only_adds_loads(&wide, &bad, budget));
+   EXPECT_FALSE(agx_rt_straight_spill_only_adds_loads(NULL, &bad, budget));
+
    /* 176 and 184 halves admit the same threads. */
    bad = narrow;
    bad.nr_gprs = 176;
@@ -1942,6 +1954,139 @@ TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtBudgetClimb)
    EXPECT_EQ(retried.ra_spill_bytes, 0u);
    EXPECT_GT(retried.nr_gprs, 160u);
    EXPECT_LE(retried.nr_gprs, 208u);
+   glsl_type_singleton_decref();
+}
+
+/* An RT compute shader that loads nr_fixed + nr_repeatable values, uses each of
+ * them before and after a ray query loop, and then runs nr_steps steps of
+ * arithmetic. Nothing in the loop needs the values, so all spilling around it is
+ * straight-line code. The loads of the second group read memory that nothing
+ * writes at an address in a uniform, so the spiller can repeat them. */
+static nir_shader *
+build_straight_line_rt(enum agx_isa_encoding encoding, unsigned nr_fixed,
+                       unsigned nr_repeatable, unsigned nr_steps)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "rt straight-line spills");
+   b.shader->info.workgroup_size[0] = 32;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 12)),
+                                0x100000ull);
+   nir_def *table = nir_load_preamble(&b, 1, 64, .base = 12);
+   nir_def *trip = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 4),
+                                   .align_mul = 4);
+
+   /* The loads are 16 B apart, so that they are not merged. */
+   std::vector<nir_def *> values;
+   for (unsigned i = 0; i < nr_fixed; ++i) {
+      values.push_back(nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, base, 512 + i * 16), .align_mul = 4));
+   }
+   for (unsigned i = 0; i < nr_repeatable; ++i) {
+      values.push_back(nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, table, i * 16),
+         .access = (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE), .align_mul = 4));
+   }
+
+   auto fold = [&](nir_def *acc) {
+      for (nir_def *value : values)
+         acc = nir_iadd(&b, nir_imul_imm(&b, acc, 3), value);
+      return acc;
+   };
+   nir_store_global(&b, fold(gid), nir_iadd_imm(&b, base, 8), .write_mask = 1,
+                    .align_mul = 4);
+
+   nir_variable *i_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+   nir_push_loop(&b);
+   {
+      nir_def *iv = nir_load_var(&b, i_var);
+      nir_break_if(&b, nir_uge(&b, iv, trip));
+      if (encoding == AGX_ISA_ENCODING_AGX3B) {
+         nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 1), table,
+                                    nir_iadd_imm(&b, iv, 0x210000),
+                                    nir_imm_int(&b, 0), .base = 123);
+      } else {
+         nir_enter_query_agx(&b);
+         nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
+                               nir_imm_int64(&b, 0x200),
+                               nir_imm_int(&b, AGX3_RT_M5_QUERY_HEADER_INSTANCE),
+                               nir_imm_int(&b, 0), iv);
+      }
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *acc = fold(nir_load_var(&b, i_var));
+   for (unsigned i = 0; i < nr_steps; ++i) {
+      acc = nir_ixor(&b, nir_imul_imm(&b, acc, 0x10001 + i * 2),
+                     nir_ushr_imm(&b, acc, 1 + i % 31));
+   }
+   nir_store_global(&b, acc, base, .write_mask = 1, .align_mul = 4);
+
+   agx_preprocess_nir(b.shader);
+   return b.shader;
+}
+
+static void
+compile_straight_line_rt(enum agx_chip chip, unsigned nr_fixed,
+                         unsigned nr_repeatable, unsigned nr_steps,
+                         struct agx_shader_info *info)
+{
+   struct agx_shader_key key = {};
+   key.dev.encoding = chip == AGX_CHIP_G17C ? AGX_ISA_ENCODING_AGX3C
+                                            : AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = chip;
+   key.has_scratch = true;
+   key.max_scratch_B = 4096;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+
+   nir_shader *nir = build_straight_line_rt(key.dev.encoding, nr_fixed,
+                                            nr_repeatable, nr_steps);
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+      << agx_last_compile_refusal();
+   *info = part.info;
+   EXPECT_TRUE(info->uses_ray_traversal);
+   free(part.binary);
+   ralloc_free(nir);
+}
+
+/* The kernel fits the largest budgets but spills at the default one. At 128
+ * halves the spiller repeats the loads it can, which is more loads than the
+ * trial may add. It must compile again with those values in scratch and keep
+ * the 832 threads, and the later retries must not bring the loads back. */
+TEST(M5ComputeRegisterRetry, StraightLineSpillsReplaceRepeatedLoads)
+{
+   static const struct {
+      enum agx_chip chip;
+      unsigned nr_fixed, nr_repeatable;
+   } cases[] = {
+      {AGX_CHIP_G15S, 78, 9},
+      {AGX_CHIP_G16G, 78, 9},
+      {AGX_CHIP_G17P, 78, 9},
+      {AGX_CHIP_G17C, 86, 9},
+   };
+   glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      SCOPED_TRACE(::testing::Message() << "chip=" << cases[c].chip);
+      struct agx_shader_info info = {};
+      ASSERT_NO_FATAL_FAILURE(
+         compile_straight_line_rt(cases[c].chip, cases[c].nr_fixed,
+                                  cases[c].nr_repeatable, 1800, &info));
+
+      EXPECT_LE(info.nr_gprs, AGX_M5_RT_STRAIGHT_SPILL_BUDGET);
+      EXPECT_GT(info.ra_spill_ops, 0u);
+      EXPECT_EQ(info.loop_ra_spill_ops, 0u);
+      EXPECT_LE(info.ra_spill_bytes, AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B);
+
+      /* Each value and the trip count is loaded once. */
+      EXPECT_EQ(info.device_loads,
+                cases[c].nr_fixed + cases[c].nr_repeatable + 1);
+   }
    glsl_type_singleton_decref();
 }
 

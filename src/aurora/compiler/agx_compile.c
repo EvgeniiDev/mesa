@@ -22361,6 +22361,10 @@ struct agx_pre_ilp_snapshot {
     * the copies. */
    bool keep_schedules;
 
+   /* Trials spill device loads instead of repeating them. Only the spiller
+    * reads this, so schedules are shared either way. */
+   bool no_load_repeat;
+
    /* Scheduled programs derived from ctx, which owns them. */
    struct agx_sched_snapshot sched[AGX_SCHED_SNAPSHOTS];
 };
@@ -22837,6 +22841,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
          ctx->sampled_cap_level = sampled_cap_level;
          ctx->sampled_cap_fast_reject = true;
          ctx->m5_rt_register_budget = m5_rt_budget;
+         ctx->no_load_repeat = snap->no_load_repeat;
          if (sched)
             goto after_schedule;
          goto after_pre_ilp;
@@ -22876,6 +22881,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    ctx->sampled_cap_level = sampled_cap_level;
    ctx->sampled_cap_fast_reject = true;
    ctx->m5_rt_register_budget = m5_rt_budget;
+   ctx->no_load_repeat = snap && snap->no_load_repeat;
    ctx->is_preamble = impl->function->is_preamble;
    if (!ctx->is_preamble) {
       nir_foreach_function(func, nir) {
@@ -28741,10 +28747,11 @@ agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
               current->innermost_loop_ra_spill_ops);
 }
 
-bool
-agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
-                                 const struct agx_shader_info *trial,
-                                 unsigned default_budget)
+/* Every limit on a straight-line spilling trial but the one on device loads. */
+static bool
+agx_rt_straight_spill_fits(const struct agx_shader_info *current,
+                           const struct agx_shader_info *trial,
+                           unsigned default_budget)
 {
    if (!current || !trial)
       return false;
@@ -28764,10 +28771,35 @@ agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
              current->stats.texture_operations &&
           trial->stats.loop_cf_drains <= current->stats.loop_cf_drains &&
           trial->shared_loads <= current->shared_loads &&
-          trial->device_loads <=
-             current->device_loads + current->device_loads / 16u &&
           trial->stats.native <=
              current->stats.native + current->stats.native / 16u;
+}
+
+static bool
+agx_rt_straight_spill_loads_fit(const struct agx_shader_info *current,
+                                const struct agx_shader_info *trial)
+{
+   return trial->device_loads <=
+          current->device_loads + current->device_loads / 16u;
+}
+
+bool
+agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
+                                 const struct agx_shader_info *trial,
+                                 unsigned default_budget)
+{
+   return agx_rt_straight_spill_fits(current, trial, default_budget) &&
+          agx_rt_straight_spill_loads_fit(current, trial);
+}
+
+/* Whether a trial is refused for nothing but the device loads it adds. */
+bool
+agx_rt_straight_spill_only_adds_loads(const struct agx_shader_info *current,
+                                      const struct agx_shader_info *trial,
+                                      unsigned default_budget)
+{
+   return agx_rt_straight_spill_fits(current, trial, default_budget) &&
+          !agx_rt_straight_spill_loads_fit(current, trial);
 }
 
 bool
@@ -29744,11 +29776,19 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
    /* A kernel that climbed past the default budget may still do better with far
     * more threads if its allocator spills stay out of loops. One that spills in
-    * loops even now is unlikely to, so skip its trial. */
-   if (compiled && retry_rt_budgets && (m5_main || agx3b_main) &&
-       selected_budget > rt_default_budget &&
-       out->nr_gprs > rt_default_budget &&
-       out->loop_ra_spill_ops < AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS) {
+    * loops even now is unlikely to, so skip its trial.
+    *
+    * The spiller prefers repeating a device load to filling its result from
+    * scratch, which can add more loads than the trial may have. If nothing else
+    * is wrong with it, try once more with those values in scratch. A trial kept
+    * that way leaves no_load_repeat set, or the retries below would repeat the
+    * loads again: some of them compare spills but not loads. */
+   const bool try_straight_spill =
+      compiled && retry_rt_budgets && (m5_main || agx3b_main) &&
+      selected_budget > rt_default_budget &&
+      out->nr_gprs > rt_default_budget &&
+      out->loop_ra_spill_ops < AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS;
+   for (bool again = try_straight_spill; again;) {
       struct util_dynarray trial = {0};
       bool ok = true;
       if (prefix) {
@@ -29770,6 +29810,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          opt_select_shifted_half, &shifted, 0, false,
          AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
          &trial_hoist_dist, NULL, &snap, NULL);
+      again = false;
       if (ok && agx_rt_straight_spill_worthwhile(out, &info, rt_default_budget)) {
          util_dynarray_fini(binary);
          *binary = trial;
@@ -29785,6 +29826,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          char *buf = agx_refusal_buffer(false);
          if (buf)
             memcpy(buf, refusal, strlen(refusal) + 1);
+         again = ok && !snap.no_load_repeat &&
+                 agx_rt_straight_spill_only_adds_loads(out, &info,
+                                                       rt_default_budget);
+         snap.no_load_repeat = again;
       }
    }
 
@@ -30542,11 +30587,17 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          struct agx_shader_key trial_key = initial_key;
          unsigned offset = 0;
          bool shifted = false;
-         ok = ok && agx_compile_function_nir(
+         /* The candidate is another program, so it cannot use snap. */
+         struct agx_pre_ilp_snapshot cand_snap = {
+            .no_load_repeat = snap.no_load_repeat,
+         };
+         struct agx_pre_ilp_snapshot *cand_snap_ptr =
+            cand_snap.no_load_repeat ? &cand_snap : NULL;
+         ok = ok && agx_compile_function_nir_ex(
             cand_nir, cand_impl, &trial_key, &trial, &info, &offset, 0,
             selected_sampled_cap, selected_budget, opt_select_shifted_half,
             &shifted, 0, false, selected_sched_mode, hoist_window,
-            selected_hoist_ra_cap, 0, 0, 0, NULL, NULL);
+            selected_hoist_ra_cap, 0, 0, 0, NULL, NULL, cand_snap_ptr, NULL);
 
          /* If a spilling NIR pressure pass reduced spills but spilled down to
           * the full 192-half file instead of staying at the baseline's 184-half
@@ -30568,12 +30619,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             struct agx_shader_key cut_key = initial_key;
             unsigned cut_offset = 0;
             bool cut_shifted = false;
-            cut_ok = cut_ok && agx_compile_function_nir(
+            cut_ok = cut_ok && agx_compile_function_nir_ex(
                cand_nir, cand_impl, &cut_key, &cut_trial, &cut_info,
                &cut_offset, 8, selected_sampled_cap, selected_budget,
                opt_select_shifted_half, &cut_shifted, 0, false,
                selected_sched_mode, hoist_window, selected_hoist_ra_cap, 0, 0, 0,
-               NULL, NULL);
+               NULL, NULL, cand_snap_ptr, NULL);
             if (cut_ok && cut_info.nr_gprs <= 184) {
                util_dynarray_fini(&trial);
                trial = cut_trial;
@@ -30585,6 +30636,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                util_dynarray_fini(&cut_trial);
             }
          }
+         ralloc_free(cand_snap.ctx);
 
          bool take = false;
          if (ok &&

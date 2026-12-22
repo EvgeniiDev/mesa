@@ -5532,7 +5532,8 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       /* Definitions precede uses in block order, so a split of a load sees
        * the load first.
        */
-      if (can_remat_load(ctx, I) || can_repeat_alu(ctx, I) || can_repeat_collect(ctx, I)) {
+      if ((!ctx->no_load_repeat && can_remat_load(ctx, I)) ||
+          can_repeat_alu(ctx, I) || can_repeat_collect(ctx, I)) {
          repeat[I->dest[0].value] = I;
       } else if (can_repeat_split(ctx, I)) {
          const bool is_load_split =
