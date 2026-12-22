@@ -803,10 +803,12 @@ enum hk_perftest {
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
 
-/* Whether the GPU caches are tagged by virtual address (G16G, G17P and M5): a
+/* Whether the GPU caches are tagged by virtual address (every AGX3 chip): a
  * plain strong CDM flush (0x60001560) then makes a write visible only to reads
  * through the same mapping, and a read through a second address of the same
- * memory needs the memory-scope flush (hk_cdm_alias_scope()). */
+ * memory needs the memory-scope flush (hk_cdm_alias_scope()). Every strong
+ * flush on G15 is the wide-visibility record, which writes those caches back,
+ * so there the scope only keeps a barrier from staying weak. */
 static inline bool
 hk_va_tagged_caches(enum agx_chip chip)
 {

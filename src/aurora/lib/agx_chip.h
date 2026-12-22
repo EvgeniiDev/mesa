@@ -304,7 +304,8 @@ enum agx_chip_quirk {
 #define AGX_QUIRKS_AGX2 AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK
 
 /* What the five native AGX3 chips share. */
-#define AGX_QUIRKS_NATIVE (AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT)
+#define AGX_QUIRKS_NATIVE                                                      \
+   (AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT | AGX_QUIRK_VA_TAGGED_CACHES)
 
 /* The native chips that are not G17P: G15G, G15S, G15C and G16G. */
 #define AGX_QUIRKS_NATIVE_PRE_G17                                              \
@@ -317,8 +318,8 @@ enum agx_chip_quirk {
     AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE | AGX_QUIRK_NATIVE_PREAMBLE |        \
     AGX_QUIRK_UNORDERED_START_STAMPS | AGX_QUIRK_SPARSE_UNMAPPED_ALIAS |       \
     AGX_QUIRK_ALWAYS_SPARSE_MAP | AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK |   \
-    AGX_QUIRK_VA_TAGGED_CACHES | AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES |         \
-    AGX_QUIRK_RELOCATABLE_UVS | AGX_QUIRK_EVENT_WAIT_POLLS |                   \
+    AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES | AGX_QUIRK_RELOCATABLE_UVS |          \
+    AGX_QUIRK_EVENT_WAIT_POLLS |                                               \
     AGX_QUIRK_GEN1_IMPLICIT_RT_MESH | AGX_QUIRK_RELOAD_2X_DESKTOP_ID |         \
     AGX_QUIRK_RA_PREFER_HIGH_BANK)
 
@@ -407,7 +408,7 @@ enum agx_chip_quirk {
    X(G16G, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, CLASSIC, NATIVE_AGX3,    \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_NATIVE_PREAMBLE |                   \
-        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK | AGX_QUIRK_VA_TAGGED_CACHES, \
+        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK,                              \
      __VA_ARGS__)                               \
    X(G16S, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
      AGX_RECORDS_G15_G17, 0, __VA_ARGS__)                                      \

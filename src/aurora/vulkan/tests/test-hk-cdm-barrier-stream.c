@@ -5497,10 +5497,60 @@ test_agx3_optimal_image_and_buffer_only_barriers(void)
 }
 
 
+/* While memory is mapped at a second address, a pure SSBO barrier in an open
+ * compute stream takes the strong wide-visibility flush on every Classic
+ * chip. Otherwise it stays weak and leaves a patch site for a later alias. */
+static void
+test_classic_pure_ssbo_barrier_under_alias(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      unsigned gen;
+   } chips[] = {
+      {AGX_CHIP_G15G, 15},
+      {AGX_CHIP_G15S, 15},
+      {AGX_CHIP_G15C, 15},
+      {AGX_CHIP_G16G, 16},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      struct fixture f;
+      fixture_init(&f, chips[i].chip, chips[i].gen, 0);
+      list_inithead(&f.cmd.control_streams);
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.dev.host_alias.dynamic = true;
+      f.dev.host_alias.flush_word = 0x600215feu;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      VkMemoryBarrier2 mb;
+      const VkDependencyInfo dep = make_ssbo_dep(&mb);
+
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_CmdPipelineBarrier2(cb, &dep);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.alias_sites == 1);
+
+      p_atomic_set(&f.dev.alias_live, 1);
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_CmdPipelineBarrier2(cb, &dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.stats.flushes == 1);
+      assert(agx3_cmdstream_load_le32((uint8_t *)f.cs.current -
+                                      AGX3_CDM_BARRIER_SIZE) == 0x600215feu);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
    test_flush_capability_matches_stream();
+   test_classic_pure_ssbo_barrier_under_alias();
    test_m5_indirect_refit_visibility();
    test_m5_indirect_arg_weak_barrier();
    test_g17p_flush_pending_indirect();
