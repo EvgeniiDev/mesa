@@ -18533,14 +18533,19 @@ hk_g17p_read_only_early_reject_in(const struct hk_device *dev,
     * TRANSLUCENT_PUNCH_THROUGH, which gives up HSR. Accept that only if the
     * draw reads the tilebuffer and has no HSR anyway, or if its stencil test
     * may reject: hardware early-Z rejects depth-occluded PUNCH_THROUGH
-    * fragments, but stencil-rejected ones would run the whole shader. */
+    * fragments, but stencil-rejected ones would run the whole shader.
+    *
+    * A testing prolog also rules out the variant that reads input attachments
+    * from the tilebuffer, which can split the render pass. The stencil test
+    * alone is no reason to give that up. */
    return hk_g17p_fs_may_read_only_early_reject(dev, fs) &&
           samples == 1 &&
           hk_g17p_ds_allows_read_only_early_reject(&dyn->ds,
                                                    in->depth_attachment,
                                                    in->stencil_attachment) &&
           !in->occlusion && !in->statistics && !prolog_discards &&
-          (hk_stencil_test_may_reject(&dyn->ds, in->stencil_attachment) ||
+          ((!fs->local_read_nir &&
+            hk_stencil_test_may_reject(&dyn->ds, in->stencil_attachment)) ||
            hk_g17p_draw_reads_tib_for_early_reject(fs, in));
 }
 

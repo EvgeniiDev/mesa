@@ -2855,6 +2855,15 @@ check_agx2_early_reject(enum agx_chip chip)
       CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
       dyn.cb.attachments[0].blend_enable = false;
 
+      /* A shader that can read input attachments from the tilebuffer keeps
+       * that variant. Blending takes the prolog test as before. */
+      main->local_read_nir = (void *)0x1;
+      CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      dyn.cb.attachments[0].blend_enable = true;
+      CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      dyn.cb.attachments[0].blend_enable = false;
+      main->local_read_nir = NULL;
+
       /* The same next to a read-only depth test. */
       dyn.ds.depth.test_enable = true;
       in.depth_attachment = true;
