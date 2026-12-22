@@ -17,6 +17,7 @@
 #include "aurora/lib/agx_device.h"
 #include "aurora/lib/agx_nir_lower_vbo.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
+#include "util/bitscan.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
 #include "util/mesa-blake3.h"
@@ -2357,12 +2358,15 @@ hk_sparse_bda_residency_remember(struct hk_physical_device *pdev)
 #endif
 }
 
-/* Like border emulation above: a Gen4-sampler program that creates its first
- * non-zero mipLodBias sampler after compiling pipelines switches to biased
- * twins and recalls the flag on the next run so pipelines compile biased
- * immediately. */
+/* Like border emulation above: a program that creates its first sampler with a
+ * non-zero mipLodBias after compiling pipelines switches to biased twins and
+ * recalls the flag on the next run so pipelines compile biased immediately.
+ *
+ * Each HK_LOD_BIAS_EMU_* bit has an entry of its own. A program can set them
+ * one after the other, and disk_cache_put() does not replace an entry. */
 static bool
-hk_lod_bias_emulation_key(struct hk_physical_device *pdev, cache_key key)
+hk_lod_bias_emulation_key(struct hk_physical_device *pdev, uint32_t bit,
+                          cache_key key)
 {
 #ifdef ENABLE_SHADER_CACHE
    if (!pdev->vk.disk_cache)
@@ -2372,6 +2376,7 @@ hk_lod_bias_emulation_key(struct hk_physical_device *pdev, cache_key key)
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_update(&ctx, &bit, sizeof(bit));
    _mesa_blake3_final(&ctx, hash);
    disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
    return true;
@@ -2384,33 +2389,27 @@ void
 hk_lod_bias_emulation_recall(struct hk_physical_device *pdev)
 {
 #ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_lod_bias_emulation_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen) {
-      uint32_t mask =
-         size >= sizeof(uint8_t) ? (*(const uint8_t *)seen & HK_LOD_BIAS_EMU_MASK)
-                                 : HK_LOD_BIAS_EMU_ALL;
-      if (!mask)
-         mask = HK_LOD_BIAS_EMU_ALL;
-      __atomic_fetch_or(&pdev->lod_bias_emulation, mask, __ATOMIC_RELEASE);
+   u_foreach_bit(i, HK_LOD_BIAS_EMU_MASK) {
+      cache_key key;
+      size_t size;
+      if (!hk_lod_bias_emulation_key(pdev, BITFIELD_BIT(i), key))
+         return;
+      void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
+      if (seen)
+         __atomic_fetch_or(&pdev->lod_bias_emulation, BITFIELD_BIT(i),
+                           __ATOMIC_RELEASE);
+      free(seen);
    }
-   free(seen);
 #endif
 }
 
 void
-hk_lod_bias_emulation_remember(struct hk_physical_device *pdev)
+hk_lod_bias_emulation_remember(struct hk_physical_device *pdev, uint32_t bit)
 {
 #ifdef ENABLE_SHADER_CACHE
-   const uint8_t seen =
-      (uint8_t)(p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_MASK);
-   if (!seen)
-      return;
+   static const uint8_t seen = 1;
    cache_key key;
-   if (hk_lod_bias_emulation_key(pdev, key))
+   if (hk_lod_bias_emulation_key(pdev, bit, key))
       disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
 #endif
 }

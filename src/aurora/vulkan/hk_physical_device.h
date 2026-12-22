@@ -174,13 +174,14 @@ struct hk_physical_device {
    uint32_t minmax_desc_update_gen;
 
    /* Bitmask of active lazy LOD-bias emulation classes (hk_CreateSampler):
-    * - HK_LOD_BIAS_EMU_ALL: any non-zero mipLodBias on Gen4, or any non-zero
-    *   sampler bias on AGX3 hardware-bias parts that is not a d3d_nearest_mip
-    *   no-op at explicit level 0.
+    * - HK_LOD_BIAS_EMU_ALL: any non-zero sampler bias that is not a
+    *   d3d_nearest_mip no-op at explicit level 0.
     * - HK_LOD_BIAS_EMU_NONZERO_ONLY: a d3d_nearest_mip sampler whose +1/64
-    *   adjustment is a no-op at explicit level 0 on AGX3 hardware-bias parts;
-    *   shaders whose only eligible ops are txl(0.0) stay bias-free until
-    *   HK_LOD_BIAS_EMU_ALL is set.
+    *   adjustment is a no-op at explicit level 0; shaders whose only eligible
+    *   ops are txl(0.0) stay bias-free until HK_LOD_BIAS_EMU_ALL is set.
+    * Both apply to Gen4 samplers, where the shader adds the bias to every
+    * sample, and to AGX3 hardware-bias parts, where it only does for explicit
+    * levels and biases.
     * Shaders compiled before their trigger bit is set switch to a biased twin
     * when bound or drawn/dispatched (hk_lod_bias_twin). */
 #define HK_LOD_BIAS_EMU_ALL          (1u << 0)
@@ -244,7 +245,8 @@ void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_recall(struct hk_physical_device *pdev);
-void hk_lod_bias_emulation_remember(struct hk_physical_device *pdev);
+void hk_lod_bias_emulation_remember(struct hk_physical_device *pdev,
+                                    uint32_t bit);
 void hk_long_texel_buffer_recall(struct hk_physical_device *pdev);
 void hk_long_texel_buffer_remember(struct hk_physical_device *pdev);
 

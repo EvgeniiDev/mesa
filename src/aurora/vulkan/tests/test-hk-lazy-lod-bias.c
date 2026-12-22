@@ -1865,7 +1865,11 @@ test_gen4_sampler_bias_fold(void)
 
          /* Nothing is left for a biased twin to add. */
          CHECK(hk_nir_gen4_lod_bias_trigger_mask(b.shader, &lookup) == 0);
-         CHECK(hk_nir_gen4_lod_bias_trigger_mask(b.shader, NULL) != 0);
+         CHECK(hk_nir_gen4_lod_bias_trigger_mask(b.shader, NULL) ==
+               (op == nir_texop_txl && !samples[i].dynamic &&
+                      samples[i].level == 0.0f
+                   ? HK_LOD_BIAS_EMU_ALL
+                   : HK_LOD_BIAS_EMU_MASK));
 
          CHECK(hk_nir_lower_gen4_sampler_bias(b.shader, &lookup));
          CHECK(!hk_nir_lower_gen4_sampler_bias(b.shader, &lookup));
@@ -2359,6 +2363,148 @@ test_gen4_immutable_samplers(enum agx_chip chip)
    destroy_fake_device(instance, pdev, dev);
 }
 
+/* Create a sampler with `cache` attached and return the bias bits the next run
+ * of the program recalls. The cache stays away from the shaders. */
+static uint32_t
+create_remembered_sampler(struct hk_device *dev, struct disk_cache *cache,
+                          float bias, VkSampler *sampler)
+{
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   pdev->vk.disk_cache = cache;
+   *sampler = create_sampler(dev, bias);
+   const uint32_t now = p_atomic_read(&pdev->lod_bias_emulation);
+   uint32_t recalled = now;
+   if (cache) {
+      disk_cache_wait_for_idle(cache);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      hk_lod_bias_emulation_recall(pdev);
+      recalled = p_atomic_read(&pdev->lod_bias_emulation);
+      p_atomic_set(&pdev->lod_bias_emulation, now);
+   }
+   pdev->vk.disk_cache = NULL;
+   return recalled;
+}
+
+/* hk_d3d_nearest_mip's +1/64 leaves explicit level 0 alone on Gen4 too: such
+ * a sampler biases every shader but those that only read level 0. A sampler
+ * with a bias of its own, created later, biases them all. */
+static void
+test_gen4_nearest_mip_split(enum agx_chip chip)
+{
+   struct hk_instance *instance = NULL;
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = NULL;
+   init_fake_device(chip, &instance, &pdev, &dev);
+   glsl_type_singleton_init_or_ref();
+   CHECK(agx_chip_sampler_generation(chip) == AGX_SAMPLER_GENERATION_GEN4);
+   struct hk_descriptor_set_layout *layout = create_sampled_layout(pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   char dir[] = "/tmp/hk-gen4-lod-bias-XXXXXX";
+   CHECK(mkdtemp(dir));
+   setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+   struct disk_cache *cache = disk_cache_create("hk-gen4-bias", "test", 0);
+
+   nir_shader *(*const build[])(void) = {
+      build_2d_sampled_fs,
+      build_9tap_shadow_pcf_fs,
+      build_2d_txl_dyn_fs,
+      build_2d_txd_fs,
+   };
+   struct hk_api_shader *any[ARRAY_SIZE(build)];
+   for (unsigned i = 0; i < ARRAY_SIZE(build); ++i) {
+      any[i] = compile_fragment(dev, build[i](), layouts, 1);
+      CHECK(any[i]->lod_bias_source && !any[i]->lod_bias_emulating);
+      CHECK(any[i]->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_MASK);
+   }
+   struct hk_api_shader *txl0 =
+      compile_fragment(dev, build_2d_txl0_fs(), layouts, 1);
+   CHECK(txl0->lod_bias_source && !txl0->lod_bias_emulating);
+   CHECK(txl0->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
+
+   VkSampler d3d = VK_NULL_HANDLE, biased = VK_NULL_HANDLE;
+   instance->drirc.misc.d3d_nearest_mip = true;
+   CHECK(create_remembered_sampler(dev, cache, 0.0f, &d3d) ==
+         HK_LOD_BIAS_EMU_NONZERO_ONLY);
+   instance->drirc.misc.d3d_nearest_mip = false;
+   CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+         HK_LOD_BIAS_EMU_NONZERO_ONLY);
+   for (unsigned i = 0; i < ARRAY_SIZE(build); ++i)
+      CHECK(hk_api_shader_needs_lod_bias_twin(pdev, any[i]));
+   CHECK(!hk_api_shader_needs_lod_bias_twin(pdev, txl0));
+   CHECK(hk_resolve_emulation_twin(dev, txl0, false) == txl0);
+
+   /* Loaded and new shaders follow the same rule. */
+   struct hk_api_shader *loaded = NULL;
+   CHECK(roundtrip_shader(dev, txl0, &loaded) == VK_SUCCESS);
+   CHECK(loaded->lod_bias_source && !loaded->lod_bias_emulating);
+   CHECK(loaded->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
+   destroy_shader(dev, loaded);
+   CHECK(roundtrip_shader(dev, any[0], &loaded) == VK_SUCCESS);
+   CHECK(loaded->lod_bias_emulating && !loaded->lod_bias_source);
+   destroy_shader(dev, loaded);
+   struct hk_api_shader *fresh =
+      compile_fragment(dev, build_2d_txl0_fs(), layouts, 1);
+   CHECK(fresh->lod_bias_source && same_code(fresh, txl0));
+   destroy_shader(dev, fresh);
+
+   /* The second bit reaches the next run although the first one was stored
+    * before it. */
+   CHECK(create_remembered_sampler(dev, cache, -0.5f, &biased) ==
+         HK_LOD_BIAS_EMU_MASK);
+   CHECK(p_atomic_read(&pdev->lod_bias_emulation) == HK_LOD_BIAS_EMU_MASK);
+   CHECK(hk_api_shader_needs_lod_bias_twin(pdev, txl0));
+   struct hk_api_shader *twin = hk_lod_bias_twin(dev, txl0);
+   CHECK(twin && twin != txl0);
+   CHECK(twin->lod_bias_emulating && !twin->lod_bias_source);
+   CHECK(twin->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
+   CHECK(!same_code(txl0, twin));
+   CHECK(hk_resolve_emulation_twin(dev, txl0, false) == twin);
+   CHECK(roundtrip_shader(dev, txl0, &loaded) == VK_SUCCESS);
+   CHECK(loaded->lod_bias_emulating && !loaded->lod_bias_source);
+   destroy_shader(dev, loaded);
+   fresh = compile_fragment(dev, build_2d_txl0_fs(), layouts, 1);
+   CHECK(fresh->lod_bias_emulating && !fresh->lod_bias_source);
+   CHECK(!same_code(fresh, txl0));
+   destroy_shader(dev, fresh);
+
+   /* A biased binary for level 0 is of no use to a device that only has the
+    * +1/64 samplers. */
+   p_atomic_set(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_NONZERO_ONLY);
+   CHECK(roundtrip_shader(dev, twin, &loaded) ==
+         VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
+   /* The same +1/64 is not a no-op when the filters differ: level 0 magnifies
+    * and 1/64 minifies. */
+   p_atomic_set(&pdev->lod_bias_emulation, 0);
+   instance->drirc.misc.d3d_nearest_mip = true;
+   const VkSamplerCreateInfo diff_info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_NEAREST,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+   };
+   VkSampler diff = VK_NULL_HANDLE;
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &diff_info, NULL, &diff) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&pdev->lod_bias_emulation) == HK_LOD_BIAS_EMU_ALL);
+   CHECK(hk_api_shader_needs_lod_bias_twin(pdev, txl0));
+
+   destroy_shader(dev, txl0);
+   for (unsigned i = 0; i < ARRAY_SIZE(build); ++i)
+      destroy_shader(dev, any[i]);
+   hk_DestroySampler(hk_device_to_handle(dev), diff, NULL);
+   hk_DestroySampler(hk_device_to_handle(dev), biased, NULL);
+   hk_DestroySampler(hk_device_to_handle(dev), d3d, NULL);
+   if (cache)
+      disk_cache_destroy(cache);
+   nftw(dir, remove_entry, 8, FTW_DEPTH | FTW_PHYS);
+   unsetenv("MESA_SHADER_CACHE_DIR");
+   glsl_type_singleton_decref();
+   free(layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
 int
 main(void)
 {
@@ -2424,6 +2570,11 @@ main(void)
    test_gen4_immutable_samplers(AGX_CHIP_G15G);
    test_gen4_immutable_samplers(AGX_CHIP_G15S);
    test_gen4_immutable_samplers(AGX_CHIP_G15C);
+   test_gen4_nearest_mip_split(AGX_CHIP_G13G);
+   test_gen4_nearest_mip_split(AGX_CHIP_G14G);
+   test_gen4_nearest_mip_split(AGX_CHIP_G15G);
+   test_gen4_nearest_mip_split(AGX_CHIP_G15S);
+   test_gen4_nearest_mip_split(AGX_CHIP_G15C);
 
    test_agx3_hw_bias_chip(AGX_CHIP_G16G);
    test_agx3_hw_bias_chip(AGX_CHIP_G17P);

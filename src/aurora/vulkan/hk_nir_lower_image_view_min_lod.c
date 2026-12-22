@@ -373,6 +373,8 @@ uint8_t
 hk_nir_gen4_lod_bias_trigger_mask(const nir_shader *nir,
                                   const struct hk_sampler_bias_lookup *lookup)
 {
+   uint8_t mask = 0;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -380,14 +382,20 @@ hk_nir_gen4_lod_bias_trigger_mask(const nir_shader *nir,
                continue;
             const nir_tex_instr *tex = nir_instr_as_tex(instr);
             float bias;
-            if (hk_nir_tex_needs_lod_bias(tex) &&
-                !gen4_constant_lod_bias(tex, lookup, &bias))
-               return HK_LOD_BIAS_EMU_ALL;
+            if (!hk_nir_tex_needs_lod_bias(tex) ||
+                gen4_constant_lod_bias(tex, lookup, &bias))
+               continue;
+
+            mask |= HK_LOD_BIAS_EMU_ALL;
+            if (!hk_tex_level_is_zero(tex))
+               mask |= HK_LOD_BIAS_EMU_NONZERO_ONLY;
+            if (mask == HK_LOD_BIAS_EMU_MASK)
+               return mask;
          }
       }
    }
 
-   return 0;
+   return mask;
 }
 
 /* Add a sampler's fp16 LOD bias to a sample, as nir_lower_tex's
