@@ -4597,7 +4597,8 @@ agx3_register_budget(agx_context *ctx)
     * only lowers this further, so 184 leaves the word at half 186 at the very
     * highest under either 8- or 16-half alignment. A fragment of this shape
     * that used halves 184..191 now spills them instead; one that did not, and
-    * every fragment without such a read, keeps the whole file.
+    * every fragment without such a read, keeps the whole file. In AGX3C's
+    * larger file, 248 leaves the word at half 250.
     */
    if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
        !ctx->key->dev.emit_agx3d &&
@@ -4606,7 +4607,7 @@ agx3_register_budget(agx_context *ctx)
          if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
               I->op == AGX_OPCODE_IMAGE_LOAD) &&
              I->dim == AGX_DIM_2D_MS_ARRAY) {
-            budget = MIN2(budget, 184);
+            budget = MIN2(budget, narrow_file ? 184 : 248);
             break;
          }
       }
@@ -4967,11 +4968,24 @@ agx_ra(agx_context *ctx)
    const unsigned uncut_regs = max_possible_regs;
    const bool budget_cut =
       ctx->ra_budget_cut && ctx->key->has_scratch && !ctx->key->is_helper;
-   if (budget_cut)
+   if (budget_cut) {
       max_possible_regs =
          ROUND_DOWN_TO(max_possible_regs - MIN2(ctx->ra_budget_cut,
                                                 max_possible_regs / 2),
                        16);
+
+      /* A linked part starts with its inputs in fixed registers, all at once,
+       * and nothing can be spilled before that. */
+      unsigned size = AGX2_SPILL_PCOPY_PREFIX, end = 0;
+      agx_foreach_instr_in_block(agx_start_block(ctx), I) {
+         if (I->op == AGX_OPCODE_PRELOAD) {
+            size += agx_index_size_16(I->dest[0]);
+            end = MAX2(end, I->src[0].value + agx_size_align_16(I->src[0].size));
+         }
+      }
+      const unsigned inputs = ALIGN_POT(MAX2(size, end), 16);
+      max_possible_regs = MIN2(MAX2(max_possible_regs, inputs), uncut_regs);
+   }
 
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.

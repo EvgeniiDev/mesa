@@ -13061,6 +13061,13 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
    if (builder == build_g17p_fs_epilog)
       backend_key.g17p_emrt =
          ((const struct agx_fs_epilog_key *)key->key)->native_spills;
+   /* A sample-shaded epilog on AGX3 starts with the colours of all samples in
+    * registers, and they may leave too few to address spilled targets. */
+   if (nr_samples > 1 && agx_chip_agx3_path(dev->dev.chip) &&
+       (builder == agx_nir_fs_epilog || builder == build_g17p_fs_epilog ||
+        builder == build_g18_msaa4_fs_epilog))
+      backend_key.has_scratch =
+         ((const struct agx_fs_epilog_key *)key->key)->link.sample_shading;
    if (agx_chip_native_mixed_epilog(dev->dev.chip) &&
        (builder == agx_nir_fs_epilog || builder == build_g17p_fs_epilog ||
         builder == build_g18_msaa4_fs_epilog))
