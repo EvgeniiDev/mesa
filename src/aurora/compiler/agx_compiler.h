@@ -664,6 +664,28 @@ agx_is_zero_layer_array_publication(const agx_instr *I)
           I->dim == AGX_DIM_2D_ARRAY;
 }
 
+/* A scalar publication with five sources also stages a register level or bias
+ * (source 3, a half) in the word at bank + 6. The layer of a 2D array shares
+ * that word (source 4). */
+static inline bool
+agx_is_level_publication(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 && I->nr_srcs == 5;
+}
+
+/* The staging halves of a publication whose sources are all still operands:
+ * X and Y, then a third component, then the word at bank + 6. */
+static inline unsigned
+agx_publication_halves(const agx_instr *I)
+{
+   assert(agx_is_texture_publication(I));
+   if (agx_is_zero_layer_array_publication(I) || agx_is_level_publication(I))
+      return 8;
+
+   const bool scalar = I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
+   return agx_is_null(I->src[scalar ? 2 : 1]) ? 4 : 6;
+}
+
 static inline uint32_t
 agx_publication_resource(const agx_instr *I)
 {

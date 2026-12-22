@@ -7829,6 +7829,402 @@ TEST_F(AGX3PackBinary, ScalarShadowPublicationKeepsReference)
    EXPECT_EQ(agx_channels(colour->src[0]), 2u);
 }
 
+/* A sample before register allocation. Every call has its own coordinate
+ * collect, and dimensions above 2D add a zero third component. */
+static agx_instr *
+scalar_lod_sample(agx_builder *b, agx_index x, agx_index y, agx_index lod,
+                  enum agx_lod_mode mode, enum agx_dim dim = AGX_DIM_2D,
+                  agx_index ref = agx_null())
+{
+   const unsigned channels = dim == AGX_DIM_2D ? 2 : 3;
+   const bool shadow = !agx_is_null(ref);
+   agx_index z = channels == 3 ? agx_mov_imm(b, 32, 0) : agx_null();
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, channels);
+   agx_instr *collect = agx_collect_to(b, coords, channels);
+   collect->src[0] = x;
+   collect->src[1] = y;
+   if (channels == 3)
+      collect->src[2] = z;
+
+   return agx_texture_sample_to(
+      b, agx_vec_temp(b->shader, AGX_SIZE_32, shadow ? 1 : 4), coords, lod,
+      agx_zero(), agx_uniform(24, AGX_SIZE_64), agx_uniform(28, AGX_SIZE_64),
+      ref, dim, mode, shadow ? 1 : 15, false, shadow, false, AGX_GATHER_NONE,
+      false);
+}
+
+static std::vector<agx_instr *>
+scalar_publications(agx_context *ctx)
+{
+   std::vector<agx_instr *> pubs;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3)
+         pubs.push_back(I);
+   }
+   return pubs;
+}
+
+/* One publication stages X, Y, a reference and the word at bank + 6, which
+ * holds the register level or bias and the layer. Later samples only name its
+ * bank, and no longer read the registers. */
+TEST_F(AGX3PackBinary, RegisterLodPublicationSharesTheWholeBank)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   for (auto mode : {AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_LOD_MODE_LOD_MIN}) {
+      for (auto dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY}) {
+         for (bool shadow : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "mode " << mode << " dim " << dim
+                                            << " shadow " << shadow);
+            const bool array = dim == AGX_DIM_2D_ARRAY;
+            key.dev.chip = AGX_CHIP_G17P;
+            agx_builder *b = builder(enc);
+            b->shader->stage = MESA_SHADER_FRAGMENT;
+            b->shader->nir = nir_shader_create(mem_ctx, MESA_SHADER_FRAGMENT,
+                                               &agx_nir_options);
+            agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+            agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+            agx_index r = agx_preload(b, agx_register(4, AGX_SIZE_32));
+            agx_index lod = agx_preload(b, agx_register(6, AGX_SIZE_16));
+            agx_index ref = shadow ? r : agx_null();
+
+            agx_instr *samples[3];
+            for (auto &sample : samples)
+               sample = scalar_lod_sample(b, x, y, lod, mode, dim, ref);
+            for (unsigned i = 0; i < 3; ++i) {
+               agx_device_store(b, samples[i]->dest[0],
+                                agx_uniform(0, AGX_SIZE_64),
+                                agx_immediate(16 * i), AGX_FORMAT_I32,
+                                shadow ? 1 : 15, 0, false);
+            }
+            agx_stop(b);
+
+            agx_compute_liveness(b->shader);
+            const unsigned demand =
+               agx_calc_register_demand(b->shader, false);
+
+            ASSERT_TRUE(agx3_lower_scalar_texture_publications(b->shader));
+            agx_validate(b->shader, "register LOD publication");
+            agx_dce(b->shader, true);
+
+            const auto pubs = scalar_publications(b->shader);
+            ASSERT_EQ(pubs.size(), 1u);
+            ASSERT_TRUE(agx_is_level_publication(pubs[0]));
+            EXPECT_EQ(agx_publication_halves(pubs[0]), 8u);
+            EXPECT_EQ(agx_is_zero_layer_array_publication(pubs[0]), array);
+            EXPECT_TRUE(agx_is_equiv(pubs[0]->src[0], x));
+            EXPECT_TRUE(agx_is_equiv(pubs[0]->src[1], y));
+            EXPECT_EQ(agx_is_null(pubs[0]->src[2]), !shadow);
+            EXPECT_TRUE(agx_is_equiv(pubs[0]->src[3], lod));
+            EXPECT_EQ(agx_is_null(pubs[0]->src[4]), !array);
+            for (agx_instr *sample : samples) {
+               EXPECT_EQ(agx_texture_resource(sample), pubs[0]->imm);
+               EXPECT_EQ(agx_channels(sample->src[0]), 4u);
+               EXPECT_TRUE(agx_is_null(sample->src[1]));
+               EXPECT_TRUE(agx_is_null(sample->src[5]));
+               EXPECT_EQ(sample->lod_mode, mode);
+            }
+            EXPECT_FALSE(agx3_lower_scalar_texture_publications(b->shader));
+
+            /* The samples stopped reading registers, so none lives longer. */
+            agx_compute_liveness(b->shader);
+            EXPECT_LE(agx_calc_register_demand(b->shader, false), demand);
+
+            agx_ra(b->shader);
+            ASSERT_FALSE(b->shader->ra_failed);
+            agx_lower_pseudo(b->shader);
+            agx_opt_register_cache(b->shader);
+            const auto code = pack(b);
+            ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+            EXPECT_EQ(agx3_native_stats.staging_copies, shadow ? 3u : 2u);
+
+            const auto ops = decode_tex_ops(enc, code.data(), code.size());
+            ASSERT_EQ(ops.size(), 3u);
+            for (unsigned i = 0; i < 3; ++i) {
+               SCOPED_TRACE(i);
+               EXPECT_EQ(ops[i].coord, ops[0].coord);
+               EXPECT_EQ(ops[i].coord % 8, 0u);
+               EXPECT_EQ(ops[i].lod_mode,
+                         mode == AGX_LOD_MODE_LOD_MIN ? 4u : 3u);
+               EXPECT_EQ(ops[i].kill, i == 2);
+               if (array) {
+                  EXPECT_EQ(ops[i].layer_mode, 2u);
+               }
+            }
+
+            unsigned words = 0;
+            for (size_t at = 0; at < code.size();) {
+               const int len = agx3b_instr_length(code.data() + at,
+                                                  code.size() - at, nullptr);
+               ASSERT_GT(len, 0) << "at byte " << at;
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3b_table, code.data() + at, len,
+                               AGX3_MN_pack_smpir, f) >= 0) {
+                  EXPECT_EQ(f[5], ops[0].coord + 6);
+                  EXPECT_EQ(f[74], array ? 4u : 2u);
+                  words++;
+               }
+               at += len;
+            }
+            EXPECT_EQ(words, 1u);
+         }
+      }
+   }
+}
+
+/* Only an exact match shares the word at bank + 6. The sample in the middle
+ * needs other operands, so it gets its own publication, or reads a prefix. */
+TEST_F(AGX3PackBinary, RegisterLodPublicationNeedsAnExactMatch)
+{
+   enum variation { OTHER_LOD, OTHER_X, OTHER_Y, OTHER_MODE, OTHER_DIM,
+                    NEW_REFERENCE, NO_LOD, IMMEDIATE_LOD, ARRAY_NO_LOD };
+   for (auto change : {OTHER_LOD, OTHER_X, OTHER_Y, OTHER_MODE, OTHER_DIM,
+                       NEW_REFERENCE, NO_LOD, IMMEDIATE_LOD, ARRAY_NO_LOD}) {
+      SCOPED_TRACE(change);
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index ref = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index lod = agx_preload(b, agx_register(6, AGX_SIZE_16));
+      agx_index lod2 = agx_preload(b, agx_register(7, AGX_SIZE_16));
+
+      const auto bias = AGX_LOD_MODE_AUTO_LOD_BIAS;
+      const auto dim = change == ARRAY_NO_LOD ? AGX_DIM_2D_ARRAY : AGX_DIM_2D;
+      agx_instr *first = scalar_lod_sample(b, x, y, lod, bias, dim);
+      agx_instr *middle = scalar_lod_sample(
+         b, change == OTHER_X ? y : x, change == OTHER_Y ? x : y,
+         change == OTHER_LOD ? lod2
+         : change == IMMEDIATE_LOD ? agx_immediate_f(2.0f)
+         : change == NO_LOD || change == ARRAY_NO_LOD ? agx_zero() : lod,
+         change == OTHER_MODE || change == IMMEDIATE_LOD ? AGX_LOD_MODE_LOD_MIN
+         : change == NO_LOD || change == ARRAY_NO_LOD ? AGX_LOD_MODE_AUTO_LOD
+                                                      : bias,
+         change == OTHER_DIM ? AGX_DIM_2D_ARRAY : dim,
+         change == NEW_REFERENCE ? ref : agx_null());
+      agx_instr *last = scalar_lod_sample(b, x, y, lod, bias, dim);
+      agx_stop(b);
+
+      ASSERT_TRUE(agx3_lower_scalar_texture_publications(b->shader));
+      agx_validate(b->shader, "register LOD publication match");
+      ASSERT_NE(agx_texture_resource(first), 0u);
+      EXPECT_EQ(agx_texture_resource(first), agx_texture_resource(last));
+      ASSERT_NE(agx_texture_resource(middle), 0u);
+
+      /* A plain 2D sample without a staged level reads X and Y only. */
+      const bool prefix = change == NO_LOD || change == IMMEDIATE_LOD;
+      EXPECT_EQ(agx_texture_resource(first) == agx_texture_resource(middle),
+                prefix);
+      EXPECT_EQ(scalar_publications(b->shader).size(), prefix ? 1u : 2u);
+      if (prefix) {
+         EXPECT_EQ(agx_channels(middle->src[0]), 2u);
+         EXPECT_FALSE(agx_is_null(middle->src[1]));
+      }
+      if (change == ARRAY_NO_LOD) {
+         EXPECT_EQ(scalar_publications(b->shader)[1]->nr_srcs, 3u);
+      }
+   }
+}
+
+/* A region ends at control flow, coverage changes, fences and samples that
+ * stage their own operands. Without a second reader, the samples keep their
+ * registers and stage directly. */
+TEST_F(AGX3PackBinary, RegisterLodPublicationEndsWithItsRegion)
+{
+   enum boundary { BLOCK, COVERAGE, BARRIER, DIRECT_SAMPLE };
+   for (auto end : {BLOCK, COVERAGE, BARRIER, DIRECT_SAMPLE}) {
+      SCOPED_TRACE(end);
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index lod = agx_preload(b, agx_register(6, AGX_SIZE_16));
+
+      agx_instr *samples[2];
+      samples[0] =
+         scalar_lod_sample(b, x, y, lod, AGX_LOD_MODE_AUTO_LOD_BIAS);
+      if (end == BLOCK) {
+         agx_block *next = agx_test_block(b->shader);
+         agx_block_add_successor(agx_start_block(b->shader), next);
+         b->cursor = agx_after_block(next);
+      } else if (end == COVERAGE) {
+         agx_wait_pix(b, 1);
+      } else if (end == BARRIER) {
+         agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_DEVICE);
+      } else {
+         scalar_lod_sample(b, x, y, agx_zero(), AGX_LOD_MODE_AUTO_LOD,
+                           AGX_DIM_3D);
+      }
+      samples[1] =
+         scalar_lod_sample(b, x, y, lod, AGX_LOD_MODE_AUTO_LOD_BIAS);
+
+      EXPECT_FALSE(agx3_lower_scalar_texture_publications(b->shader));
+      EXPECT_TRUE(scalar_publications(b->shader).empty());
+      for (agx_instr *sample : samples) {
+         EXPECT_EQ(agx_texture_resource(sample), 0u);
+         EXPECT_TRUE(agx_is_equiv(sample->src[1], lod));
+      }
+   }
+}
+
+/* A register level is published only where that saves staging. The first
+ * publication turns off the packer's stage cache, so a shader that publishes
+ * nothing else has to save more than its other texture operations may lose. */
+TEST_F(AGX3PackBinary, RegisterLodPublicationHasToPay)
+{
+   enum shape { ALONE, PAIR, DIFFERENT, PAIR_AND_DIRECT, THREE_AND_DIRECT,
+                PAIR_DIRECT_AND_PLAIN, BETWEEN_PLAIN };
+   for (auto shape : {ALONE, PAIR, DIFFERENT, PAIR_AND_DIRECT,
+                      THREE_AND_DIRECT, PAIR_DIRECT_AND_PLAIN,
+                      BETWEEN_PLAIN}) {
+      SCOPED_TRACE(shape);
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index lod = agx_preload(b, agx_register(6, AGX_SIZE_16));
+      agx_index lod2 = agx_preload(b, agx_register(7, AGX_SIZE_16));
+      const auto level = AGX_LOD_MODE_LOD_MIN;
+      const auto plain = AGX_LOD_MODE_AUTO_LOD;
+
+      agx_instr *before = nullptr, *after = nullptr;
+      if (shape == PAIR_AND_DIRECT || shape == THREE_AND_DIRECT ||
+          shape == PAIR_DIRECT_AND_PLAIN)
+         scalar_lod_sample(b, x, y, agx_zero(), plain, AGX_DIM_3D);
+      if (shape == PAIR_DIRECT_AND_PLAIN || shape == BETWEEN_PLAIN)
+         before = scalar_lod_sample(b, x, y, agx_zero(), plain);
+
+      std::vector<agx_instr *> samples;
+      samples.push_back(scalar_lod_sample(b, y, x, lod, level));
+      if (shape != ALONE && shape != BETWEEN_PLAIN) {
+         samples.push_back(scalar_lod_sample(
+            b, y, x, shape == DIFFERENT ? lod2 : lod, level));
+      }
+      if (shape == THREE_AND_DIRECT)
+         samples.push_back(scalar_lod_sample(b, y, x, lod, level));
+      if (shape == BETWEEN_PLAIN)
+         after = scalar_lod_sample(b, x, y, agx_zero(), plain);
+
+      const bool published = shape == PAIR || shape == THREE_AND_DIRECT ||
+                             shape == PAIR_DIRECT_AND_PLAIN ||
+                             shape == BETWEEN_PLAIN;
+      EXPECT_EQ(agx3_lower_scalar_texture_publications(b->shader), published);
+      for (agx_instr *sample : samples) {
+         EXPECT_EQ(agx_texture_resource(sample) != 0, published);
+         EXPECT_EQ(agx_texture_resource(sample),
+                   agx_texture_resource(samples[0]));
+      }
+
+      /* Publishing a lone register level keeps the region around it alive. */
+      if (after) {
+         ASSERT_NE(agx_texture_resource(before), 0u);
+         EXPECT_EQ(agx_texture_resource(before), agx_texture_resource(after));
+      }
+   }
+}
+
+/* Compute shaders and AGX3C reuse staged operands in the packer instead, and
+ * AGX3D has its own bank layout. */
+TEST_F(AGX3PackBinary, RegisterLodPublicationIsAgx3bFragmentOnly)
+{
+   for (unsigned target = 0; target < 3; ++target) {
+      SCOPED_TRACE(target);
+      memset(&key, 0, sizeof(key));
+      key.dev.chip = target == 0 ? AGX_CHIP_G17P : AGX_CHIP_G17S;
+      key.dev.emit_agx3d = target == 2;
+      agx_builder *b = builder(target == 0 ? AGX_ISA_ENCODING_AGX3B
+                                           : AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage =
+         target == 0 ? MESA_SHADER_COMPUTE : MESA_SHADER_FRAGMENT;
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index lod = agx_preload(b, agx_register(6, AGX_SIZE_16));
+      for (unsigned i = 0; i < 3; ++i)
+         scalar_lod_sample(b, x, y, lod, AGX_LOD_MODE_LOD_MIN);
+      EXPECT_FALSE(agx3_lower_scalar_texture_publications(b->shader));
+      EXPECT_TRUE(scalar_publications(b->shader).empty());
+   }
+}
+
+/* The published word is byte for byte the one a direct sample stages. The
+ * level here is the low half of X, so the later copy of X owns the discard. */
+TEST_F(AGX3PackBinary, RegisterLodPublicationMatchesDirectStaging)
+{
+   for (bool array : {false, true}) {
+      SCOPED_TRACE(array);
+      const auto enc = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_instr *pub =
+         agx_alloc_instr(b, AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3, 0, 5);
+      pub->src[0] = agx_register(4, AGX_SIZE_32);
+      pub->src[1] = agx_register(20, AGX_SIZE_32);
+      pub->src[2] = agx_null();
+      pub->src[3] = agx_register(4, AGX_SIZE_16);
+      pub->src[4] = array ? agx_register(24, AGX_SIZE_32) : agx_null();
+      for (unsigned s : {0u, 1u, 3u})
+         pub->src[s].discard = true;
+      if (array) {
+         pub->src[4].discard = true;
+         pub->dim = AGX_DIM_2D_ARRAY;
+      }
+      pub->imm = 1;
+      agx_builder_insert(&b->cursor, pub);
+
+      agx_index dest = agx_register(8, AGX_SIZE_32);
+      dest.channels_m1 = 3;
+      agx_index resource = agx_get_vec_index(1, AGX_SIZE_32, 4);
+      resource.type = AGX_INDEX_RESOURCE;
+      agx_texture_sample_to(
+         b, dest, resource, agx_null(), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), array ? AGX_DIM_2D_ARRAY : AGX_DIM_2D,
+         AGX_LOD_MODE_AUTO_LOD_BIAS, 15, false, false, false, AGX_GATHER_NONE,
+         false);
+      agx_stop(b);
+      const auto got = pack(b);
+      ASSERT_FALSE(got.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 8);
+
+      std::vector<uint8_t> want;
+      uint8_t bytes[AGX3_TEX_MAX_LENGTH], len = 0;
+      ASSERT_TRUE(array
+         ? agx3_tex_stage_array_lod_at(enc, 0, 24, 4, 1, 0, false, true, false,
+                                       false, bytes, &len)
+         : agx3_tex_stage_typed_lod_at(enc, 0, 4, 1, 0, false, false,
+                                       AGX3_TEX_LEVEL_FLOAT, bytes, &len));
+      append(want, bytes, len);
+      ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 0, 4, 1, 0, false, true, bytes,
+                                            &len));
+      append(want, bytes, len);
+      ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 2, 20, 1, 0, false, true,
+                                            bytes, &len));
+      append(want, bytes, len);
+      ASSERT_TRUE(agx3_pixel_colour_entry(enc, bytes, &len));
+      append(want, bytes, len);
+      struct agx3_tex_sample_desc desc = {};
+      desc.dest = 8;
+      desc.width = AGX3_TEX_W32;
+      desc.mask = 15;
+      desc.lod = AGX3_TEX_LOD_BIAS_REGISTER;
+      desc.array = array;
+      desc.slot = 1;
+      desc.wait_mask = 1;
+      desc.coord_kill = true;
+      desc.final = true;
+      desc.sample_abi = AGX3_TEX_SAMPLE_ABI_DRIVER;
+      ASSERT_TRUE(agx3_tex_encode_sample(enc, &desc, bytes, &len));
+      append(want, bytes, len);
+      struct agx3_encoded_end end;
+      ASSERT_TRUE(agx3_pack_end(enc, &end));
+      append(want, end.bytes, end.length);
+      EXPECT_EQ(got, want);
+   }
+}
+
 /* A plain explicit-level 3D sample stages X, Y, Z and a register level at
  * bank + 0/2/4/6 (an immediate level is encoded in SMP). */
 enum m5_3d_level { M5_3D_IMMEDIATE, M5_3D_PACKED, M5_3D_SCALAR16 };
@@ -8376,6 +8772,80 @@ TEST_F(AGX3PackBinary, M5SampleXYSharesAnIdenticalPackedLevel)
       EXPECT_EQ(samples[2].kill, 1u);
       EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
       EXPECT_EQ(agx3_native_stats.staging_copies, mutation ? 6u : 3u);
+   }
+}
+
+/* A bias stages the word a level does, so an identical one is shared too. */
+TEST_F(AGX3PackBinary, M5SampleXYSharesAnIdenticalPackedBias)
+{
+   for (unsigned mutation = 0; mutation < 4; ++mutation) {
+      SCOPED_TRACE(mutation);
+      key.dev.chip = AGX_CHIP_G17S;
+      key.fs.ignore_tib_dependencies = true;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      for (unsigned i = 0; i < 3; ++i) {
+         if (i == 1 && mutation == 2)
+            agx_mov_imm_to(b, agx_register(12, AGX_SIZE_32), 1);
+         agx_instr *sample = m5_xy_sample(b, 32 + 8 * i, AGX_GATHER_NONE);
+         sample->lod_mode = i == 0 && mutation == 3
+                               ? AGX_LOD_MODE_LOD_MIN
+                               : AGX_LOD_MODE_AUTO_LOD_BIAS;
+         sample->src[1] = agx_register(i && mutation == 1 ? 14 : 12,
+                                       AGX_SIZE_32);
+         sample->memory_is_packed = true;
+         sample->src[3] = agx_uniform(16 + 4 * i, AGX_SIZE_64);
+      }
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.staging_copies, mutation ? 6u : 3u);
+      const auto samples = decode_m5_samples(code.data(), code.size());
+      ASSERT_EQ(samples.size(), 3u);
+      EXPECT_EQ(samples[0].kill, mutation != 0);
+      EXPECT_EQ(samples[1].kill, 0u);
+      EXPECT_EQ(samples[2].kill, 1u);
+      EXPECT_EQ(samples[1].coord, samples[2].coord);
+      for (unsigned i = 0; i < 3; ++i)
+         EXPECT_EQ(samples[i].lod_mode, i == 0 && mutation == 3 ? 4u : 3u);
+   }
+}
+
+TEST_F(AGX3PackBinary, ArrayRegisterBiasSharesTheLayerWord)
+{
+   for (auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (bool new_mode : {false, true}) {
+         SCOPED_TRACE(testing::Message() << enc << " " << new_mode);
+         key.dev.chip =
+            enc == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S : AGX_CHIP_G17P;
+         key.fs.ignore_tib_dependencies = true;
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         for (unsigned i = 0; i < 3; ++i) {
+            agx_instr *sample = m5_array_sample(b, 32 + 8 * i);
+            sample->lod_mode = i == 0 && new_mode ? AGX_LOD_MODE_LOD_MIN
+                                                  : AGX_LOD_MODE_AUTO_LOD_BIAS;
+            sample->src[1] = agx_register(15, AGX_SIZE_16);
+            sample->src[3] = agx_uniform(16 + 4 * i, AGX_SIZE_64);
+         }
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.staging_copies, new_mode ? 4u : 2u);
+         const auto samples = decode_tex_ops(enc, code.data(), code.size());
+         ASSERT_EQ(samples.size(), 3u);
+         EXPECT_EQ(samples[0].layer_packs, 1u);
+         EXPECT_EQ(samples[1].layer_packs, new_mode);
+         EXPECT_EQ(samples[2].layer_packs, 0u);
+         EXPECT_EQ(samples[1].coord, samples[2].coord);
+         /* AGX3B only ends a bank that no later sample shares by the kill of
+          * the coordinates themselves, which this shader does not have. */
+         EXPECT_EQ(samples[0].kill, new_mode && enc == AGX_ISA_ENCODING_AGX3C);
+         EXPECT_EQ(samples[1].kill, 0u);
+         EXPECT_EQ(samples[2].kill, 1u);
+      }
    }
 }
 

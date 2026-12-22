@@ -330,6 +330,8 @@ op("publish_texture_agx3", None, dests = 0, srcs = 2, imms = [IMM],
 
 # Pre-RA publication has independent scalar x/y/reference inputs. A native
 # coordinate COPY does not require the GPR inputs to form a contiguous vector.
+# Two more sources stage a half register level or bias, and the layer of a 2D
+# array that shares its word (see agx_is_level_publication()).
 op("publish_texture_scalar_agx3", None, dests = 0, srcs = 3, imms = [IMM],
    can_eliminate = False, can_reorder = False)
 

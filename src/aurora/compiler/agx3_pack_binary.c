@@ -1838,6 +1838,15 @@ agx3_tex_plain_reg(agx_index index)
           !index.neg;
 }
 
+/* Whether two operands name a common GPR half. */
+static bool
+agx3_tex_regs_overlap(agx_index a, agx_index b)
+{
+   return agx3_tex_plain_reg(a) && agx3_tex_plain_reg(b) &&
+          a.value < b.value + agx_index_size_16(b) &&
+          b.value < a.value + agx_index_size_16(a);
+}
+
 static bool
 agx3_tex_imm(agx_index index, uint16_t value)
 {
@@ -4923,6 +4932,10 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       (enc == AGX_ISA_ENCODING_AGX3B ||
        (enc == AGX_ISA_ENCODING_AGX3C && I->src[1].value < 128 &&
         ((array || cube) || (!I->src[1].cache && I->src[1].discard)))));
+   /* The publication already staged the register level or bias at bank + 6,
+    * so the sample has no register operand for it. */
+   const bool published_lod = published && enc == AGX_ISA_ENCODING_AGX3B &&
+      (explicit_lod || register_bias) && agx_is_null(I->src[1]);
    const bool bias_min_operand = agx3_tex_plain_reg(I->src[1]) &&
       I->src[1].size == AGX_SIZE_32 && agx_channels(I->src[1]) == 1 &&
       (I->src[1].value & 1) == 0 && I->src[1].value < 127;
@@ -4937,12 +4950,12 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       I->src[1].value + (2 * (gradient_channels + gradient_min)) - 2 < 128;
    const bool valid_lod = bias_min ?
       bias_min_operand : explicit_lod ?
-      (valid_immediate_lod || native_scalar_lod_reg) :
+      (valid_immediate_lod || native_scalar_lod_reg || published_lod) :
       biased_lod
          ? (valid_immediate_bias &&
             immediate_level_x64 != 0.0f)
          : register_bias
-         ? native_scalar_lod_reg
+         ? (native_scalar_lod_reg || published_lod)
          : gradient_lod
          ? gradient_operand
          : (implicit_lod &&
@@ -5005,9 +5018,10 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       !I->src[0].cache && !I->src[0].discard &&
       I->src[0].size == AGX_SIZE_32 &&
       agx_channels(I->src[0]) ==
-         ((enc == AGX_ISA_ENCODING_AGX3B && I->dim == AGX_DIM_2D_ARRAY) ? 4
+         ((enc == AGX_ISA_ENCODING_AGX3B &&
+           (I->dim == AGX_DIM_2D_ARRAY || published_lod)) ? 4
           : (three_d || shadow) ? 3 : 2) &&
-      (implicit_lod || immediate_lod) &&
+      (implicit_lod || immediate_lod || published_lod) &&
       (agx_is_null(I->src[5]) || (!shadow && immediate_offset)) &&
       (!offset || immediate_offset);
    if (scalar_cube) {
@@ -5377,7 +5391,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
           !agx3_append(emission, bytes, len))
          return agx3_tex_decline(I, __LINE__);
       wait_mask = 0;
-   } else if (combined_array_lod && !reuse_xy) {
+   } else if (combined_array_lod && !reuse_xy && !published) {
       if (!agx3_tex_stage_array_lod_at(
              enc, bank_base, c2.value, I->src[1].value, stage_slot,
              wait_mask,
@@ -5391,7 +5405,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
          return agx3_tex_decline(I, __LINE__);
       wait_mask = 0;
    } else if (((explicit_lod && !immediate_lod) || register_bias) &&
-              !cube_register_lod && !reuse_xy) {
+              !cube_register_lod && !reuse_xy && !published) {
       const bool staged = packed_lod_reg
          ? agx3_tex_stage_copy_hints(enc, bank_base + 6, I->src[1].value,
                                      stage_slot, wait_mask,
@@ -16310,19 +16324,19 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          }
          if (agx_is_texture_publication(I) && !partial_staged_pub) {
             const bool scalar = I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
-            const bool zero_layer_array = agx_is_zero_layer_array_publication(I);
             if (!I->imm || I->imm > resource_capacity ||
-                publication_values[I->imm] || I->nr_srcs != (scalar ? 3 : 2))
+                publication_values[I->imm] ||
+                (I->nr_srcs != (scalar ? 3 : 2) &&
+                 !agx_is_level_publication(I)))
                AGX3_PACK_FAIL();
             const unsigned value = resource_count++;
+            const unsigned halves = agx_publication_halves(I);
             publication_values[I->imm] = value + 1;
             resources[value] = (struct agx3_resource_value){
                .producer = k - 1,
-               .halves = zero_layer_array
-                  ? 8
-                  : (agx_is_null(I->src[scalar ? 2 : 1]) ? 4 : 6),
+               .halves = halves,
                .alignment =
-                  (enc == AGX_ISA_ENCODING_AGX3C || zero_layer_array) ? 8 : 4,
+                  (enc == AGX_ISA_ENCODING_AGX3C || halves == 8) ? 8 : 4,
                .fixed_base = UINT16_MAX,
             };
          }
@@ -17902,15 +17916,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                continue;
             }
             const bool scalar = I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
+            const bool level = agx_is_level_publication(I);
             const bool m5_scalar = enc == AGX_ISA_ENCODING_AGX3C && scalar &&
                I->nr_srcs == 3 && !agx_is_null(I->src[2]);
             if ((!m5_scalar && enc != AGX_ISA_ENCODING_AGX3B) || !slot ||
-                I->nr_srcs != (scalar ? 3 : 2) ||
+                (I->nr_srcs != (scalar ? 3 : 2) && !level) ||
                 !I->imm || I->imm > resource_capacity ||
                 !publication_values[I->imm])
                AGX3_REFUSE(I);
             agx_index carrier_reg = agx_null();
-            for (unsigned c = 0; c < I->nr_srcs; ++c) {
+            for (unsigned c = 0; c < (scalar ? 3 : 2); ++c) {
                const bool optional = c == (scalar ? 2 : 1);
                if (optional && agx_is_null(I->src[c]))
                   continue;
@@ -17926,6 +17941,18 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   AGX3_REFUSE(I);
                if (ok_reg && agx_is_null(carrier_reg))
                   carrier_reg = src;
+            }
+            if (level) {
+               const agx_index lod = I->src[3], layer = I->src[4];
+               if (!agx3_tex_plain_reg(lod) || lod.size != AGX_SIZE_16 ||
+                   agx_channels(lod) != 1 ||
+                   (zero_layer_array
+                       ? (!agx3_tex_plain_reg(layer) ||
+                          layer.size != AGX_SIZE_32 || agx_channels(layer) != 1)
+                       : !agx_is_null(layer)))
+                  AGX3_REFUSE(I);
+               if (agx_is_null(carrier_reg))
+                  carrier_reg = lod;
             }
             const unsigned value = publication_values[I->imm] - 1;
             const uint16_t base = resource_bases[value];
@@ -17953,10 +17980,35 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             outstanding &= (uint16_t)~retire;
             outstanding |= (uint16_t)(1u << (slot - 1));
             agx3_staging_forget(&staging_banks, retire);
-            const unsigned nsrcs = zero_layer_array ? 3 : span / 2;
+            if (level) {
+               /* Stage the word at bank + 6 first, as a direct sample does.
+                * An array's layer needs the same PACK_SMPIR: a second one
+                * would replace the word. The copies below read their
+                * registers later, so they keep the discard of any register
+                * they share with the level or layer. */
+               const agx_index lod = I->src[3], layer = I->src[4];
+               bool lod_last = lod.discard;
+               bool layer_last =
+                  layer.discard && !agx3_tex_regs_overlap(layer, lod);
+               for (unsigned c = 0; c < 3; ++c) {
+                  lod_last &= !agx3_tex_regs_overlap(lod, I->src[c]);
+                  layer_last &= !agx3_tex_regs_overlap(layer, I->src[c]);
+               }
+               uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+               const bool staged = zero_layer_array
+                  ? agx3_tex_stage_array_lod_at(
+                       enc, base, layer.value, lod.value, slot, 0, layer.cache,
+                       layer_last, lod.cache, lod_last, bytes, &len)
+                  : agx3_tex_stage_typed_lod_at(
+                       enc, base, lod.value, slot, 0, lod.cache, lod_last,
+                       AGX3_TEX_LEVEL_FLOAT, bytes, &len);
+               if (!staged || !agx3_append(emission, bytes, len))
+                  AGX3_REFUSE(I);
+            }
+            const unsigned nsrcs = MIN2(span / 2, 3);
             for (unsigned c = 0; c < nsrcs; ++c) {
                const agx_index src = I->src[scalar ? c : (c < 2 ? 0 : 1)];
-               if (zero_layer_array && c == 2 && agx_is_null(src))
+               if (span == 8 && c == 2 && agx_is_null(src))
                   continue;
                uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
                bool copied = false;
@@ -18000,7 +18052,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                if (!copied || !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
             }
-            if (zero_layer_array) {
+            if (zero_layer_array && !level) {
                uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
                if (!agx3_stage_clr(enc, base + AGX3_TEX_G17G_LEVEL_WORD, false,
                                    slot, 0, bytes, &len) ||
