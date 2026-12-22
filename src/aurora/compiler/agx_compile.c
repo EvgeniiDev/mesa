@@ -5021,7 +5021,9 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
           (b->shader->key->fs.background ||
            b->shader->key->fs.ignore_tib_dependencies ||
            b->shader->key->g17p_emrt ||
-           (agx_is_g18g(&b->shader->key->dev) && b->shader->key->secondary)))
+           (agx_is_g18g(&b->shader->key->dev) &&
+            (b->shader->key->secondary ||
+             agx_fs_inlines_unrolled_epilog(b->shader->key)))))
          return agx_get_sr_native_width_to(b, dst, AGX_SR_BACKGROUND_LAYER_ID);
       return agx_get_sr_to(b, dst, AGX_SR_THREADGROUP_POSITION_IN_GRID_Z);
 
@@ -20481,7 +20483,8 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
       return false;
 
    if (agx_is_g18g(&ctx->key->dev) && ctx->stage == MESA_SHADER_FRAGMENT &&
-       ctx->key->secondary && !ctx->key->fs.ignore_tib_dependencies &&
+       (ctx->key->secondary || agx_fs_inlines_unrolled_epilog(ctx->key)) &&
+       !ctx->key->fs.ignore_tib_dependencies &&
        (ctx->key->fs.nr_samples == 2 || ctx->key->fs.nr_samples == 4))
       return agx3_order_g18_msaa_tile_ops(ctx);
    /* G18's native two-target fragment uses the same descending stores and
@@ -20491,7 +20494,8 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
       return false;
 
    agx_block *tail = g18 ? NULL : agx_reconverged_mrt_tail(ctx);
-   if (ctx->key->g17p_emrt && ctx->key->secondary &&
+   if (ctx->key->g17p_emrt &&
+       (ctx->key->secondary || agx_fs_inlines_unrolled_epilog(ctx->key)) &&
        agx_isa_is_agx3(ctx->key->dev.encoding) &&
        ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->fs.nr_samples >= 1 &&
        list_length(&ctx->blocks) > 1 && !tail) {

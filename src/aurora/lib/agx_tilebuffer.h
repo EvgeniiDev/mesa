@@ -370,6 +370,9 @@ bool agx_nir_unroll_g17p_samples(struct nir_shader *shader,
 bool agx_nir_unroll_g17p_samples_layout(
    struct nir_shader *shader, unsigned nr_samples,
    const struct agx_g17p_colour_layout *layout);
+bool agx_nir_fold_g17p_sample_exports(
+   struct nir_shader *shader, unsigned nr_samples,
+   const struct agx_g17p_colour_layout *layout);
 bool agx_nir_unroll_g17p_samples_equiv(
    struct nir_shader *shader, unsigned nr_samples,
    const struct agx_g17p_colour_layout *layout);

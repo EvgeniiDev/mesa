@@ -246,7 +246,15 @@ struct hk_shader_info {
          /* G17P: the shader may leave pixels unwritten: it discards, demotes
           * or writes the sample mask. */
          bool may_kill;
-         bool m5_inline_sample_shading;
+         /* AGX3: this main part runs per sample, and the colours of all
+          * samples do not fit in the registers between it and an epilog. It
+          * only draws in one program with its epilog, from g17p_mono_nir. Its
+          * own code just describes the resources. */
+         bool inline_sample_shading;
+         /* The main part in g17p_mono_nir has its copy per sample already, and
+          * the epilog gets its own. Otherwise the link repeats both together
+          * for each sample. */
+         bool inline_samples_unrolled;
          /* G17P: the main part applies alpha-to-coverage in the coverage
           * update that tests (agx_fs_epilog_key::a2c_in_main). */
          bool a2c_in_main;

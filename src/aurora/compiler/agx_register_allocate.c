@@ -4384,7 +4384,8 @@ agx3_tile_store_bank(agx_context *ctx)
       (ctx->key->secondary || ctx->key->g17p_mrt_bg || monolithic_mrt);
    const bool sample_bank =
       agx_isa_is_agx3(ctx->key->dev.encoding) &&
-      ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->secondary &&
+      ctx->stage == MESA_SHADER_FRAGMENT &&
+      (ctx->key->secondary || agx_fs_inlines_unrolled_epilog(ctx->key)) &&
       ctx->agx3_mrt_tile_ops_ordered && ctx->key->fs.nr_samples > 1 &&
       targets >= 2;
    return mrt_bank && targets > 4 ? 64

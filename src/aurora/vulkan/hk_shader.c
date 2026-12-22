@@ -15852,18 +15852,6 @@ hk_lower_hw_vs(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader,
             layer_zero_root_offset);
 }
 
-/* G17P unrolls per-sample fragment execution for a pipeline that fixes two or
- * four samples. Every sample's colours, depth and stencil need their own
- * export registers inside the register file.
- *
- * The fragment ABI gives each colour location a four-component slot, and the
- * unroll repeats the whole set once per sample, so eight two-component
- * targets at four samples ask for 276 halves of a 192-half file -- 128 of
- * them for components the shader never writes. Pack the exports by what each
- * location actually writes and the same fragment needs 148, which is what
- * lets it run per sample at all. hk_compile_nir() lays out the same thing
- * from the link info once the split has recorded it exactly.
- */
 static unsigned
 hk_native_fs_samples(enum agx_chip chip, const struct hk_fs_key *key)
 {
@@ -15871,47 +15859,26 @@ hk_native_fs_samples(enum agx_chip chip, const struct hk_fs_key *key)
                                      : key->g17p_samples;
 }
 
+/* The registers that the exports of all samples can take. An epilog that reads
+ * a multisampled target from memory cannot use the last eight halves of the
+ * file (agx3_register_budget()), and it starts with the exports in place. */
 static unsigned
 hk_native_fs_registers(enum agx_chip chip)
 {
-   return agx_chip_hal300_path(chip) ? AGX_NUM_REGS : AGX3B_NUM_REGS;
+   return (agx_chip_hal300_path(chip) ? AGX_NUM_REGS : AGX3B_NUM_REGS) - 8;
 }
 
+/* AGX3 has no hardware sample loop: a fragment shader that runs per sample has
+ * its body repeated for the sample count it is compiled for. Any colour outputs
+ * will do. hk_compile_nir() splits the shader from its epilog if the exports of
+ * all samples fit in the register file, and else compiles both as one program
+ * (hk_shader_info::fs::inline_sample_shading). */
 static bool
-hk_native_sample_shading_supported(const nir_shader *nir,
-                               const struct hk_fs_key *key, enum agx_chip chip)
+hk_native_sample_shading_supported(const struct hk_fs_key *key,
+                                   enum agx_chip chip)
 {
    const unsigned samples = hk_native_fs_samples(chip, key);
-   if (samples != 2 && samples != 4 &&
-       !(agx_chip_g17_m5(chip) && samples == 8))
-      return false;
-
-   uint8_t locations =
-      (nir->info.outputs_written >> FRAG_RESULT_DATA0) & BITFIELD_MASK(8);
-   if (nir->info.fs.color_is_dual_source)
-      locations |= BITFIELD_BIT(1);
-
-   uint8_t gathered = 0, size_32 = 0;
-   uint32_t comps = 0;
-   agx_nir_gather_fs_colour_exports(nir, &gathered, &size_32, &comps);
-
-   /* Charge a location the gather did not see the ABI's whole slot, so this
-    * never admits a shader the exact layout would not fit. */
-   u_foreach_bit(loc, (unsigned)(locations & ~gathered)) {
-      comps |= 0xfu << (4 * loc);
-      size_32 |= BITFIELD_BIT(loc);
-   }
-
-   struct agx_g17p_colour_layout layout;
-
-   agx_g17p_colour_layout_init(&layout, locations, size_32, comps, false);
-   if (agx_g17p_sample_exports_end(&layout, samples) <=
-       hk_native_fs_registers(chip))
-      return true;
-
-   agx_g17p_colour_layout_init(&layout, locations, size_32, comps, true);
-   return agx_g17p_sample_exports_end(&layout, samples) <=
-          hk_native_fs_registers(chip) ||
+   return samples == 2 || samples == 4 ||
           (agx_chip_g17_m5(chip) && samples == 8);
 }
 
@@ -18577,22 +18544,30 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
 
       if (nir->info.fs.uses_sample_shading &&
           agx_chip_agx3_path(dev->dev.chip)) {
-         /* A split shader exports each sample through fixed registers. M5
-          * fragments that exceed that file retain one sample's NIR until
-          * the epilog can be inlined, then unroll the complete body. */
+         /* A split shader exports each sample through fixed registers. One
+          * that exceeds the register file needs its epilog in the same
+          * program, which makes the exports plain values. */
          const unsigned raster_samples = hk_native_fs_samples(dev->dev.chip, &key->fs);
          const unsigned registers = hk_native_fs_registers(dev->dev.chip);
          assert(raster_samples == 2 || raster_samples == 4 ||
                 (agx_chip_g17_m5(dev->dev.chip) && raster_samples == 8));
 
-         /* M5/G18G unroll in the larger HAL300 register file, matching what
-          * hk_native_sample_shading_supported() admitted. */
+         /* M5/G18G unroll in the larger HAL300 register file. */
          if (!agx_nir_lower_g17p_sample_shading_file(
                 nir, &shader->info.fs.epilog_key, raster_samples, registers,
                 agx_chip_hal300_path(dev->dev.chip))) {
-            if (agx_chip_g17_m5(dev->dev.chip) && raster_samples == 8) {
-               shader->info.fs.m5_inline_sample_shading = true;
-               /* Not unrolled here: lower as before. */
+            shader->info.fs.inline_sample_shading = true;
+            if (raster_samples <= 4) {
+               /* Unroll it all the same. The inline program is then what a
+                * split one would be, but for the registers between the two
+                * parts: discards, depth and colour keep their order. */
+               agx_nir_unroll_g17p_sample_shading(
+                  nir, &shader->info.fs.epilog_key, raster_samples);
+               shader->info.fs.inline_samples_unrolled = true;
+            } else {
+               /* The colours of eight samples would mostly be spilled. Keep
+                * one sample's NIR, lowered as before, and unroll it together
+                * with the epilog. */
                if (m5_test_once) {
                   NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5, true);
                   if (fold_tests) {
@@ -18603,13 +18578,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                      shader->info.fs.static_tests = folded;
                   }
                }
-            } else {
-               ralloc_free(nir);
-               return vk_errorf(dev, VK_ERROR_UNKNOWN,
-                                "G17P: %u-sample colour exports exceed the %u-half register file",
-                                raster_samples, registers);
             }
          }
+         const bool unroll_at_link = shader->info.fs.inline_sample_shading &&
+                                     !shader->info.fs.inline_samples_unrolled;
 
          if (g17p_test_once) {
             /* The copies' one-hot sample masks, so that the lowering sees
@@ -18631,7 +18603,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                         hk_fold_tests_zs, nir_metadata_control_flow, NULL);
                shader->info.fs.static_tests = folded;
             }
-         } else if (m5_test_once && !shader->info.fs.m5_inline_sample_shading) {
+         } else if (m5_test_once && !unroll_at_link) {
             NIR_PASS(_, nir, nir_opt_constant_folding);
             /* As on G17P: kills go into the one testing update where they
              * can. */
@@ -18677,7 +18649,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       if (agx_chip_g17_m5(dev->dev.chip) && native_samples == 1)
          NIR_PASS(_, nir, agx_nir_share_center_w, native_samples);
 
-      if (!shader->info.fs.m5_inline_sample_shading)
+      if (!shader->info.fs.inline_sample_shading ||
+          shader->info.fs.inline_samples_unrolled)
          NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
       /* G17P exposes the raster layer through the flat coefficient table.
        * SR28 is the compute grid-Z register and does not hold a fragment
@@ -18921,8 +18894,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * uses the same constant-calculation program setup of the state-load
     * encoder as compute and publishes the TI
     * spill/IPR quads in its PPP records (agx_ppp_hal300_graphics_core_pack).
-    * An M5 fragment unrolled inline over 8 samples keeps no preamble: its
-    * launch needs the monolithic program, whose preamble need not match.
+    * A sample-shaded fragment that needs its epilog inline keeps no preamble:
+    * only the inline program launches, and uniform DMA serves it.
     * Ray-query fragments keep their qualified launch unchanged, as their
     * vertex programs do. */
    const bool fs_reads_descriptors =
@@ -18931,7 +18904,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        nir->info.num_images || hk_nir_has_tex(nir));
    const bool m5_fs_cprog = agx_chip_g17_m5(dev->dev.chip) &&
       sw_stage == MESA_SHADER_FRAGMENT && fs_reads_descriptors &&
-      !shader->info.fs.m5_inline_sample_shading &&
+      !shader->info.fs.inline_sample_shading &&
       !shader->info.agx3_gen1_fragment_rq;
 
    const bool relocatable_uvs = hw && nir->info.stage == MESA_SHADER_VERTEX &&
@@ -19021,7 +18994,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          (agx_chip_native_agx3(dev->dev.chip) &&
           ((!agx_dev_native_graphics_preamble(&dev->dev) &&
             !g17p_compute_cprog) ||
-           (!fs_reads_descriptors && !g17p_compute_cprog))),
+           (!fs_reads_descriptors && !g17p_compute_cprog) ||
+           (sw_stage == MESA_SHADER_FRAGMENT &&
+            shader->info.fs.inline_sample_shading))),
    };
 
    /* The native constant-program lowering applies exactly when G17P or an
@@ -19100,17 +19075,17 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    assert(nir->info.io_lowered);
 
    /* Preserve NIR for optional native inline blending, uniform-colour
-    * blending and mandatory M5 sample shading whose split exports exceed the
-    * register file. Native AGX3 inline blending captures the shader's
-    * pre-preamble NIR during the standalone compile below so fast-link does
-    * not repeat the pre-preamble optimization pipeline. */
+    * blending and sample shading whose split exports exceed the register file,
+    * which has no other program. Native AGX3 inline blending captures the
+    * shader's pre-preamble NIR during the standalone compile below so
+    * fast-link does not repeat the pre-preamble optimization pipeline. */
    const bool preserve_raw_mono =
       (sw_stage == MESA_SHADER_FRAGMENT &&
        (agx_chip_agx3bc_path(dev->dev.chip) ||
         agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2) &&
        hk_uniform_colour(nir)) ||
       (sw_stage == MESA_SHADER_FRAGMENT &&
-       shader->info.fs.m5_inline_sample_shading);
+       shader->info.fs.inline_sample_shading);
    const bool g17p_early_z_mono_candidate =
       agx_chip_native_agx3(dev->dev.chip) &&
       shader->info.fs.epilog_key.write_z &&
@@ -19133,14 +19108,26 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          shader->g17p_mono_key = backend_key;
          shader->g17p_mono_preoptimized = false;
       }
-      if (shader->info.fs.m5_inline_sample_shading) {
+      if (sw_stage == MESA_SHADER_FRAGMENT &&
+          shader->info.fs.inline_sample_shading) {
          if (!shader->g17p_mono_nir) {
             ralloc_free(nir);
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
          /* This compile supplies resource metadata only. Command recording
           * requires the complete inline program before any draw can run. */
-         NIR_PASS(_, nir, agx_nir_lower_g17p_1x_sample_shading);
+         if (shader->info.fs.inline_samples_unrolled) {
+            const struct agx_fs_epilog_link_info *link =
+               &shader->info.fs.epilog_key;
+            struct agx_g17p_colour_layout layout;
+            agx_g17p_colour_layout_init(&layout, link->loc_written,
+                                        link->size_32, link->colour_comps,
+                                        link->packed_colour);
+            NIR_PASS(_, nir, agx_nir_fold_g17p_sample_exports,
+                     backend_key.fs.nr_samples, &layout);
+         } else {
+            NIR_PASS(_, nir, agx_nir_lower_g17p_1x_sample_shading);
+         }
          backend_key.fs.inside_sample_loop = false;
       }
    }
@@ -20696,11 +20683,8 @@ hk_compile_fs_sample_variant(struct hk_device *dev,
    if (agx_chip_hal300_path(dev->dev.chip))
       key.fs.m5_position_samples = samples;
 
-   if (samples > 1 && nir->info.fs.uses_sample_shading &&
-       !hk_native_sample_shading_supported(nir, &key.fs, dev->dev.chip)) {
-      ralloc_free(nir);
-      return vk_error(dev, VK_ERROR_UNKNOWN);
-   }
+   assert(samples == 1 || !nir->info.fs.uses_sample_shading ||
+          hk_native_sample_shading_supported(&key.fs, dev->dev.chip));
 
    if (samples == 1)
       NIR_PASS(_, nir, agx_nir_lower_g17p_1x_sample_shading);
@@ -24656,13 +24640,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
       /* Fixed-count fragments unroll in hk_compile_nir. Dynamic sample-rate
        * shaders retain their sample inputs until each variant is compiled.
-       * Canonicalization is exact only at one sample; keep the draw-time
-       * refusal for unsupported fixed-count export footprints.
+       * Canonicalization is exact only at one sample; a draw with more samples
+       * than the pipeline was made for is refused.
        */
       if (agx_chip_agx3_path(dev->dev.chip) &&
           nir->info.fs.uses_sample_shading &&
           !sample_variants &&
-          !hk_native_sample_shading_supported(nir, &key->fs, dev->dev.chip)) {
+          !hk_native_sample_shading_supported(&key->fs, dev->dev.chip)) {
          g17p_collapsed_sample_shading = true;
          NIR_PASS(_, nir, agx_nir_lower_g17p_1x_sample_shading);
       }
@@ -25648,24 +25632,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        * as a fixed-count pipeline, without changing GPU batching or inserting
        * an AGX2 machine-code loop into a G17P fragment. The one-sample
        * program compiles now; the multisample ones on first use, so a
-       * library that never meets a multisampled draw does not pay for them.
-       * Refuse a shape no sample count can export now, as before. */
-      if (nir->info.fs.uses_sample_shading) {
-         const unsigned max_samples = agx_chip_g17_m5(dev->dev.chip) ? 8 : 4;
-         for (unsigned samples = 2; samples <= max_samples; samples *= 2) {
-            key->fs.g17p_samples = samples;
-            if (agx_chip_hal300_path(dev->dev.chip))
-               key->fs.m5_position_samples = samples;
-            if (!hk_native_sample_shading_supported(nir, &key->fs, dev->dev.chip)) {
-               ralloc_free(lr_nir);
-               ralloc_free(nir);
-               hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-               /* Same contract as above: not a legal code for any caller of
-                * hk_compile_shaders(). */
-               return vk_error(dev, VK_ERROR_UNKNOWN);
-            }
-         }
-      }
+       * library that never meets a multisampled draw does not pay for them. */
       key->fs.g17p_samples = 0;
       if (agx_chip_hal300_path(dev->dev.chip))
          key->fs.m5_position_samples = 0;

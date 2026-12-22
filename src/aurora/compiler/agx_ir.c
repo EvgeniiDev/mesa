@@ -46,14 +46,19 @@ agx_negate_src_index(agx_instr *I)
 agx_block *
 agx_reconverged_mrt_tail(agx_context *ctx)
 {
-   const bool multisample_epilog = ctx->key->secondary &&
-      (ctx->key->fs.nr_samples == 2 || ctx->key->fs.nr_samples == 4);
+   const bool samples_2_4 =
+      ctx->key->fs.nr_samples == 2 || ctx->key->fs.nr_samples == 4;
+   const bool multisample_epilog = ctx->key->secondary && samples_2_4;
+   /* The same epilog in one program with its main part. */
+   const bool inline_multisample_epilog =
+      agx_fs_inlines_unrolled_epilog(ctx->key) && samples_2_4;
+   const bool unrolled_epilog = multisample_epilog || inline_multisample_epilog;
    if (!agx_isa_is_agx3(ctx->key->dev.encoding) ||
        ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
        (ctx->key->secondary && !multisample_epilog) || ctx->key->no_stop ||
        ctx->key->fs.ignore_tib_dependencies ||
-       (ctx->key->g17p_emrt && !multisample_epilog) ||
-       (ctx->key->fs.nr_samples > 1 && !multisample_epilog) ||
+       (ctx->key->g17p_emrt && !unrolled_epilog) ||
+       (ctx->key->fs.nr_samples > 1 && !unrolled_epilog) ||
        list_length(&ctx->blocks) <= 1 ||
        !ctx->nir || !ctx->indexed_nir_blocks)
       return NULL;
@@ -108,7 +113,8 @@ agx_reconverged_mrt_tail(agx_context *ctx)
                   if ((block != agx_start_block(ctx) && block != tail) ||
                       tile || early_wait || early_tested || early_zs != 0 ||
                       multisample_epilog ||
-                      ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+                      (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
+                       !inline_multisample_epilog))
                      return NULL;
                   early_zs = 1;
                   zs_block = block;
@@ -118,7 +124,12 @@ agx_reconverged_mrt_tail(agx_context *ctx)
             }
             break;
          case AGX_OPCODE_ZS_EMIT_AGX3:
-            if (block != zs_block || tile || early_zs != 1 || I->zs != 1)
+            /* An unrolled epilog writes each sample's depth and stencil in the
+             * one transaction. */
+            if (block != zs_block || tile ||
+                (inline_multisample_epilog
+                    ? early_zs != 1 && early_zs != 2
+                    : early_zs != 1 || I->zs != 1))
                return NULL;
             early_zs = 2;
             break;

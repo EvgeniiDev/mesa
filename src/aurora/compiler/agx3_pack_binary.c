@@ -12008,7 +12008,9 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
       return agx3_g17p_local_read_protocol(ctx);
    const bool interleaved_zs = agx3_g17p_interleaved_zs(ctx);
    struct agx3_g17p_mrt_protocol p = {0};
-   const bool g18_ms = agx3_g18_msaa4_tile_shader(ctx) && ctx->key->secondary;
+   const bool g18_ms =
+      agx3_g18_msaa4_tile_shader(ctx) &&
+      (ctx->key->secondary || agx_fs_inlines_unrolled_epilog(ctx->key));
    const bool g18 = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
                     ctx->key->dev.emit_agx3d &&
                     (ctx->key->fs.nr_samples <= 1 || g18_ms);

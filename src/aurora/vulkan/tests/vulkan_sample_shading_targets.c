@@ -4,14 +4,15 @@
  * Draws with sample shading and many colour targets. AGX3 repeats the body of
  * such a fragment shader for each sample. If the colours of all samples do not
  * fit in the registers between the shader and its colour epilog, the driver has
- * to compile the two as one program (hk_shader_info::fs::m5_inline_sample_shading),
+ * to compile the two as one program (hk_shader_info::fs::inline_sample_shading),
  * and there is no other program to fall back to. A shape that the inline path
  * does not take makes vkEndCommandBuffer() fail.
  *
- * Creates a pipeline for each case, records a draw and submits it. Checks that
- * the driver accepts them, not what they render.
+ * Creates a pipeline and records a draw for each case. Submits nothing: this
+ * checks that the driver accepts the draws, not what they render.
  *
- * Usage: vulkan-sample-shading-targets SAMPLES
+ * Usage: vulkan-sample-shading-targets SAMPLES [CASE]
+ * With CASE, only runs the cases whose names contain it.
  * Exit status 0 = pass.
  */
 #include <stdbool.h>
@@ -46,8 +47,25 @@ enum {
    KILL = 1 << 4,
    DEPTH = 1 << 5,
    SAMPLED = 1 << 6,
-   /* Only a target that is not written reads the blend constants. */
+   /* Only target 3 reads the blend constants. */
    CONSTANTS = 1 << 7,
+   /* The pipeline does not know the sample count. */
+   DYNAMIC_COUNT = 1 << 8,
+   LOGIC_OP = 1 << 9,
+   /* These need a prolog ahead of the program. */
+   SAMPLE_MASK = 1 << 10,
+   CULL = 1 << 11,
+   STATISTICS = 1 << 12,
+   /* All write masks are empty, or there are no attachments. */
+   NO_WRITES = 1 << 13,
+   NO_TARGETS = 1 << 14,
+   /* Each colour follows from the last, so all of them are live at the end. */
+   CHAIN = 1 << 15,
+   /* The last target gets one, two or three components, so the colours fill
+    * the registers to every extent. */
+   LAST_X = 1 << 16,
+   LAST_XY = 1 << 17,
+   LAST_XYZ = 1 << 18,
 };
 
 static const struct {
@@ -58,6 +76,19 @@ static const struct {
    {"blend", BLEND},
    {"masked target", MASKED},
    {"masked target with blend constants", MASKED | CONSTANTS},
+   {"dynamic sample count", DYNAMIC_COUNT},
+   {"blend constants", BLEND | CONSTANTS},
+   {"logic op", LOGIC_OP},
+   {"sample mask", SAMPLE_MASK},
+   {"sample mask, discard", SAMPLE_MASK | KILL},
+   {"cull distance", CULL},
+   {"cull distance, masked target", CULL | MASKED},
+   {"statistics", STATISTICS},
+   {"live colours", CHAIN},
+   {"live colours, blend, discard", CHAIN | BLEND | KILL},
+   {"no writes, discard", NO_WRITES | KILL},
+   {"no targets, discard", NO_TARGETS | KILL},
+   {"no targets, depth", NO_TARGETS | DEPTH},
    {"unbound target", UNBOUND},
    {"partial write mask", PARTIAL_MASK},
    {"discard", KILL},
@@ -66,6 +97,13 @@ static const struct {
    {"texture", SAMPLED},
    {"texture, masked target", SAMPLED | MASKED},
    {"blend, discard, masked target", BLEND | KILL | MASKED},
+   {"last one x", LAST_X},
+   {"last one xy", LAST_XY},
+   {"last one xyz", LAST_XYZ},
+   {"last one x, blend, sample mask", LAST_X | BLEND | SAMPLE_MASK},
+   {"last one x, blend, depth", LAST_X | BLEND | DEPTH},
+   {"last one xy, blend, sample mask", LAST_XY | BLEND | SAMPLE_MASK},
+   {"last one xyz, blend, sample mask", LAST_XYZ | BLEND | SAMPLE_MASK},
 };
 
 static const struct {
@@ -79,13 +117,14 @@ static const struct {
 
 static VkPhysicalDevice pdev;
 static VkDevice dev;
-static VkQueue queue;
 static VkCommandPool pool;
 static VkPipelineLayout layout;
 static VkDescriptorSet set;
-static VkShaderModule vs, fs, fs_depth;
+static VkShaderModule vs, vs_cull, fs, fs_depth;
 static VkImageView depth_view;
+static VkQueryPool queries;
 static VkSampleCountFlagBits samples;
+static PFN_vkCmdSetRasterizationSamplesEXT set_samples;
 
 static uint32_t
 memory_type(uint32_t bits)
@@ -122,24 +161,11 @@ begin(void)
    return cb;
 }
 
-static void
-submit(VkCommandBuffer cb)
-{
-   CHECK(vkQueueSubmit(queue, 1,
-                       &(VkSubmitInfo){
-                          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                          .commandBufferCount = 1,
-                          .pCommandBuffers = &cb,
-                       },
-                       VK_NULL_HANDLE));
-   CHECK(vkQueueWaitIdle(queue));
-}
-
-/* An image in the layout it is used in, and a view of each of its layers. */
+/* An image, and a view of each of its layers. */
 static void
 create_image(VkFormat format, VkSampleCountFlagBits count, uint32_t layers,
              VkImageUsageFlags usage, VkImageAspectFlags aspect,
-             VkImageLayout image_layout, VkImageView *views)
+             VkImageView *views)
 {
    VkImage image;
    CHECK(vkCreateImage(dev,
@@ -178,23 +204,6 @@ create_image(VkFormat format, VkSampleCountFlagBits count, uint32_t layers,
          },
          NULL, &views[i]));
    }
-
-   VkCommandBuffer cb = begin();
-   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL,
-                        1,
-                        &(VkImageMemoryBarrier){
-                           .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                           .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT |
-                                            VK_ACCESS_MEMORY_WRITE_BIT,
-                           .newLayout = image_layout,
-                           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                           .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                           .image = image,
-                           .subresourceRange = {aspect, 0, 1, 0, layers},
-                        });
-   CHECK(vkEndCommandBuffer(cb));
-   submit(cb);
 }
 
 static VkShaderModule
@@ -240,12 +249,24 @@ create_device(void)
             &(VkPhysicalDeviceVulkan13Features){
                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
                .dynamicRendering = VK_TRUE,
+               .pNext =
+                  &(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT){
+                     .sType =
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
+                     .extendedDynamicState3RasterizationSamples = VK_TRUE,
+                  },
             },
          .pEnabledFeatures =
             &(VkPhysicalDeviceFeatures){
                .independentBlend = VK_TRUE,
                .sampleRateShading = VK_TRUE,
+               .logicOp = VK_TRUE,
+               .pipelineStatisticsQuery = VK_TRUE,
+               .shaderCullDistance = VK_TRUE,
             },
+         .enabledExtensionCount = 1,
+         .ppEnabledExtensionNames =
+            (const char *[]){VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME},
          .queueCreateInfoCount = 1,
          .pQueueCreateInfos =
             &(VkDeviceQueueCreateInfo){
@@ -255,7 +276,8 @@ create_device(void)
             },
       },
       NULL, &dev));
-   vkGetDeviceQueue(dev, 0, 0, &queue);
+   set_samples = (PFN_vkCmdSetRasterizationSamplesEXT)vkGetDeviceProcAddr(
+      dev, "vkCmdSetRasterizationSamplesEXT");
    CHECK(vkCreateCommandPool(
       dev,
       &(VkCommandPoolCreateInfo){
@@ -324,8 +346,7 @@ create_objects(void)
                          NULL, &sampler));
    VkImageView view;
    create_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, 1,
-                VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &view);
+                VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &view);
    vkUpdateDescriptorSets(
       dev, 1,
       &(VkWriteDescriptorSet){
@@ -340,15 +361,27 @@ create_objects(void)
       0, NULL);
    create_image(VK_FORMAT_D32_SFLOAT, samples, 1,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                VK_IMAGE_ASPECT_DEPTH_BIT,
-                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, &depth_view);
+                VK_IMAGE_ASPECT_DEPTH_BIT, &depth_view);
 
    vs = create_module(sample_shading_targets_vert,
                       sizeof(sample_shading_targets_vert));
+   vs_cull = create_module(sample_shading_targets_cull_vert,
+                           sizeof(sample_shading_targets_cull_vert));
    fs = create_module(sample_shading_targets_frag,
                       sizeof(sample_shading_targets_frag));
    fs_depth = create_module(sample_shading_targets_depth_frag,
                             sizeof(sample_shading_targets_depth_frag));
+
+   CHECK(vkCreateQueryPool(
+      dev,
+      &(VkQueryPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+         .queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS,
+         .queryCount = 1,
+         .pipelineStatistics =
+            VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
+      },
+      NULL, &queries));
 }
 
 static VkResult
@@ -366,9 +399,10 @@ create_pipeline(VkFormat format, uint32_t targets, uint32_t flags,
          .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
          .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
          .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
-         .colorWriteMask = i == 3 && (flags & MASKED) ? 0
-                           : flags & PARTIAL_MASK     ? 0x5
-                                                      : 0xf,
+         .colorWriteMask = (i == 3 && (flags & MASKED)) || (flags & NO_WRITES)
+                              ? 0
+                           : flags & PARTIAL_MASK ? 0x5
+                                                  : 0xf,
       };
       if (i == 3 && (flags & CONSTANTS)) {
          blend[i].blendEnable = VK_TRUE;
@@ -376,14 +410,25 @@ create_pipeline(VkFormat format, uint32_t targets, uint32_t flags,
       }
    }
 
+   const bool dynamic = flags & DYNAMIC_COUNT;
+   const uint32_t attachment_count = flags & NO_TARGETS ? 0 : targets;
    const struct {
       uint32_t targets;
-      VkBool32 kill, sampled;
-   } constants = {targets, (flags & KILL) != 0, (flags & SAMPLED) != 0};
+      VkBool32 kill, sampled, chain;
+      uint32_t last_comps;
+   } constants = {targets,
+                  (flags & KILL) != 0,
+                  (flags & SAMPLED) != 0,
+                  (flags & CHAIN) != 0,
+                  flags & LAST_X     ? 1
+                  : flags & LAST_XY  ? 2
+                  : flags & LAST_XYZ ? 3
+                                     : 4};
    const VkSpecializationInfo specialization = {
-      .mapEntryCount = 3,
+      .mapEntryCount = 5,
       .pMapEntries =
-         (VkSpecializationMapEntry[]){{0, 0, 4}, {1, 4, 4}, {2, 8, 4}},
+         (VkSpecializationMapEntry[]){
+            {0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}},
       .dataSize = sizeof(constants),
       .pData = &constants,
    };
@@ -394,7 +439,7 @@ create_pipeline(VkFormat format, uint32_t targets, uint32_t flags,
          .pNext =
             &(VkPipelineRenderingCreateInfo){
                .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-               .colorAttachmentCount = targets,
+               .colorAttachmentCount = attachment_count,
                .pColorAttachmentFormats = attachment_formats,
                .depthAttachmentFormat = flags & DEPTH ? VK_FORMAT_D32_SFLOAT
                                                       : VK_FORMAT_UNDEFINED,
@@ -405,7 +450,7 @@ create_pipeline(VkFormat format, uint32_t targets, uint32_t flags,
                {
                   .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                   .stage = VK_SHADER_STAGE_VERTEX_BIT,
-                  .module = vs,
+                  .module = flags & CULL ? vs_cull : vs,
                   .pName = "main",
                },
                {
@@ -445,9 +490,11 @@ create_pipeline(VkFormat format, uint32_t targets, uint32_t flags,
             &(VkPipelineMultisampleStateCreateInfo){
                .sType =
                   VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-               .rasterizationSamples = samples,
+               .rasterizationSamples = dynamic ? VK_SAMPLE_COUNT_1_BIT
+                                               : samples,
                .sampleShadingEnable = VK_TRUE,
                .minSampleShading = 1,
+               .pSampleMask = flags & SAMPLE_MASK ? &(VkSampleMask){0x5} : NULL,
             },
          .pDepthStencilState =
             &(VkPipelineDepthStencilStateCreateInfo){
@@ -461,8 +508,19 @@ create_pipeline(VkFormat format, uint32_t targets, uint32_t flags,
             &(VkPipelineColorBlendStateCreateInfo){
                .sType =
                   VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-               .attachmentCount = targets,
+               .logicOpEnable = (flags & LOGIC_OP) != 0,
+               .logicOp = VK_LOGIC_OP_XOR,
+               .attachmentCount = attachment_count,
                .pAttachments = blend,
+               .blendConstants = {0.25, 0.5, 0.75, 1},
+            },
+         .pDynamicState =
+            &(VkPipelineDynamicStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+               .dynamicStateCount = dynamic,
+               .pDynamicStates =
+                  (VkDynamicState[]){
+                     VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT},
             },
          .layout = layout,
       },
@@ -485,12 +543,16 @@ draw(VkPipeline pipeline, const VkImageView *views, uint32_t targets,
    }
 
    VkCommandBuffer cb = begin();
+   if (flags & STATISTICS) {
+      vkCmdResetQueryPool(cb, queries, 0, 1);
+      vkCmdBeginQuery(cb, queries, 0, 0);
+   }
    vkCmdBeginRendering(
       cb, &(VkRenderingInfo){
              .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
              .renderArea = {{0, 0}, {SIZE, SIZE}},
              .layerCount = 1,
-             .colorAttachmentCount = targets,
+             .colorAttachmentCount = flags & NO_TARGETS ? 0 : targets,
              .pColorAttachments = attachments,
              .pDepthAttachment =
                 flags & DEPTH
@@ -506,15 +568,17 @@ draw(VkPipeline pipeline, const VkImageView *views, uint32_t targets,
                    : NULL,
           });
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   if (flags & DYNAMIC_COUNT)
+      set_samples(cb, samples);
    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
                            &set, 0, NULL);
    vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16,
                       (float[]){0.5, 0.25, 2, 1});
    vkCmdDraw(cb, 3, 1, 0, 0);
    vkCmdEndRendering(cb);
+   if (flags & STATISTICS)
+      vkCmdEndQuery(cb, queries, 0);
    const VkResult result = vkEndCommandBuffer(cb);
-   if (result == VK_SUCCESS)
-      submit(cb);
    vkFreeCommandBuffers(dev, pool, 1, &cb);
    return result;
 }
@@ -522,8 +586,8 @@ draw(VkPipeline pipeline, const VkImageView *views, uint32_t targets,
 int
 main(int argc, char **argv)
 {
-   if (argc != 2) {
-      fprintf(stderr, "usage: %s SAMPLES\n", argv[0]);
+   if (argc < 2) {
+      fprintf(stderr, "usage: %s SAMPLES [CASE]\n", argv[0]);
       return 2;
    }
    samples = atoi(argv[1]);
@@ -550,15 +614,23 @@ main(int argc, char **argv)
       VkImageView views[MAX_TARGETS];
       create_image(formats[f].format, samples, MAX_TARGETS,
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                   VK_IMAGE_ASPECT_COLOR_BIT,
-                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, views);
+                   VK_IMAGE_ASPECT_COLOR_BIT, views);
 
       for (uint32_t targets = 5; targets <= MAX_TARGETS; targets++) {
          for (unsigned v = 0; v < ARRAY_SIZE(variants); v++) {
             const uint32_t flags = variants[v].flags;
             if (((flags & (BLEND | CONSTANTS)) && !blendable) ||
-                (flags && targets != MAX_TARGETS))
+                /* Smaller targets than RGBA32F need all variants only once. */
+                ((flags & ~DYNAMIC_COUNT) && targets != MAX_TARGETS && f > 0))
                continue;
+
+            char name[96];
+            snprintf(name, sizeof(name), "%u %s targets, %s", targets,
+                     formats[f].name, variants[v].name);
+            if (argc > 2 && !strstr(name, argv[2]))
+               continue;
+            /* Names the case if the driver aborts. */
+            fprintf(stderr, "%s\n", name);
 
             VkPipeline pipeline = VK_NULL_HANDLE;
             const char *call = "vkCreateGraphicsPipelines";
@@ -571,9 +643,8 @@ main(int argc, char **argv)
             if (result == VK_SUCCESS) {
                passed++;
             } else {
-               printf("FAIL: %u samples, %u %s targets, %s: %s returned %d\n",
-                      samples, targets, formats[f].name, variants[v].name, call,
-                      result);
+               printf("FAIL: %u samples, %s: %s returned %d\n", samples, name,
+                      call, result);
                failed++;
             }
             vkDestroyPipeline(dev, pipeline, NULL);

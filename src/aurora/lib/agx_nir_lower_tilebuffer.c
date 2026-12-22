@@ -255,14 +255,14 @@ store_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
                                        nir_trim_vector(b, size, 2)));
 
    if (nr_samples > 1) {
-      nir_def *coverage = nir_load_sample_mask(b);
+      nir_def *bit = nir_ishl(b, nir_imm_int(b, 1), nir_u2u32(b, sample));
 
+      /* Combine the constants first. Where the samples are unrolled, that
+       * removes the stores of a sample that the API's mask excludes. */
       if (samples != NULL)
-         coverage = nir_iand(b, coverage, nir_u2u32(b, samples));
+         bit = nir_iand(b, nir_u2u32(b, samples), bit);
 
-      nir_def *covered = nir_ubitfield_extract(
-         b, coverage, nir_u2u32(b, sample), nir_imm_int(b, 1));
-
+      nir_def *covered = nir_iand(b, nir_load_sample_mask(b), bit);
       cond = nir_iand(b, cond, nir_ine_imm(b, covered, 0));
    } else if (samples != NULL) {
       cond = nir_iand(b, cond, nir_ine_imm(b, samples, 0));

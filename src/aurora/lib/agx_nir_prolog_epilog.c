@@ -2287,8 +2287,27 @@ agx_nir_fs_epilog_g17p(nir_builder *b, const void *key_)
    agx_nir_fs_epilog_g17p_ex(b, key_, NULL);
 }
 
+/* Give a sample-shaded main one copy of its body per sample, each with its own
+ * exports. They need not fit in the register file if an epilog that is unrolled
+ * the same way (agx_nir_fs_epilog_g17p()) compiles in the same program. */
+void
+agx_nir_unroll_g17p_sample_shading(nir_shader *nir,
+                                   const struct agx_fs_epilog_link_info *link,
+                                   unsigned samples)
+{
+   struct agx_g17p_colour_layout layout;
+   agx_g17p_colour_layout_init(&layout, link->loc_written, link->size_32,
+                               link->colour_comps, link->packed_colour);
+
+   NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
+   NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout, samples, &layout);
+   nir->info.fs.uses_sample_shading = false;
+}
+
 /* Both API frontends use the same bounded register ABI for an unrolled main
  * and its epilog. Keep layout selection and the register-file limit together.
+ * Returns false if the exports of all samples exceed the limit; they have the
+ * packed layout then.
  */
 bool
 agx_nir_lower_g17p_sample_shading_file(nir_shader *nir,
@@ -2310,9 +2329,7 @@ agx_nir_lower_g17p_sample_shading_file(nir_shader *nir,
    if (agx_g17p_sample_exports_end(&layout, samples) > registers)
       return false;
 
-   NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
-   NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout, samples, &layout);
-   nir->info.fs.uses_sample_shading = false;
+   agx_nir_unroll_g17p_sample_shading(nir, link, samples);
    return true;
 }
 

@@ -182,17 +182,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   # A fragment shader that runs per sample and writes more colours than fit in
   # the registers between it and its epilog has only one program: every draw
   # must get it.
-  foreach chip : [['g17s', '8']]
+  # G18G has no scratch memory for multisampled draws, so it cannot take all.
+  foreach row : [
+    ['g15s', ['4']], ['g16g', ['4']], ['g17p', ['4']], ['g17s', ['4']],
+    ['g17s', ['8']], ['g18g', ['4', '8 RGBA32F targets, last one']],
+  ]
     test(
-      'hk-' + chip[0] + '-sample-shading-targets-' + chip[1] + 'x',
+      'hk-' + row[0] + '-sample-shading-targets-' + row[1][0] + 'x',
       prog_python,
       args : [
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
-        vulkan_sample_shading_targets, chip[1],
-      ],
+        vulkan_sample_shading_targets,
+      ] + row[1],
       env : [
-        'ASAHI_SHIM_CHIP=' + chip[0],
+        'ASAHI_SHIM_CHIP=' + row[0],
         'MESA_SHADER_CACHE_DISABLE=true',
         'VK_DRIVER_FILES=' + _dev_icd.full_path(),
       ],
