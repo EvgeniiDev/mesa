@@ -20,6 +20,10 @@
  * (the real threadgroup count for the matching kernel, zero for the others),
  * and one indirect dispatch is recorded per kernel.  A single-raygen pipeline
  * needs no selection and keeps the previous direct dispatch.
+ *
+ * An AGX3B control stream holds ray queries of one profile only, compact or
+ * candidate.  The kernels of a pipeline that uses both are recorded grouped by
+ * profile, so a trace changes streams at most once.
  */
 
 #include "hk_buffer.h"
@@ -160,43 +164,61 @@ hk_rt_single_kernel(const struct hk_ray_tracing_pipeline *pipeline)
    return pipeline->shader ? pipeline->shader : pipeline->kernels[0].shader;
 }
 
+static enum hk_rt_rq_profile
+hk_rt_kernel_agx3b_rq_profile(const struct hk_api_shader *api,
+                              bool gen1_rq_instances)
+{
+   enum hk_rt_rq_profile profile = HK_RT_RQ_PROFILE_NONE;
+   const unsigned num_variants = api ? hk_api_num_variants(api) : 0;
+   for (unsigned v = 0; v < num_variants; ++v) {
+      const struct hk_shader *s = &api->variants[v];
+      if (s->b.info.uses_ray_traversal)
+         profile |= s->info.agx3b_gen1_rq_compact && gen1_rq_instances
+                       ? HK_RT_RQ_PROFILE_COMPACT
+                       : HK_RT_RQ_PROFILE_CANDIDATE;
+   }
+   return profile;
+}
+
 enum hk_rt_rq_profile
 hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
                                 bool gen1_rq_instances)
 {
-   bool saw_compact = false;
-   bool saw_candidate = false;
-   for (uint32_t k = 0; k < pipeline->kernel_count; ++k) {
-      const struct hk_api_shader *api = pipeline->kernels[k].shader;
-      if (!api)
-         continue;
-      const unsigned num_variants = hk_api_num_variants(api);
-      for (unsigned v = 0; v < num_variants; ++v) {
-         const struct hk_shader *s = &api->variants[v];
-         if (!s->b.info.uses_ray_traversal)
-            continue;
-         if (s->info.agx3b_gen1_rq_compact && gen1_rq_instances)
-            saw_compact = true;
-         else
-            saw_candidate = true;
-         if (saw_compact && saw_candidate)
-            return HK_RT_RQ_PROFILE_MIXED;
+   enum hk_rt_rq_profile profile = HK_RT_RQ_PROFILE_NONE;
+   for (uint32_t k = 0; k < pipeline->kernel_count; ++k)
+      profile |= hk_rt_kernel_agx3b_rq_profile(pipeline->kernels[k].shader,
+                                               gen1_rq_instances);
+   return profile;
+}
+
+uint32_t
+hk_rt_pipeline_order_kernels(const struct hk_ray_tracing_pipeline *pipeline,
+                             bool gen1_rq_instances,
+                             enum hk_rt_rq_profile first, uint32_t *order)
+{
+   uint32_t n = 0, first_count = 0;
+   for (unsigned part = 0; part < 2; ++part) {
+      for (uint32_t k = 0; k < pipeline->kernel_count; ++k) {
+         const bool other =
+            hk_rt_kernel_agx3b_rq_profile(pipeline->kernels[k].shader,
+                                          gen1_rq_instances) & ~first;
+         if (other == (part == 1))
+            order[n++] = k;
       }
+      if (part == 0)
+         first_count = n;
    }
-   if (saw_compact)
-      return HK_RT_RQ_PROFILE_COMPACT;
-   if (saw_candidate)
-      return HK_RT_RQ_PROFILE_CANDIDATE;
-   return HK_RT_RQ_PROFILE_NONE;
+   return first_count;
 }
 
 static bool
-hk_rt_pipeline_writes_images_for_cdm(
+hk_rt_kernels_write_images_for_cdm(
    const struct hk_cmd_buffer *cmd,
-   const struct hk_ray_tracing_pipeline *pipeline)
+   const struct hk_ray_tracing_pipeline *pipeline, const uint32_t *kernels,
+   uint32_t count)
 {
-   for (uint32_t k = 0; k < pipeline->kernel_count; ++k) {
-      const struct hk_api_shader *api = pipeline->kernels[k].shader;
+   for (uint32_t i = 0; i < count; ++i) {
+      const struct hk_api_shader *api = pipeline->kernels[kernels[i]].shader;
       if (!api)
          return true;
       const unsigned num_variants = hk_api_num_variants(api);
@@ -220,6 +242,29 @@ hk_trace_rays_single_kick_supported(const struct agx_device *dev)
           agx3_cdm_barrier_flags_grounded(chip, 5);
 }
 
+/* Where a selection reads what a trace launches. */
+struct hk_rt_select_source {
+   /* Starts with the address of the raygen shader record. */
+   uint64_t record_addr;
+   /* Where the launch size must be copied to, or zero. */
+   uint64_t record_dims_addr;
+   /* The launch size. */
+   uint64_t dims_addr;
+};
+
+/* Upload the group handles of `kernels`, in that order. */
+static uint64_t
+hk_trace_rays_upload_handles(struct hk_cmd_buffer *cmd,
+                             const struct hk_ray_tracing_pipeline *pipeline,
+                             const uint32_t *kernels, uint32_t count)
+{
+   uint32_t handles[count];
+   for (uint32_t i = 0; i < count; ++i)
+      handles[i] = pipeline->kernels[kernels[i]].raygen_handle_index;
+
+   return hk_pool_upload(cmd, handles, sizeof(handles), 4);
+}
+
 /*
  * Single-kick form of the per-raygen selection, used on M5, HAL200/G16G, and
  * G15 with the HAL200-layout spill-carrying launch (agx_dev_g15_spill_launch()).
@@ -230,32 +275,44 @@ hk_trace_rays_single_kick_supported(const struct agx_device *dev)
  * HAL200/G16G/G15) and a Stream Link with return, so the CDM sees exactly one
  * launch instead of K indirect ones. Returns false (and records nothing) if a
  * kernel could not be templated.
+ *
+ * Selects among the `count` kernels listed in `kernels`, which must share one
+ * ray-query profile. A trace that needs a second kick, for the kernels of the
+ * other profile, passes the address of a struct libagx_trace_rays_selection to
+ * fill as `selection_addr`; it is zero otherwise. The second kick runs its own
+ * select invocation in its own stream rather than having the first kick write
+ * both slots: a slot is an immediate return when the other kick has the kernel,
+ * and G15 and G16G never complete a stream without a launch.
  */
 static bool
 hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
                           struct hk_ray_tracing_pipeline *pipeline,
-                          uint64_t record_addr, uint64_t record_dims_addr,
-                          uint64_t dims_addr, uint64_t handles_addr)
+                          const uint32_t *kernels, uint32_t count,
+                          uint64_t record_addr,
+                          const struct hk_rt_select_source *source,
+                          uint64_t selection_addr)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const uint32_t count = pipeline->kernel_count;
    const unsigned T = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE;
-   if (T != 44)
+   if (T != 44 || count == 0)
       return false;
 
    enum hk_rt_rq_profile rq_profile = HK_RT_RQ_PROFILE_NONE;
    if (dev->gen1_native_rq) {
-      rq_profile =
-         hk_rt_pipeline_agx3b_rq_profile(pipeline, dev->gen1_rq_instances);
+      for (uint32_t i = 0; i < count; ++i)
+         rq_profile |= hk_rt_kernel_agx3b_rq_profile(
+            pipeline->kernels[kernels[i]].shader, dev->gen1_rq_instances);
       if (rq_profile == HK_RT_RQ_PROFILE_MIXED)
          return false;
    }
 
+   const uint64_t handles_addr =
+      hk_trace_rays_upload_handles(cmd, pipeline, kernels, count);
    struct agx_ptr templates = hk_pool_alloc(cmd, count * T, 64);
    struct agx_ptr slot = hk_pool_alloc_rt_launch(cmd);
    struct agx_ptr groups =
       hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
-   if (!templates.cpu || !slot.cpu || !groups.cpu)
+   if (!handles_addr || !templates.cpu || !slot.cpu || !groups.cpu)
       return false;
    memset(templates.cpu, 0, count * T);
    memset(groups.cpu, 0, sizeof(VkDispatchIndirectCommand));
@@ -277,11 +334,11 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    /* Template every kernel first: this records no stream words, only each
     * kernel's IOTO program and resource profile. */
    bool ok = true;
-   for (uint32_t k = 0; k < count && ok; ++k) {
-      cmd->m5_rt_capture = (uint8_t *)templates.cpu + T * k;
+   for (uint32_t i = 0; i < count && ok; ++i) {
+      cmd->m5_rt_capture = (uint8_t *)templates.cpu + T * i;
       cmd->m5_rt_captured = false;
-      hk_cmd_dispatch_rays(cmd, pipeline->kernels[k].shader, record_addr, 0,
-                           groups.gpu, agx_3d(1, 1, 1));
+      hk_cmd_dispatch_rays(cmd, pipeline->kernels[kernels[i]].shader,
+                           record_addr, 0, groups.gpu, agx_3d(1, 1, 1));
       ok = cmd->m5_rt_captured;
    }
    cmd->m5_rt_capture = NULL;
@@ -294,10 +351,10 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    words[0] = 0x60000000; /* the empty barrier slot Metal leads a record with */
    words[12] = 0x80000000; /* Stream Return */
 
-   libagx_trace_rays_select_launch(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                   record_addr, record_dims_addr, groups.gpu,
-                                   dims_addr, handles_addr, templates.gpu,
-                                   slot.gpu, count);
+   libagx_trace_rays_select_launch(
+      cmd, agx_1d(1), AGX_BARRIER_ALL, source->record_addr,
+      source->record_dims_addr, selection_addr, groups.gpu, source->dims_addr,
+      handles_addr, templates.gpu, slot.gpu, count);
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
    if (!cs)
@@ -338,7 +395,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
     * kernel variant can write images so a later SSBO-only barrier still flushes
     * raygen PBE writes, while pure-SSBO RT pipelines keep weak CDM barriers. */
    if (cs == cmd->current_cs.cs &&
-       hk_rt_pipeline_writes_images_for_cdm(cmd, pipeline))
+       hk_rt_kernels_write_images_for_cdm(cmd, pipeline, kernels, count))
       cmd->state.cs.cdm_stream_has_images = true;
    cs->calls_stream = true;
    cs->stats.cmds++;
@@ -348,15 +405,53 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
 }
 
 /*
- * Publish the per-kernel threadgroup counts from the GPU and record one
- * indirect dispatch per kernel.  `record_addr` is the record the kernels will
- * read; `dims_addr` is where the three launch dimensions live right now;
- * `record_dims_addr` is where they must be copied to, or zero when the record
- * already contains them.
+ * Publish the threadgroup counts of the `count` kernels listed in `kernels`
+ * from the GPU and record one indirect dispatch per kernel, in that order.
+ */
+static void
+hk_trace_rays_multi_dispatch(struct hk_cmd_buffer *cmd,
+                             struct hk_ray_tracing_pipeline *pipeline,
+                             const uint32_t *kernels, uint32_t count,
+                             uint64_t record_addr,
+                             const struct hk_rt_select_source *source)
+{
+   const uint64_t handles_addr =
+      hk_trace_rays_upload_handles(cmd, pipeline, kernels, count);
+   const uint64_t groups_addr =
+      hk_pool_alloc(cmd, count * sizeof(VkDispatchIndirectCommand), 8).gpu;
+   if (!handles_addr || !groups_addr)
+      return;
+
+   libagx_trace_rays_select_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
+                                  source->record_addr, source->record_dims_addr,
+                                  groups_addr, source->dims_addr, handles_addr,
+                                  count);
+
+   /* At most one kernel gets threadgroups; the others are empty dispatches. */
+   for (uint32_t i = 0; i < count; ++i) {
+      const uint64_t group_count_addr =
+         groups_addr + i * sizeof(VkDispatchIndirectCommand);
+
+      hk_cmd_dispatch_rays(cmd, pipeline->kernels[kernels[i]].shader,
+                           record_addr, 0, group_count_addr,
+                           agx_grid_indirect(group_count_addr));
+   }
+}
+
+/*
+ * Select the kernel of the trace's raygen group on the GPU and dispatch it.
+ * `record_addr` is the record the kernels will read; `dims_addr` is where the
+ * three launch dimensions live right now; `record_dims_addr` is where they must
+ * be copied to, or zero when the record already contains them.
  *
- * On M5, HAL200/G16G, and spill-launch G15 this is done in a single kick
- * (hk_trace_rays_single_kick()); the indirect dispatches remain for the other
- * chips and for a pipeline whose kernels could not be templated.
+ * On M5, HAL200/G16G, and spill-launch G15 this is done in a single kick per
+ * ray-query profile (hk_trace_rays_single_kick()); the indirect dispatches
+ * remain for the other chips and for kernels that could not be templated.
+ *
+ * Kernels of both AGX3B ray-query profiles cannot share a control stream
+ * (hk_cmd_buffer_agx3b_rq_profile_cs()). Those that fit the open stream go
+ * first, so the trace changes streams once however the profiles alternate over
+ * the pipeline's groups.
  */
 static void
 hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
@@ -365,40 +460,60 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
                                   uint64_t record_dims_addr,
                                   uint64_t dims_addr)
 {
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const uint32_t count = pipeline->kernel_count;
+   const struct hk_rt_select_source source = {
+      .record_addr = record_addr,
+      .record_dims_addr = record_dims_addr,
+      .dims_addr = dims_addr,
+   };
 
-   uint32_t handles[count];
-   for (uint32_t k = 0; k < count; ++k)
-      handles[k] = pipeline->kernels[k].raygen_handle_index;
-
-   const uint64_t handles_addr =
-      hk_pool_upload(cmd, handles, sizeof(handles), 4);
-   if (!handles_addr)
-      return;
-
-   if (hk_trace_rays_single_kick_supported(&hk_cmd_buffer_device(cmd)->dev) &&
-       hk_trace_rays_single_kick(cmd, pipeline, record_addr, record_dims_addr,
-                                 dims_addr, handles_addr))
-      return;
-
-   const uint64_t groups_addr =
-      hk_pool_alloc(cmd, count * sizeof(VkDispatchIndirectCommand), 8).gpu;
-   if (!groups_addr)
-      return;
-
-   libagx_trace_rays_select_setup(cmd, agx_1d(1), AGX_BARRIER_ALL, record_addr,
-                                  record_dims_addr, groups_addr, dims_addr,
-                                  handles_addr, count);
-
-   /* Exactly one kernel gets threadgroups; the others are empty dispatches. */
-   for (uint32_t k = 0; k < count; ++k) {
-      const uint64_t group_count_addr =
-         groups_addr + k * sizeof(VkDispatchIndirectCommand);
-
-      hk_cmd_dispatch_rays(cmd, pipeline->kernels[k].shader, record_addr, 0,
-                           group_count_addr,
-                           agx_grid_indirect(group_count_addr));
+   /* Kernels of a single profile stay one group, in kernel order. */
+   enum hk_rt_rq_profile first = HK_RT_RQ_PROFILE_MIXED;
+   if (dev->gen1_native_rq &&
+       hk_rt_pipeline_agx3b_rq_profile(pipeline, dev->gen1_rq_instances) ==
+          HK_RT_RQ_PROFILE_MIXED) {
+      const struct hk_cs *open = cmd->current_cs.cs;
+      first = open && open->gen1_native_rq && !open->gen1_native_rq_compact
+                 ? HK_RT_RQ_PROFILE_CANDIDATE
+                 : HK_RT_RQ_PROFILE_COMPACT;
    }
+
+   uint32_t kernels[count];
+   const uint32_t first_count = hk_rt_pipeline_order_kernels(
+      pipeline, dev->gen1_rq_instances, first, kernels);
+   const uint32_t rest_count = count - first_count;
+
+   if (hk_trace_rays_single_kick_supported(&dev->dev)) {
+      uint64_t selection_addr = 0;
+      if (rest_count) {
+         selection_addr =
+            hk_pool_alloc(cmd, sizeof(struct libagx_trace_rays_selection), 8)
+               .gpu;
+         if (!selection_addr)
+            return;
+      }
+
+      if (hk_trace_rays_single_kick(cmd, pipeline, kernels, first_count,
+                                    record_addr, &source, selection_addr)) {
+         /* The first group's kernel may overwrite the shader binding table or
+          * the launch size, so select from what the first kick read. */
+         const struct hk_rt_select_source rest = {
+            .record_addr = selection_addr,
+            .dims_addr = selection_addr +
+                         offsetof(struct libagx_trace_rays_selection, dims),
+         };
+         if (rest_count &&
+             !hk_trace_rays_single_kick(cmd, pipeline, kernels + first_count,
+                                        rest_count, record_addr, &rest, 0))
+            hk_trace_rays_multi_dispatch(cmd, pipeline, kernels + first_count,
+                                         rest_count, record_addr, &rest);
+         return;
+      }
+   }
+
+   hk_trace_rays_multi_dispatch(cmd, pipeline, kernels, count, record_addr,
+                                &source);
 }
 
 VKAPI_ATTR void VKAPI_CALL

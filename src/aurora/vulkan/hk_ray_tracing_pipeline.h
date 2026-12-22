@@ -102,16 +102,26 @@ struct hk_ray_tracing_pipeline {
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_ray_tracing_pipeline, base.base, VkPipeline,
                                VK_OBJECT_TYPE_PIPELINE);
 
+/* The AGX3B ray-query profiles a set of kernels uses, as a bit set. */
 enum hk_rt_rq_profile {
-   HK_RT_RQ_PROFILE_NONE,
-   HK_RT_RQ_PROFILE_COMPACT,
-   HK_RT_RQ_PROFILE_CANDIDATE,
-   HK_RT_RQ_PROFILE_MIXED,
+   HK_RT_RQ_PROFILE_NONE = 0,
+   HK_RT_RQ_PROFILE_COMPACT = 1 << 0,
+   HK_RT_RQ_PROFILE_CANDIDATE = 1 << 1,
+   HK_RT_RQ_PROFILE_MIXED =
+      HK_RT_RQ_PROFILE_COMPACT | HK_RT_RQ_PROFILE_CANDIDATE,
 };
 
 enum hk_rt_rq_profile
 hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
                                 bool gen1_rq_instances);
+
+/* List the pipeline's kernels in `order`, those that can run in a control
+ * stream of profile `first` before the others, each part in kernel order.
+ * Returns the length of the first part. */
+uint32_t
+hk_rt_pipeline_order_kernels(const struct hk_ray_tracing_pipeline *pipeline,
+                             bool gen1_rq_instances,
+                             enum hk_rt_rq_profile first, uint32_t *order);
 
 void hk_rt_device_finish(struct hk_device *dev);
 

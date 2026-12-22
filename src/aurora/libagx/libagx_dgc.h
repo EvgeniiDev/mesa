@@ -1134,6 +1134,19 @@ struct libagx_robust_index_job {
 static_assert(sizeof(struct libagx_robust_index_job) == 56,
               "robust index job host/device ABI");
 
+/* What the first selection of a trace split over two control streams read from
+ * application memory (libagx_trace_rays_select_launch). The second selection
+ * reads this instead: raygen_record points at raygen_handle, so the block
+ * starts like a VkTraceRaysIndirectCommand2KHR. raygen_handle is zero, which
+ * no group has, once the first selection launched a kernel. */
+struct libagx_trace_rays_selection {
+   uint64_t raygen_record;
+   uint32_t raygen_handle;
+   uint32_t dims[3];
+};
+static_assert(sizeof(struct libagx_trace_rays_selection) == 24,
+              "trace rays selection host/device ABI");
+
 /* G17P indirect mesh draw tail-skip job (libagx_g17p_patch_mesh_skip). */
 struct libagx_g17p_mesh_skip_job {
    uint64_t patch_addr;

@@ -928,10 +928,17 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
  * writes an immediate Stream Return (0x80000000u) to `slot[1]` instead of a
  * zero-size launch. `out_groups` still receives the VkDispatchIndirectCommand
  * the kernels' root descriptor points at.
+ *
+ * A pipeline whose kernels need two control streams runs this once in each,
+ * for the kernels of that stream. The kernel of the first run may overwrite the
+ * shader binding table or the launch size, so the first run writes what it read
+ * to `out_selection`, and the second takes `record` and `in_dims` from there.
+ * `out_selection` is zero for the second run and for any other trace.
  */
 KERNEL(1)
 libagx_trace_rays_select_launch(constant uint64_t *record,
                                 global uint32_t *out_record_dims,
+                                global struct libagx_trace_rays_selection *out_selection,
                                 global VkDispatchIndirectCommand *out_groups,
                                 constant uint32_t *in_dims,
                                 constant uint32_t *handles,
@@ -964,6 +971,16 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
    }
 
    const bool run = chosen < kernel_count && groups_x && groups_y && depth;
+   if (out_selection) {
+      out_selection->raygen_record =
+         (uint64_t)(uintptr_t)&out_selection->raygen_handle;
+      /* One trace launches at most one kernel. */
+      out_selection->raygen_handle = run ? 0u : selected;
+      out_selection->dims[0] = width;
+      out_selection->dims[1] = height;
+      out_selection->dims[2] = depth;
+   }
+
    *out_groups = (VkDispatchIndirectCommand){
       .x = run ? groups_x : 0u,
       .y = run ? groups_y : 0u,

@@ -454,7 +454,8 @@ target_supports_program(const char *target, const nir_function *func)
            * hardware test of the per-raygen dispatch covers it. */
           !strcmp(func->name, "libagx_trace_rays_select_setup") ||
           /* Its single-kick sibling (opt-in): same reads, plus 11 global
-           * stores of a launch template into a stream slot. */
+           * stores of a launch template into a stream slot and, for a trace
+           * split over two streams, of the selection it read. */
           !strcmp(func->name, "libagx_trace_rays_select_launch") ||
           !strcmp(func->name, "libagx_draw_indirect_byte_count") ||
           !strcmp(func->name, "libagx_conditional_render") ||
