@@ -90,6 +90,11 @@ struct vk_pipeline_cache_object_ops {
     */
    void (*destroy)(struct vk_device *device,
                    struct vk_pipeline_cache_object *object);
+
+   /** These objects are not shaders or pipelines, but intermediate results to
+    * make them from.  See vk_pipeline_cache_create_info::intermediate_lru_bytes.
+    */
+   bool intermediate;
 };
 
 /** Base struct for cached objects
@@ -121,8 +126,8 @@ struct vk_pipeline_cache_object {
     */
    bool variable_data_size;
 
-   /** Link in vk_pipeline_cache::lru and the size it was charged there,
-    * protected by that cache's lock.
+   /** Link in a vk_pipeline_cache_lru and the size it was charged there,
+    * protected by the cache's lock.
     */
    struct list_head lru_link;
    uint32_t lru_size;
@@ -160,6 +165,12 @@ void
 vk_pipeline_cache_object_unref(struct vk_device *device,
                                struct vk_pipeline_cache_object *object);
 
+/** Strong references to the most recently used objects, newest first */
+struct vk_pipeline_cache_lru {
+   struct list_head objects;
+   uint64_t bytes, budget;
+};
+
 /** A generic implementation of VkPipelineCache */
 struct vk_pipeline_cache {
    struct vk_object_base base;
@@ -172,16 +183,13 @@ struct vk_pipeline_cache {
 
    struct vk_pipeline_cache_header header;
 
-   /** Protects object_cache and the LRU */
+   /** Protects object_cache and the LRUs */
    simple_mtx_t lock;
 
    struct set *object_cache;
 
-   /** Strong references to the most recently used objects, see
-    * vk_pipeline_cache_create_info::lru_bytes.  Newest first.
-    */
-   struct list_head lru;
-   uint64_t lru_bytes, lru_budget;
+   /** See vk_pipeline_cache_create_info::lru_bytes and intermediate_lru_bytes */
+   struct vk_pipeline_cache_lru lru, intermediate_lru;
 
    /** Keys being compiled, see vk_pipeline_cache_begin_compile() */
    mtx_t compile_lock;
@@ -233,6 +241,12 @@ struct vk_pipeline_cache_create_info {
     * Only one cache per device may set it, normally vk_device::mem_cache.
     */
    uint64_t lru_bytes;
+
+   /** The same for objects with vk_pipeline_cache_object_ops::intermediate.
+    * With a budget of their own they never push out finished shaders, which
+    * save more.
+    */
+   uint64_t intermediate_lru_bytes;
 };
 
 struct vk_pipeline_cache *
@@ -243,7 +257,9 @@ void
 vk_pipeline_cache_destroy(struct vk_pipeline_cache *cache,
                           const VkAllocationCallbacks *pAllocator);
 
-/** Drops the strong references kept for vk_pipeline_cache_create_info::lru_bytes */
+/** Drops the strong references kept for vk_pipeline_cache_create_info::lru_bytes
+ * and intermediate_lru_bytes
+ */
 void
 vk_pipeline_cache_trim(struct vk_pipeline_cache *cache);
 
@@ -372,6 +388,9 @@ vk_raw_data_cache_object_create(struct vk_device *device,
                                 const void *data, size_t data_size);
 
 extern const struct vk_pipeline_cache_object_ops vk_raw_data_cache_object_ops;
+
+/** Ops of a vk_raw_data_cache_object that holds an intermediate result */
+extern const struct vk_pipeline_cache_object_ops vk_intermediate_data_cache_object_ops;
 
 #ifdef __cplusplus
 }

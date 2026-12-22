@@ -28,6 +28,7 @@
 
 #define PAYLOAD_SIZE 1000
 #define LRU_SHADERS 8
+#define LRU_INTERMEDIATES 4
 
 struct test_shader {
    struct vk_shader vk;
@@ -747,7 +748,7 @@ test_bounded_lru(void)
       vk_common_DestroyPipeline(dev_h, r.pipeline, NULL);
       vk_common_DestroyPipelineCache(dev_h, cache, NULL);
 
-      assert(dev.mem_cache->lru_bytes <= dev.mem_cache->lru_budget);
+      assert(dev.mem_cache->lru.bytes <= dev.mem_cache->lru.budget);
       assert(live_shaders <= LRU_SHADERS);
    }
    assert(compiles == 4 * LRU_SHADERS);
@@ -765,6 +766,73 @@ test_bounded_lru(void)
 
    vk_pipeline_cache_trim(dev.mem_cache);
    assert(live_shaders == 0);
+   assert(dev.mem_cache->object_cache->entries == 0);
+}
+
+static struct vk_pipeline_cache_object *
+lookup_intermediate(unsigned i)
+{
+   return vk_pipeline_cache_lookup_object(
+      dev.mem_cache, &i, sizeof(i), &vk_intermediate_data_cache_object_ops,
+      NULL);
+}
+
+/* Intermediate results have a byte budget of their own: however many there
+ * are, they push out only each other and no finished shader.
+ */
+static void
+test_intermediate_lru(void)
+{
+   struct create_result r;
+
+   reset_counters();
+   VkPipelineCache cache = create_cache();
+   create_pipeline(cache, "finished", 0, &r);
+   assert(r.result == VK_SUCCESS && compiles == 1);
+   vk_common_DestroyPipeline(dev_h, r.pipeline, NULL);
+   vk_common_DestroyPipelineCache(dev_h, cache, NULL);
+   const uint64_t shader_bytes = dev.mem_cache->lru.bytes;
+   const unsigned entries = dev.mem_cache->object_cache->entries;
+
+   static const char payload[PAYLOAD_SIZE] = "intermediate";
+   for (unsigned i = 0; i < 4 * LRU_SHADERS; i++) {
+      assert(lookup_intermediate(i) == NULL);
+
+      struct vk_raw_data_cache_object *data = vk_raw_data_cache_object_create(
+         &dev, &i, sizeof(i), payload, sizeof(payload));
+      data->base.ops = &vk_intermediate_data_cache_object_ops;
+      struct vk_pipeline_cache_object *object =
+         vk_pipeline_cache_add_object(dev.mem_cache, &data->base);
+      vk_pipeline_cache_object_unref(&dev, object);
+
+      /* Keep using the first one */
+      object = lookup_intermediate(0);
+      assert(object != NULL);
+      data = container_of(object, struct vk_raw_data_cache_object, base);
+      assert(data->data_size == sizeof(payload));
+      assert(!memcmp(data->data, payload, sizeof(payload)));
+      vk_pipeline_cache_object_unref(&dev, object);
+
+      const struct vk_pipeline_cache_lru *lru =
+         &dev.mem_cache->intermediate_lru;
+      assert(lru->bytes == MIN2(i + 1, LRU_INTERMEDIATES) * PAYLOAD_SIZE);
+      assert(lru->bytes <= lru->budget);
+      assert(dev.mem_cache->object_cache->entries ==
+             entries + MIN2(i + 1, LRU_INTERMEDIATES));
+   }
+   assert(lookup_intermediate(1) == NULL);
+
+   /* The finished shader is still there */
+   assert(dev.mem_cache->lru.bytes == shader_bytes);
+   cache = create_cache();
+   create_pipeline(cache, "finished", 0, &r);
+   assert(r.result == VK_SUCCESS && compiles == 1);
+   vk_common_DestroyPipeline(dev_h, r.pipeline, NULL);
+   vk_common_DestroyPipelineCache(dev_h, cache, NULL);
+
+   vk_pipeline_cache_trim(dev.mem_cache);
+   assert(live_shaders == 0);
+   assert(dev.mem_cache->intermediate_lru.bytes == 0);
    assert(dev.mem_cache->object_cache->entries == 0);
 }
 
@@ -792,6 +860,7 @@ main(void)
    const struct vk_pipeline_cache_create_info mem_cache_info = {
       .weak_ref = true,
       .lru_bytes = LRU_SHADERS * PAYLOAD_SIZE,
+      .intermediate_lru_bytes = LRU_INTERMEDIATES * PAYLOAD_SIZE,
    };
    dev.mem_cache = vk_pipeline_cache_create(&dev, &mem_cache_info, NULL);
    assert(dev.mem_cache != NULL);
@@ -808,6 +877,7 @@ main(void)
    test_compile_failure(false);
    test_compile_failure(true);
    test_bounded_lru();
+   test_intermediate_lru();
 
    vk_pipeline_cache_destroy(dev.mem_cache, NULL);
    vk_object_base_finish(&dev.base);

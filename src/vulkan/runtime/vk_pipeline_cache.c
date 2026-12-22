@@ -100,6 +100,27 @@ const struct vk_pipeline_cache_object_ops vk_raw_data_cache_object_ops = {
    .destroy = vk_raw_data_cache_object_destroy,
 };
 
+static struct vk_pipeline_cache_object *
+vk_intermediate_data_cache_object_deserialize(struct vk_pipeline_cache *cache,
+                                              const void *key_data,
+                                              size_t key_size,
+                                              struct blob_reader *blob)
+{
+   struct vk_pipeline_cache_object *object =
+      vk_raw_data_cache_object_deserialize(cache, key_data, key_size, blob);
+   if (object)
+      object->ops = &vk_intermediate_data_cache_object_ops;
+
+   return object;
+}
+
+const struct vk_pipeline_cache_object_ops vk_intermediate_data_cache_object_ops = {
+   .serialize = vk_raw_data_cache_object_serialize,
+   .deserialize = vk_intermediate_data_cache_object_deserialize,
+   .destroy = vk_raw_data_cache_object_destroy,
+   .intermediate = true,
+};
+
 struct vk_raw_data_cache_object *
 vk_raw_data_cache_object_create(struct vk_device *device,
                                 const void *key_data, size_t key_size,
@@ -311,20 +332,23 @@ vk_pipeline_cache_object_size(struct vk_pipeline_cache *cache,
    return size;
 }
 
-/* Drops the oldest LRU references until the LRU fits in budget */
+/* Drops the oldest references of one of the cache's LRUs until it fits in
+ * budget
+ */
 static void
-vk_pipeline_cache_lru_trim(struct vk_pipeline_cache *cache, uint64_t budget)
+vk_pipeline_cache_lru_trim(struct vk_pipeline_cache *cache,
+                           struct vk_pipeline_cache_lru *lru, uint64_t budget)
 {
    while (true) {
       struct vk_pipeline_cache_object *object = NULL;
 
       vk_pipeline_cache_lock(cache);
-      if (!list_is_empty(&cache->lru) &&
-          (budget == 0 || cache->lru_bytes > budget)) {
-         object = list_last_entry(&cache->lru, struct vk_pipeline_cache_object,
-                                  lru_link);
+      if (!list_is_empty(&lru->objects) &&
+          (budget == 0 || lru->bytes > budget)) {
+         object = list_last_entry(&lru->objects,
+                                  struct vk_pipeline_cache_object, lru_link);
          list_del(&object->lru_link);
-         cache->lru_bytes -= object->lru_size;
+         lru->bytes -= object->lru_size;
       }
       vk_pipeline_cache_unlock(cache);
 
@@ -339,19 +363,22 @@ vk_pipeline_cache_lru_trim(struct vk_pipeline_cache *cache, uint64_t budget)
 void
 vk_pipeline_cache_trim(struct vk_pipeline_cache *cache)
 {
-   vk_pipeline_cache_lru_trim(cache, 0);
+   vk_pipeline_cache_lru_trim(cache, &cache->lru, 0);
+   vk_pipeline_cache_lru_trim(cache, &cache->intermediate_lru, 0);
 }
 
-/* Makes object the most recently used one in the LRU */
+/* Makes object the most recently used one in its LRU */
 static void
 vk_pipeline_cache_lru_touch(struct vk_pipeline_cache *cache,
                             struct vk_pipeline_cache_object *object)
 {
-   if (cache->lru_budget == 0)
+   struct vk_pipeline_cache_lru *lru =
+      object->ops->intermediate ? &cache->intermediate_lru : &cache->lru;
+   if (lru->budget == 0)
       return;
 
    const uint32_t size = vk_pipeline_cache_object_size(cache, object);
-   if (size == 0 || size > cache->lru_budget)
+   if (size == 0 || size > lru->budget)
       return;
 
    vk_pipeline_cache_lock(cache);
@@ -360,12 +387,12 @@ vk_pipeline_cache_lru_touch(struct vk_pipeline_cache *cache,
    } else {
       vk_pipeline_cache_object_ref(object);
       object->lru_size = size;
-      cache->lru_bytes += size;
+      lru->bytes += size;
    }
-   list_add(&object->lru_link, &cache->lru);
+   list_add(&object->lru_link, &lru->objects);
    vk_pipeline_cache_unlock(cache);
 
-   vk_pipeline_cache_lru_trim(cache, cache->lru_budget);
+   vk_pipeline_cache_lru_trim(cache, lru, lru->budget);
 }
 
 static struct vk_pipeline_cache *
@@ -875,8 +902,10 @@ vk_pipeline_cache_create(struct vk_device *device,
    memcpy(cache->header.uuid, pdevice_props.pipelineCacheUUID, VK_UUID_SIZE);
 
    simple_mtx_init(&cache->lock, mtx_plain);
-   list_inithead(&cache->lru);
-   cache->lru_budget = info->lru_bytes;
+   list_inithead(&cache->lru.objects);
+   cache->lru.budget = info->lru_bytes;
+   list_inithead(&cache->intermediate_lru.objects);
+   cache->intermediate_lru.budget = info->intermediate_lru_bytes;
    mtx_init(&cache->compile_lock, mtx_plain);
    cnd_init(&cache->compile_done);
 
