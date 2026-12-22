@@ -37,6 +37,7 @@
 #include "hk_drm_render_core.h"
 #include "hk_drm_prior_core.h"
 #include "hk_drm_own_wait.h"
+#include "hk_event.h"
 #include "hk_execution_allowance.h"
 #include "hk_pack.h"
 #include "hk_queue_flush.h"
@@ -7615,11 +7616,22 @@ check_ts_aliases:
       }
    }
 
+   /* All work from here on follows the renders behind a wait that became a
+    * floor. The floor itself is of this submission alone. */
+   if (wait_floor[HK_SYNC_VDM]) {
+      queue->drm.wait_floor_render_point =
+         queue->drm.last_sq_point[HK_SYNC_VDM];
+   }
+
    /* An in-flight vkCmdWaitEvents may synchronize with a host vkSetEvent after
     * host vkGetQueryPoolResults: block host timestamp-reset elision across
     * the device until this submission retires. */
-   if (unlikely(any_uses_events))
+   if (unlikely(any_uses_events)) {
       hk_query_stamps_note_untracked_access(dev, queue, queue->drm.timeline_value);
+      hk_event_note_submit(dev, queue, original->command_buffers,
+                           original->command_buffer_count,
+                           queue->drm.timeline_value);
+   }
 
    /* Opt-in frame anatomy profiler (HK_FRAME_ANATOMY): NULL unless enabled
     * and this submit is sampled, so the hooks below cost one NULL test. */
@@ -8825,6 +8837,9 @@ check_ts_aliases:
                   (struct hk_cmd_buffer *)original->command_buffers[i], queue,
                   first_chunk_point + point_count - 1);
             }
+            hk_event_forget_submit(queue, original->command_buffers,
+                                   original->command_buffer_count,
+                                   first_chunk_point + point_count - 1);
             hk_cmd_pending_untried(pending);
             if (host_job)
                hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -9040,6 +9055,9 @@ check_ts_aliases:
                (struct hk_cmd_buffer *)original->command_buffers[i], queue,
                first_chunk_point + point_count - 1);
          }
+         hk_event_forget_submit(queue, original->command_buffers,
+                                original->command_buffer_count,
+                                first_chunk_point + point_count - 1);
          /* Timestamps noted for it stay pending (hk_query_stamps_note_cs()):
           * a stale entry only keeps later commands conservative about query
           * access until its point completes. */

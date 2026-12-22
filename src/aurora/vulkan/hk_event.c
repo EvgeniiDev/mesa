@@ -15,14 +15,44 @@
 #include "hk_frame_anatomy.h"
 #include "hk_query_oq.h"
 #include "hk_query_pool.h"
+#include "hk_queue.h"
 #include "util/bitscan.h"
 #include "util/u_atomic.h"
 #include "vk_common_entrypoints.h"
+
+#include <xf86drm.h>
 
 #define HK_EVENT_SLAB_SIZE  (16u * 1024u)
 #define HK_EVENT_SLOT_SIZE  sizeof(uint64_t)
 #define HK_EVENT_SLAB_SLOTS (HK_EVENT_SLAB_SIZE / HK_EVENT_SLOT_SIZE)
 #define HK_EVENT_SLAB_WORDS (HK_EVENT_SLAB_SLOTS / 64u)
+
+/* A vkCmdSetEvent2 or vkCmdResetEvent2 of a command buffer. */
+struct hk_event_cmd {
+   struct hk_event *event;
+   /* What it writes: 0 for a reset, HK_EVENT_STAMP for a timestamp. */
+   uint32_t value;
+   /* What the first scope of a set holds: a render of the command buffer
+    * itself, or one submitted earlier. If neither, it is compute work, which
+    * can still have been made to wait for a render by an earlier command
+    * buffer. */
+   bool render, earlier;
+   /* A render writes the status when it retires, after its maintenance. */
+   bool retired;
+};
+
+/* The same in a submission. */
+struct hk_event_op {
+   struct hk_queue *queue;
+   /* The points of the queue timeline that complete the submission, and the
+    * renders ahead of a set, 0 if there are none. */
+   uint64_t point, render;
+   uint32_t value;
+   bool retired;
+   /* A reset may have come after the operation before this one ran, by
+    * vkResetEvent or by another queue. */
+   bool cut;
+};
 
 struct hk_event_slab {
    struct list_head link;
@@ -179,6 +209,10 @@ hk_CreateEvent(VkDevice device, const VkEventCreateInfo *pCreateInfo,
 
    p_atomic_set(event->status, 0);
 
+   event->last_value = HK_EVENT_SET;
+   simple_mtx_init(&event->lock, mtx_plain);
+   util_dynarray_init(&event->ops, NULL);
+
    *pEvent = hk_event_to_handle(event);
 
    return VK_SUCCESS;
@@ -196,43 +230,330 @@ hk_DestroyEvent(VkDevice device, VkEvent _event,
 
    if (event->slab)
       hk_event_free_slot(dev, event->slab, event->slot);
+   util_dynarray_fini(&event->ops);
+   simple_mtx_destroy(&event->lock);
    vk_object_free(&dev->vk, pAllocator, event);
 }
 
-/* Status encoding: 0 is VK_EVENT_RESET; any nonzero 64-bit value (1 from
- * host/GPU set, or a strictly positive kernel retirement timestamp) is
- * VK_EVENT_SET. */
+static bool
+hk_cmd_has_render(const struct hk_cmd_buffer *cmd)
+{
+   list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_VDM)
+         return true;
+   }
+   return false;
+}
+
+static bool
+hk_event_reached(const struct hk_queue *queue, uint64_t point)
+{
+   return point <= p_atomic_read(&queue->drm.signalled_value);
+}
+
+/*
+ * Whether the host may take the event as set once `set` wrote the status.
+ *
+ * What the shaders of a render write reaches memory with its end-of-render
+ * cache maintenance. The firmware starts a compute command that waits for the
+ * render once its fragment work is done, which can be before that
+ * maintenance, and the flush in front of the status store does not write back
+ * the caches of the fragment stage: on the M5 Max, the CPU saw such an event
+ * set and then read old data in every round, for about 0.27 ms (#3631). The
+ * kernel signals a submission only after the maintenance of all its renders.
+ * Waits on the GPU go by the status alone.
+ *
+ * A set of an event that is set has no effect. So of the sets back to the
+ * latest reset the first counts, and the others say that it ran: a queue runs
+ * them in order, a store after the timestamps of earlier renders
+ * (hk_event_write()). A set of another queue can come earlier here and still
+ * not have run. Where a reset may have come between two sets (cut), either can
+ * be the one that counts. If none did, the event also stays set if it was
+ * before all of them, or if one has completed.
+ */
+static bool
+hk_event_set_is_final(const struct hk_event *event,
+                      const struct hk_event_op *set)
+{
+   const struct hk_event_op *first = event->ops.data;
+   bool final = false, cut = false;
+   for (const struct hk_event_op *op = set;; --op) {
+      if (!cut && hk_event_reached(op->queue, op->point))
+         return true;
+      if (op->queue == set->queue)
+         final = op->retired || hk_event_reached(op->queue, op->render);
+      if (op->cut && !final)
+         return false;
+      cut |= op->cut;
+      if (op == first)
+         return final || (!cut && event->set);
+      if (!op[-1].value)
+         return final;
+   }
+}
+
+/* Look how far the queues with operations of the event in flight have come,
+ * with its lock held. */
+static void
+hk_event_query_queues(struct hk_device *dev, const struct hk_event *event)
+{
+   const struct hk_queue *asked = NULL;
+   util_dynarray_foreach(&event->ops, const struct hk_event_op, op) {
+      struct hk_queue *queue = op->queue;
+      if (queue == asked || hk_event_reached(queue, op->point))
+         continue;
+      asked = queue;
+
+      /* The points are noted just before the submit ioctl, so the kernel may
+       * not have the latest yet. */
+      uint64_t point = 0;
+      const int ret =
+         drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &point, 1);
+      if (ret) {
+         vk_device_set_lost(&dev->vk, "event submission query: %d", ret);
+         return;
+      }
+      hk_queue_note_signalled(queue, point);
+   }
+}
+
+/* The first set in flight that writes `value`, NULL if the event is not final
+ * after one that does. Several can write it: a command buffer can be in flight
+ * more than once, and timestamps do not tell their sets apart. With a reset in
+ * flight between two of them, the host may read the event as reset. */
+static const struct hk_event_op *
+hk_event_find_final_set(const struct hk_event *event, uint32_t value,
+                        bool *found)
+{
+   const struct hk_event_op *first = NULL;
+   util_dynarray_foreach(&event->ops, const struct hk_event_op, op) {
+      if (op->value != value)
+         continue;
+      *found = true;
+      if (!hk_event_set_is_final(event, op))
+         return NULL;
+      if (!first)
+         first = op;
+   }
+   return first;
+}
+
+/* The reset in flight that cleared an event which was set, NULL if there is
+ * none or more than one queue can have run it. */
+static const struct hk_event_op *
+hk_event_find_reset(const struct hk_event *event)
+{
+   const struct hk_event_op *first = NULL;
+   util_dynarray_foreach(&event->ops, const struct hk_event_op, op) {
+      if (op->value)
+         continue;
+      if (!first)
+         first = op;
+      else if (op->queue != first->queue)
+         return NULL;
+   }
+   return first;
+}
+
+/* Bring what the host knows of the event up to its status, with the lock held.
+ * Returns whether the event is set for the host. */
+static bool
+hk_event_update(struct hk_event *event)
+{
+   struct hk_event_op *ops = event->ops.data;
+   const unsigned count =
+      util_dynarray_num_elements(&event->ops, struct hk_event_op);
+
+   /* What completed before the status is read shows in it. */
+   unsigned past = 0;
+   while (past < count && hk_event_reached(ops[past].queue, ops[past].point))
+      past++;
+
+   const uint64_t word = p_atomic_read(event->status);
+   /* The latest operation known to have run. */
+   const struct hk_event_op *by = NULL;
+   bool set = word != 0;
+
+   if (!word && event->set) {
+      by = hk_event_find_reset(event);
+   } else if (word > HK_EVENT_SET) {
+      /* A store writes its value to the low half of the status, on G17P and M5
+       * to both (hk_event_write()). Anything else is a timestamp. */
+      const uint32_t lo = word, hi = word >> 32;
+      bool found = false;
+      if (!hi || hi == lo)
+         by = hk_event_find_final_set(event, lo, &found);
+      if (!found)
+         by = hk_event_find_final_set(event, HK_EVENT_STAMP, &found);
+      set = by || !found;
+
+      /* The event stays set until a reset. Give it the status that says so,
+       * which what a later set writes stands out from. If the GPU was faster,
+       * the next call sees to what it wrote, knowing that the event was set. */
+      if (by)
+         (void)p_atomic_cmpxchg(event->status, word, (uint64_t)HK_EVENT_SET);
+   }
+
+   /* Keep what may still come: not what is past, and not what the queue ran up
+    * to the operation that was found. An event that is set was set after any
+    * reset that ran. */
+   const struct hk_queue *ran = by ? by->queue : NULL;
+   const unsigned end = by ? by - ops + 1 : 0;
+   unsigned kept = 0;
+   bool cut = false;
+   for (unsigned i = past; i < count; ++i) {
+      cut |= ops[i].cut;
+      if (i < end && ops[i].queue == ran) {
+         cut |= !ops[i].value;
+         continue;
+      }
+      ops[kept] = ops[i];
+      ops[kept++].cut = cut && !set;
+      cut = false;
+   }
+   event->ops.size = kept * sizeof(*ops);
+   event->set = set;
+   event->cut = (event->cut || cut) && !set;
+   return set;
+}
+
+void
+hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
+                     struct vk_command_buffer *const *cmds, unsigned count,
+                     uint64_t point)
+{
+   /* The latest point with a render ahead of the command buffer, and the
+    * latest with one that compute work waits for. A queue without exact priors
+    * does not keep what earlier submissions made it wait for, so there it may
+    * be any. */
+   const unsigned compute = util_logbase2(HK_SYNC_COMPUTE);
+   uint64_t earlier = queue->drm.last_sq_point[HK_SYNC_VDM];
+   uint64_t waited = queue->drm.wait_floor_render_point;
+   bool chained = !queue->sync.exact_prior ||
+                  queue->sync.tail[compute][HK_SYNC_VDM];
+
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_cmd_buffer *cmd =
+         container_of(cmds[i], struct hk_cmd_buffer, vk);
+      util_dynarray_foreach(&cmd->event_cmds, const struct hk_event_cmd, ec) {
+         struct hk_event *event = ec->event;
+         struct hk_event_op op = {
+            .queue = queue,
+            .point = point,
+            .value = ec->value,
+            .retired = ec->retired,
+         };
+         if (ec->value) {
+            op.render = ec->render                ? point
+                        : ec->earlier || chained ? earlier
+                                                 : waited;
+         }
+
+         /* A set of this command buffer that completed writes what it is about
+          * to write again: see to its status before that. */
+         simple_mtx_lock(&event->lock);
+         if (p_atomic_read(event->status) > HK_EVENT_SET)
+            hk_event_query_queues(dev, event);
+         hk_event_update(event);
+         op.cut = event->cut;
+         event->cut = false;
+         util_dynarray_append(&event->ops, op);
+         simple_mtx_unlock(&event->lock);
+      }
+      const struct hk_sync_dep *req = &cmd->sync.req[compute][HK_SYNC_VDM];
+      chained |= req->cut || req->prior;
+      if (earlier != point && hk_cmd_has_render(cmd))
+         earlier = point;
+   }
+}
+
+void
+hk_event_forget_submit(struct hk_queue *queue,
+                       struct vk_command_buffer *const *cmds, unsigned count,
+                       uint64_t point)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_cmd_buffer *cmd =
+         container_of(cmds[i], struct hk_cmd_buffer, vk);
+      util_dynarray_foreach(&cmd->event_cmds, const struct hk_event_cmd, ec) {
+         struct hk_event *event = ec->event;
+         simple_mtx_lock(&event->lock);
+         struct hk_event_op *ops = event->ops.data;
+         const unsigned nr_ops =
+            util_dynarray_num_elements(&event->ops, struct hk_event_op);
+         unsigned kept = 0;
+         bool cut = false;
+         for (unsigned j = 0; j < nr_ops; ++j) {
+            cut |= ops[j].cut;
+            if (ops[j].queue == queue && ops[j].point == point)
+               continue;
+            ops[kept] = ops[j];
+            ops[kept++].cut = cut;
+            cut = false;
+         }
+         event->ops.size = kept * sizeof(*ops);
+         event->cut |= cut;
+         simple_mtx_unlock(&event->lock);
+      }
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_GetEventStatus(VkDevice device, VkEvent _event)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_event, event, _event);
 
-   VkResult result =
-      p_atomic_read(event->status) ? VK_EVENT_SET : VK_EVENT_RESET;
+   const uint64_t word = p_atomic_read(event->status);
+   bool set = word == HK_EVENT_SET;
+   if (!set) {
+      simple_mtx_lock(&event->lock);
+      if (word)
+         hk_event_query_queues(dev, event);
+      set = hk_event_update(event);
+      simple_mtx_unlock(&event->lock);
+   }
+
    /* A submission failed by GPU recovery never writes the event; without
     * this, a host polling for VK_EVENT_SET spins forever. */
    VkResult status = vk_device_check_status(&dev->vk);
-   return status == VK_SUCCESS ? result : status;
+   if (status != VK_SUCCESS)
+      return status;
+   return set ? VK_EVENT_SET : VK_EVENT_RESET;
+}
+
+/* The host sets or resets the event. After a reset, what is in flight may
+ * have written the status already, so none of it says anything about the
+ * rest. Resets that are past must not count against a set by the host. */
+static void
+hk_event_host_write(struct hk_device *dev, struct hk_event *event, bool set)
+{
+   simple_mtx_lock(&event->lock);
+   hk_event_query_queues(dev, event);
+   hk_event_update(event);
+   p_atomic_set(event->status, set ? HK_EVENT_SET : 0);
+   util_dynarray_foreach(&event->ops, struct hk_event_op, op)
+      op->cut = !set;
+   event->set = set;
+   event->cut = !set;
+   simple_mtx_unlock(&event->lock);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_SetEvent(VkDevice device, VkEvent _event)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_event, event, _event);
-
-   p_atomic_set(event->status, 1);
-
+   hk_event_host_write(dev, event, true);
    return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_ResetEvent(VkDevice device, VkEvent _event)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_event, event, _event);
-
-   p_atomic_set(event->status, 0);
-
+   hk_event_host_write(dev, event, false);
    return VK_SUCCESS;
 }
 
@@ -268,6 +589,66 @@ hk_event_note_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
+/* Whether the host has to know what sets an event. The AGX2 firmware starts a
+ * compute command after the maintenance of the renders it waits for: see
+ * hk_oq_submission_done() for what the CPU reads there. */
+static bool
+hk_event_tracked(struct hk_cmd_buffer *cmd)
+{
+   return agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip);
+}
+
+/* Note a set of the event after the work of the given kinds and what that work
+ * was itself made to wait for. Returns the value to store. */
+static uint32_t
+hk_event_note_set(struct hk_cmd_buffer *cmd, struct hk_event *event,
+                  uint16_t kinds)
+{
+   if (!hk_event_tracked(cmd))
+      return HK_EVENT_SET;
+
+   struct hk_event_cmd set = {
+      .event = event,
+      .earlier = kinds & ~HK_SYNC_COMPUTE,
+   };
+   u_foreach_bit(k, hk_sync_full_kinds(kinds)) {
+      const struct hk_sync_dep *req = &cmd->sync.req[k][HK_SYNC_VDM];
+      set.render |= cmd->sync.last[k][HK_SYNC_VDM] || req->cut;
+      set.earlier |= req->prior != 0;
+   }
+   do {
+      set.value = p_atomic_inc_return(&event->last_value);
+   } while (set.value <= HK_EVENT_SET || set.value == HK_EVENT_STAMP);
+   util_dynarray_append(&cmd->event_cmds, set);
+   return set.value;
+}
+
+/* Note that the kernel sets the event instead, when a render or a compute
+ * command retires. */
+static void
+hk_event_note_stamp(struct hk_cmd_buffer *cmd, struct hk_event *event,
+                    uint16_t kinds, bool render)
+{
+   if (!hk_event_tracked(cmd))
+      return;
+
+   hk_event_note_set(cmd, event, kinds);
+   struct hk_event_cmd *set =
+      util_dynarray_top_ptr(&cmd->event_cmds, struct hk_event_cmd);
+   set->value = HK_EVENT_STAMP;
+   set->retired = render;
+}
+
+static void
+hk_event_note_reset(struct hk_cmd_buffer *cmd, struct hk_event *event)
+{
+   if (!hk_event_tracked(cmd))
+      return;
+
+   const struct hk_event_cmd reset = {.event = event};
+   util_dynarray_append(&cmd->event_cmds, reset);
+}
+
 static void
 hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
                uint16_t src_kinds, bool set)
@@ -298,6 +679,11 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
    }
    if (cs && !vk_command_buffer_has_error(&cmd->vk)) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      uint32_t value = 0;
+      if (set)
+         value = hk_event_note_set(cmd, event, src_kinds | host_kinds);
+      else
+         hk_event_note_reset(cmd, event);
       if (host_kinds) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, true);
@@ -308,7 +694,7 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
              * upper bits left by an earlier 64-bit retirement timestamp. */
             hk_cdm_publish_flush(dev, cs);
             hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, event->addr,
-                                   HK_EVENT_SLOT_SIZE, set ? 1 : 0);
+                                   HK_EVENT_SLOT_SIZE, value);
             struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
             hk_event_note_stream(cmd, dst, src_kinds, event);
          } else {
@@ -320,13 +706,13 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
                noted = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
                hk_event_note_stream(cmd, noted, src_kinds, event);
             }
-            hk_queue_write(cmd, event->addr, set ? 1 : 0, false);
+            hk_queue_write(cmd, event->addr, value, false);
             struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
             if (dst != noted)
                hk_event_note_stream(cmd, dst, src_kinds, event);
          }
       } else {
-         hk_queue_write(cmd, event->addr, set ? 1 : 0, false);
+         hk_queue_write(cmd, event->addr, value, false);
          struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
          hk_event_note_stream(cmd, dst, src_kinds, event);
       }
@@ -406,8 +792,17 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
          .offset_B = event->ts_offset_B,
          .event = true,
       };
-      if (hk_sync_stamp_event(cmd, req, src_kinds))
+      if (hk_sync_stamp_event(cmd, req, src_kinds)) {
+         /* A render retires after its maintenance, but a compute command that
+          * waited for one can retire before it. */
+         const struct hk_cs *cdm =
+            cmd->sync.last[util_logbase2(HK_SYNC_STAMP)][HK_SYNC_CDM];
+         const bool compute = cdm &&
+                              cdm->timestamp.end.handle == req.handle &&
+                              cdm->timestamp.end.offset_B == req.offset_B;
+         hk_event_note_stamp(cmd, event, src_kinds, !compute);
          return;
+      }
    }
 
    hk_event_write(cmd, event, src_kinds, true);

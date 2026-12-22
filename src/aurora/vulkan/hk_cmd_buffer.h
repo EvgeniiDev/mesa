@@ -5554,6 +5554,9 @@ struct hk_cmd_buffer {
     * tracks submissions (hk_query_pool::oq_submit). */
    struct util_dynarray oq_ends;
 
+   /* struct hk_event_cmd for the events it sets and resets (hk_event.c). */
+   struct util_dynarray event_cmds;
+
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
     * spec-strict host-side elision when a submission holds only pure timestamp
     * resets and no in-flight GPU work overlaps them. */
