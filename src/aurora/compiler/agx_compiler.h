@@ -1684,13 +1684,9 @@ bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
                                  int64_t *end_out, unsigned *total_shift_out);
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
 unsigned agx3_fold_bounded_stride(agx_context *ctx);
-bool agx3_space_allocated_reads(agx_context *ctx, unsigned limit);
 bool agx3_space_sample_offsets(agx_context *ctx);
 bool agx3_space_fetch_groups(agx_context *ctx);
 bool agx3_space_vertex_sample(agx_context *ctx);
-bool agx3_space_material_reads(agx_context *ctx, unsigned limit);
-bool agx3_pair_material_indices(agx_context *ctx);
-bool agx3_fold_material_scale(agx_context *ctx);
 bool agx3_schedule_filter_taps(agx_context *ctx);
 bool agx3_order_fragment_device_loads(agx_context *ctx);
 bool agx3c_private_tex_coords(agx_context *ctx);

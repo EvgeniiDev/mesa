@@ -41,7 +41,6 @@ libasahi_agx_files = files(
   'agx_nir_opt_factor_loop_mac.c',
   'agx_nir_opt_uniform_affine_bcsel.c',
   'agx_nir_opt_affine_iv_sr.c',
-  'agx_shader_profile.c',
   'agx_nir_opt_uniform_matmul.c',
   'agx_nir_opt_loop_accumulators.c',
   'agx_nir_opt_guard_alu.c',

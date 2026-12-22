@@ -22,7 +22,6 @@
  */
 
 #include "agx_nir.h"
-#include "agx_shader_profile.h"
 #include "agx_texture_loop.h"
 #include "compiler/nir/nir.h"
 
@@ -437,21 +436,14 @@ agx_nir_opt_sink_conditional_loads(nir_shader *shader)
                                  nir_metadata_dominance_lca);
 
       bool impl_progress = false;
-      const bool light = agx_shader_profile(shader)->kind == AGX_PROFILE_LIGHT;
       nir_foreach_block_reverse(block, impl) {
          /* Keep compute fetches issued together when they already form a
           * batch. Sinking a member into a later branch splits the batch. */
-         const bool batch = light ||
-            (shader->info.stage == MESA_SHADER_COMPUTE &&
-             !innermost_loop(&block->cf_node) &&
-             agx_block_has_texture_pair(block));
+         const bool batch = shader->info.stage == MESA_SHADER_COMPUTE &&
+                            !innermost_loop(&block->cf_node) &&
+                            agx_block_has_texture_pair(block);
          nir_foreach_instr_reverse_safe(instr, block) {
             if (batch && instr->type == nir_instr_type_tex)
-               continue;
-            /* In lighting, a constant read can feed a later texture batch. */
-            if (light && instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic ==
-                   nir_intrinsic_load_constant_agx)
                continue;
 
             bool can_reorder, preserve_uniform_preamble;

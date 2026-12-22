@@ -573,7 +573,7 @@ TEST_F(PreamblePriority, Agx3cComputeExpandsTo504AndReservesHotConstants)
       ralloc_free(b.shader);
    }
 
-   /* 2. Explicit caller cap (such as the 476-half fog reserve) is preserved. */
+   /* 2. An explicit caller cap is preserved. */
    {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c_cs476");
