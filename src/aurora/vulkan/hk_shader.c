@@ -20924,22 +20924,17 @@ hk_nir_instr_count_exceeds(const nir_shader *nir, unsigned limit)
    return false;
 }
 
-static bool
-hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
-                                 size_t nir_size, VkShaderCreateFlagsEXT flags,
-                                 const struct vk_pipeline_robustness_state *rs,
-                                 const union hk_key *key,
-                                 enum hk_feature_key features, uint32_t hints,
-                                 mesa_shader_stage sw_stage,
-                                 unsigned set_layout_count,
-                                 uint8_t static_set_mask, bool has_ia,
-                                 bool g17p_collapsed_sample_shading,
-                                 cache_key out)
+/* Hash what a backend compile of the lowered NIR reads. */
+static void
+hk_variant_hash_inputs(struct hk_device *dev, const void *nir_bytes,
+                       size_t nir_size, VkShaderCreateFlagsEXT flags,
+                       const struct vk_pipeline_robustness_state *rs,
+                       const union hk_key *key, enum hk_feature_key features,
+                       uint32_t hints, mesa_shader_stage sw_stage,
+                       unsigned set_layout_count, uint8_t static_set_mask,
+                       bool has_ia, bool g17p_collapsed_sample_shading,
+                       blake3_hash hash)
 {
-   struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
-   if (!cache || !nir_bytes || !nir_size)
-      return false;
-
    const uint32_t binary_version = hk_shader_binary_version(dev->dev.chip);
    const uint32_t fs_structure_flags = agx_get_fs_structure_flags();
    /* Shader objects and FS2CS can pass no device feature mask. Preserve
@@ -20963,7 +20958,6 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
       (g17p_collapsed_sample_shading ? (1u << 9) : 0u);
 
    struct mesa_blake3 ctx;
-   blake3_hash hash;
    _mesa_blake3_init(&ctx);
    static const char tag[] = "hk tier1 variant v2";
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
@@ -21001,7 +20995,28 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
    _mesa_blake3_update(&ctx, &static_set_mask, sizeof(static_set_mask));
    _mesa_blake3_update(&ctx, nir_bytes, nir_size);
    _mesa_blake3_final(&ctx, hash);
+}
 
+static bool
+hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
+                                 size_t nir_size, VkShaderCreateFlagsEXT flags,
+                                 const struct vk_pipeline_robustness_state *rs,
+                                 const union hk_key *key,
+                                 enum hk_feature_key features, uint32_t hints,
+                                 mesa_shader_stage sw_stage,
+                                 unsigned set_layout_count,
+                                 uint8_t static_set_mask, bool has_ia,
+                                 bool g17p_collapsed_sample_shading,
+                                 cache_key out)
+{
+   struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
+   if (!cache || !nir_bytes || !nir_size)
+      return false;
+
+   blake3_hash hash;
+   hk_variant_hash_inputs(dev, nir_bytes, nir_size, flags, rs, key, features,
+                          hints, sw_stage, set_layout_count, static_set_mask,
+                          has_ia, g17p_collapsed_sample_shading, hash);
    disk_cache_compute_key(cache, hash, sizeof(hash), out);
    return true;
 }
@@ -21123,6 +21138,180 @@ hk_tier1_variant_store(struct hk_device *dev, const struct hk_shader *shader,
    if (!blob.out_of_memory)
       disk_cache_put(cache, key, blob.data, blob.size, NULL);
    blob_finish(&blob);
+}
+
+/*
+ * A pipeline without a graphics pipeline library compiles its vertex and
+ * tessellation evaluation shaders again for every fragment shader and state
+ * it combines them with. Most of that does not reach them: once lowered and
+ * linked, many of those compiles start from the same NIR and key. Keep each
+ * result in the device's memory cache, and the disk cache behind it, under
+ * what the backend reads, and build the next such shader from it.
+ *
+ * Tier 1 stores large fragment and compute variants the same way.
+ */
+static bool
+hk_vertex_variant_key(struct hk_device *dev, const nir_shader *nir,
+                      const struct vk_shader_compile_info *info,
+                      const union hk_key *key, enum hk_feature_key features,
+                      const struct hk_shader *shader,
+                      mesa_shader_stage sw_stage, bool hw,
+                      const nir_xfb_info *xfb_info, uint8_t static_set_mask,
+                      blake3_hash out)
+{
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, false);
+   if (blob.out_of_memory) {
+      blob_finish(&blob);
+      return false;
+   }
+
+   blake3_hash inputs;
+   hk_variant_hash_inputs(dev, blob.data, blob.size, info->flags,
+                          info->robustness, key, features, info->hash_hints,
+                          sw_stage, info->set_layout_count, static_set_mask,
+                          false, false, inputs);
+   blob_finish(&blob);
+
+   /* The compile starts from the facts already recorded in shader->info and
+    * the result includes them. */
+   static const char tag[] = "hk vertex variant 1";
+   const uint8_t is_hw = hw;
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_update(&ctx, inputs, sizeof(inputs));
+   _mesa_blake3_update(&ctx, &is_hw, sizeof(is_hw));
+   _mesa_blake3_update(&ctx, &shader->info, sizeof(shader->info));
+   if (xfb_info)
+      _mesa_blake3_update(&ctx, xfb_info,
+                          nir_xfb_info_size(xfb_info->output_count));
+   _mesa_blake3_final(&ctx, out);
+   return true;
+}
+
+static bool
+hk_vertex_variant_load(struct hk_device *dev, struct hk_shader *shader,
+                       const blake3_hash key)
+{
+   struct vk_pipeline_cache_object *object = vk_pipeline_cache_lookup_object(
+      dev->vk.mem_cache, key, sizeof(blake3_hash),
+      &vk_intermediate_data_cache_object_ops, NULL);
+   if (!object)
+      return false;
+
+   const struct vk_raw_data_cache_object *data =
+      container_of(object, struct vk_raw_data_cache_object, base);
+   struct blob_reader blob;
+   blob_reader_init(&blob, data->data, data->data_size);
+
+   /* A failed load must leave the shader as the compile expects it, with the
+    * facts and the render-to-compute snapshot the caller recorded. */
+   struct hk_shader *const before = mem_dup(shader, sizeof(*shader));
+   if (!before) {
+      vk_pipeline_cache_object_unref(&dev->vk, object);
+      return false;
+   }
+
+   bool ok = hk_deserialize_shader(dev, &blob, shader, false, false) ==
+             VK_SUCCESS;
+   const uint32_t preamble_size = ok ? blob_read_uint32(&blob) : 0;
+   if (preamble_size) {
+      const void *preamble = blob_read_bytes(&blob, preamble_size);
+      shader->preamble_nir = blob.overrun ? NULL : malloc(preamble_size);
+      ok = shader->preamble_nir != NULL;
+      if (ok) {
+         memcpy(shader->preamble_nir, preamble, preamble_size);
+         shader->preamble_nir_size = preamble_size;
+      }
+   }
+   ok &= !blob.overrun && blob.current == blob.end;
+   vk_pipeline_cache_object_unref(&dev->vk, object);
+
+   if (!ok) {
+      shader->fs2cs_nir = NULL;
+      shader->fs2cs_id = 0;
+      hk_shader_destroy(dev, shader, true);
+      *shader = *before;
+   }
+   free(before);
+   return ok;
+}
+
+static void
+hk_vertex_variant_store(struct hk_device *dev, const struct hk_shader *shader,
+                        const blake3_hash key)
+{
+   struct blob blob;
+   blob_init(&blob);
+   hk_shader_serialize(&dev->vk, shader, &blob);
+   const uint32_t preamble_size =
+      shader->preamble_nir ? shader->preamble_nir_size : 0;
+   blob_write_uint32(&blob, preamble_size);
+   if (preamble_size)
+      blob_write_bytes(&blob, shader->preamble_nir, preamble_size);
+
+   if (!blob.out_of_memory) {
+      struct vk_raw_data_cache_object *data = vk_raw_data_cache_object_create(
+         &dev->vk, key, sizeof(blake3_hash), blob.data, blob.size);
+      if (data) {
+         data->base.ops = &vk_intermediate_data_cache_object_ops;
+         struct vk_pipeline_cache_object *object =
+            vk_pipeline_cache_add_object(dev->vk.mem_cache, &data->base);
+         vk_pipeline_cache_object_unref(&dev->vk, object);
+      }
+   }
+   blob_finish(&blob);
+}
+
+/* hk_compile_nir() for a vertex or tessellation evaluation variant. Takes
+ * ownership of the NIR as well. */
+static VkResult
+hk_compile_vertex_variant(struct hk_device *dev,
+                          const VkAllocationCallbacks *pAllocator,
+                          nir_shader *nir,
+                          const struct vk_shader_compile_info *info,
+                          const union hk_key *key, enum hk_feature_key features,
+                          struct hk_shader *shader, mesa_shader_stage sw_stage,
+                          bool hw, nir_xfb_info *xfb_info,
+                          uint8_t static_set_mask)
+{
+   struct vk_pipeline_cache *cache = dev->vk.mem_cache;
+   blake3_hash hash;
+   bool claimed = false;
+
+   /* The frame profiler dumps the NIR of every compile. */
+   if (cache && cache->object_cache && !dev->frame_anatomy &&
+       hk_vertex_variant_key(dev, nir, info, key, features, shader, sw_stage,
+                             hw, xfb_info, static_set_mask, hash)) {
+      /* Pipelines compiled in parallel often share the vertex shader: let
+       * one thread compile it. Look again with the claim held, as another
+       * thread may have stored it just before. A thread holding this claim
+       * waits for no other. */
+      while (true) {
+         if (hk_vertex_variant_load(dev, shader, hash)) {
+            if (claimed)
+               vk_pipeline_cache_end_compile(cache, hash, sizeof(hash));
+            ralloc_free(nir);
+            return VK_SUCCESS;
+         }
+         if (claimed)
+            break;
+         claimed = vk_pipeline_cache_begin_compile(cache, hash, sizeof(hash));
+      }
+   }
+
+   VkResult result =
+      hk_compile_nir(dev, pAllocator, nir, info->flags, info->robustness, key,
+                     features, shader, sw_stage, hw, xfb_info,
+                     info->set_layout_count, static_set_mask);
+   if (claimed) {
+      if (result == VK_SUCCESS)
+         hk_vertex_variant_store(dev, shader, hash);
+      vk_pipeline_cache_end_compile(cache, hash, sizeof(hash));
+   }
+   return result;
 }
 
 static void
@@ -25147,12 +25336,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             }
          }
 
-         /* hk_compile_nir takes ownership of the clone */
-         result =
-            hk_compile_nir(dev, pAllocator, clone, info->flags,
-                           info->robustness, key, features, shader, sw_stage,
-                           hw, nir->xfb_info, info->set_layout_count,
-                           static_set_mask);
+         /* This takes ownership of the clone */
+         result = hk_compile_vertex_variant(dev, pAllocator, clone, info, key,
+                                            features, shader, sw_stage, hw,
+                                            nir->xfb_info, static_set_mask);
          if (result != VK_SUCCESS) {
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
             if (!last)

@@ -1547,6 +1547,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
        * 1/256 of the heap: 144 MiB of a 36 GiB heap.
        */
       .lru_bytes = heap_capacity / 256,
+      /* Vertex compiles for later pipelines, about 8 KiB each */
+      .intermediate_lru_bytes = heap_capacity / 1024,
    };
    dev->vk.mem_cache = vk_pipeline_cache_create(&dev->vk, &cache_info, NULL);
    if (dev->vk.mem_cache == NULL) {
