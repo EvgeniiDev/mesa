@@ -2199,6 +2199,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  vulkan_sample_shading_targets = executable(
+    'vulkan-sample-shading-targets',
+    files('tests/vulkan_sample_shading_targets.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   vulkan_border_emulation_cache = executable(
     'vulkan-border-emulation-cache',
     files('tests/vulkan_border_emulation_cache.c'),

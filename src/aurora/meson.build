@@ -179,6 +179,29 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     endforeach
   endforeach
 
+  # A fragment shader that runs per sample and writes more colours than fit in
+  # the registers between it and its epilog has only one program: every draw
+  # must get it.
+  foreach chip : [['g17s', '8']]
+    test(
+      'hk-' + chip[0] + '-sample-shading-targets-' + chip[1] + 'x',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        vulkan_sample_shading_targets, chip[1],
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip[0],
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
   # depthBounds as DOOM: The Dark Ages gets it: bounds [0, 1] draw, and bounds
   # that need a test fail the command buffer.
   foreach chip : ['g17s', 'g17p', 'g13g']

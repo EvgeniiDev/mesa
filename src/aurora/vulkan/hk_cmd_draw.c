@@ -13311,9 +13311,9 @@ hk_g17p_mono_layout_mismatch(const struct agx_shader_part *a,
 #define HK_MONO_FIELD(x)                                                       \
    if (a->info.x != m->info.x)                                                 \
       return #x;
-   /* A program with its own constant program launches with its own uniform
-    * layout (hk_linked_shader::g17p_layout): only the resources and varyings
-    * the draw still takes from the API shader must agree. */
+   /* A program with its own uniform layout launches with that
+    * (hk_linked_shader::g17p_layout): only the resources and varyings the
+    * draw still takes from the API shader must agree. */
    if (own_layout)
       goto resources;
    /* The draw loads the main's whole uniform window, so the monolithic
@@ -13428,13 +13428,63 @@ hk_g17p_mono_resolve_exports(nir_shader *nir)
    return true;
 }
 
-/* Whether an inline-blend program carries its own constant program
- * (hk_g17p_inline_blend_own_layout()). */
+/* Whether an inline-blend program launches with its own uniform layout
+ * (hk_linked_shader::g17p_layout) instead of the API shader's. One with a
+ * constant program of its own does (hk_g17p_inline_blend_own_layout()).
+ *
+ * Inline sample shading always does. Its API shader compiles for one sample
+ * without an epilog, only to describe its resources, so its uniforms are not
+ * those of the program that runs: unrolling the samples and writing spilled
+ * render targets take constants that it has no use for. No split program
+ * exists to fall back to either. */
 static bool
 hk_g17p_mono_own_layout(const struct hk_shader *shader,
                         const struct agx_shader_part *part)
 {
-   return hk_g17p_inline_blend_own_layout(&shader->b, part);
+   return shader->info.fs.m5_inline_sample_shading ||
+          hk_g17p_inline_blend_own_layout(&shader->b, part);
+}
+
+/* What an inline sample-shading program needs that the draw does not set up for
+ * its API shader. It has its own uniforms and coefficients
+ * (hk_g17p_mono_own_layout()), and may need less than the API shader: a draw can
+ * have no use for an output, and what only that output reads goes with it. The
+ * draw sets up the texture loads that read spilled targets for any program, as
+ * it does for a linked epilog. */
+static const char *
+hk_g17p_inline_samples_mismatch(const struct agx_shader_info *api,
+                                const struct agx_shader_info *info,
+                                bool native_spills)
+{
+#define HK_MONO_FIELD(x)                                                       \
+   if (info->x > api->x)                                                       \
+      return #x;
+   HK_MONO_FIELD(texture_state_count)
+   HK_MONO_FIELD(uses_sampler_heap)
+   HK_MONO_FIELD(g17p_sampled_fragment)
+   HK_MONO_FIELD(uses_draw_id)
+   HK_MONO_FIELD(uses_base_param)
+#undef HK_MONO_FIELD
+   const bool txf = api->uses_txf || native_spills;
+   if (info->uses_txf && !txf)
+      return "uses_txf";
+   if (info->sampler_state_count >
+       MAX2(api->sampler_state_count, info->uses_txf ? 1 : 0))
+      return "sampler_state_count";
+   if (info->early_fragment_tests != api->early_fragment_tests)
+      return "early_fragment_tests";
+
+   const struct agx_varyings_fs *varyings = &info->varyings.fs;
+   for (unsigned i = 0; i < varyings->nr_bindings; ++i) {
+      bool found = false;
+      for (unsigned j = 0; j < api->varyings.fs.nr_bindings && !found; ++j) {
+         found = api->varyings.fs.bindings[j].slot ==
+                 varyings->bindings[i].slot;
+      }
+      if (!found)
+         return "varyings";
+   }
+   return NULL;
 }
 
 /* Every native AGX3 / M5 fragment program that touches the tile opens the
@@ -14311,16 +14361,14 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
             HK_MONO_FAIL("refused before");
          }
          if (part) {
-            struct agx_shader_part expected = shader->b;
-            if (inline_samples && ekey->native_spills)
-               expected.info.push_count = MAX2(expected.info.push_count,
-                                               ekey->emrt_heap_base + 4);
             const char *cached_why =
                uniform_blend
                   ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
                : inline_samples
-                  ? hk_g17p_mono_layout_mismatch(&expected, part, false)
+                  ? hk_g17p_inline_samples_mismatch(&shader->b.info,
+                                                    &part->info,
+                                                    ekey->native_spills)
                   : hk_g17p_mono_part_refusal(dev->dev.chip, shader, part,
                                               &check);
             if (cached_why) {
@@ -14639,6 +14687,20 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    if (partitions)
       memcpy(key.g17p_tile_partitions, partitions,
              sizeof(key.g17p_tile_partitions));
+   if (inline_samples) {
+      /* The program launches with its own uniform layout, so it need not find
+       * its constants in the main's. Keep it off the table of spilled render
+       * targets and the blend constants, which the draw places among the main's
+       * uniforms (hk_fs_place_epilog_uniforms()). It loads the blend constants
+       * even if the epilog has no use for them. */
+      key.g17p_rodata_hint = NULL;
+      if (ekey->native_spills)
+         key.reserved_preamble =
+            MAX2(key.reserved_preamble, ekey->emrt_heap_base + 4);
+      if (ekey->blend_constant_base)
+         key.reserved_preamble =
+            MAX2(key.reserved_preamble, ekey->blend_constant_base + 8);
+   }
 
    /* With uniform exports, first try the program with its own constant
     * program; if the backend or the native protocol refuses it, build the
@@ -14652,16 +14714,11 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       key.g17p_native_uniforms = true;
    }
 
-   /* An M5 inline-samples program keeps the main's layout (its emulated
-    * render target heap may extend the push window); any other program must
-    * also follow the pixel protocol (hk_g17p_mono_part_refusal()). Uniform
-    * exports require a native graphics preamble
-    * (agx_dev_native_graphics_preamble()), so an inline-samples program is
-    * compiled once. */
-   struct agx_shader_part expected = shader->b;
-   if (inline_samples && ekey->native_spills)
-      expected.info.push_count = MAX2(expected.info.push_count,
-                                      ekey->emrt_heap_base + 4);
+   /* An M5 inline-samples program must only use the main's resources and
+    * varyings; any other program must also follow the pixel protocol
+    * (hk_g17p_mono_part_refusal()). Uniform exports require a native graphics
+    * preamble (agx_dev_native_graphics_preamble()), so an inline-samples
+    * program is compiled once. */
    for (;;) {
       part = rzalloc(NULL, struct agx_shader_part);
       if (!part)
@@ -14689,9 +14746,11 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
             : uniform_blend
                ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
-            : inline_samples ? hk_g17p_mono_layout_mismatch(&expected, part, false)
-                             : hk_g17p_mono_part_refusal(dev->dev.chip, shader,
-                                                         part, &check);
+            : inline_samples
+               ? hk_g17p_inline_samples_mismatch(&shader->b.info, &part->info,
+                                                 ekey->native_spills)
+               : hk_g17p_mono_part_refusal(dev->dev.chip, shader, part,
+                                           &check);
       if (!why || !without)
          break;
 
@@ -15192,9 +15251,8 @@ hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
 
    /* An M5 uniform-colour blend variant links with its own launch
-    * source. Any other program with its own constant program brings
-    * its own uniform layout; link it as the main of a shader
-    * describing that layout. */
+    * source. Any other program with its own uniform layout links as the
+    * main of a shader describing that layout. */
    const bool m5_blend = uniform_blend && !agx2;
    const bool own_layout =
       !m5_blend && (agx2 || hk_g17p_mono_own_layout(shader, mono));
