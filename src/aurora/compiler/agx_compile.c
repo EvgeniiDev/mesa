@@ -23092,6 +23092,10 @@ agx_nir_begin_interlock_uniformly(nir_function_impl *impl)
    nir_begin_invocation_interlock(&b);
 }
 
+static bool agx_vs_index_events(struct agx_vs_schedule *s,
+                                const struct util_dynarray *binary,
+                                unsigned offset);
+
 static bool
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
@@ -23130,7 +23134,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    const struct agx_shader_info initial_out = *out;
    const struct agx_shader_key initial_key = *key;
    const bool vs_split = nir->info.stage == MESA_SHADER_VERTEX &&
-      key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       compute_split_remat && occupancy_remat_cap;
    const bool can_use_snap =
       snap && !impl->function->is_preamble && !key->is_helper &&
@@ -24147,7 +24151,7 @@ after_schedule:
       if (attempt && ctx->stage == MESA_SHADER_VERTEX && !ctx->any_cf &&
           impl->function->is_entrypoint && !ctx->has_preamble &&
           !key->is_helper && key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          !key->dev.emit_agx3d && m5_hoist_window && ctx->m5_hoist_max_dist &&
+          m5_hoist_window && ctx->m5_hoist_max_dist &&
           !ctx->scratch_size_B &&
           (occupancy_remat_cap || ctx->max_reg + 1 > agx_round_registers(1)))
          ctx->vs_schedule = &vs;
@@ -24167,6 +24171,11 @@ after_schedule:
          ralloc_free(ctx);
          return false;
       }
+
+      /* The events point into the agx3c code, which is about to go. */
+      if (ctx->key->dev.emit_agx3d && vs.count &&
+          !agx_vs_index_events(&vs, binary, offset))
+         vs.count = 0;
 
       /* G18G: the G17G code just packed, re-encoded as agx3d. */
       const char *why;
@@ -29810,6 +29819,9 @@ static bool
 agx_vs_index_events(struct agx_vs_schedule *s, const struct util_dynarray *binary,
                     unsigned offset)
 {
+   if (s->indexed)
+      return true;
+
    const uint8_t *code = (const uint8_t *)binary->data + offset;
    const unsigned size = binary->size - offset;
    unsigned pc = 0, pos = 0;
@@ -29825,6 +29837,7 @@ agx_vs_index_events(struct agx_vs_schedule *s, const struct util_dynarray *binar
          return false;
       s->events[i].pos = pos;
    }
+   s->indexed = true;
    return true;
 }
 
@@ -30672,7 +30685,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const unsigned cur_threads =
             agx_occupancy_for_register_count(out->nr_gprs).max_threads;
          if (split) {
-            if ((!volume && (!m5_main || !winner.vs.count)) || !target ||
+            if ((!volume && !winner.vs.count) || !target ||
                 out->stats.instrs > AGX_MAX_TRIAL_INSTRS ||
                 (agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)))
                break;
