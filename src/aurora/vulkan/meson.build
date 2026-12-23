@@ -2989,6 +2989,7 @@ if with_tests
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
+    install : true,
     gnu_symbol_visibility : 'hidden',
   )
 
@@ -3000,6 +3001,8 @@ if with_tests
     'vert_capture' : ['-S', 'vert', '-DVERT=1', '-DQUERY=1', '-DCAPTURE=1'],
     'vert_texture_capture' : ['-S', 'vert', '-DVERT=1', '-DQUERY=1',
                               '-DTEXTURE=1', '-DCAPTURE=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
     'geom_folded' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=3'],
     'geom_kept' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=4'],
     'geom_query' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=3', '-DQUERY=1'],
@@ -3020,6 +3023,7 @@ if with_tests
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
+    install : true,
     gnu_symbol_visibility : 'hidden',
   )
 
