@@ -16189,11 +16189,13 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
        * linear counts live at bits 16..23 and its position-only reads carry no
        * varying components, so those shapes name their counts explicitly rather
        * than falling into the single-mode shift. The single-mode shape also
-       * stops at eight varying components and three coefficient bindings
-       * (agx_ppp_hal300_graphics_core_pack); a colour layout past either limit
-       * takes the linker's counts instead. */
+       * stops at eight varying components and three coefficient bindings, or
+       * two flat ones, and has no flat form for a render without colour
+       * (agx_ppp_hal300_graphics_core_pack). A layout past one of these limits
+       * takes the linker's counts instead. For flat varyings within them, both
+       * ways give the same record. */
       if (color_varying &&
-          (mixed_cf || (!color->perspective && color->smooth) ||
+          (mixed_cf || !color->perspective ||
            vs->uvs.user_size > 8 || cf->nr_bindings > 3 ||
            !single_mode_counts))
          general_varyings = true;
@@ -16286,6 +16288,12 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .disable_tri_merging =
          (fs->fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0,
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
+      /* The same rule as on M3 and M4 and in Borealis. Left at zero, it tells
+       * the hardware that every shader may change its depth. */
+      .fragment_depth_mode = agx_ppp_fragment_depth_mode(
+         agx_translate_depth_layout(ctx->fs->b.info.depth_layout),
+         ctx->fs->b.info.early_fragment_tests,
+         ctx->fs->so && ctx->fs->so->info.writes_memory),
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .general_varyings = general_varyings,
       .varying_counts_32 = counts_32,
@@ -16346,8 +16354,14 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .rasterizer_discard = rast->base.rasterizer_discard,
    };
    struct agx_ppp_hal300_graphics_core graphics;
-   if (!agx_ppp_hal300_graphics_core_pack(dev->chip, &graphics_fields, &graphics))
+   if (!agx_ppp_hal300_graphics_core_pack(dev->chip, &graphics_fields, &graphics)) {
+      mesa_loge_once("G17G Gallium draw refused: no draw record for %u bindings "
+                     "over %u components (counts %#x, %s form)%s",
+                     graphics_fields.cf_binding_count, vs->uvs.user_size,
+                     counts_32, general_varyings ? "general" : "single-mode",
+                     graphics_fields.no_color_attachment ? ", no colour" : "");
       return NULL;
+   }
 
    struct agx_vdm_ppp_state_core records[2 + AGX_PPP_HAL300_GRAPHICS_RECORDS];
    unsigned record_count = 0;
@@ -16932,10 +16946,11 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       per_pixel_mask &&
       (fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_FULL) &&
       !(fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_OTHER);
-   /* Masked-off resident MRTs are preserved by the epilog's tile loads,
-    * making the linked program translucent even when the API main reads no
-    * TIB. Native454 grounds this per-sample read/modify/write transaction;
-    * the compiler still proves complete sample/partition lifetimes. */
+   /* The epilog keeps masked-off resident MRTs: it stores what it loaded, or
+    * leaves them alone beside a plain store. Either way the linked program is
+    * translucent even when the API main reads no TIB. Native454 grounds the
+    * per-sample read/modify/write transaction; the compiler still proves
+    * complete sample/partition lifetimes. */
    const bool resident_mrt_preserve =
       fs &&
       util_bitcount(agx_g18g_ms_mrt_mask(&batch->tilebuffer_layout)) == 3 &&
@@ -22412,7 +22427,9 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
           * to 32x32 hardware REGION_CLIP tiles (which also covers all four
           * 16x16 utiles per tile) and the batch does not process empty tiles.
           * Subsequent draws escaping sub_box or later clears restore
-          * batch->load via batch->elided_load_mask.
+          * batch->load via batch->elided_load_mask. So does a depth or stencil
+          * plane that the batch uses, when it is submitted: with one, all tiles
+          * can be stored if the tiler heap runs out.
           */
          if (minx >= maxx || miny >= maxy || maxx > 16384 || maxy > 16384 ||
              (minx % 32) != 0 || (miny % 32) != 0 ||
