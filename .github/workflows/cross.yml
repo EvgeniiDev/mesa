@@ -1,0 +1,27 @@
+name: what the test takes where triangles cross
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/cross.yml']
+permissions:
+  contents: read
+jobs:
+  software:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgl-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
+          for v in old new; do
+            w="-Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers"
+            gcc -O2 $w -o p cross/$v.c -lEGL
+            echo "=== $v rule, as it is"; ./p | grep -E 'crossing|cases failed' || true
+            sed 's/(cases\[i\].multisample ? gl.Enable : gl.Disable)(GL_MULTISAMPLE)/gl.Enable(GL_MULTISAMPLE)/; s/(multisample ? gl.Enable : gl.Disable)(GL_MULTISAMPLE)/gl.Enable(GL_MULTISAMPLE)/' cross/$v.c > q.c; gcc -O2 -o q q.c -lEGL
+            echo "=== $v rule, with multisampling on everywhere: the crossing cases must fail"; ./q | grep -E 'crossing|cases failed' || true
+            python3 cross/spoil.py < cross/$v.c > q.c; gcc -O2 $w -o q q.c -lEGL
+            echo "=== $v rule, each sample has its own depth"; ./q | grep -E 'crossing|cases failed' || true
+          done
