@@ -263,8 +263,6 @@ main(void)
    printf("%s\n", agx_chip_name(chip));
    for (unsigned s = 0; s < ARRAY_SIZE(samples); ++s) {
       const unsigned count = samples[s].count;
-      /* The M6 profile draws only some shaders with more than one sample. */
-      const bool skip = agx_chip_is_agx3d(chip) && count > 1;
       const struct pipe_resource template = {
          .target = PIPE_TEXTURE_2D,
          .format = PIPE_FORMAT_R8G8B8A8_UNORM,
@@ -278,10 +276,6 @@ main(void)
       };
       targets[s] = screen->resource_create(screen, &template);
       CHECK(targets[s]);
-      if (skip) {
-         printf("skip %ux\n", count);
-         continue;
-      }
       const struct pipe_framebuffer_state fb = {
          .width = SIZE,
          .height = SIZE,
