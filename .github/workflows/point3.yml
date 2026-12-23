@@ -32,32 +32,16 @@ jobs:
           export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
           meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
           b=$PWD/build
-          mapfile -t near < <(meson test -C build --list 2>/dev/null | sed 's/.* \/ //' | grep -E 'point-coord|unused-varyings|raster-state|hal300|shade-model|agx3_graphics|viewport-edge|noop-gl|packing|uvs' | sort -u)
+          mapfile -t near < <(meson test -C build --list 2>/dev/null | sed 's/^.*mesa://; s/^.* \/ //' | grep -E 'point-coord|unused-varyings|raster-state|hal300|shade-model|agx3_graphics|viewport-edge|noop-gl|packing|uvs' | sort -u)
+          mapfile -t pc < <(printf '%s\n' "${near[@]}" | grep point-coord); [ ${#pc[@]} = 4 ]
           echo "=== all three fixes: ${#near[@]} tests"
-          meson test -C build --timeout-multiplier 3 "${near[@]}" 2>&1 | grep -vE '^\[|^ninja|^$' | tail -60 || true
-          one() { meson test -C build --timeout-multiplier 3 --verbose "$@" 2>&1 | grep -E 'not drawn|object type|comes from|CHECK|test-agx-point-coord|Unhandled| (OK|FAIL|ERROR|TIMEOUT) |^(Ok|Fail)' || true; }
-          mapfile -t pc < <(printf '%s\n' "${near[@]}" | grep point-coord)
-          echo "=== point-coord with all"; one "${pc[@]}"
+          meson test -C build --timeout-multiplier 3 "${near[@]}" > all.txt 2>&1 || true
+          grep -E ' (OK|FAIL|ERROR|TIMEOUT|SKIP) ?|^(Ok|Expected Fail|Fail|Skipped|Timeout)' all.txt; grep -qE '^Ok: +[1-9]' all.txt
+          one() { meson test -C build --timeout-multiplier 3 --verbose "${pc[@]}" > one.txt 2>&1 || true; grep -E 'not drawn|object type|comes from|test-agx-point-coord.c|Unhandled| (OK|FAIL|ERROR|TIMEOUT) |^(Ok|Fail)' one.txt; }
+          echo "=== point-coord with all"; one
           echo "=== point-coord without the origin fix"
-          git show $B:src/gallium/drivers/aurora/agx_state.c > src/gallium/drivers/aurora/agx_state.c; one "${pc[@]}"
+          git show $B:src/gallium/drivers/aurora/agx_state.c > src/gallium/drivers/aurora/agx_state.c; one
           echo "=== point-coord with the M5 path as before"
-          git show $WIP:src/gallium/drivers/aurora/agx_state.c > src/gallium/drivers/aurora/agx_state.c; one "${pc[@]}"
+          git show $WIP:src/gallium/drivers/aurora/agx_state.c > src/gallium/drivers/aurora/agx_state.c; one
           echo "=== point-coord without the sprite mask in the analysis"
-          git checkout -q -- src/gallium/drivers/aurora/agx_state.c; git show $WIP:src/compiler/nir/nir_divergence_analysis.c > src/compiler/nir/nir_divergence_analysis.c; one "${pc[@]}"
-          git checkout -q -- src; git status --short | head -3
-          echo "=== programs with all three"
-          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)(libasahi_noop_drm_shim\.so|libEGL[^/]*\.so[.0-9]*|libgallium[^/]*\.so|libgbm\.so[.0-9]*|dri_gbm\.so)$' | sort -u > want.txt
-          ninja -C build $(cat want.txt) 2>&1 | tail -1
-          dnf install -y -q libglvnd-devel gcc >/dev/null 2>&1 || true
-          gcc -O2 -o gl kit/pointcoord/gl.c -lEGL
-          mkdir lib; cp -L $b/src/egl/libEGL_mesa.so.0.0.0 lib/libEGL_mesa.so.0; cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/; cp -L $b/src/gbm/libgbm.so.1.0.0 lib/libgbm.so.1
-          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
-          mapfile -t names < <(grep -oE '^   \{"[^"]*' kit/pointcoord/gl.c | cut -c6-)
-          for g in g13g g15g g16g g17p g17g-compile-only g17s g18g; do
-            echo "=== $g"
-            for c in "${names[@]}"; do
-              LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json \
-                ASAHI_SHIM_CHIP=$g ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 ASAHI_GL_NOOP_SHIM=1 MESA_SHADER_CACHE_DISABLE=true timeout 60 ./gl "$c" > out.txt 2>&1 && e=0 || e=$?
-              printf '  %-52s %s\n' "$c" "$(awk '/error|refus|exceeds|[Aa]ssert/ {if (!($0 in s)) print "<<< " substr($0, 1, 230); s[$0] = 1}' out.txt | tr '\n' ' ')$([ $e -gt 1 ] && echo " exit $e" || true)"
-            done
-          done
+          git checkout -q -- src/gallium/drivers/aurora/agx_state.c; git show $WIP:src/compiler/nir/nir_divergence_analysis.c > src/compiler/nir/nir_divergence_analysis.c; one
