@@ -262,7 +262,7 @@ test(unsigned i, unsigned samples, GLuint fetch)
    draw(&many, i);
    read(&one, want);
 
-   unsigned drawn = 0, lost = 0, wrong = 0;
+   unsigned drawn = 0, wrong = 0;
    for (unsigned s = 0; s < samples; ++s) {
       gl.BindFramebuffer(GL_FRAMEBUFFER, copy.fbo);
       gl.UseProgram(fetch);
@@ -283,18 +283,20 @@ test(unsigned i, unsigned samples, GLuint fetch)
          bool same = true;
          for (unsigned c = 0; c < 4; ++c)
             same &= abs(a[c] - b[c]) <= 1;
-         const bool filled = memcmp(a, empty, 4);
-         drawn += filled;
+         drawn += !!memcmp(a, empty, 4);
          wrong += !same;
-         lost += filled && !memcmp(b, empty, 4);
       }
    }
    CHECK(gl.GetError() == GL_NO_ERROR);
-   /* A picture that is empty in both images shows nothing. */
+   /* Each case draws on a part of the image and leaves the rest as it was
+    * cleared. Without both parts in the image with one sample, nothing has
+    * arrived there, and then an equal picture proves nothing. */
+   const bool usable = drawn && drawn < samples * SIZE * SIZE;
    const bool ok =
-      drawn && (cases[i].smooth ? wrong && lost < drawn / 10 : !wrong);
-   printf("%s %ux %-26s %6u samples drawn, %6u different, %6u of them lost\n",
-          ok ? "PASS" : "FAIL", samples, cases[i].name, drawn, wrong, lost);
+      usable && (cases[i].smooth ? wrong && wrong < drawn / 10 : !wrong);
+   printf("%s %ux %-26s %6u samples drawn, %6u different%s\n",
+          ok ? "PASS" : "FAIL", samples, cases[i].name, drawn, wrong,
+          usable ? "" : ", nothing to compare with");
    fflush(stdout);
    delete_image(&one);
    delete_image(&copy);
