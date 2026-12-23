@@ -26,7 +26,7 @@ parts=$(ls parts); total=$(wc -w <<< "$parts"); child='' stop=''
 trap 'stop="ended from outside"' TERM INT HUP
 
 # The kernel log since the start of this run: only lines that name a GPU or memory event (the M5 runner's own pattern)
-bad='out of memory|oom[-_ ]kill|killed process [0-9]+ .*total-vm|fail[- ]stop|gpu (fault|timeout|wedged|recovery)|agx.*fault|dart.*fault|firmware (crash|panic)|channel .* timed out|device wedged|no (completion-)?stamp progress|GPU work of a client failed|fw event tag=|refused (a )?submission|deadline exceeded|fw event ([0-9]+ w=|fault_info=|conflicting)|kick timeout site=|channel error (engine=|ack)|ContextKill of the timed|recovery (gen|record)|GPU firmware [(]|GPU cores still on|watchdog gave up|fault_info='
+bad='out of memory|oom[-_ ]kill|killed process [0-9]+ .*total-vm|fail[- ]stop|gpu (fault|timeout|wedged|recovery)|agx.*fault|dart.*fault|firmware (crash|panic)|channel .* timed out|device wedged|no (completion-)?stamp progress|GPU work of a client failed|fw event tag=|refused (a )?submission|deadline exceeded|fw event ([0-9]+ w=|fault_info=|conflicting)|kick timeout site=|channel error (engine=|ack)|ContextKill of the timed|recovery (gen|record)|GPU firmware [(]|GPU cores still on|watchdog gave up|fault_info=|ChannelError|recovery (exceeded|phase)'
 log() { if [[ -n ${KLOG:-} ]]; then cat "$KLOG"; else journalctl -q -k -b --no-pager -o short-monotonic --after-cursor "$cursor"; fi; }   # KLOG: a file instead, to test this script
 events() { log 2>/dev/null | grep -vi 'firmware crash storage' | sed 's/default/dflt/Ig' | grep -iE "$bad"; }
 
