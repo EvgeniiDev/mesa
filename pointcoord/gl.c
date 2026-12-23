@@ -119,7 +119,7 @@ main(int argc, char **argv)
       static unsigned char got[SIZE][SIZE][4];
       gl.ReadPixels(0, 0, SIZE, SIZE, GL_RGBA, GL_UNSIGNED_BYTE, got);
       CHECK(gl.GetError() == GL_NO_ERROR);
-      int wrong = 0;
+      int wrong = 0, flipped = 0;   /* flipped: the same with y counted from the other side */
       for (int y = 0; y < SIZE; ++y) {
          for (int x = 0; x < SIZE; ++x) {
             int p = (x - 8) / 16, sx = (x - 8) % 16, sy = y - 16;
@@ -129,13 +129,16 @@ main(int argc, char **argv)
                want[1] = lower ? (sy + 0.5) / 16 : 1 - (sy + 0.5) / 16;
                want[2] = 0.25 * (p + 1);
             }
-            int bad = 0;
-            for (int k = 0; k < 3; ++k)
-               bad |= abs(got[y][x][k] - (int)((cases[i].need >> k & 1) * want[k] * 255 + 0.5)) > 2;
-            wrong += bad;
+            for (int f = 0; f < 2; ++f) {
+               int bad = 0;
+               for (int k = 0; k < 3; ++k)
+                  bad |= abs(got[y][x][k] - (int)((cases[i].need >> k & 1) * want[k] * 255 + 0.5)) > 2;
+               *(f ? &flipped : &wrong) += bad;
+               want[1] = want[2] > 0 ? 1 - want[1] : 0;
+            }
          }
       }
-      printf("%s %s: %d pixels wrong\n", wrong ? "FAIL" : "PASS", name, wrong);
+      printf("%s %s: %d pixels wrong%s\n", wrong ? "FAIL" : "PASS", name, wrong, wrong && !flipped ? ", upside down" : "");
       fflush(stdout);
       failed += wrong > 0;
       ++count;

@@ -7,20 +7,21 @@ permissions:
   contents: read
 env:
   BEFORE: f84f03801db342d39e6f7297b4ccba018be15cd4
-  AFTER: 467edce978e012b2cbad262611a0fcb494e5bc4d
+  AFTER: d26292c70df5b72b329ffd9f4015a4492fbd6fee
+  ORIGIN: c18d59068aad4a37cff600166bbce780157ac467
 jobs:
   driver:
     strategy:
       fail-fast: false
       matrix:
-        name: [before, after]
+        name: [before, after, origin]
     name: driver ${{ matrix.name }}
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with: { ref: "${{ matrix.name == 'before' && env.BEFORE || env.AFTER }}", path: src, persist-credentials: false }
+        with: { ref: "${{ matrix.name == 'before' && env.BEFORE || matrix.name == 'after' && env.AFTER || env.ORIGIN }}", path: src, persist-credentials: false }
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache
@@ -63,25 +64,28 @@ jobs:
           dnf install -y -q binutils libglvnd-devel libglvnd-egl zstd systemd gcc glslang vulkan-headers vulkan-loader-devel mesa-dri-drivers mesa-libEGL mesa-vulkan-drivers >/dev/null 2>&1 || true
           k=pointcoord; mkdir -p kit/$k/src; cp pointcoord/* kit/$k/src/; cd kit
           (cd $k/src; bash mkshaders.sh; gcc -O2 -Wall -o ../gl gl.c -lEGL; gcc -O2 -Wall -o ../vk vk.c -lvulkan)
-          cp -r ../parts/point-driver-before/before ../parts/point-driver-after/{after,lib} $k/; cp ../point/run.sh ../point/README.txt $k/
+          cp -r ../parts/point-driver-before/before ../parts/point-driver-after/{after,lib} ../parts/point-driver-origin/origin $k/; cp ../point/run.sh ../point/README.txt $k/
           echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > $k/lib/egl.json; chmod +x $k/run.sh $k/gl $k/vk
           g=$(readelf -V $k/*/*.so* $k/gl $k/vk | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1 | cut -d_ -f2)
-          sed -i "s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@GLIBC@|$g|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.txt
+          sed -i "s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@ORIGIN@|$ORIGIN|; s|@GLIBC@|$g|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.txt
           ! grep -n '@[A-Z]*@' $k/README.txt
           (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
           tar -I 'zstd -12 -T0' --owner=0 --group=0 --numeric-owner -cf ../$k.tar.zst $k
           # There is no journal in the container: a stand-in that knows a cursor and no lines
           mkdir bin; printf '#!/bin/sh\ncase "$*" in *--show-cursor*) echo "-- cursor: x";; esac\n' > bin/journalctl; chmod +x bin/journalctl; export PATH=$PWD/bin:$PATH
           echo "=== software renderer: everything must be right"
-          cp -r $k soft; for d in before after; do rm soft/$d/*.so*; cp $(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) soft/$d/icd.json; done; find soft/lib -name '*.so*' -delete; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json soft/lib/egl.json
-          sed -i 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/' soft/run.sh; soft/run.sh | grep -v '^###' || echo "exit ${PIPESTATUS[0]}"
+          cp -r $k soft; for d in before after origin; do rm soft/$d/*.so*; cp $(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) soft/$d/icd.json; done; find soft/lib -name '*.so*' -delete; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json soft/lib/egl.json
+          sed -i 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/' soft/run.sh
+          for m in "" risk; do soft/run.sh $m > soft.txt && e=0 || e=$?; grep -v '^###' soft.txt; echo "exit $e"; [ $e = 0 ]; done
+          log() { cat $1/out-point/*/$2/log.txt; }
+          echo "a plain run: $(log soft normal | grep -c '^###') cases"; if log soft normal | grep -E '^### origin|^###.*GL_COORD_REPLACE'; then echo "a plain run draws what it must leave out"; exit 1; else echo "it leaves out the third driver and the sprites"; fi
           shim=$PWD/../parts/point-driver-after/shim/libasahi_noop_drm_shim.so
-          for g in g17s g18g; do
-            echo "=== simulated $g: no picture, but the draws of \"after\" must go out"; rm -rf try; cp -r $k try
-            sed -i "s|env LD_LIBRARY_PATH|env LD_PRELOAD=$shim ASAHI_SHIM_CHIP=$g ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 LD_LIBRARY_PATH|" try/run.sh
-            try/run.sh | grep 'POINT' | grep -v WRONG: || echo "exit ${PIPESTATUS[0]}"
-            for d in before after; do echo "$d, cases with a refusal: $(awk -v d="### $d," 'index($0, "###") == 1 {on = index($0, d) == 1; h = $0} on && /exceeds the native|refused|FEATURE_NOT_PRESENT/ {if (h != p) n++; p = h} END {print n + 0}' try/out-point/*/log.txt)"; done
-          done
+          sim() {   # chip, mode
+            local n=$1${2:+-$2} d; cp -r $k $n; sed -i "s|env LD_LIBRARY_PATH|env LD_PRELOAD=$shim ASAHI_SHIM_CHIP=$1 ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 LD_LIBRARY_PATH|" $n/run.sh
+            { echo "=== simulated $n: no picture, but the draws of the fixed drivers must go out"; $n/run.sh ${2:-} | grep 'POINT' | grep -v WRONG: | head -4 || true
+              for d in before after origin; do echo "$d: $(cat $n/out-point/*/*/log.txt | grep -c "^### $d,") cases, refused $(cat $n/out-point/*/*/log.txt | awk -v d="### $d," 'index($0, "###") == 1 {on = index($0, d) == 1; h = $0} on && /exceeds the native|refused|FEATURE_NOT_PRESENT/ {if (h != p) n++; p = h} END {print n + 0}')"; done; } > $n.txt 2>&1
+          }
+          for g in g15s g17p g17s g18g; do sim $g & sim $g risk & done; wait; cat g*.txt
           cd ..; ls -la $k.tar.zst; sha256sum $k.tar.zst; cat kit/$k/README.txt; ls kit/$k kit/$k/lib
       - uses: actions/upload-artifact@v4
         with: { name: pointcoord-kit, path: pointcoord.tar.zst, compression-level: 0, retention-days: 90 }
