@@ -893,6 +893,32 @@ TEST(ShaderProfile, SampledOffsetsRespectBothAllocatedAdds)
    }
 }
 
+TEST(ShaderProfile, G18GSpacesSampleOffsets)
+{
+   G18GProgram p(MESA_SHADER_FRAGMENT);
+   agx_builder *b = p.b;
+   auto reg = [](unsigned n, unsigned channels = 1) {
+      agx_index r = agx_register(n, AGX_SIZE_32);
+      r.channels_m1 = channels - 1;
+      return r;
+   };
+   agx_instr *sample = agx_texture_sample_to(
+      b, reg(8, 2), reg(4, 2), agx_zero(), agx_zero(), agx_zero(), agx_zero(),
+      agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 3, false, false, false,
+      AGX_GATHER_NONE, false);
+   agx_instr *x = agx_fadd_to(b, reg(12), reg(16), reg(10));
+   agx_instr *y = agx_fadd_to(b, reg(14), reg(8), reg(18));
+   agx_instr *independent = agx_fadd_to(b, reg(22), reg(24), reg(26));
+   agx_fadd_to(b, reg(28), reg(14), reg(12));
+   agx_stop(b);
+
+   agx3_space_reads_after_ra(p.ctx);
+   EXPECT_EQ(agx_next_op(sample), independent);
+   EXPECT_EQ(agx_next_op(independent), x);
+   EXPECT_EQ(agx_next_op(x), y);
+   p.encode();
+}
+
 TEST(ShaderProfile, MaterialIndexMustBeIndependent)
 {
    enum Case { Pair, FromSplit, FromSelect, Coherent, OtherBase, Store, Staged };

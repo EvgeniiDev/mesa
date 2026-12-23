@@ -19997,7 +19997,7 @@ agx3_space_reads_after_ra(agx_context *ctx)
    if (material || light)
       agx3_space_allocated_reads(ctx, material ? 6 : 3);
 
-   if (ctx->stage == MESA_SHADER_FRAGMENT && !agx_is_g18g(&ctx->key->dev))
+   if (ctx->stage == MESA_SHADER_FRAGMENT)
       agx3_space_sample_offsets(ctx);
 
    /* A group has a fetch of three channels. G18G only encodes fetches of one
