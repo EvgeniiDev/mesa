@@ -125,11 +125,12 @@ batch_data(struct agx_batch *batch, uint64_t address, size_t size)
 }
 
 /* On M1 and M2, the bit is in one of the records that the stream points to. A
- * draw leaves out those that stay the same. */
+ * draw leaves out those that stay the same, so one after the first may have
+ * none at all. */
 static void
 read_records(struct agx_batch *batch, const uint8_t *cur)
 {
-   bool any = false;
+   bool any = batch->draws > 1;
    while (cur < batch->vdm.current) {
       uint32_t word;
       memcpy(&word, cur, sizeof(word));
