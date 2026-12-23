@@ -5539,8 +5539,11 @@ static bool hk_m5_image_is_attachment(const struct hk_rendering_state *render,
 static bool hk_m5_image_aliases_attachment(const struct hk_rendering_state *render,
                                            const struct vk_image *image);
 
+/* `before` is what the barriers of earlier commands order. */
 static void
-hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd, const char *what,
+hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd,
+                          const struct hk_pass_merge_order *before,
+                          const char *what,
                           VkPipelineStageFlags2 src, VkAccessFlags2 src_access,
                           VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access,
                           bool buffer, bool transition,
@@ -5581,15 +5584,16 @@ hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd, const char *what,
               VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
               VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
       m->color_att_src = true;
-   if (hk_m5_pass_merge_non_local_src(src, dst))
-      m->non_local_src = true;
    hk_pass_merge_note_att_avail_chain(
       &m->att_available, &m->att_local_avail_stages, &m->chain, src, src_access,
       dst, dst_access, buffer, orig_transition, unrelated_local_image,
       external_image, true, true);
 
-   switch (hk_m5_pass_merge_dependency(src, dst, dst_access, buffer,
-                                       transition)) {
+   /* Only host tests have a valid candidate without a stream. */
+   const bool wrote_memory = m->cs && m->cs->m5_shader_writes_memory;
+   switch (hk_pass_merge_order_barrier(before, &m->order, src, dst, dst_access,
+                                       buffer, transition, wrote_memory,
+                                       &m->non_local_src)) {
    case HK_M5_MERGE_DEP_LOCAL:
       return;
    case HK_M5_MERGE_DEP_ORDERED:
@@ -5617,25 +5621,26 @@ void
 hk_m5_pass_merge_barrier(struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info)
 {
+   const struct hk_pass_merge_order before = cmd->pass_merge.order;
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      hk_m5_pass_merge_classify(cmd, "memory", b->srcStageMask,
+      hk_m5_pass_merge_classify(cmd, &before, "memory", b->srcStageMask,
                                 b->srcAccessMask, b->dstStageMask,
                                 b->dstAccessMask, false, false, NULL);
    }
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
       hk_m5_pass_merge_classify(
-         cmd, "buffer", b->srcStageMask, b->srcAccessMask, b->dstStageMask,
-         b->dstAccessMask, true,
+         cmd, &before, "buffer", b->srcStageMask, b->srcAccessMask,
+         b->dstStageMask, b->dstAccessMask, true,
          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex, NULL);
    }
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
       VK_FROM_HANDLE(vk_image, image, b->image);
       hk_m5_pass_merge_classify(
-         cmd, "image", b->srcStageMask, b->srcAccessMask, b->dstStageMask,
-         b->dstAccessMask, false,
+         cmd, &before, "image", b->srcStageMask, b->srcAccessMask,
+         b->dstStageMask, b->dstAccessMask, false,
          b->oldLayout != b->newLayout ||
             b->srcQueueFamilyIndex != b->dstQueueFamilyIndex,
          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ? NULL : image);
@@ -5758,12 +5763,15 @@ hk_m5_attachments_exclude_descriptors(const struct hk_cmd_buffer *cmd,
  * An ordered continuation (HK_M5_MERGE_DEP_ORDERED) is memory-equivalent to
  * the two instances when:
  *
- *  - the first instance's stream wrote no memory but its attachments: no
- *    graphics program in it writes external memory (storage buffers and
- *    images, atomics, transform feedback), and it has no pre/post-graphics
- *    streams (hk_m5_pass_merge_refusal()). The second instance's vertex
- *    work, which the tile pass runs before the first instance's fragment
- *    work, then reads what it would have read after it;
+ *  - the work the second instance is ordered after wrote no memory but its
+ *    attachments: no graphics program in it writes external memory (storage
+ *    buffers and images, atomics, transform feedback), and the first
+ *    instance's stream has no pre/post-graphics streams
+ *    (hk_m5_pass_merge_refusal()). The second instance's vertex work, which
+ *    the tile pass runs before the first instance's fragment work, then reads
+ *    what it would have read after it. An earlier instance in the stream may
+ *    write memory if no dependency starts at it
+ *    (hk_pass_merge_order::after_write);
  *  - the second instance writes no memory but its attachments either, so
  *    nothing the first instance reads can change under it; every draw of the
  *    continuation is checked (hk_m5_ordered_draw_hazard()) and the stream
@@ -5947,14 +5955,14 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
                       const struct hk_pass_merge_pass_desc *prev_desc,
                       const struct hk_pass_merge_pass_desc *next_desc,
                       const struct hk_rendering_state *prev,
-                      const struct hk_cs *cs, bool att_available,
+                      bool att_available,
                       const struct vk_image *const *ordered_att_imgs,
                       uint8_t ordered_att_img_count,
                       uint64_t ordered_att_bloom, bool *layout_proof_out)
 {
    const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
 
-   if (cs->m5_shader_writes_memory)
+   if (cmd->pass_merge.order.after_write)
       return "first instance writes memory";
    if (cmd->state.gfx.xfb_enabled)
       return "transform feedback";
@@ -6081,6 +6089,7 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
       prev_cs->m5_att_available = dc.saved_m5_att_available;
       prev_cs->m5_att_local_avail_stages = dc.saved_m5_att_local_avail_stages;
       prev_cs->m5_chain = dc.saved_m5_chain;
+      prev_cs->m5_order = dc.saved_m5_order;
       prev_cs->m5_layout_proof = dc.saved_m5_layout_proof;
       prev_cs->m5_ordered_att_bloom = dc.saved_m5_ordered_att_bloom;
       prev_cs->m5_ordered_alias_gen = dc.saved_m5_ordered_alias_gen;
@@ -6496,7 +6505,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       why = any_resolve
                ? "resolve"
                : hk_m5_ordered_refusal(cmd, &prev_desc, &next_desc_ordered,
-                                       prev, cs, att_available,
+                                       prev, att_available,
                                        ordered_att_imgs, ordered_att_img_count,
                                        ordered_att_bloom, &layout_proof);
       if (why) {
@@ -6682,6 +6691,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       dc->saved_m5_att_available = cs->m5_att_available;
       dc->saved_m5_att_local_avail_stages = cs->m5_att_local_avail_stages;
       dc->saved_m5_chain = cs->m5_chain;
+      dc->saved_m5_order = cs->m5_order;
       dc->saved_m5_layout_proof = cs->m5_layout_proof;
       dc->saved_m5_ordered_att_bloom = cs->m5_ordered_att_bloom;
       dc->saved_m5_ordered_alias_gen = cs->m5_ordered_alias_gen;
@@ -6749,6 +6759,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    cs->m5_att_available = att_available;
    cs->m5_att_local_avail_stages |= m->att_local_avail_stages;
    hk_pass_merge_chain_append(&cs->m5_chain, &m->chain);
+   cs->m5_order = m->order;
    cs->m5_layout_proof = layout_proof;
    cs->m5_ordered_att_bloom = ordered_att_bloom;
    cs->m5_ordered_alias_gen = ordered_alias_gen;
@@ -8422,6 +8433,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    /* The preceding suspended instance may have written storage memory. */
    render->barrier_shader_writes =
       (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0;
+   if (render->barrier_shader_writes)
+      hk_note_render_stores(cmd);
    render->area = pRenderingInfo->renderArea;
    render->view_mask = pRenderingInfo->viewMask;
    render->layer_count = pRenderingInfo->layerCount;
@@ -9324,7 +9337,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
       render->color_att[i].clear = true;
 
-      static_assert(sizeof(render->color_att[i].clear_colour) ==
+      STATIC_ASSERT(sizeof(render->color_att[i].clear_colour) ==
                     sizeof(att_info->clearValue));
       memcpy(render->color_att[i].clear_colour, &att_info->clearValue,
              sizeof(att_info->clearValue));
@@ -9690,6 +9703,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
     * (hk_g17p_zls_portion_loads()). */
    const bool suspending_pass =
       (render->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
+   cmd->state.render_suspended = suspending_pass;
    const VkImageAspectFlags zls_elided =
       render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
 
@@ -10041,6 +10055,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       merge->color_att_src = false;
       merge->att_local_avail_stages = cs->m5_att_local_avail_stages;
       hk_pass_merge_chain_reset(&merge->chain);
+      merge->order = cs->m5_order;
       merge->valid = true;
    }
    const bool rpack_cs_alive =
@@ -11096,6 +11111,17 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    /* TODO: Optimize out? */
    params.xfb_any_overflow = AGX_SCRATCH_PAGE_ADDRESS;
 
+   /* The GPU writes the vertex outputs, counts and indices of a direct draw to
+    * memory allocated when the draw is recorded, and the render reads them: the
+    * rasterization variant runs the geometry shader again. If the command
+    * buffer may be pending twice at once, one submission must not write them
+    * while another still draws. Make the pass a user of the geometry heap, as
+    * the passes of indirect draws are: submissions that use the same heap slot
+    * wait for each other (hk_sync_heap_slot_used()).
+    */
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+      hk_heap(cmd);
+
    /* Calculate input primitive count for direct draws, and allocate the vertex
     * & count buffers. GPU calculates and allocates for indirect draws.
     */
@@ -11808,7 +11834,6 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       /* Transform feedback and various queries require extra dispatching,
        * determine if we need that here.
        */
-      struct hk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
       const bool xfb = main->info.gs.xfb;
 
       if (gs->is_passthrough && !xfb) {
@@ -15996,11 +16021,11 @@ hk_update_fast_linked(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
 static enum agx_polygon_mode
 translate_polygon_mode(VkPolygonMode vk_mode)
 {
-   static_assert((enum agx_polygon_mode)VK_POLYGON_MODE_FILL ==
+   STATIC_ASSERT((enum agx_polygon_mode)VK_POLYGON_MODE_FILL ==
                  AGX_POLYGON_MODE_FILL);
-   static_assert((enum agx_polygon_mode)VK_POLYGON_MODE_LINE ==
+   STATIC_ASSERT((enum agx_polygon_mode)VK_POLYGON_MODE_LINE ==
                  AGX_POLYGON_MODE_LINE);
-   static_assert((enum agx_polygon_mode)VK_POLYGON_MODE_POINT ==
+   STATIC_ASSERT((enum agx_polygon_mode)VK_POLYGON_MODE_POINT ==
                  AGX_POLYGON_MODE_POINT);
 
    assert(vk_mode <= VK_POLYGON_MODE_POINT);
@@ -16010,18 +16035,18 @@ translate_polygon_mode(VkPolygonMode vk_mode)
 static enum agx_zs_func
 translate_compare_op(VkCompareOp vk_mode)
 {
-   static_assert((enum agx_zs_func)VK_COMPARE_OP_NEVER == AGX_ZS_FUNC_NEVER);
-   static_assert((enum agx_zs_func)VK_COMPARE_OP_LESS == AGX_ZS_FUNC_LESS);
-   static_assert((enum agx_zs_func)VK_COMPARE_OP_EQUAL == AGX_ZS_FUNC_EQUAL);
-   static_assert((enum agx_zs_func)VK_COMPARE_OP_LESS_OR_EQUAL ==
+   STATIC_ASSERT((enum agx_zs_func)VK_COMPARE_OP_NEVER == AGX_ZS_FUNC_NEVER);
+   STATIC_ASSERT((enum agx_zs_func)VK_COMPARE_OP_LESS == AGX_ZS_FUNC_LESS);
+   STATIC_ASSERT((enum agx_zs_func)VK_COMPARE_OP_EQUAL == AGX_ZS_FUNC_EQUAL);
+   STATIC_ASSERT((enum agx_zs_func)VK_COMPARE_OP_LESS_OR_EQUAL ==
                  AGX_ZS_FUNC_LEQUAL);
-   static_assert((enum agx_zs_func)VK_COMPARE_OP_GREATER ==
+   STATIC_ASSERT((enum agx_zs_func)VK_COMPARE_OP_GREATER ==
                  AGX_ZS_FUNC_GREATER);
-   static_assert((enum agx_zs_func)VK_COMPARE_OP_NOT_EQUAL ==
+   STATIC_ASSERT((enum agx_zs_func)VK_COMPARE_OP_NOT_EQUAL ==
                  AGX_ZS_FUNC_NOT_EQUAL);
-   static_assert((enum agx_zs_func)VK_COMPARE_OP_GREATER_OR_EQUAL ==
+   STATIC_ASSERT((enum agx_zs_func)VK_COMPARE_OP_GREATER_OR_EQUAL ==
                  AGX_ZS_FUNC_GEQUAL);
-   static_assert((enum agx_zs_func)VK_COMPARE_OP_ALWAYS == AGX_ZS_FUNC_ALWAYS);
+   STATIC_ASSERT((enum agx_zs_func)VK_COMPARE_OP_ALWAYS == AGX_ZS_FUNC_ALWAYS);
 
    assert(vk_mode <= VK_COMPARE_OP_ALWAYS);
    return (enum agx_zs_func)vk_mode;
@@ -16030,21 +16055,21 @@ translate_compare_op(VkCompareOp vk_mode)
 static enum agx_stencil_op
 translate_stencil_op(VkStencilOp vk_op)
 {
-   static_assert((enum agx_stencil_op)VK_STENCIL_OP_KEEP ==
+   STATIC_ASSERT((enum agx_stencil_op)VK_STENCIL_OP_KEEP ==
                  AGX_STENCIL_OP_KEEP);
-   static_assert((enum agx_stencil_op)VK_STENCIL_OP_ZERO ==
+   STATIC_ASSERT((enum agx_stencil_op)VK_STENCIL_OP_ZERO ==
                  AGX_STENCIL_OP_ZERO);
-   static_assert((enum agx_stencil_op)VK_STENCIL_OP_REPLACE ==
+   STATIC_ASSERT((enum agx_stencil_op)VK_STENCIL_OP_REPLACE ==
                  AGX_STENCIL_OP_REPLACE);
-   static_assert((enum agx_stencil_op)VK_STENCIL_OP_INCREMENT_AND_CLAMP ==
+   STATIC_ASSERT((enum agx_stencil_op)VK_STENCIL_OP_INCREMENT_AND_CLAMP ==
                  AGX_STENCIL_OP_INCR_SAT);
-   static_assert((enum agx_stencil_op)VK_STENCIL_OP_DECREMENT_AND_CLAMP ==
+   STATIC_ASSERT((enum agx_stencil_op)VK_STENCIL_OP_DECREMENT_AND_CLAMP ==
                  AGX_STENCIL_OP_DECR_SAT);
-   static_assert((enum agx_stencil_op)VK_STENCIL_OP_INVERT ==
+   STATIC_ASSERT((enum agx_stencil_op)VK_STENCIL_OP_INVERT ==
                  AGX_STENCIL_OP_INVERT);
-   static_assert((enum agx_stencil_op)VK_STENCIL_OP_INCREMENT_AND_WRAP ==
+   STATIC_ASSERT((enum agx_stencil_op)VK_STENCIL_OP_INCREMENT_AND_WRAP ==
                  AGX_STENCIL_OP_INCR_WRAP);
-   static_assert((enum agx_stencil_op)VK_STENCIL_OP_DECREMENT_AND_WRAP ==
+   STATIC_ASSERT((enum agx_stencil_op)VK_STENCIL_OP_DECREMENT_AND_WRAP ==
                  AGX_STENCIL_OP_DECR_WRAP);
 
    return (enum agx_stencil_op)vk_op;
@@ -16336,7 +16361,7 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
-   static_assert(AGX_SCISSOR_LENGTH ==
+   STATIC_ASSERT(AGX_SCISSOR_LENGTH ==
                  AGX_PPP_HAL300_SCISSOR_RECORD_LENGTH);
 
    /* We always need at least 1 viewport for the hardware. With rasterizer
@@ -16476,8 +16501,8 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 static enum agx_object_type
 translate_object_type(enum mesa_prim topology)
 {
-   static_assert(MESA_PRIM_LINES < MESA_PRIM_LINE_STRIP);
-   static_assert(MESA_PRIM_TRIANGLES >= MESA_PRIM_LINE_STRIP);
+   STATIC_ASSERT(MESA_PRIM_LINES < MESA_PRIM_LINE_STRIP);
+   STATIC_ASSERT(MESA_PRIM_TRIANGLES >= MESA_PRIM_LINE_STRIP);
 
    if (topology == MESA_PRIM_POINTS)
       return AGX_OBJECT_TYPE_POINT_SPRITE_UV01;
@@ -16511,9 +16536,9 @@ translate_hw_primitive_topology(enum mesa_prim prim)
 static inline enum agx_vdm_vertex
 translate_vdm_vertex(unsigned vtx)
 {
-   static_assert(AGX_VDM_VERTEX_0 == 0);
-   static_assert(AGX_VDM_VERTEX_1 == 1);
-   static_assert(AGX_VDM_VERTEX_2 == 2);
+   STATIC_ASSERT(AGX_VDM_VERTEX_0 == 0);
+   STATIC_ASSERT(AGX_VDM_VERTEX_1 == 1);
+   STATIC_ASSERT(AGX_VDM_VERTEX_2 == 2);
 
    assert(vtx <= 2);
    return vtx;
@@ -16522,9 +16547,9 @@ translate_vdm_vertex(unsigned vtx)
 static inline enum agx_ppp_vertex
 translate_ppp_vertex(unsigned vtx)
 {
-   static_assert(AGX_PPP_VERTEX_0 == 0 + 1);
-   static_assert(AGX_PPP_VERTEX_1 == 1 + 1);
-   static_assert(AGX_PPP_VERTEX_2 == 2 + 1);
+   STATIC_ASSERT(AGX_PPP_VERTEX_0 == 0 + 1);
+   STATIC_ASSERT(AGX_PPP_VERTEX_1 == 1 + 1);
+   STATIC_ASSERT(AGX_PPP_VERTEX_2 == 2 + 1);
 
    assert(vtx <= 2);
    return vtx + 1;
@@ -20039,7 +20064,7 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
              ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS : 0) +
          (sw_vs->info.agx3_gen1_fragment_rq ? 168 : 0);
 
-      static_assert(sizeof(key->prolog.component_mask) ==
+      STATIC_ASSERT(sizeof(key->prolog.component_mask) ==
                     sizeof(sw_vs->info.vs.attrib_components_read));
       BITSET_COPY(key->prolog.component_mask,
                   sw_vs->info.vs.attrib_components_read);
@@ -21570,7 +21595,7 @@ hk_agx2_pack_vertex_state(struct hk_cmd_buffer *cmd, const struct hk_shader *vs)
       .counts = vs->counts,
       .outputs = vs->info.uvs.vdm,
    };
-   static_assert(sizeof(state) ==
+   STATIC_ASSERT(sizeof(state) ==
                  ALIGN_POT(AGX_VDM_STATE_LENGTH +
                            AGX_VDM_STATE_VERTEX_SHADER_WORD_0_LENGTH +
                            AGX_VDM_STATE_VERTEX_SHADER_WORD_1_LENGTH +
@@ -22427,7 +22452,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               dyn->rs.depth_bias.representation);
       uint8_t record[AGX_DEPTH_BIAS_LENGTH];
 
-      static_assert(AGX_DEPTH_BIAS_LENGTH ==
+      STATIC_ASSERT(AGX_DEPTH_BIAS_LENGTH ==
                     AGX_PPP_HAL300_DEPTH_BIAS_RECORD_LENGTH);
       if (agx_chip_command_stream_generation(dev->dev.chip) ==
           AGX_CS_GENERATION_HAL300) {
@@ -23931,6 +23956,56 @@ hk_conservative_clip_halfplane(nir_builder *b, nir_variable *in_arr,
    nir_pop_loop(b, NULL);
 }
 
+/* The number of components of a varying slot of the input vertices, which have
+ * the cull distances packed behind the clip distances. */
+static unsigned
+hk_conservative_components(const struct poly_passthrough_gs_key *key,
+                           unsigned loc)
+{
+   assert(loc != VARYING_SLOT_CULL_DIST0 && loc != VARYING_SLOT_CULL_DIST1);
+   if (loc != VARYING_SLOT_CLIP_DIST0 && loc != VARYING_SLOT_CLIP_DIST1)
+      return key->output_components[loc];
+
+   const unsigned words =
+      key->clip_distance_array_size + key->cull_distance_array_size;
+   return MIN2(words - 4 * (loc - VARYING_SLOT_CLIP_DIST0), 4);
+}
+
+/* The output component for one of those. The geometry shader leaves the clipper
+ * no distances, so agx_nir_separate_cull_distances() cannot tell the arrays in
+ * its outputs apart. Put the cull distances in their own slots here. */
+static unsigned
+hk_conservative_output_slot(const struct poly_passthrough_gs_key *key,
+                            unsigned loc, unsigned *component)
+{
+   if (loc != VARYING_SLOT_CLIP_DIST0 && loc != VARYING_SLOT_CLIP_DIST1)
+      return loc;
+
+   const unsigned word = 4 * (loc - VARYING_SLOT_CLIP_DIST0) + *component;
+   if (word < key->clip_distance_array_size)
+      return loc;
+
+   const unsigned i = word - key->clip_distance_array_size;
+   *component = i % 4;
+   return VARYING_SLOT_CULL_DIST0 + i / 4;
+}
+
+static uint64_t
+hk_conservative_outputs_written(const struct poly_passthrough_gs_key *key,
+                                uint64_t outputs)
+{
+   uint64_t written = 0;
+   u_foreach_bit64(loc, outputs) {
+      const unsigned comps = hk_conservative_components(key, loc);
+      for (unsigned c = 0; c < comps; ++c) {
+         unsigned component = c;
+         written |=
+            BITFIELD64_BIT(hk_conservative_output_slot(key, loc, &component));
+      }
+   }
+   return written;
+}
+
 static void
 hk_conservative_emit_vertex(nir_builder *b,
                             const struct poly_passthrough_gs_key *key,
@@ -23942,7 +24017,6 @@ hk_conservative_emit_vertex(nir_builder *b,
                             nir_def *b0_nopersp, nir_def *b1_nopersp)
 {
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *one = nir_imm_int(b, 1);
 
    /* A flat output has the value of the provoking vertex of the input triangle
     * at every vertex emitted for it. Input assembly puts that vertex first or
@@ -23950,30 +24024,13 @@ hk_conservative_emit_vertex(nir_builder *b,
    nir_def *provoking_last = nir_i2b(b, nir_load_provoking_last(b));
 
    u_foreach_bit64(loc, outputs) {
-      unsigned adjusted_loc = loc;
-      nir_def *offset = zero;
-      unsigned num_slots = 1;
-      unsigned comps = key->output_components[loc];
-      if (loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST1) {
-         adjusted_loc--;
-         offset = one;
-      }
-      if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
-          adjusted_loc == VARYING_SLOT_CULL_DIST0) {
-         num_slots =
-            key->cull_distance_array_size + key->clip_distance_array_size;
-         comps = (loc > adjusted_loc) ? (num_slots - 4) : MIN2(num_slots, 4);
-      }
-      nir_io_semantics sem = {
-         .location = adjusted_loc,
-         .num_slots = num_slots,
-      };
+      const unsigned comps = hk_conservative_components(key, loc);
       nir_alu_type type =
          (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
 
       nir_def *flat =
          nir_bcsel(b, provoking_last, in_vals[loc][2], in_vals[loc][0]);
-      nir_def *val;
+      nir_def *val, *interp = NULL;
       if (loc == VARYING_SLOT_POS) {
          val = pos_out;
       } else if (loc == VARYING_SLOT_LAYER || loc == VARYING_SLOT_VIEWPORT ||
@@ -23981,20 +24038,26 @@ hk_conservative_emit_vertex(nir_builder *b,
                  nir_alu_type_get_type_size(type) != 32) {
          val = flat;
       } else {
-         nir_def *interp =
-            nir_fadd(b,
-                     nir_fadd(b, nir_fmul(b, in_vals[loc][0], k0),
-                              nir_fmul(b, in_vals[loc][1], k1)),
-                     nir_fmul(b, in_vals[loc][2], k2));
-         nir_def *is_flat = nir_ine_imm(
-            b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
-         val = nir_bcsel(b, is_flat, flat, interp);
+         interp = nir_fadd(b,
+                           nir_fadd(b, nir_fmul(b, in_vals[loc][0], k0),
+                                    nir_fmul(b, in_vals[loc][1], k1)),
+                           nir_fmul(b, in_vals[loc][2], k2));
+         val = flat;
       }
 
       for (unsigned c = 0; c < comps; ++c) {
-         nir_store_output(b, nir_channel(b, val, c), offset,
-                          .io_semantics = sem, .src_type = type,
-                          .component = c);
+         unsigned component = c;
+         const unsigned slot =
+            hk_conservative_output_slot(key, loc, &component);
+         nir_def *channel = nir_channel(b, val, c);
+         if (interp) {
+            nir_def *is_flat = nir_ine_imm(
+               b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(slot)), 0);
+            channel = nir_bcsel(b, is_flat, channel, nir_channel(b, interp, c));
+         }
+         nir_store_output(b, channel, zero, .src_type = type,
+                          .component = component, .io_semantics.location = slot,
+                          .io_semantics.num_slots = 1);
       }
    }
 
@@ -24682,7 +24745,7 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    assert(!key->primitive_id || !(inputs & VARYING_BIT_PRIMITIVE_ID));
 
    s->info.inputs_read = inputs;
-   s->info.outputs_written = outputs;
+   s->info.outputs_written = hk_conservative_outputs_written(key, outputs);
    if (key->vertex_indices)
       s->info.outputs_written |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
    const unsigned weight_slots[2] = {POLY_BARYCENTRIC_SLOT,
@@ -24714,7 +24777,6 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
 
    unsigned step = key->prim == MESA_PRIM_TRIANGLES_ADJACENCY ? 2 : 1;
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *one = nir_imm_int(b, 1);
 
    nir_def *indices = NULL;
    if (key->vertex_indices) {
@@ -25281,26 +25343,7 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
          {
             for (unsigned v = 0; v < 3; ++v) {
                u_foreach_bit64(loc, outputs) {
-                  unsigned adjusted_loc = loc;
-                  nir_def *offset = zero;
-                  unsigned num_slots = 1;
-                  unsigned comps = key->output_components[loc];
-                  if (loc == VARYING_SLOT_CLIP_DIST1 ||
-                      loc == VARYING_SLOT_CULL_DIST1) {
-                     adjusted_loc--;
-                     offset = one;
-                  }
-                  if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
-                      adjusted_loc == VARYING_SLOT_CULL_DIST0) {
-                     num_slots = key->cull_distance_array_size +
-                                 key->clip_distance_array_size;
-                     comps = (loc > adjusted_loc) ? (num_slots - 4)
-                                                  : MIN2(num_slots, 4);
-                  }
-                  nir_io_semantics sem = {
-                     .location = adjusted_loc,
-                     .num_slots = num_slots,
-                  };
+                  const unsigned comps = hk_conservative_components(key, loc);
                   nir_alu_type type = (loc == VARYING_SLOT_POS)
                                          ? nir_type_float32
                                          : key->output_types[loc];
@@ -25310,9 +25353,13 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                                                       nir_imm_int(b, v * step));
                   }
                   for (unsigned c = 0; c < comps; ++c) {
-                     nir_store_output(b, nir_channel(b, val, c), offset,
-                                      .io_semantics = sem, .src_type = type,
-                                      .component = c);
+                     unsigned component = c;
+                     const unsigned slot =
+                        hk_conservative_output_slot(key, loc, &component);
+                     nir_store_output(b, nir_channel(b, val, c), zero,
+                                      .src_type = type, .component = component,
+                                      .io_semantics.location = slot,
+                                      .io_semantics.num_slots = 1);
                   }
                }
                if (indices) {
@@ -26351,8 +26398,10 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    hk_flush_dynamic_state(cmd, cs, draw_id, *draw,
                           ordinary_draw_path || g17p_transformed_path,
                           g17p_native_bind_tail_emitted);
-   cmd->state.gfx.render.barrier_shader_writes |=
-      gfx->shaders_write_memory || gfx->xfb_enabled;
+   if (unlikely(gfx->shaders_write_memory || gfx->xfb_enabled)) {
+      cmd->state.gfx.render.barrier_shader_writes = true;
+      hk_note_render_stores(cmd);
+   }
    return cs;
 }
 
