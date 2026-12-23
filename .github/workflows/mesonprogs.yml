@@ -1,0 +1,23 @@
+name: Meson builds the two programs
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/mesonprogs.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: 8af6180f931b039e9416aecb1abcfc53b90c188c, persist-credentials: false }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          dnf install -y -q libglvnd-devel >/dev/null 2>&1
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true >/dev/null
+          t=$(ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E 'aurora-gl-multisample-[a-z]*$'); echo $t
+          ninja -C build -v $t 2>&1 | cut -c1-400 | tail -20
+          for p in $t; do build/$p list | tail -1; done
