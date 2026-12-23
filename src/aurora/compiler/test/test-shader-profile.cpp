@@ -814,6 +814,48 @@ TEST(ShaderProfile, AllocatedMaterialLoadUsesPhysicalRegisterHoles)
    }
 }
 
+TEST(ShaderProfile, G18GSpacesAllocatedReads)
+{
+   const struct {
+      mesa_shader_stage stage;
+      const uint8_t *module;
+      unsigned limit;
+   } cases[] = {
+      {MESA_SHADER_FRAGMENT, opaque_module, 6},
+      {MESA_SHADER_VERTEX, skin_module, 6},
+      {MESA_SHADER_COMPUTE, light_module, 3},
+      {MESA_SHADER_FRAGMENT, NULL, 0},
+   };
+   for (const auto &c : cases) {
+      SCOPED_TRACE(::testing::Message() << c.stage << "/" << c.limit);
+      G18GProgram p(c.stage, c.module);
+      agx_builder *b = p.b;
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_fadd_to(b, agx_register(28, AGX_SIZE_32),
+                     agx_register(24, AGX_SIZE_32),
+                     agx_register(32, AGX_SIZE_32));
+      }
+      agx_index dest = agx_register(16, AGX_SIZE_32);
+      dest.channels_m1 = 3;
+      agx_instr *load = agx_device_load_to(
+         b, dest, agx_uniform(4, AGX_SIZE_64), agx_register(8, AGX_SIZE_32),
+         AGX_FORMAT_I32, 15, 2, false);
+      agx_fadd_to(b, agx_register(28, AGX_SIZE_32),
+                  agx_register(22, AGX_SIZE_32), agx_register(28, AGX_SIZE_32));
+      agx_stop(b);
+
+      agx3_space_reads_after_ra(p.ctx);
+      unsigned before = 0;
+      agx_foreach_instr_global(p.ctx, I) {
+         if (I == load)
+            break;
+         before += I->op == AGX_OPCODE_FADD;
+      }
+      EXPECT_EQ(before, 8 - c.limit);
+      p.encode();
+   }
+}
+
 TEST(ShaderProfile, SampledOffsetsRespectBothAllocatedAdds)
 {
    for (unsigned mode = 0; mode <= 12; ++mode) {

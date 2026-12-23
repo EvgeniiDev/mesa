@@ -19994,7 +19994,7 @@ agx3_space_reads_after_ra(agx_context *ctx)
    const bool light = ctx->stage == MESA_SHADER_COMPUTE &&
                       profile->kind == AGX_PROFILE_LIGHT;
 
-   if ((material || light) && !agx_is_g18g(&ctx->key->dev))
+   if (material || light)
       agx3_space_allocated_reads(ctx, material ? 6 : 3);
 
    if (ctx->stage == MESA_SHADER_FRAGMENT && !agx_is_g18g(&ctx->key->dev))
