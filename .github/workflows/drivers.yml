@@ -1,0 +1,73 @@
+name: OpenGL depth test drivers
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/drivers.yml']
+permissions:
+  contents: read
+jobs:
+  driver:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: old, ref: 9a8cca6b838dc77b9c9a1b0380f50150864a9213 }
+          - { name: new, ref: c63d9513cb7fea0fb3accdd73f08083bd202b93b }
+    name: driver ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}', path: src, persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-overlay-fc44-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: ccache-overlay-fc44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD/src"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD/src"
+          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=2G CCACHE_NAMESPACE=mesa-overlay
+          ccache --zero-stats
+          meson setup build src --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc --buildtype=release \
+            -Db_ndebug=true -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11
+          t=$SECONDS; meson compile -C build; echo "compile: $((SECONDS - t)) s"; ccache -s
+          DESTDIR="$PWD/stage" meson install -C build --no-rebuild >/dev/null
+          mkdir dist; cp -L stage/usr/lib64/{libEGL_mesa.so.0,libgallium-27.0.0-devel.so,libgbm.so.1} dist/
+          (cd dist && sha256sum *)
+      - uses: actions/upload-artifact@v4
+        with: { name: 'driver-${{ matrix.name }}', path: dist/ }
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: without the repairs, ref: 46449ec3dc20346b05caf67667ce4a13dac3f8ce }
+          - { name: with the repairs, ref: c63d9513cb7fea0fb3accdd73f08083bd202b93b }
+    name: tests ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}', persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          ccache --zero-stats
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11 \
+            -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+          t=$SECONDS
+          meson test -C build --timeout-multiplier 3 --verbose asahi-ppp-hal300-graphics-core \
+            asahi-g17s-hal300-depth-mode asahi-g17s-kernel-hal300-depth-mode asahi-g18g-hal300-depth-mode || echo "TESTS FAILED"
+          echo "took $((SECONDS - t)) s"; ccache -s

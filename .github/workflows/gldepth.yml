@@ -2,6 +2,7 @@ name: OpenGL depth test program
 on:
   push:
     branches: [test/gl-depth-program]
+    paths: [gldepth.c]
 permissions:
   contents: read
 jobs:
