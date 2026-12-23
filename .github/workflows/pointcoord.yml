@@ -1,0 +1,60 @@
+name: gl_PointCoord with other inputs on simulated chips
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/pointcoord.yml']
+permissions:
+  contents: read
+env:
+  REF: f84f03801db342d39e6f7297b4ccba018be15cd4
+jobs:
+  right:
+    name: programs with the software renderers
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: kit, persist-credentials: false }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          dnf install -y -q libglvnd-devel libglvnd-egl mesa-dri-drivers mesa-libEGL mesa-vulkan-drivers vulkan-headers vulkan-loader-devel glslang gcc >/dev/null 2>&1
+          cd kit/pointcoord; bash mkshaders.sh; gcc -O2 -Wall -o gl gl.c -lEGL; gcc -O2 -Wall -o vk vk.c -lvulkan
+          LIBGL_ALWAYS_SOFTWARE=1 ./gl; VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json) ./vk
+  simulated:
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.REF }}', persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { path: kit, persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)(libasahi_noop_drm_shim\.so|libEGL[^/]*\.so[.0-9]*|libgallium[^/]*\.so|libgbm\.so[.0-9]*|dri_gbm\.so|libvulkan_[a-z]*\.so|[a-z_]*devenv_icd[^/]*\.json)$' | sort -u > want.txt; cat want.txt
+          ninja -C build $(cat want.txt) 2>&1 | tail -1
+          dnf install -y -q libglvnd-devel vulkan-headers vulkan-loader-devel glslang gcc >/dev/null 2>&1 || true
+          (cd kit/pointcoord; bash mkshaders.sh; gcc -O2 -o gl gl.c -lEGL; gcc -O2 -o vk vk.c -lvulkan)
+          b=$PWD/build; mkdir lib; cp -L $b/src/egl/libEGL_mesa.so.0.0.0 lib/libEGL_mesa.so.0; cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/; cp -L $b/src/gbm/libgbm.so.1.0.0 lib/libgbm.so.1
+          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
+          icd=$(find $b -name '*devenv_icd*.json' | head -1); echo "$icd"; cat "$icd"
+          for g in g13g g15g g16g g17p g17g-compile-only g17s g17d g18g; do for p in gl vk; do
+            echo "=== $g $p"
+            LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json VK_DRIVER_FILES=$icd \
+              ASAHI_SHIM_CHIP=$g $([ $p = gl ] && echo ASAHI_GL_NOOP_SHIM=1 || echo X=1) ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true \
+              timeout 100 env kit/pointcoord/$p > out.txt 2>&1 || echo "exit $?"
+            # A picture can't be right here. Each line has the messages that came before it.
+            awk '/^(OpenGL|Vulkan):/ {print; next} /^(PASS|FAIL) / {sub(/^(PASS|FAIL) /, ""); sub(/: [0-9]* pixels wrong/, ""); print "  " $0 (m == "" ? "" : "   <<< " substr(m, 1, 260)); m = ""; next} /error|refus|exceeds|warn|[Aa]ssert/ {if (index(m, $0) == 0) m = m $0 " | "} END {if (m != "") print "  at the end <<< " substr(m, 1, 400)}' out.txt
+          done; done
