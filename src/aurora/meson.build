@@ -319,6 +319,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # What a render pass clears but doesn't store survives a split of the pass.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-split-clear',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_split_clear_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Acceleration structure builds share a batch across a barrier unless their
   # memory can have a second address. Both native builders; only the aurora
   # interface of the shim takes host pointers.
@@ -553,6 +568,38 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       depends : [_dev_icd, libvulkan_aurora],
       suite : ['asahi'],
     )
+  endforeach
+
+  # Ray queries in tessellation and geometry shaders: direct and indirect draws
+  # must record on the chips that run these stages with native queries. An M3
+  # launches a compute kernel with a query only on a kernel that reports the
+  # spill launch, as those that report ray queries do. The second test has
+  # arrays of queries.
+  foreach chip : ['g15s', 'g16g', 'g17p']
+    foreach name, options : {
+      'geometry-ray-query' : ['--shim'],
+      'geometry-ray-query-array' : ['--shim', '--arrays'],
+    }
+      test(
+        'hk-' + chip + '-' + name,
+        prog_python,
+        args : [
+          files('../gallium/drivers/aurora/tests/run-shim.py'),
+          libasahi_noop_drm_shim,
+          hk_vulkan_geometry_ray_query,
+          options,
+        ],
+        env : [
+          'ASAHI_SHIM_CHIP=' + chip,
+          'ASAHI_SHIM_G15_TI_SPILL_LAUNCH=1',
+          'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+          'MESA_SHADER_CACHE_DISABLE=true',
+          'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+        ],
+        depends : [_dev_icd, libvulkan_aurora],
+        suite : ['asahi'],
+      )
+    endforeach
   endforeach
 
   # Pipelines whose shaders clamp an absolute value to [0, 1].

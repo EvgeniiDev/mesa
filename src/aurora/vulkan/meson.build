@@ -1422,6 +1422,18 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_split_clear_device_test = executable('hk_split_clear_device_test',
+    [files('tests/test-hk-split-clear-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
   hk_as_batch_memory_test = executable('hk_as_batch_memory_test',
     files('tests/test-hk-as-batch-memory.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1747,6 +1759,7 @@ if with_tests
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_bo_unreference',
       '-Wl,--wrap=hk_gen1_upload_rq_uniforms_ex',
+      '-Wl,--wrap=agx3_g17p_compute_program_generate',
       '-Wl,--wrap=__vk_errorf']), suite : ['asahi'])
   test('hk_m5_task_writes', executable('hk_m5_task_writes_test',
     files('tests/test-hk-m5-task-writes.c'),
@@ -2901,6 +2914,40 @@ if with_tests
   hk_vulkan_dead_ray_query = executable(
     'hk-vulkan-dead-ray-query',
     files('tests/hk_vulkan_dead_ray_query.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_geometry_ray_query_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tesc_query' : ['-S', 'tesc', '-DTESC=1', '-DQUERY=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
+    'tese_query' : ['-S', 'tese', '-DTESE=1', '-DQUERY=1'],
+    'tese_array3' : ['-S', 'tese', '-DTESE=1', '-DQUERIES=3u'],
+    'tese_array17' : ['-S', 'tese', '-DTESE=1', '-DQUERIES=17u'],
+    'geom_query' : ['-S', 'geom', '-DGEOM=1', '-DQUERY=1'],
+    'geom_tess_query' : ['-S', 'geom', '-DGEOM=1', '-DQUERY=1',
+                         '-DTESSELLATED=1'],
+    'geom_array3' : ['-S', 'geom', '-DGEOM=1', '-DQUERIES=3u'],
+    'geom_array17' : ['-S', 'geom', '-DGEOM=1', '-DQUERIES=17u'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_geometry_ray_query_spv += custom_target(
+      'hk_vulkan_geometry_ray_query_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_geometry_ray_query.glsl',
+      output : 'hk_vulkan_geometry_ray_query_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_geometry_ray_query = executable(
+    'hk-vulkan-geometry-ray-query',
+    files('tests/hk_vulkan_geometry_ray_query.c'),
+    hk_vulkan_geometry_ray_query_spv,
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
