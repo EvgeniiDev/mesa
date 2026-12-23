@@ -4470,12 +4470,17 @@ agx_compile_variant(struct agx_device *dev,
        * default of 1.0 (nir_lower_default_point_size, the GLES geometry
        * shader rule); the replacement below then clamps it and substitutes
        * the API point size whenever the size is not per-vertex.
+       *
+       * The same goes for the corners of triangles (GL_POINT). The copy program
+       * has dropped a gl_PointSize that the shader writes for those, so with
+       * GL_PROGRAM_POINT_SIZE they are 1 pixel wide.
        */
-      if (agx_chip_hal300_path(dev->chip) && so->gs_mode == MESA_PRIM_POINTS)
+      if (key_->gs.corners ||
+          (agx_chip_hal300_path(dev->chip) && so->gs_mode == MESA_PRIM_POINTS))
          NIR_PASS(_, gs_copy, nir_lower_default_point_size);
 
       /* Replace the point size write if present, but do not insert a write:
-       * the GS rast program writes point size iff we have points.
+       * the GS rast program writes point size iff we have points or corners.
        */
       NIR_PASS(_, gs_copy, agx_nir_lower_point_size, false);
 
@@ -6574,6 +6579,15 @@ rast_prim(enum mesa_prim mode, unsigned fill_mode)
    return mode;
 }
 
+/* Whether the draw makes lines, or triangles of which only the edges are drawn
+ * (GL_LINE). Both take the line width. */
+static bool
+agx_draws_lines(const struct agx_batch *batch)
+{
+   return rast_prim(batch->reduced_prim, batch->ctx->rast->base.fill_front) ==
+          MESA_PRIM_LINES;
+}
+
 static bool
 lower_fs_prolog_abi(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
 {
@@ -7463,7 +7477,10 @@ agx_update_gs(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
-   struct asahi_gs_shader_key key = {0};
+   struct asahi_gs_shader_key key = {
+      .corners = u_reduced_prim(gs->gs_mode) == MESA_PRIM_TRIANGLES &&
+                 ctx->rast->base.fill_front == PIPE_POLYGON_MODE_POINT,
+   };
    if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip)) {
       key.link_uvs = true;
       if (fs) {
@@ -16155,9 +16172,6 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                       batch->tilebuffer_layout.nr_samples != 2 &&
                       batch->tilebuffer_layout.nr_samples != 4,
                    "multisampled");
-   M5_DRAW_OUTSIDE(rast->base.fill_front != PIPE_POLYGON_MODE_FILL ||
-                      rast->base.fill_back != PIPE_POLYGON_MODE_FILL,
-                   "polygon fill mode");
    M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
    M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
                    "depth clip disabled");
@@ -16372,7 +16386,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                      : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
-      .line_width = batch->reduced_prim == MESA_PRIM_LINES ? rast->line_width : 0,
+      .polygon_mode = rast->polygon_mode,
+      .line_width = agx_draws_lines(batch) ? rast->line_width : 0,
       .vertex_varying_components = vs->uvs.user_size,
       .fragment_varying_components =
          !color_varying ? 0
@@ -17414,9 +17429,6 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    /* Grounded on G18G only: the VDM variant and the cull-2 word below. */
    M5_DRAW_OUTSIDE(rast->base.rasterizer_discard && !agx_chip_is_agx3d(dev->chip),
                    "rasterizer discard");
-   M5_DRAW_OUTSIDE(rast->base.fill_front != PIPE_POLYGON_MODE_FILL ||
-                      rast->base.fill_back != PIPE_POLYGON_MODE_FILL,
-                   "polygon fill mode");
    M5_DRAW_OUTSIDE(!no_bias && !agx_chip_is_agx3d(dev->chip), "depth bias");
    M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
    M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
@@ -17593,8 +17605,8 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .cull_mode = rast->base.cull_face,
       .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,
-      .line_width_valid = agx_chip_is_agx3d(dev->chip) &&
-                          batch->reduced_prim == MESA_PRIM_LINES,
+      .polygon_mode = rast->polygon_mode,
+      .line_width_valid = agx_chip_is_agx3d(dev->chip) && agx_draws_lines(batch),
       .line_width = rast->line_width,
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
                         ? agx_hal300_point_object_type(rast)
@@ -23326,7 +23338,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    assert(agx_batch_uses_bo(batch, ctx->vs->bo));
    assert(!ctx->linked.vs || agx_batch_uses_bo(batch, ctx->linked.vs->bo));
 
+   /* The copy program stands in for the vertex shader. M1 and M2 get the size
+    * of its output only if it changes. */
+   const struct agx_compiled_shader *old_gs = ctx->gs;
    agx_update_gs(ctx, info, indirect);
+   if (ctx->gs != old_gs)
+      ctx->dirty |= AGX_DIRTY_VS | AGX_DIRTY_VS_PROG;
 
    if (ctx->gs &&
        agx_drop_for_unusable_program(ctx, ctx->gs, true, "geometry"))

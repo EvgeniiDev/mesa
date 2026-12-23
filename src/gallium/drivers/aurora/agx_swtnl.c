@@ -2380,8 +2380,12 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    agx_shader_wait_ready(fs);
    uint64_t slots =
       (fs ? fs->info.inputs_read : 0) & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32);
+   const enum mesa_prim prim = agx_swtnl_output_prim(ctx, info->mode);
+   /* The corners of triangles (GL_POINT) have a size as well. */
    const bool points =
-      agx_swtnl_output_prim(ctx, info->mode) == MESA_PRIM_POINTS;
+      prim == MESA_PRIM_POINTS ||
+      (prim == MESA_PRIM_TRIANGLES &&
+       ctx->rast->base.fill_front == PIPE_POLYGON_MODE_POINT);
 
    draw_prepare_shader_outputs(draw);
    if (fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) && (tes || gs)) {
