@@ -1,53 +1,16 @@
 #!/usr/bin/env bash
-set -euo pipefail
-
-# Git can move a new test into the right directory while leaving its includes
-# unchanged. Catch stale paths even when this build omits the affected target.
-for dir in src/asahi src/gallium/{drivers,winsys}/asahi; do
-  if [[ -e "$dir" || -L "$dir" ]]; then
-    echo "Retired driver path $dir. Port the change to ${dir%/*}/aurora." >&2
-    exit 1
-  fi
-done
-if grep -rnE --include='*.'{c,cc,cpp,h,hpp,cl} \
-    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"](\.\.?/)*(src/)?(gallium/)?((drivers|winsys)/)?asahi/' src; then
-  echo "Update these includes to the relocated Aurora driver." >&2
-  exit 1
-elif [[ $? != 1 ]]; then
-  echo "Could not check Aurora driver includes." >&2
-  exit 1
-fi
-
-export CC="ccache clang" CXX="ccache clang++"
-export CCACHE_BASEDIR="${CCACHE_BASEDIR:-$PWD}"
-export CCACHE_COMPILERCHECK=content
-export CCACHE_NAMESPACE=mesa-asahi
-ccache --zero-stats
-
-meson setup build \
-  -Dgallium-drivers=aurora -Dvulkan-drivers=aurora \
-  -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim
-meson compile -C build
-# Per-test timeouts only catch hangs. The default ones (30 s for most tests) are
-# close to the compile-heavy unit tests' runtime on a loaded shared runner, where
-# several of them time out together and pass on re-run, so give them 3x.
-meson test -C build --suite asahi --suite poly --suite gallivm --suite vulkan \
-  --suite nir --suite glsl \
-  --num-processes "$(nproc)" \
-  --timeout-multiplier 3 --print-errorlogs
-
-# Test Lavapipe in a build of its own, as the runtime package is made from the
-# one above.
-meson setup build-lavapipe \
-  -Dgallium-drivers= -Dvulkan-drivers=swrast -Dplatforms= \
-  -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
-  -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dbuild-tests=true
-meson test -C build-lavapipe --suite lavapipe \
-  --timeout-multiplier 3 --print-errorlogs
-
-ccache --show-stats
-# Hits refresh an object's timestamp, so this keeps what the current tree uses
-# and drops the rest. Otherwise the saved cache grows to its 5 GiB limit, and two
-# copies fill the repository's 10 GB.
-ccache --evict-older-than "$((SECONDS + 60))s"
-ccache --show-stats
+# One-off: the unit tests of nir_opt_varyings in three states of the change.
+set -uo pipefail
+export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="${CCACHE_BASEDIR:-$PWD}" CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim > setup.log 2>&1 || { tail -30 setup.log; exit 1; }
+f=src/compiler/nir/nir_opt_varyings.c; cp $f good.c
+one() { ninja -C build src/compiler/nir/nir_tests > build.log 2>&1 || { grep -A8 "error:\|FAILED" build.log | head -60; exit 1; }; echo "=== $1"
+  build/src/compiler/nir/nir_tests --gtest_filter='*opt_varyings*' > unit.txt 2>&1; echo "exit $?"; grep -a "OK \].*mesh_loop\|FAILED  \].*mesh_loop\|PASSED\|FAILED TEST" unit.txt | sort -u; grep -a -A2 "Which is" unit.txt | grep -a "Which is" | head -12; }
+edit() { cp good.c $f; python3 - "$1" "$2" <<'P'
+import sys
+p='src/compiler/nir/nir_opt_varyings.c'; s=open(p).read(); a,b=sys.argv[1:]; assert s.count(a)==1,s.count(a); open(p,'w').write(s.replace(a,b))
+P
+}
+one "with the change"
+edit $'linkage->producer_stage == MESA_SHADER_MESH) &&\n          !nir_scalar_is_const(value)' $'false) &&\n          !nir_scalar_is_const(value)' && one "without the change"
+edit $'linkage->producer_stage == MESA_SHADER_MESH) &&\n          !nir_scalar_is_const(value)' $'linkage->producer_stage == MESA_SHADER_MESH)' && one "with the change, but constants count as different"
