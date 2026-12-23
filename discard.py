@@ -2,17 +2,12 @@
 import sys
 s = sys.stdin.read()
 f = r'''static void
-discards(void)
+discard_with(const char *shader)
 {
-   static const char *sources[] = {
+   const char *sources[] = {
       "#version 150 compatibility\n"
       "void main() { gl_Position = gl_Vertex; }\n",
-      "#version 150 compatibility\n"
-      "out vec4 color;\n"
-      "void main() {\n"
-      "   if ((int(gl_FragCoord.x) & 4) != 0) discard;\n"
-      "   color = vec4(1, 1, 0, 1);\n"
-      "}\n",
+      shader,
    };
    GLuint program = gl.CreateProgram();
    for (unsigned i = 0; i < 2; ++i) {
@@ -27,9 +22,31 @@ discards(void)
    gl.UseProgram(0);
 }
 
+static void
+discards(void)
+{
+   discard_with("#version 150 compatibility\n"
+                "out vec4 color;\n"
+                "void main() {\n"
+                "   if ((int(gl_FragCoord.x) & 4) != 0) discard;\n"
+                "   color = vec4(1, 1, 0, 1);\n"
+                "}\n");
+}
+
+static void
+sample_discards(void)
+{
+   discard_with("#version 400 compatibility\n"
+                "out vec4 color;\n"
+                "void main() {\n"
+                "   if ((((int(gl_FragCoord.x) >> 2) + gl_SampleID) & 1) != 0) discard;\n"
+                "   color = vec4(1, 1, 0, 1);\n"
+                "}\n");
+}
+
 '''
 a = 'static const struct {\n   const char *name;'
 b = '   {"triangles, on", triangles'
 assert s.count(a) == 1 and s.count(b) == 1
-s = s.replace(a, f + a).replace(b, '   {"GLSL discard, off", discards, false, true},\n' + b)
+s = s.replace(a, f + a).replace(b, '   {"discard, depth", discards, true, true},\n   {"discard, no depth", discards, true},\n   {"discard per sample", sample_discards, true},\n' + b)
 sys.stdout.write(s)
