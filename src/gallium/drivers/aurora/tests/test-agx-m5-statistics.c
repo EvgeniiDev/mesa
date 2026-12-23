@@ -88,12 +88,14 @@ create_tcs(struct pipe_context *pctx)
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TESS_CTRL,
                                                   &agx_nir_options, "tcs");
    b.shader->info.tess.tcs_vertices_out = 3;
-   nir_store_var(&b,
-                 output(&b, VARYING_SLOT_TESS_LEVEL_INNER, glsl_vec2_type()),
-                 nir_imm_vec2(&b, 1, 1), 0x3);
-   nir_store_var(&b,
-                 output(&b, VARYING_SLOT_TESS_LEVEL_OUTER, glsl_vec4_type()),
-                 nir_imm_vec4(&b, 1, 1, 1, 1), 0xf);
+   nir_variable *inner =
+      output(&b, VARYING_SLOT_TESS_LEVEL_INNER, glsl_vec2_type());
+   nir_variable *outer =
+      output(&b, VARYING_SLOT_TESS_LEVEL_OUTER, glsl_vec4_type());
+   inner->data.patch = true;
+   outer->data.patch = true;
+   nir_store_var(&b, inner, nir_imm_vec2(&b, 1, 1), 0x3);
+   nir_store_var(&b, outer, nir_imm_vec4(&b, 1, 1, 1, 1), 0xf);
 
    /* nir_create_variable_with_location() does not take a sized array. */
    const struct glsl_type *unsized = glsl_array_type(glsl_vec4_type(), 0, 0);
