@@ -1622,6 +1622,24 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
    }
 }
 
+/*
+ * Whether the draw is not multisampled (GL_MULTISAMPLE is off) although its
+ * target is. A primitive then covers a pixel as if there was one sample at the
+ * center of the pixel, and all samples get the result. The hardware does that
+ * if a draw has the "Primitive MSAA" bit.
+ *
+ * The blitter is left out. It covers whole pixels, and its shaders copy each
+ * sample, whatever its rasterizer state says.
+ */
+static bool
+agx_multisample_off(const struct agx_batch *batch)
+{
+   const struct agx_context *ctx = batch->ctx;
+
+   return util_framebuffer_get_num_samples(&batch->key) > 1 &&
+          !ctx->rast->base.multisample && !ctx->blitter->running;
+}
+
 /* What the scissors for the coming draw have to be clipped to the viewports for.
  *
  * It only makes a difference for viewports with an edge between two pixels. It
@@ -1639,6 +1657,10 @@ agx_viewport_pixel_inset(const struct agx_batch *batch)
        rast->fill_front != PIPE_POLYGON_MODE_FILL ||
        rast->fill_back != PIPE_POLYGON_MODE_FILL)
       return (struct agx_pixel_inset){0};
+
+   /* Only the center of a pixel counts. */
+   if (agx_multisample_off(batch))
+      return agx_pixel_inset_samples(0x88, 1);
 
    return agx_pixel_inset_samples(batch->uniforms.ppp_multisamplectl,
                                   batch->tilebuffer_layout.nr_samples);
@@ -5927,8 +5949,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       so->info.writes_memory = nir->info.writes_memory;
       so->info.writes_api_sample_mask =
          nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
-      so->info.reads_sample_mask_in = BITSET_TEST(
-         nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
+      so->info.notices_samples = agx_nir_notices_samples(nir);
       agx_nir_analyze_fs_color_output_masks(
          nir, so->info.fs_unconditional_color_masks, &so->info.fs_uses_discard);
       so->info.inputs_linear_shaded = nir->info.linear_varyings;
@@ -7602,22 +7623,12 @@ agx_fs_inline_uniforms(struct agx_context *ctx,
    }
 }
 
-/*
- * Whether the draw is not multisampled (GL_MULTISAMPLE is off) although its
- * target is, and the fragment shader would notice. The blitter's shaders copy
- * each sample, whatever its state says.
- */
+/* Whether the draw needs a fragment shader that doesn't notice the samples */
 static bool
 agx_fs_multisample_off(const struct agx_batch *batch)
 {
-   const struct agx_context *ctx = batch->ctx;
-   const struct agx_uncompiled_shader *so =
-      ctx->stage[MESA_SHADER_FRAGMENT].shader;
-
-   return util_framebuffer_get_num_samples(&batch->key) > 1 &&
-          !ctx->rast->base.multisample && !ctx->blitter->running &&
-          (so->info.uses_sample_shading || so->info.writes_api_sample_mask ||
-           so->info.reads_sample_mask_in);
+   return agx_multisample_off(batch) &&
+          batch->ctx->stage[MESA_SHADER_FRAGMENT].shader->info.notices_samples;
 }
 
 /* Whether the bound variant of the fragment shader runs once per sample */
@@ -15182,43 +15193,6 @@ agx_default_sample_positions(unsigned nr_samples)
    }
 }
 
-/*
- * The sample positions for a draw with the bound rasterizer. Without
- * multisampling (GL_MULTISAMPLE is off), a primitive covers a pixel of a
- * multisampled target as if there were one sample at the center of the pixel,
- * and all samples get the result. So all of them move there.
- *
- * Where only the standard positions are possible, the edges stay multisampled.
- */
-static uint32_t
-agx_draw_sample_positions(const struct agx_batch *batch)
-{
-   const struct agx_context *ctx = batch->ctx;
-   const struct agx_device *dev = agx_device(ctx->base.screen);
-   const unsigned nr_samples = batch->tilebuffer_layout.nr_samples;
-
-   if (ctx->rast->base.multisample || !agx_has_sample_locations(dev))
-      return agx_default_sample_positions(nr_samples);
-
-   return 0x88888888 & BITFIELD_MASK(8 * nr_samples);
-}
-
-/*
- * Start a new batch if the current one has a draw with other sample positions.
- * The new one dirties every stage, so do this before anything that is checked
- * once per batch.
- */
-static void
-agx_split_for_sample_positions(struct agx_context *ctx)
-{
-   struct agx_batch *batch = agx_get_batch(ctx);
-
-   if (batch && batch->sample_positions_fixed &&
-       batch->uniforms.ppp_multisamplectl != agx_draw_sample_positions(batch)) {
-      agx_flush_batch_for_reason(ctx, batch, "Sample positions");
-      agx_get_batch(ctx);
-   }
-}
 
 static bool
 agx_batch_is_pure_fast_clear(const struct agx_batch *w)
@@ -16360,6 +16334,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          ((cf && cf->reads_z) ? 0x200000 : 0) |
          ((UINT32_C(1) << clip_dist_words) - 1),
       .cull_mode = rast->base.cull_face,
+      .primitive_msaa = agx_multisample_off(batch),
       .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       /* The same provoking vertex as the VDM selector above. Honeykrisp
        * programs both on M5 (46478b5cfdc: with the PPP selector left at 0,
@@ -16564,6 +16539,7 @@ agx_g17p_draw_state(struct agx_batch *batch,
 
    state->line_width = rast->line_width;
    state->polygon_mode = rast->polygon_mode;
+   state->bresenham_lines = agx_multisample_off(batch);
    state->cull_mode = rast->base.cull_face;
    state->front_face_ccw = rast->base.front_ccw;
    state->provoking = rast->base.flatshade_first ? 0 : 2;
@@ -17591,6 +17567,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .cull_mode = rast->base.cull_face,
+      .primitive_msaa = agx_multisample_off(batch),
       .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,
       .line_width_valid = agx_chip_is_agx3d(dev->chip) &&
@@ -18054,6 +18031,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
 
    if (dirty.cull) {
       agx_ppp_push_merged(&ppp, CULL, cfg, ctx->rast->cull) {
+         cfg.primitive_msaa = agx_multisample_off(batch);
          cfg.front_face_ccw = ctx->rast->base.front_ccw;
       }
    }
@@ -23157,13 +23135,6 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     */
    agx_check_zs_merge(ctx);
 
-   /* The blitter covers whole pixels, and without rasterization there are no
-    * pixels at all. Any sample positions will do then. */
-   const bool needs_positions =
-      !ctx->blitter->running && !ctx->rast->base.rasterizer_discard;
-   if (needs_positions)
-      agx_split_for_sample_positions(ctx);
-
    agx_legalize_feedback_loops(ctx);
    agx_legalize_xfb(ctx);
 
@@ -23296,11 +23267,6 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 #endif
 
    agx_batch_init_state(batch);
-
-   if (needs_positions) {
-      batch->uniforms.ppp_multisamplectl = agx_draw_sample_positions(batch);
-      batch->sample_positions_fixed = true;
-   }
 
    /* Dirty track the reduced prim: lines vs points vs triangles. Happens before
     * agx_update_vs/agx_update_fs, which specialize based on primitive.

@@ -269,23 +269,67 @@ drop_sample_mask_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* The same for what agx_nir_lower_sample_intrinsics() has made of them */
 static bool
-lower_active_samples_to_all(nir_builder *b, nir_intrinsic_instr *intr,
-                            UNUSED void *data)
+lower_multisample_off(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_load_active_samples_agx)
+   const bool *per_pixel = data;
+   uint64_t value;
+
+   if (intr->intrinsic == nir_intrinsic_load_sample_positions_agx)
+      value = 0x88888888; /* all in the center of the pixel */
+   else if (intr->intrinsic == nir_intrinsic_load_active_samples_agx &&
+            *per_pixel)
+      value = 0xff;
+   else
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def_replace(&intr->def, nir_imm_intN_t(b, 0xff, intr->def.bit_size));
+   nir_def_replace(&intr->def, nir_imm_intN_t(b, value, intr->def.bit_size));
    return true;
 }
 
 /*
+ * Whether an OpenGL fragment shader would notice that a target has several
+ * samples, so that it needs agx_nir_lower_multisample_off() for a draw without
+ * multisampling. This has to come before agx_nir_lower_sample_intrinsics().
+ */
+bool
+agx_nir_notices_samples(const nir_shader *shader)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+
+   if (shader->info.fs.uses_sample_shading ||
+       (shader->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
+      return true;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_sample_mask_in:
+            case nir_intrinsic_load_barycentric_centroid:
+            case nir_intrinsic_load_barycentric_at_sample:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
+/*
  * Lower an OpenGL fragment shader for draws without multisampling
- * (GL_MULTISAMPLE is off) into a multisampled target. gl_SampleMask is ignored
- * then. With per_pixel, the shader also runs once for all samples of a pixel,
- * which look like a single one: gl_SampleID is zero, and gl_SampleMaskIn has
+ * (GL_MULTISAMPLE is off) into a multisampled target. All samples of a pixel
+ * look like a single one in its center then: gl_SampleID is zero, inputs are
+ * those at the center of the pixel, and gl_SampleMask is ignored. With
+ * per_pixel, the shader also runs once for all of them, and gl_SampleMaskIn has
  * only bit 0.
  *
  * It doesn't matter if agx_nir_lower_sample_intrinsics() ran before. But this
@@ -303,13 +347,14 @@ agx_nir_lower_multisample_off(nir_shader *shader, bool per_pixel)
    shader->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
    shader->info.fs.uses_discard = discards;
 
+   const nir_lower_single_sampled_options options = {
+      .lower_sample_mask_in = per_pixel,
+   };
+   progress |= nir_lower_single_sampled(shader, &options);
+   progress |= nir_shader_intrinsics_pass(
+      shader, lower_multisample_off, nir_metadata_control_flow, &per_pixel);
+
    if (per_pixel) {
-      const nir_lower_single_sampled_options options = {
-         .lower_sample_mask_in = true,
-      };
-      progress |= nir_shader_intrinsics_pass(
-         shader, lower_active_samples_to_all, nir_metadata_control_flow, NULL);
-      progress |= nir_lower_single_sampled(shader, &options);
       progress |= shader->info.fs.uses_sample_shading;
       shader->info.fs.uses_sample_shading = false;
    }

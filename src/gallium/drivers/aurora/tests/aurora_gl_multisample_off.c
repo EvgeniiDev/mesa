@@ -15,14 +15,21 @@
  *
  * Lines may differ a little. 14.5.1 wants the diamond-exit rule for them, but
  * since its "initial and final conditions [...] may be difficult to implement",
- * a line may have one pixel more or less. By the number of pixels, M6 makes use
- * of that: with one sample it draws by that rule, and with several samples only
- * one pixel per row or column. So one pixel for each line may differ, next to
- * one of its ends.
+ * a line may have one pixel more or less. So as many pixels as there are lines
+ * may differ, all of them next to the end of a line.
+ *
+ * Triangles that cross in depth may differ along the line where they cross.
+ * 14.3.1 goes on: "The color and depth values and the sets of texture
+ * coordinates may all be set to the values that would have been assigned by
+ * single-sample rasterization, or they may be assigned as described below for
+ * multisample rasterization." In the second case each sample has its own depth,
+ * so another triangle can be in front there. The output says how many samples
+ * that are. If the fragment shader writes the depth, all samples get the same
+ * one, and nothing may differ.
  *
  * A shader doesn't notice the samples either: gl_SampleID is zero,
- * gl_SampleMaskIn has only bit 0, and gl_SampleMask is ignored, just as in an
- * image with one sample.
+ * gl_SampleMaskIn has only bit 0, gl_SampleMask is ignored, and inputs are
+ * those at the center of the pixel, just as in an image with one sample.
  *
  * M5 and M6 don't draw triangles as lines yet, so that case fails there
  * (mesa#4128).
@@ -61,11 +68,13 @@
    F(CompileShader) F(CreateProgram) F(CreateShader) F(DeleteFramebuffers)     \
    F(DeleteProgram) F(DeleteShader) F(DeleteTextures) F(Disable)               \
    F(DrawPixels) F(Enable) F(End)                                              \
+   F(DepthFunc)                                                                \
    F(FramebufferTexture2D) F(GenFramebuffers) F(GenTextures) F(GetError)       \
    F(GetIntegerv) F(GetProgramiv) F(GetString) F(GetUniformLocation)           \
    F(LineWidth) F(LinkProgram) F(PixelStorei) F(PointSize) F(PolygonMode)      \
    F(ReadPixels)                                                               \
-   F(ShaderSource) F(TexImage2D) F(TexImage2DMultisample) F(Uniform1i)         \
+   F(ShaderSource) F(StencilFunc) F(StencilOp) F(TexImage2D)                   \
+   F(TexImage2DMultisample) F(Uniform1i)                                       \
    F(UseProgram) F(Vertex2f) F(Vertex3f) F(Viewport) F(WindowPos2i)
 
 #define DECLARE(name) __typeof__(gl##name) *name;
@@ -79,26 +88,34 @@ struct image {
 };
 
 static struct image
-create_image(unsigned samples, bool depth)
+create_image(unsigned samples, GLenum depth)
 {
    struct image image = {.samples = samples};
    const GLenum target = samples ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D;
    gl.GenFramebuffers(1, &image.fbo);
    gl.BindFramebuffer(GL_FRAMEBUFFER, image.fbo);
-   for (unsigned i = 0; i < 1 + depth; ++i) {
+   const bool stencil = depth == GL_DEPTH32F_STENCIL8;
+   for (unsigned i = 0; i < 1 + !!depth; ++i) {
       GLuint *texture = i ? &image.depth : &image.color;
-      const GLenum format = i ? GL_DEPTH_COMPONENT32F : GL_RGBA8;
+      const GLenum format = i ? depth : GL_RGBA8;
       gl.GenTextures(1, texture);
       gl.BindTexture(target, *texture);
       if (samples) {
          gl.TexImage2DMultisample(target, samples, format, SIZE, SIZE, GL_TRUE);
       } else {
          gl.TexImage2D(target, 0, format, SIZE, SIZE, 0,
-                       i ? GL_DEPTH_COMPONENT : GL_RGBA,
-                       i ? GL_FLOAT : GL_UNSIGNED_BYTE, NULL);
+                       !i        ? GL_RGBA
+                       : stencil ? GL_DEPTH_STENCIL
+                                 : GL_DEPTH_COMPONENT,
+                       !i        ? GL_UNSIGNED_BYTE
+                       : stencil ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV
+                                 : GL_FLOAT,
+                       NULL);
       }
       gl.FramebufferTexture2D(GL_FRAMEBUFFER,
-                              i ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0,
+                              !i        ? GL_COLOR_ATTACHMENT0
+                              : stencil ? GL_DEPTH_STENCIL_ATTACHMENT
+                                        : GL_DEPTH_ATTACHMENT,
                               target, *texture, 0);
       gl.BindTexture(target, 0);
    }
@@ -282,6 +299,102 @@ all_variables(void)
                   "}\n");
 }
 
+/* The difference to the input at the center of the pixel, which is zero */
+static void
+input_positions(void)
+{
+   triangles_with("void main() {\n"
+                  "   float at_sample = interpolateAtSample(color, 1).g;\n"
+                  "   float centroid = interpolateAtCentroid(color).g;\n"
+                  "   result.r = 0.5 + 99 * (at_sample - color.g);\n"
+                  "   result.g = 0.5 + 99 * (centroid - color.g);\n"
+                  "   result.ba = vec2(1);\n"
+                  "}\n");
+}
+
+static void
+sample_position(void)
+{
+   triangles_with("void main() {\n"
+                  "   result = vec4(gl_SamplePosition, 1, 1);\n"
+                  "}\n");
+}
+
+/* Two triangles in the same place, but sloped the other way around */
+static void
+cross(void)
+{
+   for (unsigned i = 0; i < 2; ++i) {
+      const float slope = i ? -1 : 1;
+      const float r = i ? 0 : 1, g = 0.5, b = i ? 1 : 0;
+      gl.StencilFunc(GL_ALWAYS, 1 + i, 0xff);
+      gl.Begin(GL_TRIANGLES);
+      vertex(r, g, b, -0.83, -0.71, -0.61 * slope);
+      vertex(r, g, b, 0.79, -0.43, 0.67 * slope);
+      vertex(r, g, b, -0.17, 0.87, 0.23 * slope);
+      gl.End();
+   }
+}
+
+static void
+square(float r, float g, float b, float z)
+{
+   gl.Color3f(r, g, b);
+   gl.Begin(GL_TRIANGLES);
+   gl.Vertex3f(-1, -1, z);
+   gl.Vertex3f(3, -1, z);
+   gl.Vertex3f(-1, 3, z);
+   gl.End();
+}
+
+/* What they leave in the depth buffer decides where the square is visible. It
+ * goes for all samples at once, so only the depth they have stored counts. */
+static void
+cross_stored_depth(void)
+{
+   cross();
+   gl.DepthFunc(GL_GREATER);
+   square(1, 1, 1, -0.29);
+   gl.DepthFunc(GL_LESS);
+}
+
+/* Colors only from what they leave in the stencil buffer */
+static void
+cross_stencil(void)
+{
+   gl.Enable(GL_STENCIL_TEST);
+   gl.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+   cross();
+   gl.StencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   gl.DepthFunc(GL_ALWAYS);
+   for (unsigned i = 1; i <= 2; ++i) {
+      gl.StencilFunc(GL_EQUAL, i, 0xff);
+      square(1, 1, i - 1, 0);
+   }
+   gl.DepthFunc(GL_LESS);
+   gl.Disable(GL_STENCIL_TEST);
+}
+
+static void
+cross_shader_depth(void)
+{
+   const GLuint program = create_program(
+      "#version 150 compatibility\n"
+      "out vec3 color; out float depth;\n"
+      "void main() {\n"
+      "   gl_Position = vec4(gl_Vertex.xy, 0, 1);\n"
+      "   color = gl_Color.rgb;\n"
+      "   depth = 0.5 + 0.5 * gl_Vertex.z;\n"
+      "}\n",
+      "#version 150 compatibility\n",
+      "in vec3 color; in float depth; out vec4 result;\n"
+      "void main() { result = vec4(color, 1); gl_FragDepth = depth; }\n");
+   gl.UseProgram(program);
+   cross();
+   gl.UseProgram(0);
+   gl.DeleteProgram(program);
+}
+
 /* The triangles between two draws with GL_MULTISAMPLE on, in one pass. Those
  * cover whole pixels, so they are right in both kinds of image. */
 static void
@@ -310,27 +423,42 @@ static const struct {
    const char *name;
    void (*draw)(void);
    bool multisample;
-   bool depth;
+   GLenum depth;
    /* Edges must differ from the picture with one sample. */
    bool smooth;
+   /* Triangles cross where the samples may have different depths. */
+   bool crossing;
    /* How many lines that are one pixel wide */
    unsigned lines;
 } cases[] = {
-   {"triangles, off", triangles, false, true},
-   {"lines, off", lines, false, .lines = 12},
-   {"wide lines, off", wide_lines, false},
-   {"triangles as lines, off", edges, false, true, .lines = 6},
-   {"points, off", points, false},
-   {"glDrawPixels, off", pixels, false},
-   {"glDrawPixels, on", pixels, true},
-   {"glBitmap, off", bitmap, false},
-   {"glBitmap, on", bitmap, true},
-   {"triangles, off between on", between, true, true},
-   {"gl_SampleID, off", sample_id, false, true},
-   {"gl_SampleMaskIn, off", sample_mask_in, false, true},
-   {"gl_SampleMask, off", sample_mask, false, true},
-   {"all three and discard, off", all_variables, false, true},
-   {"triangles, on", triangles, true, true, true},
+   {"triangles, off", triangles, .depth = GL_DEPTH_COMPONENT32F},
+   {"lines, off", lines, .lines = 12},
+   {"wide lines, off", wide_lines},
+   {"triangles as lines, off", edges, .depth = GL_DEPTH_COMPONENT32F,
+    .lines = 6},
+   {"points, off", points},
+   {"glDrawPixels, off", pixels},
+   {"glDrawPixels, on", pixels, .multisample = true},
+   {"glBitmap, off", bitmap},
+   {"glBitmap, on", bitmap, .multisample = true},
+   {"triangles, off between on", between, .multisample = true,
+    .depth = GL_DEPTH_COMPONENT32F},
+   {"gl_SampleID, off", sample_id, .depth = GL_DEPTH_COMPONENT32F},
+   {"gl_SamplePosition, off", sample_position, .depth = GL_DEPTH_COMPONENT32F},
+   {"gl_SampleMaskIn, off", sample_mask_in, .depth = GL_DEPTH_COMPONENT32F},
+   {"gl_SampleMask, off", sample_mask, .depth = GL_DEPTH_COMPONENT32F},
+   {"all three and discard, off", all_variables,
+    .depth = GL_DEPTH_COMPONENT32F},
+   {"input at a sample, off", input_positions, .depth = GL_DEPTH_COMPONENT32F},
+   {"crossing, off", cross, .depth = GL_DEPTH_COMPONENT32F, .crossing = true},
+   {"crossing, depth, off", cross_stored_depth, .depth = GL_DEPTH_COMPONENT32F,
+    .crossing = true},
+   {"crossing, stencil, off", cross_stencil, .depth = GL_DEPTH32F_STENCIL8,
+    .crossing = true},
+   {"crossing, shader depth, off", cross_shader_depth,
+    .depth = GL_DEPTH_COMPONENT32F},
+   {"triangles, on", triangles, .multisample = true,
+    .depth = GL_DEPTH_COMPONENT32F, .smooth = true},
 };
 
 typedef uint8_t picture[SIZE][SIZE][4];
@@ -340,7 +468,7 @@ draw(const struct image *image, unsigned i)
 {
    gl.BindFramebuffer(GL_FRAMEBUFFER, image->fbo);
    gl.Enable(GL_DEPTH_TEST);
-   gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
    (cases[i].multisample ? gl.Enable : gl.Disable)(GL_MULTISAMPLE);
    num_ends = 0;
    cases[i].draw();
@@ -376,6 +504,25 @@ same(const uint8_t a[4], const uint8_t b[4])
    return true;
 }
 
+/* Whether the color is that of a pixel next to this one, and all of those are
+ * covered. So this is where the triangles cross, and not at their edges. */
+static bool
+at_crossing(picture want, unsigned x, unsigned y, const uint8_t color[4])
+{
+   static const uint8_t empty[4] = {0, 0, 0, 255};
+   bool found = false;
+   if (!x || !y || x == SIZE - 1 || y == SIZE - 1)
+      return false;
+   for (unsigned j = y - 1; j <= y + 1; ++j) {
+      for (unsigned i = x - 1; i <= x + 1; ++i) {
+         if (!memcmp(want[j][i], empty, 4))
+            return false;
+         found |= same(want[j][i], color);
+      }
+   }
+   return found;
+}
+
 static void
 save(const char *directory, unsigned samples, const char *name, int sample,
      picture pixels)
@@ -408,14 +555,14 @@ test(unsigned i, unsigned samples, GLuint fetch, const char *directory)
 {
    static const uint8_t empty[4] = {0, 0, 0, 255};
    static picture want, got[4];
-   const bool depth = cases[i].depth;
-   struct image one = create_image(0, depth), copy = create_image(0, false);
+   const GLenum depth = cases[i].depth;
+   struct image one = create_image(0, depth), copy = create_image(0, 0);
    struct image many = create_image(samples, depth);
    draw(&one, i);
    draw(&many, i);
    read(&one, want);
 
-   unsigned drawn = 0, wrong = 0, at_ends = 0, uneven = 0;
+   unsigned drawn = 0, wrong = 0, at_ends = 0, crossing = 0, uneven = 0;
    for (unsigned s = 0; s < samples; ++s) {
       gl.BindFramebuffer(GL_FRAMEBUFFER, copy.fbo);
       gl.UseProgram(fetch);
@@ -438,6 +585,8 @@ test(unsigned i, unsigned samples, GLuint fetch, const char *directory)
             continue;
          if (cases[i].lines && at_line_end(x, y))
             ++at_ends;
+         else if (cases[i].crossing && at_crossing(want, x, y, got[s][y][x]))
+            ++crossing;
          else
             ++wrong;
       }
@@ -451,11 +600,14 @@ test(unsigned i, unsigned samples, GLuint fetch, const char *directory)
       usable &&
       (cases[i].smooth
           ? wrong && wrong < drawn / 10
-          : !wrong && !uneven && at_ends <= samples * cases[i].lines);
-   printf("%s %ux %-26s %6u samples drawn, %6u different", ok ? "PASS" : "FAIL",
+          : !wrong && (!uneven || cases[i].crossing) &&
+               at_ends <= samples * cases[i].lines);
+   printf("%s %ux %-27s %6u samples drawn, %6u different", ok ? "PASS" : "FAIL",
           samples, cases[i].name, drawn, wrong);
    if (cases[i].lines)
       printf(", %u at the ends of lines", at_ends);
+   if (cases[i].crossing)
+      printf(", %u where triangles cross", crossing);
    if (uneven && !cases[i].smooth)
       printf(", %u not like the first sample", uneven);
    puts(usable ? "" : ", nothing to compare with");

@@ -609,7 +609,6 @@ agx_batch_init(struct agx_context *ctx,
    batch->draws = 0;
    batch->g17g_prims = 0;
    batch->g17g_small_budget = false;
-   batch->sample_positions_fixed = false;
    batch->incoherent_writes = false;
    batch->coherent_writes = false;
    batch->storage_dispatches = 0;

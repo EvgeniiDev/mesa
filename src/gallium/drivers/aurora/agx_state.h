@@ -433,7 +433,8 @@ struct agx_uncompiled_shader {
       bool writes_clip_distance;
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
-      bool reads_sample_mask_in;
+      /* agx_nir_notices_samples */
+      bool notices_samples;
 
       /* Static fullscreen-triangle and fullscreen-quad coverage analysis for
        * inputless vertex shaders:
@@ -751,10 +752,6 @@ struct agx_batch {
    /* G17G: this render holds the output of a tessellation stage and keeps
     * to AGX_G17G_RENDER_PRIMS. */
    bool g17g_small_budget;
-
-   /* A draw depends on uniforms.ppp_multisamplectl, which holds for the whole
-    * render. A draw that needs other sample positions starts a new batch. */
-   bool sample_positions_fixed;
 
    struct agx_tilebuffer_layout tilebuffer_layout;
 
