@@ -55,7 +55,7 @@ drive() {   # one driver; returns 0 all parts done, 2 stopped, 3 not finished
             say "STOPPED: a GPU event in the kernel log with $k in part $p. Please don't repeat it."; sed 's/^/DEQP    /' <<< "$e" | tee -a "$o/RESULT"; return 2
          fi
          if grep -qE 'Timeout$|, Timeout|: Timeout' "$d/log.txt"; then end_part; hang "$k" "$p" "a case hung for 60 seconds"; return 2; fi
-         e=$(tail -1 "$d/log.txt" | sed 's/,* *Duration.*//'); [[ $e = "$seen" ]] || { seen=$e; since=$SECONDS; }   # a program that can't even be ended
+         e=$(grep '^Pass:' "$d/log.txt" | tail -1 | sed 's/,* *Duration.*//'); [[ $e = "$seen" ]] || { seen=$e; since=$SECONDS; }   # a program that can't even be ended
          if ((SECONDS - since > 120)); then end_part; hang "$k" "$p" "no result for two minutes"; return 2; fi
          [[ -z $stop ]] || { end_part; say "$k: $stop in part $p"; return 3; }
          ((SECONDS < end)) || { end_part; say "$k: the time was over in part $p of $total"; return 3; }

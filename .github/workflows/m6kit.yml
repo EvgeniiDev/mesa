@@ -6,11 +6,11 @@ on:
 permissions:
   contents: read
 env:
-  BEFORE: 86433c525ac09f0e567eb6c40ecc84286d183d0f
-  AFTER: 491b5253ea615f9656064926a58d27ab9b2c22ec
-  H4082: 49cdc2b14b023032d2e794a75dac30a8df7f618d
-  H4083: cecbbe41e98c525b47c9f618626ddd6a9a77ac3c
-  H4093: e051a022de276caf3bc80af0a91ef92c8f0b9b09
+  BEFORE: 1003c639d3e350d802436212273cb72c0b6c6130
+  AFTER: a4f605f5297e68ae05d56f7aa2622b44cfdbb50c
+  H4082: bd20fe899054407b349803a53d74d591dfc1994e
+  H4083: 7860b476a1d8d24e880753de53c514728e0d9f9c
+  H4093: 07bb2cf255c632dd0436e0f26caf686e6dddf65a
 jobs:
   programs:
     runs-on: ubuntu-24.04-arm
@@ -24,9 +24,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgl-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
           t=mesa/src/gallium/drivers/aurora/tests; mkdir -p out/src
-          python3 discard.py < $t/aurora_gl_multisample_off.c | python3 m6/patch.py > out/src/multisample-off.c
-          python3 m6/patch.py < $t/aurora_gl_multisample_primitives.c > out/src/multisample-primitives.c
-          for p in multisample-off multisample-primitives; do gcc -O2 -Wall -o out/$p out/src/$p.c -lEGL; done
+          python3 discard.py < $t/aurora_gl_multisample_off.c > out/src/multisample-off.c
+          cp $t/aurora_gl_multisample_primitives.c out/src/multisample-primitives.c
+          for p in multisample-off multisample-primitives; do gcc -O2 -Wall -o out/$p out/src/$p.c -lEGL -lm; done
           # The whole script with the software renderer: everything must be right
           cp -r out try; mkdir -p try/{before,after,lib}; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json try/lib/egl.json; echo 2.30 > try/lib/GLIBC; echo x | tee try/before/COMMIT > try/after/COMMIT
           sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/' m6/run.sh > try/run.sh; chmod +x try/run.sh

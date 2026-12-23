@@ -28,9 +28,9 @@ group() {   # driver, name of the group, program, cases...: each case is a progr
 }
 need=$(cat lib/GLIBC) have=$(getconf GNU_LIBC_VERSION | grep -oE '[0-9.]+$')
 [[ $(uname -m) = aarch64 && $(printf '%s\n' "$need" "$have" | sort -V | head -1) = "$need" ]] || { say "NOT RUN: this needs a 64-bit Arm Linux with glibc $need or newer, here is $(uname -m) with glibc $have"; exit 4; }
-mapfile -t off < <(run after 5 ./multisample-off list | grep -v '^glBitmap\|^discard'); mapfile -t discard < <(run after 5 ./multisample-off list | grep '^glBitmap\|^discard')
-mapfile -t prims < <(run after 5 ./multisample-primitives list | grep -v '^discard'); mapfile -t primsd < <(run after 5 ./multisample-primitives list | grep '^discard')
-[[ ${#off[@]} = 10 && ${#discard[@]} = 6 && ${#prims[@]} = 14 && ${#primsd[@]} = 3 ]] || { say "NOT RUN: the test programs don't start: $(run after 5 ./multisample-off list | tail -1)"; exit 4; }
+mapfile -t off < <(run after 5 ./multisample-off list | grep -v 'glBitmap\|discard'); mapfile -t discard < <(run after 5 ./multisample-off list | grep 'glBitmap\|discard')
+mapfile -t prims < <(run after 5 ./multisample-primitives list | grep -v discard); mapfile -t primsd < <(run after 5 ./multisample-primitives list | grep discard)
+[[ ${#off[@]} = 10 && ${#discard[@]} = 9 && ${#prims[@]} = 22 && ${#primsd[@]} = 3 ]] || { say "NOT RUN: the test programs don't start: $(run after 5 ./multisample-off list | tail -1)"; exit 4; }
 for k in before after; do
    run $k 20 ./multisample-off "triangles, on" > $o/case.txt; id=$(grep -m1 'Mesa' $o/case.txt)
    [[ $id = *"git-$(cut -c1-10 $k/COMMIT)"* ]] || { say "NOT RUN: the $k driver didn't start: $(tail -1 $o/case.txt)"; exit 4; }
@@ -41,18 +41,18 @@ say "Linux $(uname -r), $(date -u +%F)"
 stopped=0
 for k in before after; do   # the draws that may cause a GPU fault come last
    group $k 4082 multisample-off "${off[@]}" && group $k 4093 multisample-primitives "${prims[@]}" &&
-      group $k 4083 multisample-off "${discard[@]}" && group $k 4093 multisample-primitives "${primsd[@]}" || break
+      group $k 4093 multisample-primitives "${primsd[@]}" && group $k 4083 multisample-off "${discard[@]}" || break
 done
 rm -f $o/case.txt
 grep '^after .* FAIL ' $o/cases.txt | sed 's/^after /WRONG with the changes: mesa#/' | tee -a $o/RESULT.txt
 all=0
 while read -r pr total what; do
    n=$(grep -c "^after $pr PASS " $o/cases.txt); [[ $n = "$total" ]] || all=1
-   say "$(printf 'mesa#%s %-34s before %2d of %2d right, with the changes %2d of %2d' "$pr" "$what" "$(grep -c "^before $pr PASS " $o/cases.txt)" "$total" "$n" "$total")"
+   say "$(printf 'mesa#%s %-34s before %3d of %3d right, with the changes %3d of %3d' "$pr" "$what" "$(grep -c "^before $pr PASS " $o/cases.txt)" "$total" "$n" "$total")"
 done <<'T'
 4082 20 GL_MULTISAMPLE off
-4083 12 discard and glBitmap
-4093 68 points and lines
+4083 18 discard and glBitmap
+4093 102 points and lines
 T
 if ((stopped)); then all=$stopped; say "END: stopped early"; elif ((all)); then say "END: something is wrong with the changes"; else say "END: everything is right with the changes"; fi
 exit $all

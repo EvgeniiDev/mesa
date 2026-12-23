@@ -15,7 +15,7 @@ jobs:
         part: [signal, fault, hang, stall]
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }

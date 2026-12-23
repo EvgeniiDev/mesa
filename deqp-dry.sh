@@ -13,7 +13,8 @@ echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}'
 export KLOG=/tmp/klog; : > $KLOG
 short() { for d in parts/*; do case $d in parts/0[1-3]) for f in "$d"/*; do head -"$1" "$f" > /tmp/f; cp /tmp/f "$f"; done;; *) rm -r "$d";; esac; done; }
 try() { echo "##### $*"; "$@"; echo "----- exit $?, $((SECONDS - s0)) s"; s0=$SECONDS; }; s0=0
-left() { sleep 1; pgrep -l deqp || echo "nothing left running"; }
+# Nobody collects the ended ones in this container (state Z), so count them apart
+left() { sleep 1; ps -eo stat=,comm= | awk '/deqp|sleep/ {if ($1 ~ /^Z/) z++; else {n++; print "STILL RUNNING:", $0}} END {print n + 0, "left running,", z + 0, "ended but not collected"}'; }
 case $1 in
 normal)
    short 120; s0=$SECONDS
@@ -32,7 +33,7 @@ fault)
 hang|stall)   # hang: the program can be ended, stall: something of it stays
    short 400; mv modules/gles2/deqp-gles2 modules/gles2/real; s0=$SECONDS; [ $1 = hang ] && e=exec || e=''
    printf '#!/bin/bash\ncase "$*" in *info*) exec "$(dirname "$0")/real" "$@";; esac\n"$(dirname "$0")/real" "$@" | head -40\n%s sleep 1000\n' "$e" > modules/gles2/deqp-gles2; chmod +x modules/gles2/deqp-gles2
-   try ./run.sh new; left; pgrep -l sleep; ls out-deqp/*/new;;
+   try ./run.sh new 6; left; ls out-deqp/*/new; tail -5 out-deqp/*/new/part/log.txt;;
 whole)
    s0=$SECONDS; try ./run.sh old 18; ls -la out-deqp/*/old | head -30;;
 esac

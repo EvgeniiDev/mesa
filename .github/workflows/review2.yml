@@ -1,0 +1,104 @@
+name: second review of the multisampling changes
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/review2.yml']
+permissions:
+  contents: read
+env:
+  AFTER: a4f605f5297e68ae05d56f7aa2622b44cfdbb50c
+  UNIFORM: b18c5bc44e92858fa75e1b25a645114c99196e58
+jobs:
+  x86:
+    name: programs for x86
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: kit, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.AFTER }}', path: mesa, persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora/tests }
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgl-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
+          t=mesa/src/gallium/drivers/aurora/tests; mkdir out; w="-O2 -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers"
+          python3 kit/discard.py < $t/aurora_gl_multisample_off.c > more.c
+          gcc $w -o out/off $t/aurora_gl_multisample_off.c -lEGL; gcc $w -o out/more more.c -lEGL; gcc $w -o out/prims $t/aurora_gl_multisample_primitives.c -lEGL -lm
+          for p in more prims; do echo "=== $p"; LIBGL_ALWAYS_SOFTWARE=1 out/$p || echo "exit $?"; done
+      - uses: actions/upload-artifact@v4
+        with: { name: review2-x86, path: out, retention-days: 7 }
+  simulated:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, programs]
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.AFTER }}', persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { path: kit, persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          git fetch -q --depth 1 origin $UNIFORM; git checkout -q FETCH_HEAD -- src/compiler/nir/nir_divergence_analysis.c; git status --short | grep -v kit
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+          ninja -C build -t targets all | sed 's/: [^:]*$//' > all.txt
+          if [ ${{ matrix.part }} = tests ]; then
+            grep -E '(^|/)(agx_tests|libasahi_noop_drm_shim\.so|asahi-(multisample-off|msaa-primitives|reload-elision|repeat-draw|viewport-edge))$' all.txt | sort -u > want.txt; cat want.txt
+            t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|^\[[0-9]+/[0-9]+\] Linking" | tail -2
+                  meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed 's/.*[:/ ]\(asahi-[a-z0-9-]*\)$/\1/' | grep -E "$2" | sort -u) 2>&1 | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true
+                  grep -E "^test-agx.*:[0-9]+:|^[24]x all three" build/meson-logs/testlog.txt | sort | uniq -c || true; }
+            t "driver tests" 'multisample-off|msaa-primitives|reload-elision|repeat-draw|viewport-edge'
+            x=build/$(grep agx_tests want.txt); echo "=== compiler tests"; $x --gtest_brief=1 2>&1 | tail -6 || true
+            echo "=== #4082 without the change of load_active_samples_agx: only 'all three' may fail"
+            s=src/aurora/lib/agx_nir_lower_sample_intrinsics.c; cp $s keep.c
+            python3 - $s <<'P'
+          import re, sys
+          p = sys.argv[1]; t = open(p).read()
+          t, n = re.subn(r'      progress \|= nir_shader_intrinsics_pass\(\s*shader, lower_active_samples_to_all, nir_metadata_control_flow, NULL\);\n', '      (void)lower_active_samples_to_all;\n', t)
+          assert n == 1; open(p, 'w').write(t)
+          P
+            t "counter-check" 'multisample-off'
+            cp keep.c $s
+            echo "=== #4083 without its second commit"
+            f=src/aurora/compiler/agx_nir_lower_sample_mask.c; git fetch -q --depth 1 origin 8dd755ef4b26e9633f9bd04ae1991c18802ab539; git checkout -q FETCH_HEAD -- $f
+            ninja -C build ${x#build/} 2>&1 | tail -1; $x --gtest_filter='DemoteEarlyKill.M6*' 2>&1 | tail -40 || true
+            exit 0
+          fi
+          grep -E '(^|/)(libasahi_noop_drm_shim\.so|libEGL[^/]*\.so[.0-9]*|libgallium[^/]*\.so|libgbm\.so[.0-9]*|dri_gbm\.so|aurora-gl-multisample-[a-z]*)$' all.txt | sort -u > want.txt; cat want.txt
+          ninja -C build $(cat want.txt) 2>&1 | tail -1
+          dnf install -y -q libglvnd-devel gcc >/dev/null 2>&1 || true
+          t=src/gallium/drivers/aurora/tests; python3 kit/discard.py < $t/aurora_gl_multisample_off.c > more.c
+          gcc -O2 -Iinclude -o more more.c -lEGL; gcc -O2 -Iinclude -o prims $t/aurora_gl_multisample_primitives.c -lEGL -lm
+          b=$PWD/build; mkdir lib; cp -L $b/src/egl/libEGL_mesa.so.0.0.0 lib/libEGL_mesa.so.0; cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/; cp -L $b/src/gbm/libgbm.so.1.0.0 lib/libgbm.so.1
+          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
+          run() { # chip, output, program...
+            local chip=$1 out=$2; shift 2
+            LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json \
+              ASAHI_SHIM_CHIP=$chip ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true ASAHI_MESA_DEBUG=perf \
+              timeout 100 "$@" > $out 2>&1 || echo "exit $?"
+          }
+          for g in g18g g17s g17p g16g g13g; do for p in more prims; do
+            echo "=== $p on $g (a picture can't be right here; exit 1 is expected)"
+            run $g out-$g-$p.txt ./$p
+            echo "cases: $(grep -c '^PASS\|^FAIL [24]x' out-$g-$p.txt || true), refused: $(grep -c 'exceeds the native\|cannot encode' out-$g-$p.txt || true)"
+            awk '/MESA: error|Assertion|Unhandled/ {if (!bad) bad = $0} /^(PASS|FAIL|SKIP) / {if (bad || /SKIP/) print substr($0, 1, 45) "|" substr(bad, 1, 160); bad = ""} END {if (bad) print "at the end|" substr(bad, 1, 160)}' out-$g-$p.txt
+          done; done
+          export AGX_MESA_DEBUG=shaders
+          run g18g loop.txt ./more "discard in a loop, depth"
+          echo "=== the shader with a discard in a loop on M6: $(wc -l < loop.txt) lines"
+          grep -nE "pix(wait|rel)|movmsk|^ *[0-9a-f: ]*(jmp|while|br|loop|if|else|pop|push)|sample_mask|loop \{|FAIL" loop.txt | cut -c1-150 | tail -150
+      - if: matrix.part == 'programs'
+        uses: actions/upload-artifact@v4
+        with: { name: review2-loop, path: loop.txt, retention-days: 7 }
