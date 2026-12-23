@@ -69,7 +69,7 @@ drive() {   # one driver; returns 0 all parts done, 2 stopped, 3 not finished
    done
    rm -rf "${o:?}/$k/part"; say "$k: all $total parts done, GPU events in the kernel log: $(events | wc -l)"; return 0
 }
-# deqp-runner ends a case after 60 seconds and calls that a crash. Only the duration in the third column tells.
+# A case that deqp-runner ended after 60 seconds: "Timeout", or a "Crash" that took as long (third column)
 slow() { awk -F, '($2 == "Crash" && $3 >= 55) || $2 == "Timeout" { print $1; exit }' "$d/out/results.csv" 2>/dev/null; }
 hang() { cp "$o/$1/part/log.txt" "$o/$1/stopped-$2.txt"; say "STOPPED: $3 with $1 in part $2. Please don't repeat it. $(slow)"; }
 

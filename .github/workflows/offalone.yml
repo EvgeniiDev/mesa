@@ -1,0 +1,41 @@
+name: mesa#4082 alone on a simulated M6
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/offalone.yml']
+permissions:
+  contents: read
+env:
+  REF: ecc180112aadfe6263426eefc1be81da33cfffe1
+jobs:
+  program:
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.REF }}', persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)(libasahi_noop_drm_shim\.so|libEGL[^/]*\.so[.0-9]*|libgallium[^/]*\.so|libgbm\.so[.0-9]*|dri_gbm\.so)$' | sort -u > want.txt
+          ninja -C build $(cat want.txt) 2>&1 | tail -1
+          dnf install -y -q libglvnd-devel gcc >/dev/null 2>&1 || true
+          gcc -O2 -Iinclude -o prog src/gallium/drivers/aurora/tests/aurora_gl_multisample_off.c -lEGL
+          b=$PWD/build; mkdir lib; cp -L $b/src/egl/libEGL_mesa.so.0.0.0 lib/libEGL_mesa.so.0; cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/; cp -L $b/src/gbm/libgbm.so.1.0.0 lib/libgbm.so.1
+          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
+          for g in g18g g17s; do echo "=== $g"; ./prog list > list.txt; while read -r c; do
+            LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json \
+              ASAHI_SHIM_CHIP=$g ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true \
+              timeout 100 ./prog "$c" > out.txt 2>&1 < /dev/null && rc=0 || rc=$?
+            echo "$c: exit $rc, refused $(grep -c 'exceeds the native\|cannot encode' out.txt || true), $(grep -m1 -E 'Unhandled|cannot encode|exceeds' out.txt | cut -c1-150 || true)"
+          done < list.txt; done
