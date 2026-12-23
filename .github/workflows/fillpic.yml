@@ -18,7 +18,7 @@ jobs:
           gcc -O2 -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -o p fill/aurora_gl_polygon_mode.c -lEGL
           ./p && echo "exit 0" || echo "exit $?"
           echo "=== a picture that is always filled must fail"
-          sed 's/gl.PolygonMode(GL_FRONT_AND_BACK, cases\[i\].mode);/;/; s/gl.PolygonMode(GL_FRONT_AND_BACK, GL_LINE);/;/' fill/aurora_gl_polygon_mode.c > q.c; gcc -O2 -o q q.c -lEGL; ./q && echo "exit 0" || echo "exit $?"
+          sed 's/plain ? GL_FILL : cases\[i\].mode/GL_FILL/; s/plain ? GL_FILL : GL_LINE/GL_FILL/; s/GL_FRONT_AND_BACK, GL_POINT/GL_FRONT_AND_BACK, GL_FILL/' fill/aurora_gl_polygon_mode.c > q.c; gcc -O2 -o q q.c -lEGL; ./q && echo "exit 0" || echo "exit $?"
           echo "=== nothing drawn must fail"
-          sed 's/   cases\[i\].draw(plain);/   if (plain) cases[i].draw(plain);/' fill/aurora_gl_polygon_mode.c > r.c; gcc -O2 -o r r.c -lEGL; ./r | tail -3 || true
-# again: 1798061849
+          sed 's/   cases\[i\].draw(plain);/   if (plain) cases[i].draw(plain);/' fill/aurora_gl_polygon_mode.c > r.c; gcc -O2 -o r r.c -lEGL; ./r | cut -c1-90 || true
+# again: 1798067001

@@ -298,6 +298,7 @@ points_geometry_shader(bool plain)
 static void
 real_lines(bool plain)
 {
+   (void)plain;
    gl.LineWidth(5);
    lines(3, 0, 0);
    gl.LineWidth(1);
@@ -306,6 +307,7 @@ real_lines(bool plain)
 static void
 real_points(bool plain)
 {
+   (void)plain;
    gl.PointSize(9);
    draw_points();
    gl.PointSize(1);
@@ -335,6 +337,29 @@ static const struct {
 
 typedef uint8_t picture[SIZE][SIZE][4];
 
+/* A 1 here gives an image with 2 samples in Mesa, only 0 gives one. */
+static void
+allocate(GLenum format, unsigned samples)
+{
+   gl.RenderbufferStorageMultisample(
+      GL_RENDERBUFFER, samples > 1 ? samples : 0, format, SIZE, SIZE);
+}
+
+/* A driver may give more samples than it is asked for. */
+static bool
+has_samples(unsigned samples)
+{
+   GLuint buffer;
+   GLint got;
+   gl.GenRenderbuffers(1, &buffer);
+   gl.BindRenderbuffer(GL_RENDERBUFFER, buffer);
+   allocate(GL_RGBA8, samples);
+   gl.GetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES,
+                                 &got);
+   gl.DeleteRenderbuffers(1, &buffer);
+   return got == (samples > 1 ? samples : 0);
+}
+
 static GLuint
 create_image(unsigned samples, GLuint buffers[2])
 {
@@ -344,14 +369,7 @@ create_image(unsigned samples, GLuint buffers[2])
    gl.GenRenderbuffers(2, buffers);
    for (unsigned i = 0; i < 2; ++i) {
       gl.BindRenderbuffer(GL_RENDERBUFFER, buffers[i]);
-      /* A 1 here gives an image with 2 samples in Mesa, only 0 gives one. */
-      gl.RenderbufferStorageMultisample(
-         GL_RENDERBUFFER, samples > 1 ? samples : 0,
-         i ? GL_DEPTH_COMPONENT32F : GL_RGBA8, SIZE, SIZE);
-      GLint got;
-      gl.GetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES,
-                                    &got);
-      CHECK(got == (samples > 1 ? samples : 0));
+      allocate(i ? GL_DEPTH_COMPONENT32F : GL_RGBA8, samples);
       gl.FramebufferRenderbuffer(GL_FRAMEBUFFER,
                                  i ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0,
                                  GL_RENDERBUFFER, buffers[i]);
@@ -501,6 +519,10 @@ main(int argc, char **argv)
    gl.GetIntegerv(GL_MAX_SAMPLES, &max_samples);
    unsigned failed = 0, count = 0;
    for (int samples = 1; samples <= 4 && samples <= max_samples; samples *= 2) {
+      if (!has_samples(samples)) {
+         printf("SKIP %dx: the driver has no such images\n", samples);
+         continue;
+      }
       for (unsigned i = 0; i < num_cases; ++i) {
          if (only && strcmp(only, cases[i].name))
             continue;
