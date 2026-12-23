@@ -12,8 +12,8 @@ jobs:
       matrix:
         include:
           - { name: mesa-4132, ref: 1641f4caad6762b3981732a1e0cd3d8d8a6364eb }
-          - { name: mesa-4082, ref: 96c8cff8cb4b3bca9ab44ebb2e2659a8d18d4492 }
-          - { name: both, ref: 7c64dc1ba3247533b2c7bec86dc7bd326753aef1 }
+          - { name: mesa-4082, ref: cb66fac7770da280ae41c16136dcc8e2635613da }
+          - { name: both, ref: b7d4516fd1f285a4ec4ee87525237d32e1008114 }
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
@@ -32,8 +32,8 @@ jobs:
           git config --global --add safe.directory "$PWD"
           export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD" CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
           meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
-          re='multisample-off|polygon-mode|viewport-edge|viewport-range|split-clear|repeat-draw|msaa-primitives|clear-submit|graphics-core'
+          re='multisample-off|polygon-mode|viewport-edge|viewport-range|split-clear|repeat-draw|msaa-primitives|clear-submit|ppp-hal300-graphics-core'
           ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E "/(libasahi_noop_drm_shim\.so|asahi-($re)|aurora-gl-(multisample-off|polygon-mode|viewport-(edge|range)|multisample-primitives))\$" | sort -u > want.txt; cat want.txt
           ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|undefined" || true
           meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed 's/.*[:/ ]\(asahi-[a-z0-9-]*\)$/\1/' | grep -E "$re" | sort -u) 2>&1 | tee t.txt | grep -E "^ *[0-9]+/[0-9]+ |^(Ok|Fail|Skipped|Timeout)" || true
-          grep -qE '^Fail: +0' t.txt && ! grep -E 'FAIL|TIMEOUT|ERROR' t.txt
+          tail -3 t.txt; grep -qE "^Fail: +0" t.txt && ! grep -E 'FAIL|TIMEOUT|ERROR' t.txt
