@@ -11328,11 +11328,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * source-B shift and 5..8 with two such adds (shifting by k-4, then 4),
        * using SLL only from 9 (captured shift corpus sll_1..8, and the native
        * throughput shader's x << 5). The adds take the zero immediate in
-       * slot A. G18G keeps the shift instruction: its iadd encoder has no
-       * shifted-source form.
+       * slot A. Native G18G code has the same adds and pairs of adds.
        */
       if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
-          !agx_is_g18g(&b->shader->key->dev) &&
           sz == 32 && nir_src_is_const(instr->src[1].src)) {
          const unsigned shift = nir_alu_src_as_uint(instr->src[1]) & 31;
          if (shift >= 1 && shift <= 4)
