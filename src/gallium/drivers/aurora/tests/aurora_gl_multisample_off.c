@@ -13,6 +13,13 @@
  * for them that is also true with GL_MULTISAMPLE on. The last case checks that
  * triangles then still have smooth edges.
  *
+ * Lines may differ a little. 14.5.1 wants the diamond-exit rule for them, but
+ * since its "initial and final conditions [...] may be difficult to implement",
+ * a line may have one pixel more or less. By the number of pixels, M6 makes use
+ * of that: with one sample it draws by that rule, and with several samples one
+ * pixel per row or column. So one pixel for each line may differ, next to one of
+ * its ends.
+ *
  * A shader doesn't notice the samples either: gl_SampleID is zero,
  * gl_SampleMaskIn has only bit 0, and gl_SampleMask is ignored, just as in an
  * image with one sample.
@@ -20,7 +27,9 @@
  * M5 and M6 don't draw triangles as lines yet, so that case fails there
  * (mesa#4128).
  *
- * With the name of a case, it draws only that one. "list" prints the names.
+ * With the name of a case, it draws only that one. "list" prints the names. If
+ * a directory comes after the name, it saves the pictures there if they are
+ * wrong.
  *
  * Exit status: 0 pass, 1 fail, 2 error, 77 skipped (no OpenGL 3.2 with
  * compatibility).
@@ -124,9 +133,16 @@ create_program(const char *vertex, const char *head, const char *body)
    return program;
 }
 
+/* Where the lines of the current case may end */
+static float ends[64][2];
+static unsigned num_ends;
+
 static void
 vertex(float r, float g, float b, float x, float y, float z)
 {
+   CHECK(num_ends < 64);
+   ends[num_ends][0] = (x + 1) * SIZE / 2;
+   ends[num_ends++][1] = (y + 1) * SIZE / 2;
    gl.Color3f(r, g, b);
    gl.Vertex3f(x, y, z);
 }
@@ -297,11 +313,13 @@ static const struct {
    bool depth;
    /* Edges must differ from the picture with one sample. */
    bool smooth;
+   /* How many lines that are one pixel wide */
+   unsigned lines;
 } cases[] = {
    {"triangles, off", triangles, false, true},
-   {"lines, off", lines, false},
+   {"lines, off", lines, false, .lines = 12},
    {"wide lines, off", wide_lines, false},
-   {"triangles as lines, off", edges, false, true},
+   {"triangles as lines, off", edges, false, true, .lines = 6},
    {"points, off", points, false},
    {"glDrawPixels, off", pixels, false},
    {"glDrawPixels, on", pixels, true},
@@ -324,6 +342,7 @@ draw(const struct image *image, unsigned i)
    gl.Enable(GL_DEPTH_TEST);
    gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
    (cases[i].multisample ? gl.Enable : gl.Disable)(GL_MULTISAMPLE);
+   num_ends = 0;
    cases[i].draw();
    gl.Disable(GL_DEPTH_TEST);
 }
@@ -335,11 +354,60 @@ read(const struct image *image, picture out)
    gl.ReadPixels(0, 0, SIZE, SIZE, GL_RGBA, GL_UNSIGNED_BYTE, out);
 }
 
+/* Whether the pixel has the end of a line inside or next to it */
 static bool
-test(unsigned i, unsigned samples, GLuint fetch)
+at_line_end(unsigned x, unsigned y)
+{
+   for (unsigned i = 0; i < num_ends; ++i) {
+      const float dx = x + 0.5 - ends[i][0], dy = y + 0.5 - ends[i][1];
+      if (dx >= -1.5 && dx <= 1.5 && dy >= -1.5 && dy <= 1.5)
+         return true;
+   }
+   return false;
+}
+
+static bool
+same(const uint8_t a[4], const uint8_t b[4])
+{
+   for (unsigned c = 0; c < 4; ++c) {
+      if (abs(a[c] - b[c]) > 1)
+         return false;
+   }
+   return true;
+}
+
+static void
+save(const char *directory, unsigned samples, const char *name, int sample,
+     picture pixels)
+{
+   char path[4096], file[64];
+   snprintf(file, sizeof(file), "%ux-%s-", samples, name);
+   for (char *c = file; *c; ++c) {
+      if (*c == ' ' || *c == ',')
+         *c = '_';
+   }
+   if (sample < 0)
+      snprintf(path, sizeof(path), "%s/%sone.ppm", directory, file);
+   else
+      snprintf(path, sizeof(path), "%s/%s%d.ppm", directory, file, sample);
+   FILE *f = fopen(path, "wb");
+   if (!f) {
+      perror(path);
+      return;
+   }
+   fprintf(f, "P6 %u %u 255\n", SIZE, SIZE);
+   for (int y = SIZE - 1; y >= 0; --y) {
+      for (unsigned x = 0; x < SIZE; ++x)
+         fwrite(pixels[y][x], 1, 3, f);
+   }
+   fclose(f);
+}
+
+static bool
+test(unsigned i, unsigned samples, GLuint fetch, const char *directory)
 {
    static const uint8_t empty[4] = {0, 0, 0, 255};
-   static picture want, got;
+   static picture want, got[4];
    const bool depth = cases[i].depth;
    struct image one = create_image(0, depth), copy = create_image(0, false);
    struct image many = create_image(samples, depth);
@@ -347,7 +415,7 @@ test(unsigned i, unsigned samples, GLuint fetch)
    draw(&many, i);
    read(&one, want);
 
-   unsigned drawn = 0, wrong = 0;
+   unsigned drawn = 0, wrong = 0, at_ends = 0, uneven = 0;
    for (unsigned s = 0; s < samples; ++s) {
       gl.BindFramebuffer(GL_FRAMEBUFFER, copy.fbo);
       gl.UseProgram(fetch);
@@ -360,16 +428,18 @@ test(unsigned i, unsigned samples, GLuint fetch)
       gl.End();
       gl.BindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
       gl.UseProgram(0);
-      read(&copy, got);
+      read(&copy, got[s]);
 
       for (unsigned p = 0; p < SIZE * SIZE; ++p) {
-         const uint8_t *a = want[p / SIZE][p % SIZE];
-         const uint8_t *b = got[p / SIZE][p % SIZE];
-         bool same = true;
-         for (unsigned c = 0; c < 4; ++c)
-            same &= abs(a[c] - b[c]) <= 1;
-         drawn += !!memcmp(a, empty, 4);
-         wrong += !same;
+         const unsigned x = p % SIZE, y = p / SIZE;
+         drawn += !!memcmp(want[y][x], empty, 4);
+         uneven += !same(got[0][y][x], got[s][y][x]);
+         if (same(want[y][x], got[s][y][x]))
+            continue;
+         if (cases[i].lines && at_line_end(x, y))
+            ++at_ends;
+         else
+            ++wrong;
       }
    }
    CHECK(gl.GetError() == GL_NO_ERROR);
@@ -378,10 +448,21 @@ test(unsigned i, unsigned samples, GLuint fetch)
     * arrived there, and then an equal picture proves nothing. */
    const bool usable = drawn && drawn < samples * SIZE * SIZE;
    const bool ok =
-      usable && (cases[i].smooth ? wrong && wrong < drawn / 10 : !wrong);
-   printf("%s %ux %-26s %6u samples drawn, %6u different%s\n",
-          ok ? "PASS" : "FAIL", samples, cases[i].name, drawn, wrong,
-          usable ? "" : ", nothing to compare with");
+      usable &&
+      (cases[i].smooth
+          ? wrong && wrong < drawn / 10
+          : !wrong && !uneven && at_ends <= samples * cases[i].lines);
+   printf("%s %ux %-26s %6u samples drawn, %6u different", ok ? "PASS" : "FAIL",
+          samples, cases[i].name, drawn, wrong);
+   if (cases[i].lines)
+      printf(", %u at the ends of lines", at_ends);
+   if (uneven && !cases[i].smooth)
+      printf(", %u not like the first sample", uneven);
+   puts(usable ? "" : ", nothing to compare with");
+   for (unsigned s = 0; s < samples && !ok && directory; ++s) {
+      save(directory, samples, cases[i].name, -1, want);
+      save(directory, samples, cases[i].name, s, got[s]);
+   }
    fflush(stdout);
    delete_image(&one);
    delete_image(&copy);
@@ -448,7 +529,7 @@ main(int argc, char **argv)
       for (unsigned i = 0; i < num_cases; ++i) {
          if (only && strcmp(only, cases[i].name))
             continue;
-         failed += !test(i, samples, fetch);
+         failed += !test(i, samples, fetch, argc > 2 ? argv[2] : NULL);
          ++count;
       }
    }
