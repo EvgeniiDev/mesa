@@ -799,7 +799,9 @@ struct linkage_info {
    /* Mask of output components that have only one store instruction, or if
     * they have multiple store instructions, all those instructions store
     * the same value. If the output has multiple vertices, all vertices store
-    * the same value. This is a useful property for:
+    * the same value. A store of a geometry or mesh shader can be for another
+    * vertex in each iteration of a loop, so its value must not come from
+    * inside a loop, unless it is constant. This is a useful property for:
     * - constant and uniform propagation to the next shader
     */
    BITSET_DECLARE(output_equal_mask, NUM_SCALAR_SLOTS);
