@@ -13,6 +13,10 @@
  * for them that is also true with GL_MULTISAMPLE on. The last case checks that
  * triangles then still have smooth edges.
  *
+ * A shader doesn't notice the samples either: gl_SampleID is zero,
+ * gl_SampleMaskIn has only bit 0, and gl_SampleMask is ignored, just as in an
+ * image with one sample.
+ *
  * Exit status: 0 pass, 1 fail, 2 error, 77 skipped (no OpenGL 3.2 with
  * compatibility).
  */
@@ -41,7 +45,8 @@
    F(AttachShader) F(Begin) F(BindFramebuffer) F(BindTexture) F(Bitmap)        \
    F(CheckFramebufferStatus) F(Clear) F(ClearColor) F(Color3f)                 \
    F(CompileShader) F(CreateProgram) F(CreateShader) F(DeleteFramebuffers)     \
-   F(DeleteTextures) F(Disable) F(DrawPixels) F(Enable) F(End)                 \
+   F(DeleteProgram) F(DeleteShader) F(DeleteTextures) F(Disable)               \
+   F(DrawPixels) F(Enable) F(End)                                              \
    F(FramebufferTexture2D) F(GenFramebuffers) F(GenTextures) F(GetError)       \
    F(GetIntegerv) F(GetProgramiv) F(GetString) F(GetUniformLocation)           \
    F(LineWidth) F(LinkProgram) F(PixelStorei) F(PointSize) F(ReadPixels)       \
@@ -92,6 +97,25 @@ delete_image(struct image *image)
    gl.DeleteFramebuffers(1, &image->fbo);
    gl.DeleteTextures(1, &image->color);
    gl.DeleteTextures(1, &image->depth);
+}
+
+static GLuint
+create_program(const char *vertex, const char *head, const char *body)
+{
+   GLuint program = gl.CreateProgram();
+   for (unsigned i = 0; i < 2; ++i) {
+      const char *source[] = {i ? head : vertex, i ? body : ""};
+      GLuint s = gl.CreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+      gl.ShaderSource(s, 2, source, NULL);
+      gl.CompileShader(s);
+      gl.AttachShader(program, s);
+      gl.DeleteShader(s);
+   }
+   gl.LinkProgram(program);
+   GLint ok;
+   gl.GetProgramiv(program, GL_LINK_STATUS, &ok);
+   CHECK(ok);
+   return program;
 }
 
 static void
@@ -161,6 +185,50 @@ bitmap(void)
    gl.Bitmap(64, 64, 0, 0, 0, 0, &image[0][0]);
 }
 
+static void
+triangles_with(const char *body)
+{
+   const GLuint program = create_program(
+      "#version 150 compatibility\n"
+      "out vec3 color;\n"
+      "void main() { gl_Position = gl_Vertex; color = gl_Color.rgb; }\n",
+      "#version 150 compatibility\n"
+      "#extension GL_ARB_gpu_shader5 : require\n"
+      "#extension GL_ARB_sample_shading : require\n"
+      "in vec3 color; out vec4 result;\n",
+      body);
+   gl.UseProgram(program);
+   triangles();
+   gl.UseProgram(0);
+   gl.DeleteProgram(program);
+}
+
+static void
+sample_id(void)
+{
+   triangles_with("void main() {\n"
+                  "   result = vec4(color * (1.0 - 0.25 * gl_SampleID), 1);\n"
+                  "}\n");
+}
+
+static void
+sample_mask_in(void)
+{
+   triangles_with("void main() {\n"
+                  "   result = vec4(gl_SampleMaskIn[0] == 1 ? color\n"
+                  "                                         : 1 - color, 1);\n"
+                  "}\n");
+}
+
+static void
+sample_mask(void)
+{
+   triangles_with("void main() {\n"
+                  "   result = vec4(color, 1);\n"
+                  "   gl_SampleMask[0] = 1;\n"
+                  "}\n");
+}
+
 /* The triangles between two draws with GL_MULTISAMPLE on, in one pass. Those
  * cover whole pixels, so they are right in both kinds of image. */
 static void
@@ -201,34 +269,11 @@ static const struct {
    {"glBitmap, off", bitmap, false},
    {"glBitmap, on", bitmap, true},
    {"triangles, off between on", between, true, true},
+   {"gl_SampleID, off", sample_id, false, true},
+   {"gl_SampleMaskIn, off", sample_mask_in, false, true},
+   {"gl_SampleMask, off", sample_mask, false, true},
    {"triangles, on", triangles, true, true, true},
 };
-
-static GLuint
-create_fetch_program(void)
-{
-   static const char *sources[] = {
-      "#version 150 compatibility\n"
-      "void main() { gl_Position = gl_Vertex; }\n",
-      "#version 150 compatibility\n"
-      "uniform sampler2DMS image; uniform int number; out vec4 color;\n"
-      "void main() {\n"
-      "   color = texelFetch(image, ivec2(gl_FragCoord.xy), number);\n"
-      "}\n",
-   };
-   GLuint program = gl.CreateProgram();
-   for (unsigned i = 0; i < 2; ++i) {
-      GLuint s = gl.CreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
-      gl.ShaderSource(s, 1, &sources[i], NULL);
-      gl.CompileShader(s);
-      gl.AttachShader(program, s);
-   }
-   gl.LinkProgram(program);
-   GLint ok;
-   gl.GetProgramiv(program, GL_LINK_STATUS, &ok);
-   CHECK(ok);
-   return program;
-}
 
 typedef uint8_t picture[SIZE][SIZE][4];
 
@@ -337,7 +382,14 @@ main(void)
    gl.Disable(GL_DITHER);
    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
    gl.LineWidth(1);
-   const GLuint fetch = create_fetch_program();
+   const GLuint fetch = create_program(
+      "#version 150 compatibility\n"
+      "void main() { gl_Position = gl_Vertex; }\n",
+      "#version 150 compatibility\n",
+      "uniform sampler2DMS image; uniform int number; out vec4 color;\n"
+      "void main() {\n"
+      "   color = texelFetch(image, ivec2(gl_FragCoord.xy), number);\n"
+      "}\n");
 
    GLint max_samples;
    gl.GetIntegerv(GL_MAX_SAMPLES, &max_samples);
