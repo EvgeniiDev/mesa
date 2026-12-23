@@ -31264,14 +31264,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * threads). On AGX3B, non-spilling SSBO-heavy compute shaders within 16
        * halves of the next occupancy tier also try remat_cap, accepted only
        * when higher occupancy is reached with zero scratch and zero extra
-       * device/shared memory loads. On AGX3C (non-G18G), spill-free sampled
-       * compute shaders with optional_spills (both dense and non-dense, as
-       * well as dense shaders whose step-0 retry cleared sampled_cap_dense)
-       * use the 24-half step window with no new pressure-first trial, gated on
-       * strict non-regression of loads, texture ops, pure-load stream overlaps,
-       * and scoreboard waits; G18G stays excluded pending hardware measurement.
-       * Ray traversal and texture-sampling compute shaders on AGX3B keep the
-       * 24-half step window. */
+       * device/shared memory loads. On AGX3C, spill-free sampled compute
+       * shaders with optional_spills (both dense and non-dense, as well as
+       * dense shaders whose step-0 retry cleared sampled_cap_dense) use the
+       * 24-half step window with no new pressure-first trial, gated on strict
+       * non-regression of loads, texture ops, pure-load stream overlaps, and
+       * scoreboard waits. Ray traversal and texture-sampling compute shaders
+       * on AGX3B keep the 24-half step window. */
       const bool agx3_ssbo_remat =
          m5_compute && agx3_main && !out->uses_ray_traversal &&
          out->stats.texture_operations == 0 && !spilling &&
@@ -31280,7 +31279,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          m5_compute && !agx3b_main && !out->uses_ray_traversal &&
          out->sampled_cap_dense;
       const bool m5_loose_tex_remat =
-         m5_compute && !agx3b_main && !g18g_main && key->optional_spills &&
+         m5_compute && !agx3b_main && key->optional_spills &&
          !out->uses_ray_traversal && !out->sampled_cap_dense && !spilling &&
          !agx_effective_scratch_B(out) && out->stats.texture_operations > 0;
       unsigned remat_cap = 0;
