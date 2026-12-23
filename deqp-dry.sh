@@ -1,32 +1,37 @@
 #!/bin/bash
-# Tries deqp-run.sh with the software renderer in Mesa's test image: normal | stops | whole
+# Tries deqp-run.sh with the software renderer: normal | signal | fault | hang | whole
 set -u
-(apt-get update -q && apt-get install -y -q libegl-mesa0 libgl1-mesa-dri libgles2 libegl1 procps python3) > /tmp/apt 2>&1 || tail -5 /tmp/apt
-mkdir -p lists modules old new lib
-for s in gles2 gles3 gles31; do zstd -dcf /deqp-gles/mustpass/$s-main.txt.zst > lists/$s-main.txt; cp -r /deqp-gles/modules/$s modules/; done
+dnf install -y -q mesa-dri-drivers mesa-libEGL libglvnd-egl libglvnd-gles procps-ng python3 zstd > /tmp/dnf 2>&1 || tail -5 /tmp/dnf
+ls /usr/lib64/libEGL.so /usr/lib64/libGLESv2.so 2>&1 | sed 's/^/developer names: /'
+mkdir -p lists old new lib; tar -I zstd -xf deqp-gles-arm64.tar.zst || exit 9
+for s in gles2 gles3 gles31; do zstd -dcf mustpass/$s-main.txt.zst > lists/$s-main.txt; done
 python3 deqp-lists.py lists parts; cat parts/*/*.txt | sha256sum
-cp deqp-run.sh run.sh; chmod +x run.sh; cp "$(readlink -f "$(command -v deqp-runner)")" deqp-runner
-cp /usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0 old/; cp old/libEGL_mesa.so.0 new/; echo llvmpipe | tee old/IS > new/IS
+cp deqp-run.sh run.sh; chmod +x run.sh deqp-runner modules/*/deqp-gles*
+cp /usr/lib64/libEGL_mesa.so.0 old/; cp /usr/lib64/libEGL_mesa.so.0 new/; echo llvmpipe | tee old/IS > new/IS
 echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
 export KLOG=/tmp/klog; : > $KLOG
 short() { for d in parts/*; do case $d in parts/0[1-3]) for f in "$d"/*; do head -"$1" "$f" > /tmp/f; cp /tmp/f "$f"; done;; *) rm -r "$d";; esac; done; }
-try() { echo "##### $*"; "$@"; echo "----- exit $?"; }
+try() { echo "##### $*"; "$@"; echo "----- exit $?, $((SECONDS - s0)) s"; s0=$SECONDS; }; s0=0
+left() { sleep 1; pgrep -l deqp || echo "nothing left running"; }
 case $1 in
 normal)
-   short 120
+   short 120; s0=$SECONDS
    try ./run.sh; try ./run.sh compare
    try ./run.sh old; try ./run.sh new; try ./run.sh both
    echo "##### one result made worse, one better, by hand"; f=$(ls out-deqp/*/new/02.csv); sed -i '0,/,Pass/s//,Fail/' "$f"; f=${f/new/old}; sed -i '0,/,Skip/s//,Fail/' "$f"
    try ./run.sh compare; try ./run.sh both; ls -R out-deqp | head -40; du -sh out-deqp;;
-stops)
+signal)
+   short 400; s0=$SECONDS
+   ./run.sh both & sleep 12; kill -TERM $!; s=$SECONDS; wait $!; echo "----- exit $?, $((SECONDS - s)) s after the signal"; left
+   try ./run.sh old 1; try ./run.sh compare;;
+fault)
    short 400
-   echo "##### SIGTERM after 8 s"; ./run.sh both & sleep 8; kill -TERM $!; s=$SECONDS; wait $!; echo "----- exit $?, $((SECONDS - s)) s after the signal"; pgrep -l deqp || echo "nothing left running"
-   try ./run.sh old 1
-   echo "##### a GPU fault in the kernel log"; rm -rf out-deqp; ./run.sh both & sleep 6; echo "[ 12.3] drm_aurora 2300000000.gpu: GPU fault at 0x123" >> $KLOG; s=$SECONDS; wait $!; echo "----- exit $?, $((SECONDS - s)) s after the line"; pgrep -l deqp || echo "nothing left running"; : > $KLOG
-   echo "##### a hang"; rm -rf out-deqp; mv modules/gles2/deqp-gles2 modules/gles2/real
+   ./run.sh both & sleep 8; echo "[ 12.3] drm_aurora 2300000000.gpu: GPU fault at 0x123" >> $KLOG; s=$SECONDS; wait $!; echo "----- exit $?, $((SECONDS - s)) s after the line"; left; : > $KLOG
+   s0=$SECONDS; echo 'git-9a8cca6b83' > new/IS; try ./run.sh new;;
+hang)
+   short 400; mv modules/gles2/deqp-gles2 modules/gles2/real; s0=$SECONDS
    printf '#!/bin/bash\ncase "$*" in *info*) exec "$(dirname "$0")/real" "$@";; esac\n"$(dirname "$0")/real" "$@" | head -40\nsleep 1000\n' > modules/gles2/deqp-gles2; chmod +x modules/gles2/deqp-gles2
-   try ./run.sh new; pgrep -l deqp || echo "nothing left running"
-   echo "##### another driver than the kit's"; echo 'git-9a8cca6b83' > new/IS; try ./run.sh new;;
+   try ./run.sh new; left; ls out-deqp/*/new;;
 whole)
-   try ./run.sh old 18; ls -la out-deqp/*/old | head -30;;
+   s0=$SECONDS; try ./run.sh old 18; ls -la out-deqp/*/old | head -30;;
 esac

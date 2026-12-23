@@ -5,22 +5,20 @@ on:
     paths: ['.github/workflows/deqpdry.yml']
 permissions:
   contents: read
-env:
-  IMAGE: registry.freedesktop.org/mesa/mesa/debian/arm64_test-gl:20261218-piglit-05--20261217-xwayland--d73b6085--aec7a6ce7bb38902c70641526f6611e27141784a
+  actions: read
 jobs:
   dry:
     name: ${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix:
-        part: [normal, stops, whole]
+        part: [normal, signal, fault, hang, whole]
     runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - shell: bash
-        run: |
-          set -euo pipefail
-          docker pull -q "$IMAGE"
-          docker run --rm --entrypoint bash -v "$PWD:/kit" -w /kit "$IMAGE" ./deqp-dry.sh ${{ matrix.part }}
+      - uses: actions/download-artifact@v4
+        with: { name: deqp-gles-arm64, run-id: 51405067987, github-token: '${{ github.token }}' }
+      - run: bash deqp-dry.sh ${{ matrix.part }}

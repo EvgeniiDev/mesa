@@ -15,7 +15,11 @@ what=${1:-} min=${2:-10}
 o=$PWD/out-deqp/$(uname -r)-$(cut -c1-8 /proc/sys/kernel/random/boot_id); mkdir -p "$o/old" "$o/new" || exit 4
 say() { echo "DEQP $*" | tee -a "$o/RESULT"; }
 for v in $(env | grep -oE '^(MESA_|GALLIUM_|LIBGL_|EGL_|__EGL|AGX_|ASAHI_|AURORA_|LD_LIBRARY_PATH|LD_PRELOAD)[A-Z_a-z0-9]*'); do unset "$v"; done
-driver() { with=(env LD_LIBRARY_PATH="$PWD/$1:$PWD/lib" __EGL_VENDOR_LIBRARY_FILENAMES="$PWD/lib/egl.json" EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true); }
+# dEQP opens libEGL.so and libGLESv2.so, which only developer packages bring. So it gets links to the system's libraries under these names.
+mkdir -p "$o/links"; for l in EGL.so.1 GLESv2.so.2; do
+   f=$(ldconfig -p | awk -v l="lib$l" '$1 == l && /AArch64/ { print $NF; exit }'); [[ -n $f ]] || { say "NOT RUN: this system has no lib$l"; exit 4; }; ln -sfn "$f" "$o/links/lib${l%.*}"
+done
+driver() { with=(env LD_LIBRARY_PATH="$PWD/$1:$PWD/lib:$o/links" __EGL_VENDOR_LIBRARY_FILENAMES="$PWD/lib/egl.json" EGL_PLATFORM=surfaceless MESA_SHADER_CACHE_DISABLE=true); }
 args=(--deqp-surface-type=pbuffer --deqp-surface-width=256 --deqp-surface-height=256 --deqp-gl-config-name=rgba8888d24s8ms0 --deqp-visibility=hidden --deqp-log-images=disable --deqp-shadercache=disable)
 jobs=$(nproc); ((jobs > 12)) && jobs=12
 parts=$(ls parts); total=$(wc -w <<< "$parts"); child='' stop=''
@@ -30,7 +34,7 @@ end_part() { [[ -z $child ]] || { kill -TERM -- "-$child"; sleep 0.5; kill -KILL
 
 drive() {   # one driver; returns 0 all parts done, 2 stopped, 3 not finished
    local k=$1 end=$((SECONDS + min * 60)) longest=0 p d t rc want got e
-   driver "$k"; "${with[@]}" ./modules/gles2/deqp-gles2 "${args[@]}" '--deqp-case=dEQP-GLES2.info.*' --deqp-log-filename="$o/$k/info.qpa" > "$o/$k/info.txt" 2>&1
+   driver "$k"; "${with[@]}" ./modules/gles2/deqp-gles2 "${args[@]}" '--deqp-case=dEQP-GLES2.info.*' --deqp-log-filename="$o/$k/info.qpa" > "$o/$k/info.txt" 2>&1 || true
    grep -aqE "$(cat "$k/IS")" "$o/$k/info.qpa" || { say "NOT RUN: $k isn't the driver of this kit, or it didn't start: $(tail -1 "$o/$k/info.txt")"; return 4; }
    say "$k $(cat "$k/IS"): $(grep -aoE '(Apple M|llvmpipe|AMD )[^<"]*' "$o/$k/info.qpa" | head -1), $jobs at a time, at most $min min, $(date -u +%FT%TZ)"
    for p in $parts; do

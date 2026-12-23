@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  OFF: de0f1621928a50d976b7d36ae81c6857ac787df2
+  OFF: 31823f584f0b3c1c07569026a7c8e85064d3fd3e
   DISCARD: cecbbe41e98c525b47c9f618626ddd6a9a77ac3c
 jobs:
   tests:
@@ -34,7 +34,8 @@ jobs:
           t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|agx_|^\[[0-9]+/[0-9]+\] Linking" | tail -${2:-3}
                 meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed 's/.*[:/ ]\(asahi-[a-z0-9-]*\)$/\1/' | grep -E 'multisample-off|reload-elision|zero-lod-bias|repeat-draw|mrt-resident|viewport-edge' | sort -u) 2>&1 | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true; }
           t "with the repair" 40
-          sed -n '/multisample-off.*g18g\|g18g-multisample-off/,$p' build/meson-logs/testlog.txt | head -90
+          grep -E "test-agx-multisample-off.c:[0-9]+:" build/meson-logs/testlog.txt || true
+          grep -A60 "test:.*g17s-multisample-off" build/meson-logs/testlog.txt | grep -E "^[1248]x (gl_|mSm|sMs|Ms)|test:" || true
           s=src/gallium/drivers/aurora/agx_state.c; cp $s keep.c
           sed -i 's/key.multisample_off = agx_fs_multisample_off(batch);/key.multisample_off = false;/' $s; ! git diff --quiet --no-index $s keep.c
           t "shaders notice the samples"
@@ -42,62 +43,3 @@ jobs:
           cp keep.c $s; sed -i 's/!ctx->blitter->running && !ctx->rast->base.rasterizer_discard;/!ctx->blitter->running;/' $s; ! git diff --quiet --no-index $s keep.c
           t "split for draws without rasterization"
           grep -E "test-agx-multisample-off.c:[0-9]+:" build/meson-logs/testlog.txt || true
-  simulated:
-    name: program on a simulated M5 Pro
-    runs-on: ubuntu-24.04-arm
-    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: '${{ env.OFF }}', persist-credentials: false }
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ~/.cache/ccache
-          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
-      - shell: bash
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "$PWD"
-          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
-          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
-          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 \
-            -Dbuild-tests=true -Dtools=drm-shim >/dev/null
-          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)(libasahi_noop_drm_shim\.so|aurora-gl-multisample-off|libEGL[^/]*\.so[.0-9]*|libgallium[^/]*\.so|libgbm\.so[.0-9]*|dri_gbm\.so)$' | sort -u > want.txt
-          ninja -C build $(cat want.txt) 2>&1 | tail -2
-          dnf install -y -q libglvnd-devel gcc >/dev/null 2>&1 || dnf install -y libglvnd-devel gcc | tail -3
-          b=$PWD/build; mkdir lib; cp -L $b/src/egl/libEGL_mesa.so.0.0.0 lib/libEGL_mesa.so.0; cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/; cp -L $b/src/gbm/libgbm.so.1.0.0 lib/libgbm.so.1
-          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
-          run() { # chip, program, output
-            LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json \
-              ASAHI_SHIM_CHIP=$1 ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true ASAHI_MESA_DEBUG=perf \
-              timeout 60 $2 > $3 2>&1 || echo "exit $?"
-          }
-          git fetch -q --depth 1 origin ${{ github.sha }}
-          git show FETCH_HEAD:discard.py > discard.py
-          python3 discard.py < src/gallium/drivers/aurora/tests/aurora_gl_multisample_off.c > more.c
-          gcc -O2 -Iinclude -o more more.c -lEGL
-          try() {
-            echo "=== $1"
-            for g in g17s g17s-kernel g17p; do
-              for p in more alone; do
-                echo "--- $g $p"; run $g ./$p out.txt
-                grep -c -E '^(PASS|FAIL) [24]x' out.txt || true
-                grep -v -E '^(PASS|FAIL) [24]x' out.txt | cut -c1-400 | tail -6
-              done
-            done
-          }
-          # The same program with nothing but shaders that read gl_SampleMaskIn, with the switch on and off
-          python3 - <<'P'
-          import re
-          s = open('more.c').read()
-          i = s.index('   {"triangles, off"'); j = s.index('};', i)
-          open('alone.c', 'w').write(s[:i] + '   {"gl_SampleMaskIn, on", sample_mask_in, true, true, true},\n   {"gl_SampleMaskIn, off", sample_mask_in, false, true},\n' + s[j:])
-          P
-          gcc -O2 -Iinclude -o alone alone.c -lEGL
-          try "with the repair"
-          s=src/gallium/drivers/aurora/agx_state.c; cp $s keep.c
-          sed -i 's/key.multisample_off = agx_fs_multisample_off(batch);/key.multisample_off = false;/' $s; ! git diff --quiet --no-index $s keep.c
-          ninja -C build $(cat want.txt) 2>&1 | tail -1
-          cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/
-          try "without the variant"
