@@ -1,0 +1,39 @@
+name: OpenGL count record probe
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/counts.yml']
+permissions:
+  contents: read
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: without the repairs, ref: 46ab4fad9cf0f9426841bf735786368cd4a8e65c }
+          - { name: with the repairs, ref: dcd37516a5c8b9215b7b4f615981bb049871fe59 }
+    name: tests ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}', persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          ccache --zero-stats
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11 \
+            -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+          t=$SECONDS
+          meson test -C build --timeout-multiplier 3 --verbose asahi-ppp-hal300-graphics-core \
+            asahi-g17s-hal300-depth-mode asahi-g17s-kernel-hal300-depth-mode asahi-g18g-hal300-depth-mode || echo "TESTS FAILED"
+          echo "took $((SECONDS - t)) s"; ccache -s
