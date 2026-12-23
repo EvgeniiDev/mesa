@@ -145,6 +145,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Dispatching queued tiled uploads keeps the state of the meta operation that
+  # is being recorded.
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g17d']
+    test(
+      'hk-' + chip + '-tiled-batch-drain',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_tiled_batch_drain_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Without soft faults, a zero guard page follows the memory of a sparse buffer.
   foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
     test(
@@ -207,6 +222,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       args : [
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim, hk_viewport_edge_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # The line width of lines and of triangles drawn as lines. Only the chips whose
+  # draw record hk_cs.m5_ppp_emitted_state keeps.
+  foreach chip : ['g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-line-width',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_line_width_device_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
@@ -1063,6 +1093,25 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_simultaneous_draw_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # What viewports that the hardware cannot take do to the state of the draws
+  # around them, on each generation.
+  foreach chip : ['g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-viewport-remap-draw',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_viewport_remap_draw_test,
       ],
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
