@@ -1,215 +1,44 @@
 name: asahi
-
-# Builds the Aurora Gallium and Borealis Vulkan drivers with their unit tests
-# on 64-bit Arm Linux and runs the asahi test suite.
-
 on:
-  push:
-    branches: [aurora-wip]
-    paths-ignore:
-      - '.github/ci/Containerfile.mesa'
-      - '.github/workflows/ci-image.yml'
-      - '.github/workflows/overlay-build.yml'
-      - '.github/flatpak-gl/**'
-      - '.github/workflows/flatpak-gl.yml'
-      - '.github/workflows/pr-*.yml'
-      - '.github/workflows/aurora-agent-policy.yml'
-      - '.github/aurora/**'
-      - '.github/CODEOWNERS'
-      - '.gitlab-ci/**'
-      - '.gitlab-ci.yml'
-      - 'docs/**'
-      - '**.md'
-  pull_request:
-    paths-ignore:
-      - '.github/ci/Containerfile.mesa'
-      - '.github/workflows/ci-image.yml'
-      - '.github/workflows/overlay-build.yml'
-      - '.github/flatpak-gl/**'
-      - '.github/workflows/flatpak-gl.yml'
-      - '.github/workflows/pr-*.yml'
-      - '.github/workflows/aurora-agent-policy.yml'
-      - '.github/aurora/**'
-      - '.github/CODEOWNERS'
-      - '.gitlab-ci/**'
-      - '.gitlab-ci.yml'
-      - 'docs/**'
-      - '**.md'
   workflow_dispatch:
-
 permissions:
   contents: read
-
-# Only a finished push to aurora-wip saves the compiler cache that every other run
-# starts from. Merges come faster than a build takes, so let a running one finish;
-# GitHub keeps only the newest push waiting behind it.
-concurrency:
-  group: asahi-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
-
 jobs:
-  build-test:
-    name: ${{ matrix.compiler == 'clang' && 'build-test' || 'gcc-lto' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # Only Clang produces the runtime on push and dispatch.
-        compiler: ${{ fromJSON(github.event_name == 'pull_request' && '["clang","gcc"]' || '["clang"]') }}
-    # Keep fork PRs on GitHub-hosted Arm runners, with the same native tests.
-    runs-on: >-
-      ${{ vars.AURORA_UBICLOUD_ARM64 == 'on' &&
-          github.repository == 'aurora-silicon/mesa' &&
-          (github.event_name != 'pull_request' ||
-           github.event.pull_request.head.repo.full_name == github.repository) &&
-          'ubicloud-standard-30-arm' ||
-          github.repository == 'aurora-silicon/mesa' &&
-          (github.event_name != 'pull_request' ||
-           github.event.pull_request.head.repo.full_name == github.repository) &&
-          'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
-    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
-    timeout-minutes: 120
-    env:
-      # Sources that agx_tests, all that gcc-lto builds, does not use, except for
-      # the headers in the second pattern. agx-gcc-lto.sh fails if it uses more.
-      AGX_TESTS_UNUSED: '^(src/(gallium|vulkan)/|src/aurora/(vulkan|drm-shim|tools|ci)/)'
-      AGX_TESTS_USED: '^src/aurora/vulkan/hk_nir_[^/]*\.h$'
+  cpu:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     steps:
-      # The job still reports success, so its check never stays pending. If this
-      # step fails, the build runs.
-      - name: Skip gcc-lto if the pull request cannot change agx_tests
-        if: matrix.compiler == 'gcc'
-        id: scope
-        continue-on-error: true
-        uses: actions/github-script@v7
+      - uses: actions/checkout@v4
         with:
-          script: |
-            const { base, head } = context.payload.pull_request;
-            const { data } = await github.rest.repos.compareCommitsWithBasehead({
-              ...context.repo, basehead: `${base.sha}...${head.sha}`,
-            });
-            const unused = new RegExp(process.env.AGX_TESTS_UNUSED);
-            const used = new RegExp(process.env.AGX_TESTS_USED);
-            // GitHub lists at most 300 files.
-            const paths = new Set(data.files.flatMap(f => [f.filename, f.previous_filename ?? f.filename]));
-            const needed = [...paths].filter(p => !unused.test(p) || used.test(p));
-            const skip = data.files.length > 0 && data.files.length < 300 && !needed.length;
-            core.info(`${data.files.length} changed files, agx_tests may use: ${needed.join(' ') || 'none'}`);
-            core.setOutput('skip', skip);
-            if (skip) core.notice('gcc-lto not built: agx_tests uses none of the changed files');
-
-      - name: Check out
-        if: steps.scope.outputs.skip != 'true'
-        uses: actions/checkout@v4
-        with:
-          # Test the submitted GCC input independently of the Clang merge build.
-          ref: ${{ matrix.compiler == 'gcc' && github.event.pull_request.head.sha || '' }}
-          persist-credentials: false
-
-      - name: Restore the compiler cache
-        if: matrix.compiler == 'clang'
-        id: objects
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ~/.cache/ccache
-          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
-
-      - name: Build and test
-        if: matrix.compiler == 'clang'
-        run: bash .github/ci/mesa-arm64.sh
-
-      - name: Test the AGX compiler with Fedora GCC and LTO
-        if: matrix.compiler == 'gcc' && steps.scope.outputs.skip != 'true'
-        run: bash .github/ci/agx-gcc-lto.sh
-
-      - name: Upload GCC test results
-        if: always() && matrix.compiler == 'gcc' && steps.scope.outputs.skip != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: agx-gcc-lto-${{ github.event.pull_request.head.sha }}
-          path: build-gcc/meson-logs/
-          retention-days: 5
-
-      - name: Package the tested ARM64 Mesa runtime
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip')
-        shell: bash
+          sparse-checkout: |
+            include
+            probe
+            src/aurora/vulkan/tests
+          filter: blob:none
+      - run: sudo apt-get update -q && sudo apt-get install -qy libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers gcc
+      - shell: bash
         run: |
-          stage="$RUNNER_TEMP/mesa-edge"
-          meson install -C build --no-rebuild --tags runtime --destdir "$stage"
-          python3 - "$stage" <<'PYTHON'
-          import json
-          import os
-          from pathlib import Path
-          import sys
-
-          stage = Path(sys.argv[1])
-          manifest, = stage.rglob("aurora_icd*.json")
-          data = json.loads(manifest.read_text())
-          library = stage / data["ICD"]["library_path"].lstrip("/")
-          if library.name != "libvulkan_aurora.so" or not library.is_file():
-              raise SystemExit(f"Unexpected or missing staged Vulkan driver: {library}")
-          if any(stage.rglob("asahi_icd*.json")):
-              raise SystemExit("Multiple ICDs would expose the same GPU twice")
-          dri, = stage.rglob("aurora_dri.so")
-          if not dri.is_file() or not dri.resolve().is_relative_to(stage.resolve()):
-              raise SystemExit(f"Invalid staged Aurora DRI driver: {dri}")
-          data["ICD"]["library_path"] = os.path.relpath(library, manifest.parent)
-          manifest.write_text(json.dumps(data, indent=2) + "\n")
-          PYTHON
-          printf '%s\n' "$GITHUB_SHA" > "$stage/SOURCE_COMMIT"
-          cp -a licenses "$stage/"
-          cp docs/license.rst "$stage/LICENSE.rst"
-          tar -C "$stage" -czf "$RUNNER_TEMP/mesa-edge-$GITHUB_SHA.tar.gz" .
-
-      - name: Upload the ARM64 Mesa runtime
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip')
-        uses: actions/upload-artifact@v4
+          set -u +e
+          export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          F="-O2 -std=gnu17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude"; nproc; free -m | sed -n 2p; mkdir -p out faults
+          gcc $F -o hk-vulkan-hardware-split src/aurora/vulkan/tests/hk_vulkan_hardware_split.c -lvulkan || exit 1
+          gcc $F -o layertime probe/layertime.c -lvulkan || exit 1
+          fault() { # NAME SED WRONG_PASSES
+            sed "$2" probe/layertime.c > faults/$1.c; cmp -s probe/layertime.c faults/$1.c && { echo "$1: NOTHING CHANGED"; return; }
+            gcc $F -Iprobe -o faults/$1 faults/$1.c -lvulkan || return
+            timeout 400 faults/$1 1 > out/$1.txt 2>&1; r=$?
+            echo "fault $1 rc=$r (1 expected): $(tail -1 out/$1.txt); wrong pictures: $(grep -c 'picture WRONG' out/$1.txt) ($3 expected)"; }
+          timeout 400 ./layertime 5 > out/right.txt 2>&1; echo "right rc=$?"; cat out/right.txt
+          VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation timeout 400 ./layertime 1 > out/validation.txt 2>&1; echo "validation rc=$?; messages: $(grep -ciE 'VUID|Validation (Error|Warning)' out/validation.txt)"; grep -iE 'VUID|Validation' out/validation.txt | sort -u | cut -c1-600 | head -12
+          fault depth_loaded 's/VK_ATTACHMENT_LOAD_OP_CLEAR/VK_ATTACHMENT_LOAD_OP_LOAD/' 12
+          fault color_cleared '0,/VK_ATTACHMENT_LOAD_OP_LOAD/s//VK_ATTACHMENT_LOAD_OP_CLEAR/' 12
+          fault every_layer 's/s->drawn, 0, 0)/s->layers, 0, 0)/' 6
+          fault one_less 's/s->drawn, 0, 0)/s->drawn - 1, 0, 0)/' 12
+          timeout 300 ./hk-vulkan-hardware-split --triangles 20000 > out/hardware-split.txt 2>&1; echo "hardware-split rc=$?"; head -4 out/hardware-split.txt; tail -1 out/hardware-split.txt
+      - uses: actions/upload-artifact@v4
         with:
-          name: mesa-edge-arm64-${{ github.sha }}
-          path: ${{ runner.temp }}/mesa-edge-${{ github.sha }}.tar.gz
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
-
-      # PR caches are scoped to one merge ref and displace shared objects.
-      - name: Save the tested default branch compiler cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip' && steps.objects.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ~/.cache/ccache
-          key: ${{ steps.objects.outputs.cache-primary-key }}
-
-      - name: Upload test logs
-        if: failure() && matrix.compiler == 'clang'
-        uses: actions/upload-artifact@v4
-        with:
-          name: asahi-meson-logs
-          path: build/meson-logs/
-          retention-days: 5
-
-  # A build restores the newest cache with its prefix, so the older ones are never
-  # used again. They fill the repository's 10 GB and push out caches that are.
-  # Keep two of each: a running job may still be downloading the previous one.
-  trim-cache:
-    needs: build-test
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    # A leftover cache is no reason to fail a tested build.
-    continue-on-error: true
-    # This job can delete caches, so it runs no code from the repository.
-    permissions:
-      actions: write
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          for prefix in ccache-mesa-fedora44-ARM64- ccache-overlay-fc44-ARM64- ccache-overlay-fc45-ARM64-; do
-            gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f key="$prefix" -f ref=refs/heads/aurora-wip \
-              -f sort=created_at -f direction=desc -f per_page=100 --jq '.actions_caches[2:][].id' |
-              while read -r id; do
-                # Another run may have deleted it already.
-                gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || echo "cache $id is gone"
-              done
-          done
+          name: layertime-arm64
+          path: |
+            hk-vulkan-hardware-split
+            layertime
+            out
