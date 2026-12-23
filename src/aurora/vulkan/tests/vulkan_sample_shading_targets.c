@@ -133,6 +133,7 @@ static const struct {
    {"writes, depth", WRITES | DEPTH},
    {"writes, sample mask output", WRITES | MASK_OUTPUT},
    {"writes, early tests", WRITES | EARLY_TESTS},
+   {"writes, early tests, sample mask", WRITES | EARLY_TESTS | SAMPLE_MASK},
    {"writes, alpha to coverage", WRITES | ALPHA_TO_COVERAGE},
    {"writes, barrier", WRITES | BARRIER},
    {"interlock", INTERLOCK},

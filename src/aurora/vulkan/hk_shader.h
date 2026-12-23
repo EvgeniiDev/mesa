@@ -2145,7 +2145,8 @@ hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
 }
 
 bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
-                        unsigned nr_vbos, unsigned uniform_base);
+                        unsigned nr_vbos, unsigned uniform_base,
+                        bool keep_api_sample_mask);
 bool hk_lower_uvs_index_local_read(nir_shader *s);
 bool hk_nir_fold_tests_zs(nir_shader *s, bool tests);
 bool hk_nir_fold_api_sample_mask(nir_shader *s, unsigned mask);

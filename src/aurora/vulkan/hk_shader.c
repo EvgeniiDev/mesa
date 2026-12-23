@@ -18818,9 +18818,14 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       root += 4;
    shader->info.agx3_root_uniform = root;
 
+   /* Inline sample shading compiles for a draw key, which has the API's sample
+    * mask (hk_g17p_inline_epilog_part()). */
+   const bool inline_sample_shading = sw_stage == MESA_SHADER_FRAGMENT &&
+                                      shader->info.fs.inline_sample_shading;
+
    /* XXX: rename */
    NIR_PASS(_, nir, hk_lower_uvs_index, sw_stage, nr_vbos,
-            vertex_uniform_base);
+            vertex_uniform_base, inline_sample_shading);
    if (sw_stage == MESA_SHADER_VERTEX && hw) {
       shader->info.vs.instance_index_only = hk_nir_vs_instance_index_only(
          nir, vertex_uniform_base + AGX_ABI_VUNI_BASE_INSTANCE(nr_vbos),
@@ -19170,6 +19175,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                                      link->colour_comps, link->packed_colour);
          NIR_PASS(_, nir, agx_nir_fold_g17p_sample_exports,
                   backend_key.fs.nr_samples, &layout);
+         NIR_PASS(_, nir, hk_nir_fold_api_sample_mask, 0xff);
          backend_key.fs.inside_sample_loop = false;
       }
    }

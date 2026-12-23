@@ -13440,7 +13440,8 @@ build_fs_prolog(nir_builder *b, const void *key)
    agx_nir_fs_prolog(b, key);
 
    /* Lower load_stat_query_address_agx, needed for FS statistics */
-   NIR_PASS(_, b->shader, hk_lower_uvs_index, MESA_SHADER_FRAGMENT, 0, 0);
+   NIR_PASS(_, b->shader, hk_lower_uvs_index, MESA_SHADER_FRAGMENT, 0, 0,
+            false);
    NIR_PASS(_, b->shader, nir_shader_intrinsics_pass, lower_fs_root,
             nir_metadata_control_flow, NULL);
 }
@@ -14732,6 +14733,14 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    }
    if (!nir)
       HK_MONO_FAIL("nir");
+   /* Early tests run on the API's sample mask. If that is not a constant, AGX3B
+    * tests in a branch (agx_nir_split_g17p_sample_tests()), and the colours of
+    * several targets cannot follow. */
+   if (required) {
+      const unsigned all = BITFIELD_MASK(samples);
+      const unsigned mask = ekey->api_sample_mask & all;
+      NIR_PASS(_, nir, hk_nir_fold_api_sample_mask, mask == all ? 0xff : mask);
+   }
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_foreach_block(block, impl) {
