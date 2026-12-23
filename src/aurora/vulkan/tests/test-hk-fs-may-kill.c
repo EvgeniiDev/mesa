@@ -3161,9 +3161,10 @@ check_agx2_early_reject(enum agx_chip chip)
 }
 
 /* A fragment shader that reads color input attachment 0, discards and writes
- * color 0, compiled with a descriptor set layout holding that attachment. */
+ * color 0, compiled with a descriptor set layout holding that attachment. With
+ * per_vertex, it also adds vertex 1 of a PerVertexKHR input. */
 static struct hk_api_shader *
-local_read_fs(struct hk_device *dev)
+local_read_fs(struct hk_device *dev, bool per_vertex)
 {
    const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
    struct hk_descriptor_set_layout *set = calloc(
@@ -3197,6 +3198,14 @@ local_read_fs(struct hk_device *dev)
       nir_imm_int(&b, 0), nir_imm_int(&b, 0),
       .image_dim = GLSL_SAMPLER_DIM_SUBPASS, .dest_type = nir_type_float32,
       .base = 0, .range = 1);
+   if (per_vertex) {
+      nir_variable *v =
+         nir_variable_create(b.shader, nir_var_shader_in,
+                             glsl_array_type(glsl_vec4_type(), 3, 0), "v");
+      v->data.location = VARYING_SLOT_VAR0;
+      v->data.per_vertex = true;
+      prior = nir_fadd(&b, prior, nir_load_array_var_imm(&b, v, 1));
+   }
    nir_store_var(&b, out, nir_vec4(&b, nir_channel(&b, prior, 2),
                                    nir_channel(&b, prior, 1),
                                    nir_channel(&b, prior, 0),
@@ -3291,7 +3300,7 @@ check_local_read_early_reject(enum agx_chip chip)
       .stencil_attachment = true,
    };
 
-   struct hk_api_shader *api = local_read_fs(dev);
+   struct hk_api_shader *api = local_read_fs(dev, false);
    struct hk_shader *fs = hk_fs_variant(api, 1);
    CHECK(fs->local_read_nir);
 
@@ -3340,6 +3349,29 @@ check_local_read_early_reject(enum agx_chip chip)
       struct hk_fast_link_key_fs key;
       CHECK(hk_fs_link_key_build(dev, fs, &other, &key, true));
       CHECK(!key.local_read.enabled);
+   }
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+
+   /* The passthrough geometry shader of a draw that reads PerVertexKHR inputs
+    * leaves them out of the varyings, so the tile-read program must find them
+    * through the vertex indices as well (issue #3814). */
+   api = local_read_fs(dev, true);
+   fs = hk_fs_variant(api, 1);
+   CHECK(fs->info.fs.per_vertex_inputs == VARYING_BIT_VAR(0));
+   CHECK(fs->local_read_nir);
+   {
+      struct hk_fast_link_key_fs key;
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
+      CHECK(key.local_read.enabled);
+      struct hk_linked_shader *linked = hk_get_fast_linked(dev, fs, &key);
+      CHECK(linked && linked->uses_local_read_tile);
+      bool reads_indices = false;
+      for (unsigned i = 0; i < linked->b.cf.nr_bindings; ++i) {
+         CHECK(linked->b.cf.bindings[i].slot != VARYING_SLOT_VAR0);
+         reads_indices |=
+            linked->b.cf.bindings[i].slot == POLY_VERTEX_INDEX_SLOT;
+      }
+      CHECK(reads_indices);
    }
    hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
 
