@@ -5,12 +5,16 @@ on:
     paths: ['.github/workflows/lineskit.yml']
 permissions:
   contents: read
+  actions: read
 env:
   BEFORE: 92959d63d371db1c077e59cb3b9c9662e12f5b60
   MOVED: 4c07a5a21acdc53d569631099cc9e77b5d2cdb48
-  AFTER: 3618eb57a574f6bfb4c7fb1de53aac491f9760c4
+  AFTER: b73c2ab41b12b06effebddb210991e3c8033da09
+  UNIFORM: bf029af6a2b020aad29c6635bd674d0ef4695aa5
+  OLD: 51449547839   # before and moved
+  H4101: b18c5bc44e92858fa75e1b25a645114c99196e58
   H4082OLD: 19f083cfb113763b5e79978818af9b66fab32906
-  H4082: 2ce7417f1f98dc2577efeee0663bf39a68f842cd
+  H4082: 31faa3e0f515bac4b6ac500e1ec63e7c9868cf41
   H4132: d007faa4d8fd9684b463a9d521134af6706e0d28
   KIT: gl-lines-kit
 jobs:
@@ -28,11 +32,15 @@ jobs:
           t=mesa/src/gallium/drivers/aurora/tests; mkdir -p out/src
           cp $t/aurora_gl_multisample_off.c out/src/multisample-off.c; cp $t/aurora_gl_polygon_mode.c out/src/polygon-mode.c
           for p in multisample-off polygon-mode; do gcc -O2 -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -o out/$p out/src/$p.c -lEGL; done
-          cp glmsswitch.c glmspaint.c glctx.h out/src/; gcc -O2 -Wall -o out/glmsswitch out/src/glmsswitch.c -lEGL -lOpenGL -lm; gcc -O2 -Wall -o out/glmspaint out/src/glmspaint.c -lEGL -lOpenGL -lgbm -lm
+          cp glmsswitch.c glmspaint.c glctx.h lines/sample-mask-in.c out/src/; gcc -O2 -Wall -o out/sample-mask-in out/src/sample-mask-in.c -lEGL -lOpenGL; gcc -O2 -Wall -o out/glmsswitch out/src/glmsswitch.c -lEGL -lOpenGL -lm; gcc -O2 -Wall -o out/glmspaint out/src/glmspaint.c -lEGL -lOpenGL -lgbm -lm
           echo "=== the whole script with the software renderer: everything must be right"
-          cp -r out try; mkdir -p try/{before,moved,after,lib}; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json try/lib/egl.json; echo 2.30 > try/lib/GLIBC; echo x | tee try/{before,moved,after}/COMMIT
-          sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/; s/sleep 0.3/sleep 0/; s/\(glmsswitch\|image\|window\) 0\.4/\1 0/g' lines/run.sh > try/run.sh; chmod +x try/run.sh
-          try/run.sh | grep -v "^###" && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }; ls -R try/result | head -40
+          cp -r out try; mkdir -p try/{before,moved,uniform,after,lib}; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json try/lib/egl.json; echo 2.30 > try/lib/GLIBC; echo x | tee try/{before,moved,uniform,after}/COMMIT
+          sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/; s/= 45/= 30/; s/right of 45/right of 30/; s/sleep 0.3/sleep 0/; s/\(glmsswitch\|image\|window\) 0\.4/\1 0/g' lines/run.sh > try/run.sh; chmod +x try/run.sh
+          try/run.sh | grep -v "^###" && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }; ls try/result
+          grep -E "^4x" try/result/masks-before.txt | cut -c1-120
+          echo "=== a sample mask that a shader sees wrongly in one of the masks must be noticed, and only there"
+          sed 's/^         glUseProgram(programs\[i\]);/         glUseProgram(programs[m == 3 \&\& i == 1 ? 0 : i]);/' lines/sample-mask-in.c > glspoil.c; diff lines/sample-mask-in.c glspoil.c || true
+          gcc -O2 -I. -o spoiled glspoil.c -lEGL -lOpenGL; mkdir maskpics; LIBGL_ALWAYS_SOFTWARE=1 ./spoiled try/result/masks-before.txt maskpics > spoiled.txt || true; grep -vxFf try/result/masks-before.txt spoiled.txt | cut -c1-120; ls maskpics
           echo "=== the test must take what the specification allows, and nothing else"
           mkdir pics
           for w in nothing "cut 0.4" "cut 1.5" "cut 3" aside missing on width; do
@@ -44,14 +52,14 @@ jobs:
   driver:
     strategy:
       matrix:
-        part: [before, moved, after]
+        part: [uniform, after]
     name: driver ${{ matrix.part }}
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with: { ref: "${{ matrix.part == 'before' && env.BEFORE || matrix.part == 'moved' && env.MOVED || env.AFTER }}", path: src, persist-credentials: false }
+        with: { ref: "${{ matrix.part == 'uniform' && env.UNIFORM || env.AFTER }}", path: src, persist-credentials: false }
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache
@@ -90,14 +98,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { pattern: 'lines-*', path: parts }
+      - uses: actions/download-artifact@v4
+        with: { name: lines-driver-before, path: parts/lines-driver-before, run-id: '${{ env.OLD }}', github-token: '${{ github.token }}' }
+      - uses: actions/download-artifact@v4
+        with: { name: lines-driver-moved, path: parts/lines-driver-moved, run-id: '${{ env.OLD }}', github-token: '${{ github.token }}' }
       - shell: bash
         run: |
           set -euo pipefail
-          k=$KIT; mkdir $k; cp -r parts/lines-programs/* parts/lines-driver-before/{before,lib} $k/; cp -r parts/lines-driver-moved/{moved,lib} parts/lines-driver-after/{after,lib} $k/; cp lines/run.sh lines/README.md $k/
+          k=$KIT; mkdir $k; cp -r parts/lines-programs/* parts/lines-driver-before/{before,lib} $k/; [ "$(cat parts/lines-driver-before/before/COMMIT) $(cat parts/lines-driver-moved/moved/COMMIT)" = "$BEFORE $MOVED" ]; cp -r parts/lines-driver-uniform/{uniform,lib} $k/; cp -r parts/lines-driver-moved/{moved,lib} parts/lines-driver-after/{after,lib} $k/; cp lines/run.sh lines/README.md $k/
           echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > $k/lib/egl.json
-          chmod +x $k/run.sh $k/{multisample-off,polygon-mode,glmsswitch,glmspaint}; dnf install -y -q binutils libglvnd-egl libglvnd-opengl zstd systemd >/dev/null 2>&1 || true
-          readelf -V $k/*/*.so* $k/{multisample-off,polygon-mode,glmsswitch,glmspaint} | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1 | cut -d_ -f2 > $k/lib/GLIBC; cat $k/lib/GLIBC
-          sed -i "s|@H4082@|$H4082|; s|@H4082OLD@|$H4082OLD|; s|@MOVED@|$MOVED|; s|@H4132@|$H4132|; s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.md
+          chmod +x $k/run.sh $k/{multisample-off,polygon-mode,sample-mask-in,glmsswitch,glmspaint}; dnf install -y -q binutils libglvnd-egl libglvnd-opengl zstd systemd >/dev/null 2>&1 || true
+          readelf -V $k/*/*.so* $k/{multisample-off,polygon-mode,sample-mask-in,glmsswitch,glmspaint} | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1 | cut -d_ -f2 > $k/lib/GLIBC; cat $k/lib/GLIBC
+          sed -i "s|@H4082@|$H4082|; s|@H4082OLD@|$H4082OLD|; s|@MOVED@|$MOVED|; s|@UNIFORM@|$UNIFORM|; s|@H4101@|$H4101|; s|@OLDRUN@|https://github.com/${{ github.repository }}/actions/runs/$OLD|; s|@H4132@|$H4132|; s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.md
           ! grep -n '@[A-Z0-9]*@' $k/README.md
           shim=$PWD/parts/lines-driver-after/shim/libasahi_noop_drm_shim.so
           one() {   # a simulated chip; no waiting, one frame for each line of times
@@ -109,10 +121,15 @@ jobs:
           for g in g13g g15s g16g g17p g17s g18g; do
             echo "=== simulated $g: nothing is drawn there, so the pictures and times mean nothing. Only the refused draws count"
             grep -v '^WRONG\|^###' out-$g.txt | cut -c1-170
-            for d in "before, 4082" "moved, 4082" "after, 4082" "before, 4132" "after, 4132"; do echo "$d, refused draws: $(awk -v d="### $d," 'index($0, "###") == 1 {on = index($0, d) == 1} on' try-$g/result/log.txt | grep -c 'exceeds the native\|cannot encode\|dropping work' || true)"; done
+            for d in "before, 4082" "moved, 4082" "after, 4082" "before, 4132" "after, 4132" "before, 4101" "uniform, 4101"; do echo "$d, refused draws: $(awk -v d="### $d," 'index($0, "###") == 1 {on = index($0, d) == 1} on' try-$g/result/log.txt | grep -c 'exceeds the native\|cannot encode\|dropping work' || true)"; done
             grep -E 'MESA: error|refused|encode' try-$g/result/log.txt | cut -c1-160 | sort | uniq -c | sort -rn | head -4 || true
           done
-          mv try-g18g try; ls try/result/pictures | wc -l; ls try/result/pictures | head -3; ls try/result/times | wc -l; du -sh try/result
+          mv try-g18g try; ls try/result/pictures | wc -l; ls try/result/pictures | sed -n 1,3p; ls try/result/times | wc -l; du -sh try/result
+          echo "=== does mesa#4101 change the shaders of its pictures? Lines of their dumps that differ:"
+          for g in g17s g17p g15s g13g; do
+            for d in before uniform; do LD_PRELOAD=$shim ASAHI_SHIM_CHIP=$g ASAHI_GL_NOOP_SHIM=1 AGX_MESA_DEBUG=shaders MESA_SHADER_CACHE_DISABLE=true LD_LIBRARY_PATH=$k/$d:$k/lib __EGL_VENDOR_LIBRARY_FILENAMES=$k/lib/egl.json $k/sample-mask-in > dump-$d.txt 2>&1 || true; done
+            echo "$g: $(diff dump-before.txt dump-uniform.txt | grep -c '^[<>]' || true) of $(wc -l < dump-before.txt)"
+          done
           echo "=== made-up GPU events with everything private in them: it must stop, and nothing of that may be in the result"
           mkdir bin; n=$(uname -n) u=$(id -un)
           for after in 0 5 60 101; do   # in the first draw, in a case of the new driver, with an older one, and in the times

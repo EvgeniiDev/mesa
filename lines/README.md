@@ -1,9 +1,10 @@
-# OpenGL lines and wireframes on M1 to M6
+# OpenGL lines, wireframes and sample masks on M1 to M6
 
-Checks two changes for Mesa, sample by sample, and measures what one of them costs:
+Checks three changes for Mesa, sample by sample, and measures what the first one costs:
 
 - [mesa#4082](https://github.com/aurora-silicon/mesa/pull/4082), `@H4082@`: with `GL_MULTISAMPLE` off, a multisampled image gets the same picture as one with a single sample.
 - [mesa#4132](https://github.com/aurora-silicon/mesa/pull/4132), `@H4132@`: M5 and M6 draw triangles as lines and points (`glPolygonMode`), and corners behind a geometry shader have the right size on all chips.
+- [mesa#4101](https://github.com/aurora-silicon/mesa/pull/4101), `@H4101@`: tells the compiler that the sample mask and the sample positions are the same for a whole draw. No picture may change.
 
 ## Run it
 
@@ -29,17 +30,19 @@ If your user can't read the kernel log, the script says so. Then please look for
 
     mesa#4082 GL_MULTISAMPLE off   right of 42: before ??, moved ??, after 42
     mesa#4132 triangles as lines   right of 45: before ??,           after 45
+    mesa#4101 gl_SampleMaskIn     same as before: 108 of 108 pictures.  Checks: ...
     (a table with times)
     END: everything is right
 
 - **before:** Mesa without the changes. For mesa#4132 we expect 0 on M5 and M6, and almost 45 on the others.
 - **moved:** mesa#4082 as it was at first. It moved all samples to the centre of the pixel, and each switch of `GL_MULTISAMPLE` started a new render pass. It should be right too, but slow: about 0.014 ms for each switch on an M5 Pro.
 - **after:** mesa#4082 as it is now, with a bit for each draw and no new pass. `42` and `45` are the forecast for every Mac. Lines that start with `WRONG` name what isn't right.
+- **mesa#4101** is compared alone: `before` against `uniform`. The program draws with shaders that read `gl_SampleMaskIn` or `gl_SamplePosition`, with 1, 2 and 4 samples and six sample masks, five of them not all ones. After "Checks" is what the program finds by itself with each driver. If a picture differs, both versions are in `pictures/`.
 - **The times** are for one frame of 1920x1080 with 2 or 4 samples. `paint` is a window full of widgets with two switches for each, `each` is shapes with outlines. **The question is whether "after" costs the same as "before".** If a driver draws the widgets wrong, the script says that its times mean nothing.
 
 **Open questions that the pictures answer:** which samples get which depth where two sloped triangles cross (`crossing`), and whether thin lines have exactly the same pixels as in an image with one sample (`lines, off`: "at the ends of lines"). OpenGL allows both ways, so neither counts as wrong.
 
-**Please send back the whole folder `result/`.** `RESULT.txt`, `log.txt`, `cases.txt` and `times/` hold the kernel version, the name of the GPU, the Mesa version, the results and, if it stopped, the kernel's lines about the GPU. If something is wrong with "after", `pictures/` holds what was drawn: only the test's own triangles, lines and points. The names of the computer and the user, addresses and serial numbers are taken out.
+**Please send back the whole folder `result/`.** `RESULT.txt`, `log.txt`, `cases.txt`, `masks-*.txt` and `times/` hold the kernel version, the name of the GPU, the Mesa version, the results and, if it stopped, the kernel's lines about the GPU. If something is wrong with "after" or mesa#4101, `pictures/` holds what was drawn: only the test's own triangles, lines and points. The names of the computer and the user, addresses and serial numbers are taken out.
 
 Exit status: 0 everything is right, 1 something is wrong, 2 stopped early, 4 couldn't start.
 
@@ -48,7 +51,8 @@ Exit status: 0 everything is right, 1 something is wrong, 2 stopped early, 4 cou
 - `before/`: Mesa from the branch `aurora-wip`, `@BEFORE@`
 - `moved/`: the same with mesa#4082 as of `@H4082OLD@` and mesa#4132, `@MOVED@`
 - `after/`: the same with both changes as named at the top, `@AFTER@`. It also has the repair for RGB32 textures from a buffer object ([mesa#4144](https://github.com/aurora-silicon/mesa/issues/4144)), which this kit doesn't test.
+- `uniform/`: `before` with only mesa#4101, `@UNIFORM@`
 - `lib/`: the libraries that Mesa needs, from Fedora 44
-- `multisample-off`, `polygon-mode`: the test programs from the two changes. `glmsswitch`, `glmspaint`: the times. Sources: `src/`
+- `multisample-off`, `polygon-mode`: the test programs from the two changes. `sample-mask-in`: the pictures for mesa#4101. `glmsswitch`, `glmspaint`: the times. Sources: `src/`
 
-Built on GitHub: @RUN@
+Built on GitHub: @RUN@ (`before` and `moved`: @OLDRUN@)
