@@ -15123,8 +15123,7 @@ agx_default_sample_positions(unsigned nr_samples)
  * multisampled target as if there were one sample at the center of the pixel,
  * and all samples get the result. So all of them move there.
  *
- * On M6, a kernel without DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS refuses any
- * but the standard positions. The edges stay multisampled then.
+ * Where only the standard positions are possible, the edges stay multisampled.
  */
 static uint32_t
 agx_draw_sample_positions(const struct agx_batch *batch)
@@ -15132,11 +15131,8 @@ agx_draw_sample_positions(const struct agx_batch *batch)
    const struct agx_context *ctx = batch->ctx;
    const struct agx_device *dev = agx_device(ctx->base.screen);
    const unsigned nr_samples = batch->tilebuffer_layout.nr_samples;
-   const bool can_move =
-      !agx_chip_is_agx3d(dev->chip) ||
-      (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS);
 
-   if (ctx->rast->base.multisample || !can_move)
+   if (ctx->rast->base.multisample || !agx_has_sample_locations(dev))
       return agx_default_sample_positions(nr_samples);
 
    return 0x88888888 & BITFIELD_MASK(8 * nr_samples);
