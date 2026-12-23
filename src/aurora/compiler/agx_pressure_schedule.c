@@ -751,7 +751,7 @@ compact_fragment_order(const agx_context *ctx, agx_block *block, unsigned nodes,
                        signed live_out, signed end, signed peak, signed growth)
 {
    if (ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
-       !ctx->key || ctx->key->is_helper || ctx->key->dev.emit_agx3d ||
+       !ctx->key || ctx->key->is_helper ||
        !agx_isa_is_agx3(ctx->key->dev.encoding) ||
        end <= live_out || peak > 48 || nodes > 128)
       return false;
