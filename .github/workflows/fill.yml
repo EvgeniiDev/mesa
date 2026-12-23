@@ -1,0 +1,43 @@
+name: polygon mode on M5 and M6
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/fill.yml']
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: 9069bab85ea973cdcaaa4c47136777e8d00e20df, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: 5729dd16bca42cb432691401a616854bd5927535, path: base, persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 \
+            -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '/(libasahi_noop_drm_shim\.so|asahi-(polygon-mode|hal300-point-origin|g17g-raster-state|repeat-draw|m5-mrt-resident|viewport-edge|split-clear|m5-swtnl-xfb|ppp-hal300-graphics-core))$' | tee want.txt
+          t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|undefined" | head -20 || true
+                meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed 's/.*[:/ ]\(asahi-[a-z0-9-]*\)$/\1/' | grep -E "$2" | sort -u) 2>&1 | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true
+                grep -hE "test-[a-z0-9-]*.c:[0-9]+:|^FAIL|G17G Gallium draw" build/meson-logs/testlog.txt | sort | uniq -c | sort -rn | head -20 || true; }
+          t "whole change" 'polygon-mode|viewport-edge|split-clear|repeat-draw|point-origin|raster-state|mrt-resident|swtnl-xfb|hal300-graphics-core'
+          grep -hE "mode [0-9] width" build/meson-logs/testlog.txt | sort | uniq -c || true
+          s=src/gallium/drivers/aurora/agx_state.c; cp $s keep.c; cp base/$s $s
+          t "without the change in the driver" 'polygon-mode|viewport-edge'
+          cp keep.c $s; sed -i 's/agx_draws_lines(batch)\([ ,]\)/batch->reduced_prim == MESA_PRIM_LINES\1/' $s; git diff --no-index -U0 keep.c $s | grep '^[+]' || true
+          t "the line width only for lines" polygon-mode
+          cp keep.c $s; sed -i 's/agx_chip_is_agx3d(dev->chip) \&\& agx_draws_lines(batch)/false/' $s
+          p=src/aurora/lib/agx_ppp_hal300_graphics_core.c; cp $p keepp.c; sed -i 's/!(lines || edges)/!lines/' $p; cp keep.c $s
+          t "the M6 packer takes a width only for lines" 'polygon-mode|hal300-graphics-core'

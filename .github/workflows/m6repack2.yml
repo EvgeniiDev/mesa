@@ -11,7 +11,7 @@ env:
   AFTER: 63be864c636fe6a9f4cfc39dfece114bcb028e1c
   H4082: e16b1f25aaac64a30e4d4bbe7f6797a0d22b4422
   H4093: 465751abf74bb3db4513b07f2bea41cc39e033e1
-  TESTS: 63ce7ae86701362758c8a80b4c916e353a98d937
+  TESTS: 9dd95ebdd16b5869632e899f694c0b5717e93093
 jobs:
   programs:
     runs-on: ubuntu-24.04-arm
@@ -33,7 +33,7 @@ jobs:
           # The whole script with the software renderer: everything must be right
           cp -r out try; mkdir -p try/{driver,lib}; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json try/lib/egl.json; echo 2.30 > try/lib/GLIBC; echo x > try/driver/COMMIT
           sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/' m6b/run.sh > try/run.sh; chmod +x try/run.sh
-          try/run.sh && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }; ls try/result; grep 'lines' try/result/cases.txt | head -8
+          for a in '' edges; do try/run.sh $a && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }; done; ls try/result; grep 'lines' try/result/cases.txt | head -8
       - uses: actions/upload-artifact@v4
         with: { name: m6-programs, path: out, retention-days: 7 }
   kit:

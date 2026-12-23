@@ -26,11 +26,13 @@ If your user can't read the kernel log, the script says so. Then please look for
 
 ## What comes out
 
-    mesa#4082 GL_MULTISAMPLE off   first run 18/20,         now  22 of  22 right, 2 skipped
-    mesa#4093 points and lines     first run 100/102,       now 102 of 102 right
+    mesa#4082 GL_MULTISAMPLE off   first run 18/20,    now  22 of  22 right
+    mesa#4093 points and lines     first run 100/102,  now 102 of 102 right
     END: everything is right
 
-Lines that start with `WRONG` name what isn't right. New is a case with wide lines. The two skipped checks are triangles drawn as lines: OpenGL doesn't draw these on M6 yet ([mesa#4128](https://github.com/aurora-silicon/mesa/issues/4128)).
+Lines that start with `WRONG` name what isn't right. New since the first run is a case with wide lines (2 checks).
+
+`./run.sh edges` adds triangles drawn as lines. That is only for M1 to M4: OpenGL doesn't draw them on M6 yet ([mesa#4128](https://github.com/aurora-silicon/mesa/issues/4128)).
 
 **Please send back** `result/RESULT.txt`, and `result/log.txt` too if something is wrong or it stopped. They hold the kernel version, the name of the GPU, the Mesa version, the results and, if it stopped, the kernel's lines about the GPU. The names of the computer and the user, addresses and serial numbers are taken out.
 

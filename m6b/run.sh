@@ -27,7 +27,7 @@ group() {   # driver, name of the group, program, cases...: each case is a progr
       echo "### $k, $g, $c" | tee -a $o/log.txt; sync $o/log.txt   # before the run: if the Mac hangs, this is the last line
       run $k 20 ./$p "$c" > $o/case.txt; rc=$?
       { echo "exit $rc"; sed "${hide[@]}" $o/case.txt; } >> $o/log.txt
-      grep -E '^(PASS|FAIL|SKIP) [24]x' $o/case.txt | sed "s/^/$k $g /" >> $o/cases.txt
+      grep -E '^(PASS|FAIL) [24]x' $o/case.txt | sed "s/^/$k $g /" >> $o/cases.txt
       sleep 0.3; e=$(events | head -3)   # the kernel may write a little later
       [[ -z $e ]] || { say "STOPPED: a GPU event in the kernel log in \"$c\" ($g). Please don't repeat it."; say "$e"; stopped=2; return 1; }
       case $rc in 0|1) ;; 124|137) say "STOPPED: \"$c\" ($g) hung. Please don't repeat it."; stopped=2; return 1;;
@@ -37,8 +37,10 @@ group() {   # driver, name of the group, program, cases...: each case is a progr
 need=$(cat lib/GLIBC) have=$(getconf GNU_LIBC_VERSION | grep -oE '[0-9.]+$')
 [[ $(uname -m) = aarch64 && $(printf '%s\n' "$need" "$have" | sort -V | head -1) = "$need" ]] || { say "NOT RUN: this needs a 64-bit Arm Linux with glibc $need or newer, here is $(uname -m) with glibc $have"; exit 4; }
 mapfile -t off < <(run driver 5 ./multisample-off list | grep -v 'glBitmap\|discard')
+[[ $1 = edges ]] || mapfile -t off < <(printf '%s\n' "${off[@]}" | grep -v 'as lines')
 mapfile -t prims < <(run driver 5 ./multisample-primitives list | grep -v discard); mapfile -t primsd < <(run driver 5 ./multisample-primitives list | grep discard)
-[[ ${#off[@]} = 12 && ${#prims[@]} = 22 && ${#primsd[@]} = 3 ]] || { say "NOT RUN: the test programs don't start: $(run driver 5 ./multisample-off list | tail -1)"; exit 4; }
+n=11; [[ $1 != edges ]] || n=12
+[[ ${#off[@]} = $n && ${#prims[@]} = 22 && ${#primsd[@]} = 3 ]] || { say "NOT RUN: the test programs don't start: $(run driver 5 ./multisample-off list | tail -1)"; exit 4; }
 run driver 20 ./multisample-off "triangles, on" > $o/case.txt; rc=$?; sleep 0.3; e=$(events | head -3)
 [[ $rc != 124 && $rc != 137 && -z $e ]] || { say "STOPPED: the first draw (\"triangles, on\") hung or made a GPU event. Please don't repeat it."; [[ -z $e ]] || say "$e"; exit 2; }
 id=$(grep -m1 'Mesa' $o/case.txt)
@@ -53,10 +55,10 @@ rm -f $o/case.txt
 grep ' FAIL ' $o/cases.txt | sed 's/^driver /WRONG: mesa#/' | tee -a $o/RESULT.txt
 all=0
 while read -r pr total was what; do
-   n=$(grep -c "^driver $pr PASS " $o/cases.txt); s=$(grep -c "^driver $pr SKIP " $o/cases.txt); ((n + s == total)) || all=1
-   say "$(printf 'mesa#%s %-20s first run %-14s now %3d of %3d right%s' "$pr" "$what" "$was," "$n" $((total - s)) "$( ((!s)) || echo ", $s skipped")")"
-done <<'T'
-4082 24 18/20 GL_MULTISAMPLE off
+   n=$(grep -c "^driver $pr PASS " $o/cases.txt); [[ $n = "$total" ]] || all=1
+   say "$(printf 'mesa#%s %-20s first run %-9s now %3d of %3d right' "$pr" "$what" "$was," "$n" "$total")"
+done <<T
+4082 $((2 * ${#off[@]})) 18/20 GL_MULTISAMPLE off
 4093 102 100/102 points and lines
 T
 if ((stopped)); then all=$stopped; say "END: stopped early"; elif ((all)); then say "END: something is wrong"; else say "END: everything is right"; fi
