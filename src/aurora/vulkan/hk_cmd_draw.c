@@ -17410,6 +17410,16 @@ hk_g17p_bind_tail_dyn_matches_impl(
    return hk_g17p_bind_tail_dyn_matches_slow(dyn, snap, ignore_cull, false);
 }
 
+/* Whether this draw or the state it could keep has other viewports for the
+ * hardware than the application set. Then the same viewports do not mean the
+ * same state, and the root table can still name the table of an earlier draw. */
+static inline bool
+hk_g17p_viewport_remap_involved(const struct hk_graphics_state *gfx)
+{
+   return gfx->viewport_remap || gfx->g17p_bind_tail.viewport_remap ||
+          gfx->descriptors.root.draw.viewport_remap;
+}
+
 static bool
 hk_g17p_bind_tail_viewport_matches(
    struct hk_cmd_buffer *cmd,
@@ -17446,6 +17456,7 @@ hk_g17p_bind_tail_viewport_matches(
              (gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE) &&
           agx_pixel_inset_equal(prepared->viewport_inset,
                                 gfx->viewport_inset) &&
+          prepared->viewport_remap == gfx->viewport_remap &&
           (prepared->dynamic_generation == dyn->generation ||
            hk_g17p_bind_tail_viewport_dyn_matches(dyn,
                                                   &gfx->g17p_bind_tail_dyn));
@@ -18175,6 +18186,7 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    prepared->topology = gfx->topology;
    prepared->object_type = gfx->object_type;
    prepared->viewport_inset = gfx->viewport_inset;
+   prepared->viewport_remap = gfx->viewport_remap;
    prepared->provoking = gfx->provoking;
    prepared->occlusion_mode = gfx->occlusion.mode;
    prepared->viewport_count = viewport_count;
@@ -18260,6 +18272,7 @@ hk_g17p_bind_tail_state_matches_impl(
           prepared->object_type == gfx->object_type &&
           agx_pixel_inset_equal(prepared->viewport_inset,
                                 gfx->viewport_inset) &&
+          prepared->viewport_remap == gfx->viewport_remap &&
           prepared->provoking == gfx->provoking &&
           prepared->occlusion_mode == gfx->occlusion.mode &&
           prepared->viewport_count == MAX2(dyn->vp.viewport_count, 1) &&
@@ -18651,8 +18664,10 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_fs_depth_clamp_range(dyn, clamp);
       if (unlikely(memcmp(desc->root.fs_depth_clamp, clamp, sizeof(clamp)) != 0))
          return false;
-      /* Leave it to hk_flush_viewport_twin() and hk_flush_viewport_remap(). */
-      if (unlikely(cmd->state.gfx.viewport_remap ||
+      /* Leave it to hk_flush_viewport_twin() and hk_flush_viewport_remap() if
+       * the viewports do not fit. Likewise if the last ones did not: the root
+       * table can still name a table for them, and the twin is still bound. */
+      if (unlikely(desc->root.draw.viewport_remap || gfx->viewport_misfit ||
                    !hk_viewports_fit(&dyn->vp)))
          return false;
    }
@@ -18810,6 +18825,7 @@ hk_g17p_commit_viewport_update(struct hk_cmd_buffer *cmd,
 
    gfx->g17p_bind_tail_memo.viewport_valid = false;
    prepared->viewport_inset = gfx->viewport_inset;
+   prepared->viewport_remap = gfx->viewport_remap;
    if (prepared->valid) {
       const unsigned scissor_bytes = vp_count * AGX_SCISSOR_LENGTH;
       const unsigned depth_bias_bytes = vp_count * AGX_DEPTH_BIAS_LENGTH;
@@ -23380,7 +23396,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        prepared->render_view_mask != gfx->render.view_mask)
       return false;
 
-   if (unlikely(check_vp_rect) &&
+   if (unlikely(check_vp_rect) && !hk_g17p_viewport_remap_involved(gfx) &&
        hk_g17p_bind_tail_viewport_dyn_matches(dyn, &gfx->g17p_bind_tail_dyn)) {
       check_vp_rect = false;
       check_vp_root = false;
@@ -29441,7 +29457,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          commit_dbias_is_int = true;
       }
 
-      if (unlikely(check_vp_rect) &&
+      if (unlikely(check_vp_rect) && !hk_g17p_viewport_remap_involved(gfx) &&
           hk_g17p_bind_tail_viewport_dyn_matches(dyn, &gfx->g17p_bind_tail_dyn)) {
          check_vp_rect = false;
          check_vp_root = false;

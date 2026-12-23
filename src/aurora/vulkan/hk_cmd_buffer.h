@@ -198,6 +198,8 @@ struct hk_g17p_prepared_bind_tail {
    uint8_t provoking;
    /* hk_graphics_state::viewport_inset of the scissors below. */
    struct agx_pixel_inset viewport_inset;
+   /* hk_graphics_state::viewport_remap of the viewports in the tail. */
+   bool viewport_remap;
    uint8_t occlusion_mode;
    uint8_t effective_fragment_pass_type;
    bool generate_primitive_id;
