@@ -890,6 +890,8 @@ main(void)
       {"upside down", {0, 24576, 24576, -24576, 0, 1}},
       {"wide", {-20000, -20, 24000, 420, 0, 1}},
       {"high", {-20, -20000, 420, 24000, 0, 1}},
+      /* Like the ordinary one, so that only x changes between them. */
+      {"wide, as high as the framebuffer", {-20000, 0, 24000, SIZE, 0, 1}},
    };
    unsigned wrong = 0, draws = 0;
 
