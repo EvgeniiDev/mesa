@@ -1745,6 +1745,7 @@ decode_node_header(const uint64_t *node, uint32_t *kind_out, uint32_t *count_out
    } else if ((w7 & 0xffc0u) == 0x18c0u) {
       *kind_out = HK_AGX3_NODE_AABBS;
       *count_out = (w7 & 0x3fu) == 0x3fu ? 8u : ((w7 & 0x3fu) >> 3);
+      assert((node[0] & 0xffu) == 0x80u);
    } else if ((w7 & 0x40c0u) == 0x40c0u) {
       *kind_out = HK_AGX3_NODE_LEAF;
       *count_out = (w7 & 0x3fu) == 0x3fu ? 8u : ((w7 & 0x3fu) >> 3);

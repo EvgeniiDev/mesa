@@ -61,8 +61,7 @@
  * leaf is the inner code with its block capacity in bits 1..3. */
 #define M5_NODE_INNER     0xa0u
 #define M5_NODE_INSTANCES 0xe1u
-#define M5_NODE_AABBS     0x81u
-#define M5_NODE_AABBS_G18 0x80u
+#define M5_NODE_AABBS     0x80u
 #define M5_NODE_CAPACITY_SHIFT 1u
 #define M5_NODE_CAPACITY_MASK  0x7u
 
@@ -926,8 +925,7 @@ m5_eval_node(nir_builder *b, struct m5_proceed *p, nir_def *slot)
 
    nir_def *triangles = nir_iand(b, nir_ieq_imm(b, nir_iand_imm(b, kind, 0xf1), M5_NODE_INNER),
                                  nir_inot(b, inner));
-   nir_def *aabbs = nir_ior(b, nir_ieq_imm(b, kind, M5_NODE_AABBS),
-                            nir_ieq_imm(b, kind, M5_NODE_AABBS_G18));
+   nir_def *aabbs = nir_ieq_imm(b, kind, M5_NODE_AABBS);
    nir_def *instances = nir_ieq_imm(b, kind, M5_NODE_INSTANCES);
    mask = nir_bcsel(b, nir_iand(b, triangles, p->rf.skip_triangles), nir_imm_int(b, 0), mask);
    mask = nir_bcsel(b, nir_iand(b, aabbs, p->rf.skip_aabbs), nir_imm_int(b, 0), mask);
