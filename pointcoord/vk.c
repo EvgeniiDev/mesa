@@ -77,6 +77,8 @@ main(int argc, char **argv)
 
    int failed = 0, count = 0;
    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      if (argc > 1 && !strcmp(argv[1], "list"))
+         count += puts(cases[i].name) >= 0;
       if (argc > 1 && strcmp(argv[1], cases[i].name))
          continue;
       const VkPipelineShaderStageCreateInfo stages[] = {

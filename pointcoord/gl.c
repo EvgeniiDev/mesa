@@ -13,7 +13,7 @@
 #define FUNCTIONS(F) F(CreateShader) F(ShaderSource) F(CompileShader) F(CreateProgram) F(AttachShader) F(LinkProgram) \
    F(GetProgramiv) F(UseProgram) F(GenFramebuffers) F(BindFramebuffer) F(GenTextures) F(BindTexture) F(TexImage2D) \
    F(TexParameteri) F(FramebufferTexture2D) F(CheckFramebufferStatus) F(Viewport) F(Clear) F(ClearColor) F(Begin) F(End) \
-   F(Vertex2f) F(Color3f) F(PointSize) F(Enable) F(Disable) F(TexEnvi) F(ReadPixels) F(GetError) F(GetString)
+   F(Vertex2f) F(Color3f) F(PointSize) F(Enable) F(Disable) F(TexEnvi) F(PointParameteri) F(ReadPixels) F(GetError) F(GetString)
 #define DECLARE(n) __typeof__(gl##n) *n;
 static struct { FUNCTIONS(DECLARE) } gl;
 
@@ -88,10 +88,19 @@ main(int argc, char **argv)
    gl.PointSize(16);
    gl.Enable(GL_POINT_SPRITE);
 
+   /* Offscreen images are upside down in OpenGL. So the driver counts y from the top with the lower left
+    * origin, like Vulkan, and from the bottom with the default one. */
    int failed = 0, count = 0;
-   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-      if (argc > 1 && strcmp(argv[1], cases[i].name))
+   const int n = sizeof(cases) / sizeof(cases[0]);
+   for (int j = 0; j < 2 * n; ++j) {
+      const int i = j % n, lower = j < n;
+      char name[100];
+      snprintf(name, sizeof(name), "%s%s", cases[i].name, lower ? ", lower left origin" : "");
+      if (argc > 1 && !strcmp(argv[1], "list"))
+         count += puts(name) >= 0;
+      if (argc > 1 && strcmp(argv[1], name))
          continue;
+      gl.PointParameteri(GL_POINT_SPRITE_COORD_ORIGIN, lower ? GL_LOWER_LEFT : GL_UPPER_LEFT);
       gl.Clear(GL_COLOR_BUFFER_BIT);
       gl.TexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, !cases[i].body || strstr(cases[i].body, "gl_TexCoord"));
       if (cases[i].body) {
@@ -117,7 +126,7 @@ main(int argc, char **argv)
             double want[3] = {0};
             if (x >= 8 && p < 3 && sy >= 0 && sy < 16) {
                want[0] = (sx + 0.5) / 16;
-               want[1] = 1 - (sy + 0.5) / 16;
+               want[1] = lower ? (sy + 0.5) / 16 : 1 - (sy + 0.5) / 16;
                want[2] = 0.25 * (p + 1);
             }
             int bad = 0;
@@ -126,7 +135,7 @@ main(int argc, char **argv)
             wrong += bad;
          }
       }
-      printf("%s %s: %d pixels wrong\n", wrong ? "FAIL" : "PASS", cases[i].name, wrong);
+      printf("%s %s: %d pixels wrong\n", wrong ? "FAIL" : "PASS", name, wrong);
       fflush(stdout);
       failed += wrong > 0;
       ++count;

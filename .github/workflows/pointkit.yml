@@ -1,0 +1,87 @@
+name: point coordinate kit for M5 and M6
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/pointkit.yml']
+permissions:
+  contents: read
+env:
+  BEFORE: f84f03801db342d39e6f7297b4ccba018be15cd4
+  AFTER: 467edce978e012b2cbad262611a0fcb494e5bc4d
+jobs:
+  driver:
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [before, after]
+    name: driver ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.name == 'before' && env.BEFORE || env.AFTER }}", path: src, persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-overlay-fc44-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: ccache-overlay-fc44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD/src"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD/src"
+          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=2G CCACHE_NAMESPACE=mesa-overlay
+          meson setup build src --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc --buildtype=release \
+            -Db_ndebug=true -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11 >/dev/null
+          t=$SECONDS; meson compile -C build | tail -1; echo "compile: $((SECONDS - t)) s"; ccache -s | head -4
+          DESTDIR="$PWD/stage" meson install -C build --no-rebuild >/dev/null
+          d=dist/${{ matrix.name }}; mkdir -p $d dist/lib; cp -L stage/usr/lib64/{libEGL_mesa.so.0,libgallium-27.0.0-devel.so,libgbm.so.1,libvulkan_aurora.so} $d/
+          git -C src rev-parse HEAD > $d/COMMIT
+          python3 -c "import json,glob;j=json.load(open(glob.glob('stage/usr/share/vulkan/icd.d/*.json')[0]));j['ICD']['library_path']='./libvulkan_aurora.so';json.dump(j,open('$d/icd.json','w'))"; cat $d/icd.json; echo
+          dnf install -y -q vulkan-loader >/dev/null 2>&1; cp -L /usr/lib64/libvulkan.so.1 dist/lib/
+          LD_LIBRARY_PATH=$PWD/$d ldd $d/*.so* | awk '$2 == "=>" && $3 ~ /^\/(usr\/)?lib64\// {print $3}' | sort -u | grep -vE '/(ld-linux.*|lib(c|m|dl|rt|pthread|resolv)\.so\..*)$' | xargs -I{} cp -L {} dist/lib/
+          if [ ${{ matrix.name }} = after ]; then
+            meson setup shim src -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+            ninja -C shim src/aurora/drm-shim/libasahi_noop_drm_shim.so | tail -1; mkdir dist/shim; cp shim/src/aurora/drm-shim/libasahi_noop_drm_shim.so dist/shim/
+          fi
+          ls -la dist/*
+      - uses: actions/upload-artifact@v4
+        with: { name: 'point-driver-${{ matrix.name }}', path: dist/, retention-days: 7 }
+  kit:
+    needs: driver
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'point-driver-*', path: parts }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          dnf install -y -q binutils libglvnd-devel libglvnd-egl zstd systemd gcc glslang vulkan-headers vulkan-loader-devel mesa-dri-drivers mesa-libEGL mesa-vulkan-drivers >/dev/null 2>&1 || true
+          k=pointcoord; mkdir -p kit/$k/src; cp pointcoord/* kit/$k/src/; cd kit
+          (cd $k/src; bash mkshaders.sh; gcc -O2 -Wall -o ../gl gl.c -lEGL; gcc -O2 -Wall -o ../vk vk.c -lvulkan)
+          cp -r ../parts/point-driver-before/before ../parts/point-driver-after/{after,lib} $k/; cp ../point/run.sh ../point/README.txt $k/
+          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > $k/lib/egl.json; chmod +x $k/run.sh $k/gl $k/vk
+          g=$(readelf -V $k/*/*.so* $k/gl $k/vk | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1 | cut -d_ -f2)
+          sed -i "s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@GLIBC@|$g|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.txt
+          ! grep -n '@[A-Z]*@' $k/README.txt
+          (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
+          tar -I 'zstd -12 -T0' --owner=0 --group=0 --numeric-owner -cf ../$k.tar.zst $k
+          # There is no journal in the container: a stand-in that knows a cursor and no lines
+          mkdir bin; printf '#!/bin/sh\ncase "$*" in *--show-cursor*) echo "-- cursor: x";; esac\n' > bin/journalctl; chmod +x bin/journalctl; export PATH=$PWD/bin:$PATH
+          echo "=== software renderer: everything must be right"
+          cp -r $k soft; for d in before after; do rm soft/$d/*.so*; cp $(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) soft/$d/icd.json; done; find soft/lib -name '*.so*' -delete; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json soft/lib/egl.json
+          sed -i 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/' soft/run.sh; soft/run.sh | grep -v '^###' || echo "exit ${PIPESTATUS[0]}"
+          shim=$PWD/../parts/point-driver-after/shim/libasahi_noop_drm_shim.so
+          for g in g17s g18g; do
+            echo "=== simulated $g: no picture, but the draws of \"after\" must go out"; rm -rf try; cp -r $k try
+            sed -i "s|env LD_LIBRARY_PATH|env LD_PRELOAD=$shim ASAHI_SHIM_CHIP=$g ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 LD_LIBRARY_PATH|" try/run.sh
+            try/run.sh | grep 'POINT' | grep -v WRONG: || echo "exit ${PIPESTATUS[0]}"
+            for d in before after; do echo "$d, cases with a refusal: $(awk -v d="### $d," 'index($0, "###") == 1 {on = index($0, d) == 1; h = $0} on && /exceeds the native|refused|FEATURE_NOT_PRESENT/ {if (h != p) n++; p = h} END {print n + 0}' try/out-point/*/log.txt)"; done
+          done
+          cd ..; ls -la $k.tar.zst; sha256sum $k.tar.zst; cat kit/$k/README.txt; ls kit/$k kit/$k/lib
+      - uses: actions/upload-artifact@v4
+        with: { name: pointcoord-kit, path: pointcoord.tar.zst, compression-level: 0, retention-days: 90 }
