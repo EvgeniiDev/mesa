@@ -1728,32 +1728,52 @@ agx_emit_zs_word_agx3(agx_builder *b, nir_intrinsic_instr *instr,
 /*
  * Bits a run-time depth/stencil sample mask can still set. Per-sample lowering
  * hands the backend expressions like `exported_mask & (1 << id)`, whose value
- * is unknown but whose reach is not: an AND can only clear bits. Anything else
- * may set every sample.
+ * is unknown but whose reach is not: an AND can only clear bits. In one program
+ * with the main part, which computed the mask, the AND may be folded into the
+ * select or the bitwise operations that feed it. Anything else may set every
+ * sample.
  */
 static unsigned
-agx_possible_zs_samples(nir_def *def)
+agx_possible_zs_samples_depth(nir_def *def, unsigned depth)
 {
-   if (def->num_components != 1)
+   if (def->num_components != 1 || depth > 8)
       return UINT_MAX;
 
    nir_instr *instr = nir_def_instr(def);
    if (instr->type == nir_instr_type_load_const)
       return nir_src_as_uint(nir_src_for_ssa(def));
 
-   if (instr->type == nir_instr_type_alu) {
-      nir_alu_instr *alu = nir_instr_as_alu(instr);
-      if (nir_op_infos[alu->op].num_inputs == 1 &&
-          (alu->op == nir_op_mov || alu->op == nir_op_u2u16 ||
-           alu->op == nir_op_u2u32))
-         return agx_possible_zs_samples(alu->src[0].src.ssa);
+   if (instr->type != nir_instr_type_alu)
+      return UINT_MAX;
 
-      if (alu->op == nir_op_iand)
-         return agx_possible_zs_samples(alu->src[0].src.ssa) &
-                agx_possible_zs_samples(alu->src[1].src.ssa);
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_mov:
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+      return agx_possible_zs_samples_depth(alu->src[0].src.ssa, depth + 1);
+   case nir_op_iand:
+      return agx_possible_zs_samples_depth(alu->src[0].src.ssa, depth + 1) &
+             agx_possible_zs_samples_depth(alu->src[1].src.ssa, depth + 1);
+   case nir_op_ior:
+   case nir_op_ixor:
+      return agx_possible_zs_samples_depth(alu->src[0].src.ssa, depth + 1) |
+             agx_possible_zs_samples_depth(alu->src[1].src.ssa, depth + 1);
+   case nir_op_bcsel:
+      return agx_possible_zs_samples_depth(alu->src[1].src.ssa, depth + 1) |
+             agx_possible_zs_samples_depth(alu->src[2].src.ssa, depth + 1);
+   case nir_op_b2i16:
+   case nir_op_b2i32:
+      return 1;
+   default:
+      return UINT_MAX;
    }
+}
 
-   return UINT_MAX;
+static unsigned
+agx_possible_zs_samples(nir_def *def)
+{
+   return agx_possible_zs_samples_depth(def, 0);
 }
 
 static agx_instr *
