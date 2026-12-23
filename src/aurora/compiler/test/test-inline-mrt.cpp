@@ -110,15 +110,21 @@ TEST(InlineMRT, DiscardsBeforeColourTail)
 /* A combined program that keeps or blends one colour and writes the same value
  * of another to every sample of a pixel. A tile store that releases its payload
  * leaves zero in the register, so only the last store of the value may release
- * it: an earlier release makes the later samples black. The depth that each
- * sample writes between the tile accesses keeps the program out of the
- * multi-target protocol, which has its own rule for the release. */
+ * it: an earlier release makes the later samples black.
+ *
+ * The driver writes the depth of all samples ahead of the tile accesses. Depth
+ * between the tile accesses keeps the program out of the multi-target protocol.
+ * It would then name no class pair, and later fragments would not wait for the
+ * second colour, so the packer has to refuse it. */
 TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
 {
-   for (unsigned samples : {2u, 4u}) {
-      for (bool blended : {false, true}) {
-         SCOPED_TRACE(::testing::Message() << samples << " samples, "
-                                          << (blended ? "blended" : "kept"));
+   for (unsigned samples : {2u, 4u, 8u}) {
+      for (unsigned variant = 0; variant < 4; ++variant) {
+         const bool blended = variant & 1, depth_between = variant & 2;
+         SCOPED_TRACE(::testing::Message()
+                      << samples << " samples, "
+                      << (blended ? "blended" : "kept")
+                      << (depth_between ? ", depth between the colours" : ""));
          nir_builder b = nir_builder_init_simple_shader(
             MESA_SHADER_FRAGMENT, &agx_nir_options, "kept and shared colour");
          agx_shader_key key = {};
@@ -136,9 +142,15 @@ TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
             nir_fadd_imm(&b, nir_load_preamble(&b, 4, 32, .base = 4), 1.0);
          nir_def *depth =
             nir_fadd_imm(&b, nir_load_preamble(&b, 1, 32, .base = 12), 1.0);
-         for (unsigned s = 0; s < samples; ++s) {
+         for (unsigned s = 0; s < samples && !depth_between; ++s) {
             nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16),
                              depth, nir_undef(&b, 1, 16), .base = 1);
+         }
+         for (unsigned s = 0; s < samples; ++s) {
+            if (depth_between) {
+               nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16),
+                                depth, nir_undef(&b, 1, 16), .base = 1);
+            }
             nir_def *sample = nir_iand_imm(&b, cov, BITFIELD_BIT(s));
             nir_def *kept = nir_load_local_pixel_agx(
                &b, 4, 32, sample, .base = int(kept_B),
@@ -161,8 +173,15 @@ TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
 
          agx_preprocess_nir(b.shader);
          agx_shader_part part = {};
-         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-            << agx3_last_pack_refusal();
+         const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+         if (depth_between) {
+            EXPECT_FALSE(compiled);
+            free(part.binary);
+            ralloc_free(b.shader);
+            continue;
+         }
+         ASSERT_TRUE(compiled) << agx3_last_pack_refusal();
+         EXPECT_EQ(part.info.agx3_colour_link.colour_classes, 3u);
 
          /* Fields of a tile store: 2 is the payload register, 13 releases it,
           * 57 is the offset in the tile. */
