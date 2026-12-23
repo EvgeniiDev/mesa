@@ -3,14 +3,17 @@
  *
  * aurora-gl-polygon-mode: draws triangles as lines and as points
  * (glPolygonMode), and compares them with the same edges drawn with GL_LINES
- * and the same corners drawn with GL_POINTS. Needs the GPU, run it by hand. It
- * also builds alone: cc aurora_gl_polygon_mode.c -lEGL
+ * and the same corners drawn with GL_POINTS while the mode is GL_FILL. Four more
+ * cases check that the mode doesn't change lines and points. Needs the GPU, run
+ * it by hand. It also builds alone: cc aurora_gl_polygon_mode.c -lEGL
  *
  * OpenGL doesn't say from which end an edge is drawn, and that decides about
  * single pixels. So a pixel is right if the other picture has one there or next
  * to it.
  *
- * With the name of a case, it draws only that one. "list" prints the names.
+ * With the name of a case, it draws only that one. "list" prints the names. If
+ * a directory comes after the name, it saves the pictures there if they are
+ * wrong.
  *
  * Exit status: 0 pass, 1 fail, 2 error, 77 skipped (no OpenGL 3.2 with
  * compatibility).
@@ -39,14 +42,14 @@
 #define FUNCTIONS(F)                                                           \
    F(AttachShader) F(Begin) F(BindFramebuffer) F(BindRenderbuffer)             \
    F(BlitFramebuffer) F(CheckFramebufferStatus) F(Clear) F(ClearColor)         \
-   F(Color3f) F(CompileShader) F(CreateProgram) F(CreateShader) F(CullFace)    \
-   F(DeleteFramebuffers) F(DeleteProgram) F(DeleteRenderbuffers)               \
-   F(DeleteShader) F(DepthFunc) F(Disable) F(EdgeFlag) F(Enable) F(End)        \
-   F(FramebufferRenderbuffer) F(GenFramebuffers) F(GenRenderbuffers)           \
-   F(GetError) F(GetIntegerv) F(GetProgramiv) F(GetString) F(LineWidth)        \
-   F(LinkProgram) F(PointSize) F(PolygonMode) F(PolygonOffset) F(ReadPixels)   \
-   F(RenderbufferStorageMultisample) F(ShaderSource) F(UseProgram)             \
-   F(Vertex3f) F(Viewport)
+   F(Color3f) F(ColorMask) F(CompileShader) F(CreateProgram) F(CreateShader)   \
+   F(CullFace) F(DeleteFramebuffers) F(DeleteProgram) F(DeleteRenderbuffers)   \
+   F(DeleteShader) F(DepthFunc) F(DepthMask) F(Disable) F(EdgeFlag) F(Enable)  \
+   F(End) F(FramebufferRenderbuffer) F(GenFramebuffers) F(GenRenderbuffers)    \
+   F(GetError) F(GetIntegerv) F(GetProgramiv) F(GetRenderbufferParameteriv)    \
+   F(GetString) F(LineWidth) F(LinkProgram) F(PointSize) F(PolygonMode)        \
+   F(PolygonOffset) F(ReadPixels) F(RenderbufferStorageMultisample)            \
+   F(ShaderSource) F(UseProgram) F(Vertex3f) F(Viewport)
 
 #define DECLARE(name) __typeof__(gl##name) *name;
 static struct {
@@ -157,12 +160,12 @@ edge_flags(bool plain)
 }
 
 static void
-filled(void)
+filled(bool plain)
 {
    gl.PolygonMode(GL_FRONT_AND_BACK, GL_FILL);
    gl.Color3f(0, 0, 1);
    triangles();
-   gl.PolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+   gl.PolygonMode(GL_FRONT_AND_BACK, plain ? GL_FILL : GL_LINE);
    gl.Color3f(1, 1, 0);
 }
 
@@ -172,7 +175,7 @@ edges_on_top(bool plain)
 {
    gl.Enable(GL_POLYGON_OFFSET_FILL);
    gl.PolygonOffset(4, 64);
-   filled();
+   filled(plain);
    gl.Disable(GL_POLYGON_OFFSET_FILL);
    edges(plain);
 }
@@ -181,7 +184,7 @@ edges_on_top(bool plain)
 static void
 offset_edges(bool plain)
 {
-   filled();
+   filled(plain);
    gl.DepthFunc(GL_LESS);
    gl.Enable(GL_POLYGON_OFFSET_LINE);
    gl.PolygonOffset(-4, -1000000);
@@ -193,8 +196,9 @@ offset_edges(bool plain)
    gl.DepthFunc(GL_LEQUAL);
 }
 
+/* The triangles through a geometry shader that writes no point size */
 static void
-geometry_shader(bool plain)
+geometry_shader(void)
 {
    static const struct {
       GLenum stage;
@@ -217,10 +221,6 @@ geometry_shader(bool plain)
        "#version 150 compatibility\n"
        "void main() { gl_FragColor = vec4(1, 1, 0, 1); }\n"},
    };
-   if (plain) {
-      edges(plain);
-      return;
-   }
    const GLuint program = gl.CreateProgram();
    for (unsigned i = 0; i < 3; ++i) {
       const GLuint shader = gl.CreateShader(shaders[i].stage);
@@ -240,12 +240,17 @@ geometry_shader(bool plain)
 }
 
 static void
-points(bool plain)
+edges_geometry_shader(bool plain)
 {
-   if (!plain) {
-      triangles();
-      return;
-   }
+   if (plain)
+      lines(3, 0, 0);
+   else
+      geometry_shader();
+}
+
+static void
+draw_points(void)
+{
    gl.Begin(GL_POINTS);
    for (unsigned i = 0; i < 9; ++i)
       vertex(i, 0);
@@ -253,10 +258,56 @@ points(bool plain)
 }
 
 static void
+points(bool plain)
+{
+   if (plain)
+      draw_points();
+   else
+      triangles();
+}
+
+static void
 big_points(bool plain)
 {
    gl.PointSize(9);
    points(plain);
+   gl.PointSize(1);
+}
+
+/* The same shader fills the triangles first, which needs no size. */
+static void
+points_geometry_shader(bool plain)
+{
+   gl.PointSize(9);
+   if (plain) {
+      draw_points();
+   } else {
+      gl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+      gl.DepthMask(GL_FALSE);
+      gl.PolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+      geometry_shader();
+      gl.PolygonMode(GL_FRONT_AND_BACK, GL_POINT);
+      gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+      gl.DepthMask(GL_TRUE);
+      geometry_shader();
+   }
+   gl.PointSize(1);
+}
+
+/* The mode is only for polygons. */
+static void
+real_lines(bool plain)
+{
+   gl.LineWidth(5);
+   lines(3, 0, 0);
+   gl.LineWidth(1);
+}
+
+static void
+real_points(bool plain)
+{
+   gl.PointSize(9);
+   draw_points();
    gl.PointSize(1);
 }
 
@@ -272,9 +323,14 @@ static const struct {
    {"edges with glEdgeFlag", GL_LINE, edge_flags},
    {"edges on triangles", GL_LINE, edges_on_top},
    {"edges with an offset", GL_LINE, offset_edges},
-   {"edges, geometry shader", GL_LINE, geometry_shader},
+   {"edges, geometry shader", GL_LINE, edges_geometry_shader},
    {"corners", GL_POINT, points},
    {"big corners", GL_POINT, big_points},
+   {"big corners, geometry shader", GL_POINT, points_geometry_shader},
+   {"lines in mode GL_LINE", GL_LINE, real_lines},
+   {"lines in mode GL_POINT", GL_POINT, real_lines},
+   {"points in mode GL_LINE", GL_LINE, real_points},
+   {"points in mode GL_POINT", GL_POINT, real_points},
 };
 
 typedef uint8_t picture[SIZE][SIZE][4];
@@ -288,9 +344,14 @@ create_image(unsigned samples, GLuint buffers[2])
    gl.GenRenderbuffers(2, buffers);
    for (unsigned i = 0; i < 2; ++i) {
       gl.BindRenderbuffer(GL_RENDERBUFFER, buffers[i]);
-      gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples,
-                                        i ? GL_DEPTH_COMPONENT32F : GL_RGBA8,
-                                        SIZE, SIZE);
+      /* A 1 here gives an image with 2 samples in Mesa, only 0 gives one. */
+      gl.RenderbufferStorageMultisample(
+         GL_RENDERBUFFER, samples > 1 ? samples : 0,
+         i ? GL_DEPTH_COMPONENT32F : GL_RGBA8, SIZE, SIZE);
+      GLint got;
+      gl.GetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES,
+                                    &got);
+      CHECK(got == (samples > 1 ? samples : 0));
       gl.FramebufferRenderbuffer(GL_FRAMEBUFFER,
                                  i ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0,
                                  GL_RENDERBUFFER, buffers[i]);
@@ -303,10 +364,10 @@ static void
 draw(unsigned i, unsigned samples, bool plain, picture out)
 {
    GLuint buffers[4];
-   const GLuint one = create_image(0, buffers);
+   const GLuint one = create_image(1, buffers);
    const GLuint many = create_image(samples, buffers + 2);
    gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-   gl.PolygonMode(GL_FRONT_AND_BACK, cases[i].mode);
+   gl.PolygonMode(GL_FRONT_AND_BACK, plain ? GL_FILL : cases[i].mode);
    gl.Color3f(1, 1, 0);
    cases[i].draw(plain);
    gl.PolygonMode(GL_FRONT_AND_BACK, GL_FILL);
@@ -345,8 +406,32 @@ compare(picture a, picture b, unsigned *count)
    return alone;
 }
 
+static void
+save(const char *directory, unsigned samples, const char *name,
+     const char *which, picture pixels)
+{
+   char path[4096], file[64];
+   snprintf(file, sizeof(file), "%ux-%s-%s", samples, name, which);
+   for (char *c = file; *c; ++c) {
+      if (*c == ' ' || *c == ',')
+         *c = '_';
+   }
+   snprintf(path, sizeof(path), "%s/%s.ppm", directory, file);
+   FILE *f = fopen(path, "wb");
+   if (!f) {
+      perror(path);
+      return;
+   }
+   fprintf(f, "P6 %u %u 255\n", SIZE, SIZE);
+   for (int y = SIZE - 1; y >= 0; --y) {
+      for (unsigned x = 0; x < SIZE; ++x)
+         fwrite(pixels[y][x], 1, 3, f);
+   }
+   fclose(f);
+}
+
 static bool
-test(unsigned i, unsigned samples)
+test(unsigned i, unsigned samples, const char *directory)
 {
    static picture want, got;
    draw(i, samples, true, want);
@@ -359,10 +444,14 @@ test(unsigned i, unsigned samples)
    /* Filled triangles would cover far more than their edges. */
    const bool ok = expected && !missing && !extra &&
                    abs((int)drawn - (int)expected) <= 8 + (int)expected / 10;
-   printf("%s %ux %-23s %5u pixels, expected %5u, %5u missing, %5u extra\n",
+   printf("%s %ux %-28s %5u pixels, expected %5u, %5u missing, %5u extra\n",
           ok ? "PASS" : "FAIL", samples, cases[i].name, drawn, expected,
           missing, extra);
    fflush(stdout);
+   if (!ok && directory) {
+      save(directory, samples, cases[i].name, "expected", want);
+      save(directory, samples, cases[i].name, "drawn", got);
+   }
    return ok;
 }
 
@@ -415,7 +504,7 @@ main(int argc, char **argv)
       for (unsigned i = 0; i < num_cases; ++i) {
          if (only && strcmp(only, cases[i].name))
             continue;
-         failed += !test(i, samples);
+         failed += !test(i, samples, argc > 2 ? argv[2] : NULL);
          ++count;
       }
    }

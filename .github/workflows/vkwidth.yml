@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with: { ref: df79ae73eee88c3a520e6999a7b34f92113410b6, fetch-depth: 2, persist-credentials: false }
+        with: { ref: 0e877a494a8174acf653e879f250db0cef8bcbeb, fetch-depth: 2, persist-credentials: false }
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache
@@ -28,8 +28,9 @@ jobs:
             -Dbuild-tests=true -Dtools=drm-shim >/dev/null
           ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '/(libasahi_noop_drm_shim\.so|hk_line_width_device_test|hk_viewport_edge_device_test|hk_conservative_msaa_test)$' | tee want.txt
           t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|undefined" | head -20 || true
-                meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed 's/.*[:/ ]\(hk[-_][a-z0-9_-]*\)$/\1/' | grep -E "$2" | sort -u) 2>&1 | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true
+                meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed -n 's/.*[:/ ]\(hk[-_][a-z0-9_-]*\)$/\1/p' | grep -E "$2" | sort -u) 2>&1 | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true
                 grep -hE "^FAIL|^G1|done$|cannot|refused|exceeds" build/meson-logs/testlog.txt | sort | uniq -c | sort -rn | head -40 || true; }
           t "whole change" 'line-width|viewport-edge'
           git show HEAD~1:src/aurora/vulkan/hk_cmd_draw.c > src/aurora/vulkan/hk_cmd_draw.c
           t "without the change in the driver" line-width
+# again: 1798061849

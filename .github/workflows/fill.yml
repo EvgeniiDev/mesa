@@ -12,9 +12,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 9069bab85ea973cdcaaa4c47136777e8d00e20df, persist-credentials: false }
+        with: { ref: dcc7105762c86964dccf0f15cbe9a27e96b8b886, persist-credentials: false }
       - uses: actions/checkout@v4
-        with: { ref: 5729dd16bca42cb432691401a616854bd5927535, path: base, persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora }
+        with: { ref: 120ef06efaefc768c4b65e8d2528cd996b77f50e, path: base, persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora }
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache
@@ -36,8 +36,13 @@ jobs:
           grep -hE "mode [0-9] width" build/meson-logs/testlog.txt | sort | uniq -c || true
           s=src/gallium/drivers/aurora/agx_state.c; cp $s keep.c; cp base/$s $s
           t "without the change in the driver" 'polygon-mode|viewport-edge'
+          cp keep.c $s; sed -i 's/      if (key_->gs.corners ||/      if (false ||/' $s; ! cmp -s keep.c $s
+          t "no size for corners from a geometry shader" polygon-mode
+          cp keep.c $s; sed -i 's/   if (ctx->gs != old_gs)/   if (false)/' $s; ! cmp -s keep.c $s
+          t "a new copy program is not linked again" polygon-mode
           cp keep.c $s; sed -i 's/agx_draws_lines(batch)\([ ,]\)/batch->reduced_prim == MESA_PRIM_LINES\1/' $s; git diff --no-index -U0 keep.c $s | grep '^[+]' || true
           t "the line width only for lines" polygon-mode
           cp keep.c $s; sed -i 's/agx_chip_is_agx3d(dev->chip) \&\& agx_draws_lines(batch)/false/' $s
           p=src/aurora/lib/agx_ppp_hal300_graphics_core.c; cp $p keepp.c; sed -i 's/!(lines || edges)/!lines/' $p; cp keep.c $s
           t "the M6 packer takes a width only for lines" 'polygon-mode|hal300-graphics-core'
+# again: 1798061849
