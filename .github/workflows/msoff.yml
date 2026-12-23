@@ -78,7 +78,7 @@ jobs:
           meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 \
             -Dbuild-tests=true -Dtools=drm-shim >/dev/null
           t=$SECONDS
-          ninja -C build -t targets all | grep -oE "^[^:]*(libasahi_noop_drm_shim.so|aurora-gl-multisample-off|libEGL[^/:]*\.so[^:]*|libgallium[^/:]*\.so|libgbm\.so[^:]*|dri_gbm\.so)(?=:)?" | grep -vE "\.p/|symbols" | sort -u > want.txt; cat want.txt
+          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)(libasahi_noop_drm_shim\.so|aurora-gl-multisample-off|libEGL[^/]*\.so[.0-9]*|libgallium[^/]*\.so|libgbm\.so[.0-9]*|dri_gbm\.so)$' | sort -u > want.txt; cat want.txt
           ninja -C build $(cat want.txt) 2>&1 | tail -2
           echo "compiled in $((SECONDS - t)) s"
           shim=$(find build -name "libasahi_noop_drm_shim.so" | head -1); prog=$(find build -name aurora-gl-multisample-off -type f | head -1)
