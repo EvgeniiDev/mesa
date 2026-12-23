@@ -10,7 +10,8 @@
  * - DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES requires
  *   DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES. It doesn't depend on
  *   DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES, but a render with layers that has the
- *   first gets the second as well.
+ *   first gets the second as well, unless the kernel has
+ *   DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS.
  */
 #undef NDEBUG
 #include <assert.h>
@@ -133,10 +134,13 @@ test_chip_flags(enum agx_chip chip)
 
    /* 4. Empty tiles in general and in the first segment of a render that the
     *    hardware splits. A kernel without the feature would refuse the latter. */
-   for (unsigned i = 0; i < 16; ++i) {
-      const bool process = i & 2, layers = i & 8;
+   for (unsigned i = 0; i < 32; ++i) {
+      const bool process = i & 2, layers = i & 8, covers_layers = i & 16;
       const bool feature = i & 1, split = feature && (i & 4);
-      init_dev(chip, feature ? DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES : 0, 16);
+      init_dev(chip,
+               (feature ? DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES : 0) |
+                  (covers_layers ? DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS : 0),
+               16);
       init_whole_render_cs(&cs, 1, true);
       cs.cr.layers = layers ? 4 : 1;
       cs.cr.process_empty_tiles = process;
@@ -144,7 +148,7 @@ test_chip_flags(enum agx_chip chip)
       assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
       assert(!!(cmd.flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES) == split);
       assert(!!(cmd.flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES) ==
-             (process || (split && layers)));
+             (process || (split && layers && !covers_layers)));
    }
 }
 
