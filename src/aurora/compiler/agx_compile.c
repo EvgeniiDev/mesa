@@ -19953,8 +19953,7 @@ agx3_fold_scheduled_addresses(agx_context *ctx)
 
    if (ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
        (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-       !agx_is_g18g(&key->dev)) {
+        key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) {
       strides = agx3_fold_bounded_stride(ctx);
       if (strides)
          agx_validate(ctx, "bounded vertex strides");
