@@ -17,8 +17,8 @@
  * gl_SampleMaskIn has only bit 0, and gl_SampleMask is ignored, just as in an
  * image with one sample.
  *
- * M5 and M6 don't draw triangles as lines yet (mesa#4128). A case that may be
- * empty is skipped if nothing arrives in either image.
+ * M5 and M6 don't draw triangles as lines yet, so that case fails there
+ * (mesa#4128).
  *
  * With the name of a case, it draws only that one. "list" prints the names.
  *
@@ -297,12 +297,11 @@ static const struct {
    bool depth;
    /* Edges must differ from the picture with one sample. */
    bool smooth;
-   bool may_be_empty;
 } cases[] = {
    {"triangles, off", triangles, false, true},
    {"lines, off", lines, false},
    {"wide lines, off", wide_lines, false},
-   {"triangles as lines, off", edges, false, true, .may_be_empty = true},
+   {"triangles as lines, off", edges, false, true},
    {"points, off", points, false},
    {"glDrawPixels, off", pixels, false},
    {"glDrawPixels, on", pixels, true},
@@ -336,7 +335,6 @@ read(const struct image *image, picture out)
    gl.ReadPixels(0, 0, SIZE, SIZE, GL_RGBA, GL_UNSIGNED_BYTE, out);
 }
 
-/* Whether the case is right or was skipped */
 static bool
 test(unsigned i, unsigned samples, GLuint fetch)
 {
@@ -381,15 +379,14 @@ test(unsigned i, unsigned samples, GLuint fetch)
    const bool usable = drawn && drawn < samples * SIZE * SIZE;
    const bool ok =
       usable && (cases[i].smooth ? wrong && wrong < drawn / 10 : !wrong);
-   const bool skipped = cases[i].may_be_empty && !drawn && !wrong;
    printf("%s %ux %-26s %6u samples drawn, %6u different%s\n",
-          skipped ? "SKIP" : ok ? "PASS" : "FAIL", samples, cases[i].name,
-          drawn, wrong, usable ? "" : ", nothing to compare with");
+          ok ? "PASS" : "FAIL", samples, cases[i].name, drawn, wrong,
+          usable ? "" : ", nothing to compare with");
    fflush(stdout);
    delete_image(&one);
    delete_image(&copy);
    delete_image(&many);
-   return ok || skipped;
+   return ok;
 }
 
 int
