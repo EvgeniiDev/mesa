@@ -17,6 +17,9 @@
  * gl_SampleMaskIn has only bit 0, and gl_SampleMask is ignored, just as in an
  * image with one sample.
  *
+ * M5 and M6 don't draw triangles as lines yet (mesa#4128). A case that may be
+ * empty is skipped if nothing arrives in either image.
+ *
  * With the name of a case, it draws only that one. "list" prints the names.
  *
  * Exit status: 0 pass, 1 fail, 2 error, 77 skipped (no OpenGL 3.2 with
@@ -51,7 +54,8 @@
    F(DrawPixels) F(Enable) F(End)                                              \
    F(FramebufferTexture2D) F(GenFramebuffers) F(GenTextures) F(GetError)       \
    F(GetIntegerv) F(GetProgramiv) F(GetString) F(GetUniformLocation)           \
-   F(LineWidth) F(LinkProgram) F(PixelStorei) F(PointSize) F(ReadPixels)       \
+   F(LineWidth) F(LinkProgram) F(PixelStorei) F(PointSize) F(PolygonMode)      \
+   F(ReadPixels)                                                               \
    F(ShaderSource) F(TexImage2D) F(TexImage2DMultisample) F(Uniform1i)         \
    F(UseProgram) F(Vertex2f) F(Vertex3f) F(Viewport) F(WindowPos2i)
 
@@ -150,6 +154,22 @@ lines(void)
       vertex(0, 1, 1, 0.83 - 0.11 * i, 0.91, 0);
    }
    gl.End();
+}
+
+static void
+wide_lines(void)
+{
+   gl.LineWidth(4);
+   lines();
+   gl.LineWidth(1);
+}
+
+static void
+edges(void)
+{
+   gl.PolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+   triangles();
+   gl.PolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 }
 
 static void
@@ -277,9 +297,12 @@ static const struct {
    bool depth;
    /* Edges must differ from the picture with one sample. */
    bool smooth;
+   bool may_be_empty;
 } cases[] = {
    {"triangles, off", triangles, false, true},
    {"lines, off", lines, false},
+   {"wide lines, off", wide_lines, false},
+   {"triangles as lines, off", edges, false, true, .may_be_empty = true},
    {"points, off", points, false},
    {"glDrawPixels, off", pixels, false},
    {"glDrawPixels, on", pixels, true},
@@ -313,6 +336,7 @@ read(const struct image *image, picture out)
    gl.ReadPixels(0, 0, SIZE, SIZE, GL_RGBA, GL_UNSIGNED_BYTE, out);
 }
 
+/* Whether the case is right or was skipped */
 static bool
 test(unsigned i, unsigned samples, GLuint fetch)
 {
@@ -357,14 +381,15 @@ test(unsigned i, unsigned samples, GLuint fetch)
    const bool usable = drawn && drawn < samples * SIZE * SIZE;
    const bool ok =
       usable && (cases[i].smooth ? wrong && wrong < drawn / 10 : !wrong);
+   const bool skipped = cases[i].may_be_empty && !drawn && !wrong;
    printf("%s %ux %-26s %6u samples drawn, %6u different%s\n",
-          ok ? "PASS" : "FAIL", samples, cases[i].name, drawn, wrong,
-          usable ? "" : ", nothing to compare with");
+          skipped ? "SKIP" : ok ? "PASS" : "FAIL", samples, cases[i].name,
+          drawn, wrong, usable ? "" : ", nothing to compare with");
    fflush(stdout);
    delete_image(&one);
    delete_image(&copy);
    delete_image(&many);
-   return ok;
+   return ok || skipped;
 }
 
 int
