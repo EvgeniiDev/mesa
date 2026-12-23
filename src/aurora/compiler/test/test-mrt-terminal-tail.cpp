@@ -1028,6 +1028,31 @@ TEST(MRTTerminalTail, InlineEpilogBehindAnInterlock)
    }
 }
 
+/* Behind the last if or loop, the interlock begins in the tail. The critical
+ * section is still ahead of the colours. */
+TEST(MRTTerminalTail, InlineEpilogWithAnInterlockInTheTail)
+{
+   enum { INTERLOCK, NO_INTERLOCK, SPILLED_TARGETS, BEHIND_A_COLOUR };
+   for (enum agx_opcode op :
+        {AGX_OPCODE_DEVICE_STORE, AGX_OPCODE_ATOMIC, AGX_OPCODE_IMAGE_WRITE,
+         AGX_OPCODE_SCOPED_BARRIER_AGX3}) {
+      for (unsigned shape :
+           {INTERLOCK, NO_INTERLOCK, SPILLED_TARGETS, BEHIND_A_COLOUR}) {
+         SCOPED_TRACE(op);
+         SCOPED_TRACE(shape);
+         InterleavedTail f;
+         f.tail_start(op);
+         f.tail_start(AGX_OPCODE_WAIT_PIX)->writeout = 12;
+         f.ctx->any_interlock = shape != NO_INTERLOCK;
+         f.key.g17p_emrt = shape == SPILLED_TARGETS;
+         if (shape == BEHIND_A_COLOUR)
+            f.before_stop(op);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx),
+                   shape == INTERLOCK ? f.tail : nullptr);
+      }
+   }
+}
+
 /* The same through the whole backend. Each sample's depth write names only that
  * sample, although its mask is a select and not an AND. A sample that a constant
  * discard removes still has its depth write, with an empty mask. The program

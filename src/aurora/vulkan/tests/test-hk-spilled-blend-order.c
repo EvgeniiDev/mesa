@@ -397,7 +397,8 @@ decode(enum agx_isa_encoding enc, bool agx3d, const uint8_t *code, size_t left,
       *event = EVENT_READ;
    } else if (prefix(name, "imgw")) {
       *event = EVENT_WRITE;
-   } else if (prefix(name, "lddev") || prefix(name, "stdev")) {
+   } else if (prefix(name, "lddev") || prefix(name, "stdev") ||
+              prefix(name, "atomicdev")) {
       *event = EVENT_BUFFER;
    } else if (strstr(name, "barrier") || prefix(name, "flush_memory")) {
       *event = EVENT_FENCE;
@@ -480,6 +481,7 @@ struct expect {
    unsigned tile_classes; /* classes that every tile store needs */
    bool depth_first;      /* writes depth ahead of its colour classes */
    bool application;      /* accesses buffers only inside its interlock */
+   bool image_write;      /* writes an image of its own there, too */
    bool final_release;    /* needs one even without a tile access */
 };
 
@@ -487,6 +489,7 @@ struct order {
    bool ok;
    unsigned reads, writes, buffer, tile_ops, branches, depths;
    unsigned first_wait;
+   unsigned last_release; /* the classes that it names */
    bool sample_loop;
 };
 
@@ -543,6 +546,7 @@ check_order(const char *chip_name, const char *name, enum agx_chip chip,
          path.held |= classes;
          break;
       case EVENT_RELEASE:
+         o.last_release = classes;
          /* The final release gives up every class, held or not. */
          if (classes & FINAL_RELEASE)
             classes |= FINAL_RELEASE - 1;
@@ -561,7 +565,10 @@ check_order(const char *chip_name, const char *name, enum agx_chip chip,
          o.writes += event == EVENT_WRITE;
          if (event == EVENT_WRITE) {
             path.stored = true;
-            path.missing_fences = 4;
+            /* The release barrier behind an application's own store has the
+             * fence of the buffers and the pair of the texture fence, but no
+             * pixel fence. */
+            path.missing_fences = expect.image_write ? 3 : 4;
          }
          break;
       case EVENT_BUFFER:
@@ -894,8 +901,50 @@ enum main_shape {
    MAIN_BRANCH,    /* its colours come from an if */
    MAIN_WRITES,    /* writes a buffer in the if, too */
    MAIN_INTERLOCK, /* and that is a critical section */
+   /* Critical sections without control flow. If no target is spilled, they are
+    * in one block with the epilog. */
+   MAIN_FENCES,
+   MAIN_STORE,
+   MAIN_ATOMIC,
+   MAIN_IMAGE_WRITE,
+   MAIN_LAST_BLOCK, /* with all three, behind an if of the first sample */
    NUM_MAIN_SHAPES,
 };
+
+static void
+straight_critical_section(nir_builder *b, enum main_shape shape, nir_def *value)
+{
+   const nir_variable_mode modes =
+      nir_var_image | nir_var_mem_ssbo | nir_var_mem_global;
+   /* An atomic operation at a uniform address becomes one of the subgroup,
+    * behind a branch. */
+   nir_def *coord = nir_u2u32(b, nir_load_pixel_coord(b));
+   nir_def *address = nir_iadd(
+      b, nir_load_preamble(b, 1, 64, .base = 60),
+      nir_u2u64(b, nir_ishl_imm(b, nir_channel(b, coord, 0), 5)));
+
+   /* The barriers that SPIR-V's interlock has. */
+   nir_begin_invocation_interlock(b);
+   nir_scoped_memory_barrier(b, SCOPE_DEVICE, NIR_MEMORY_ACQUIRE, modes);
+   if (shape == MAIN_STORE || shape == MAIN_LAST_BLOCK)
+      nir_store_global(b, value, address);
+   if (shape == MAIN_ATOMIC || shape == MAIN_LAST_BLOCK) {
+      nir_global_atomic(b, 32, nir_iadd_imm(b, address, 16),
+                        nir_f2u32(b, nir_channel(b, value, 0)),
+                        .atomic_op = nir_atomic_op_iadd);
+   }
+   if (shape == MAIN_IMAGE_WRITE || shape == MAIN_LAST_BLOCK) {
+      nir_def *image =
+         nir_bindless_image_agx(b, nir_imm_int(b, 0), .desc_set = 0);
+      nir_def *zero = nir_imm_intN_t(b, 0, 16);
+      nir_bindless_image_store(b, image, nir_pad_vec4(b, coord), zero, value,
+                               zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                               .src_type = nir_type_float32);
+   }
+   nir_scoped_memory_barrier(b, SCOPE_DEVICE, NIR_MEMORY_RELEASE, modes);
+   nir_end_invocation_interlock(b);
+}
 
 enum repeat {
    /* All samples of the main part, then all samples of the epilog, as the
@@ -920,9 +969,18 @@ compile_inline(enum agx_chip chip, const struct draw *d,
    nir_def *id = nir_u2f32(&b, nir_load_sample_id(&b));
    nir_def *in = nir_fadd(&b, nir_load_preamble(&b, 4, 32, .base = 48), id);
    nir_def *value = in;
-   if (shape != MAIN_STRAIGHT) {
-      nir_push_if(&b, nir_flt(&b, nir_channel(&b, in, 0),
-                              nir_load_preamble(&b, 1, 32, .base = 56)));
+   if (shape != MAIN_STRAIGHT &&
+       (shape < MAIN_FENCES || shape == MAIN_LAST_BLOCK)) {
+      nir_def *taken = nir_flt(&b, nir_channel(&b, in, 0),
+                               nir_load_preamble(&b, 1, 32, .base = 56));
+      if (shape == MAIN_LAST_BLOCK) {
+         taken = nir_iand(&b, taken,
+                          nir_ieq_imm(&b, nir_load_sample_id(&b), 0));
+      }
+      nir_if *nif = nir_push_if(&b, taken);
+      /* So little in an if would be done on both paths. */
+      if (shape == MAIN_LAST_BLOCK)
+         nif->control = nir_selection_control_dont_flatten;
       value = nir_fsqrt(&b, in);
       if (shape == MAIN_WRITES || shape == MAIN_INTERLOCK) {
          nir_def *address = nir_load_preamble(&b, 1, 64, .base = 60);
@@ -933,6 +991,8 @@ compile_inline(enum agx_chip chip, const struct draw *d,
    }
    if (shape == MAIN_INTERLOCK)
       nir_end_invocation_interlock(&b);
+   else if (shape >= MAIN_FENCES)
+      straight_critical_section(&b, shape, value);
    u_foreach_bit(rt, d->written) {
       nir_export_agx(&b, nir_fadd_imm(&b, value, rt),
                      .base = AGX_ABI_FOUT_COLOUR(rt));
@@ -949,8 +1009,7 @@ compile_inline(enum agx_chip chip, const struct draw *d,
    b.shader->info.fs.uses_sample_shading = true;
    agx_preprocess_nir(b.shader);
    /* Only now, for this would add the late depth test of the API. */
-   b.shader->info.writes_memory =
-      shape == MAIN_WRITES || shape == MAIN_INTERLOCK;
+   b.shader->info.writes_memory = shape >= MAIN_WRITES && shape != MAIN_FENCES;
 
    nir_builder e = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "colour epilog");
@@ -987,6 +1046,9 @@ compile_inline(enum agx_chip chip, const struct draw *d,
       NIR_PASS(progress, b.shader, nir_opt_constant_folding);
       NIR_PASS(progress, b.shader, nir_opt_algebraic);
       NIR_PASS(progress, b.shader, nir_opt_dce);
+      /* The if of the other samples. */
+      if (shape == MAIN_LAST_BLOCK)
+         NIR_PASS(progress, b.shader, nir_opt_dead_cf);
    } while (progress);
    NIR_PASS(_, b.shader, agx_nir_lower_g17p_tile_samples, d->samples);
    b.shader->info.fs.uses_sample_shading = false;
@@ -1025,11 +1087,16 @@ test_inline_epilogs(enum agx_chip chip, const char *chip_name)
       {"4 RGBA16F", PIPE_FORMAT_R16G16B16A16_FLOAT, 4},
       {"8 RGBA32F", PIPE_FORMAT_R32G32B32A32_FLOAT, 8},
    };
-   static const char *const shapes[] = {"straight", "branch", "writes",
-                                        "interlock"};
+   static const char *const shapes[] = {
+      "straight",           "branch",
+      "writes",             "interlock",
+      "interlocked fences", "interlocked store",
+      "interlocked atomic", "interlocked image write",
+      "branch, interlock",
+   };
    const bool m5 = agx_chip_g17_m5(chip);
 
-   for (unsigned samples = m5 ? 2 : 4; samples <= (m5 ? 8 : 4); samples *= 2) {
+   for (unsigned samples = 2; samples <= (m5 ? 8 : 4); samples *= 2) {
       for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
          enum pipe_format rts[8] = {PIPE_FORMAT_NONE};
          for (unsigned rt = 0; rt < targets[t].count; ++rt)
@@ -1065,7 +1132,14 @@ test_inline_epilogs(enum agx_chip chip, const char *chip_name)
             struct agx_shader_part part;
             unsigned kept = 0;
             if (!compile_inline(chip, &d, &tib, shape, REPEAT_PARTS, &part)) {
-               fail(chip_name, name, agx_last_compile_refusal());
+               /* The stores of one sample fill their register bank here, and
+                * the colours that both critical sections write are in it,
+                * too. The driver has two programs for this draw. */
+               const char *refusal = agx_last_compile_refusal();
+               if (shape != MAIN_LAST_BLOCK || resident != 8 ||
+                   targets[t].format != PIPE_FORMAT_R32G32B32A32_FLOAT ||
+                   !strstr(refusal, "tile-store payload bank overflow"))
+                  fail(chip_name, name, refusal);
                continue;
             }
             if (!linked_classes(chip, &part, NULL, &kept))
@@ -1075,17 +1149,38 @@ test_inline_epilogs(enum agx_chip chip, const char *chip_name)
                fail(chip_name, name, "does not name the pair of each target");
 
             /* Only a lone blended target splits its pair. */
-            const bool holds_all = resident > 1 || !d.blend ||
-                                   shape == MAIN_INTERLOCK;
+            const bool interlock = shape >= MAIN_INTERLOCK;
+            const bool writes_image =
+               shape == MAIN_IMAGE_WRITE || shape == MAIN_LAST_BLOCK;
+            const bool holds_all = resident > 1 || !d.blend || interlock;
             const struct order o =
                check_part(chip_name, name, chip, &part,
                           (struct expect){
                              .kept = kept,
                              .load_classes = holds_all ? classes : 0,
                              .tile_classes = holds_all ? classes : 0,
+                             .application = interlock,
+                             .image_write = writes_image,
                           });
             if (o.ok && o.tile_ops < resident * samples * (1 + d.blend))
                fail(chip_name, name, "lost tile accesses");
+            if (o.ok && interlock && (o.first_wait & ~1u) != classes)
+               fail(chip_name, name, "begins its interlock with other classes");
+            /* Interleaved with depth, the final release names no class. */
+            if (o.ok && interlock && (m5 || !d.write_z) &&
+                o.last_release != (classes | FINAL_RELEASE))
+               fail(chip_name, name, "ends with another release");
+
+            if (o.ok && shape >= MAIN_FENCES && resident == targets[t].count) {
+               const bool all = shape == MAIN_LAST_BLOCK;
+               const unsigned buffer =
+                  all ? 2 : shape == MAIN_STORE || shape == MAIN_ATOMIC;
+               if (o.buffer != buffer * samples ||
+                   o.writes != writes_image * samples)
+                  fail(chip_name, name, "lost accesses of its interlock");
+               if (o.branches != all)
+                  fail(chip_name, name, "has other control flow");
+            }
             free(part.binary);
 
             /* With the samples of main part and epilog interleaved, one

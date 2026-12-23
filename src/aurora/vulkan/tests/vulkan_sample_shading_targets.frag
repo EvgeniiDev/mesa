@@ -18,6 +18,14 @@ layout(constant_id = 6) const bool LOOP = false;
 layout(constant_id = 7) const bool BARRIER = false;
 layout(constant_id = 8) const bool COORDS = false;
 layout(constant_id = 9) const bool KILL_SAMPLE = false;
+#ifdef INTERLOCK
+/* Without the count, the critical section has no control flow. The loop runs for
+ * the first sample only, ahead of the interlocks of all samples. */
+layout(constant_id = 10) const bool COUNT = true;
+#define LOOPS (LOOP && gl_SampleID == 0)
+#else
+#define LOOPS LOOP
+#endif
 #ifdef EARLY
 layout(early_fragment_tests) in;
 #endif
@@ -69,7 +77,7 @@ void main()
 {
    vec4 v = a * push.scale + float(gl_SampleID);
    int slot = 2 * (4 * int(gl_FragCoord.x) + gl_SampleID);
-   if (LOOP) {
+   if (LOOPS) {
       for (int i = 0; i < int(a.x * 8.0); i++)
          v = fract(v * 1.5 + 0.1);
    }
@@ -84,7 +92,8 @@ void main()
       seen[slot + 1] = 1;
 #ifdef INTERLOCK
    beginInvocationInterlockARB();
-   seen[slot]++;
+   if (COUNT)
+      seen[slot]++;
    endInvocationInterlockARB();
 #endif
    if (BARRIER)

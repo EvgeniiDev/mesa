@@ -89,6 +89,8 @@ enum {
    STENCIL = 1 << 29,
    /* The sample mask has the first two samples. */
    FIRST_TWO = 1 << 30,
+   /* With INTERLOCK: no memory access in the critical section. */
+   NO_COUNT = 1u << 31,
 };
 
 static const struct {
@@ -143,6 +145,15 @@ static const struct {
    /* The depth write is behind the critical section, ahead of the colours. */
    {"interlock, depth", INTERLOCK | DEPTH},
    {"interlock, blend, depth", INTERLOCK | BLEND | DEPTH},
+   /* No control flow: the interlock is in one block with the colours. */
+   {"empty interlock", INTERLOCK | NO_COUNT},
+   {"empty interlock, blend", INTERLOCK | NO_COUNT | BLEND},
+   {"empty interlock, depth", INTERLOCK | NO_COUNT | DEPTH},
+   {"empty interlock, blend, depth", INTERLOCK | NO_COUNT | BLEND | DEPTH},
+   /* The interlock is behind the last control flow. */
+   {"loop, empty interlock", LOOP | INTERLOCK | NO_COUNT},
+   {"loop, empty interlock, blend, depth",
+    LOOP | INTERLOCK | NO_COUNT | BLEND | DEPTH},
    {"discard, early tests", KILL | EARLY_TESTS},
    {"writes, discard, blend, sample mask",
     WRITES | KILL | BLEND | SAMPLE_MASK},
@@ -601,7 +612,7 @@ create_pipeline(unsigned f, uint32_t targets, uint32_t flags,
       uint32_t targets;
       VkBool32 kill, sampled, chain;
       uint32_t last_comps;
-      VkBool32 writes, loop, barrier, coords, kill_sample;
+      VkBool32 writes, loop, barrier, coords, kill_sample, count;
    } constants = {targets,
                   (flags & KILL) != 0,
                   (flags & SAMPLED) != 0,
@@ -614,13 +625,15 @@ create_pipeline(unsigned f, uint32_t targets, uint32_t flags,
                   (flags & LOOP) != 0,
                   (flags & BARRIER) != 0,
                   (flags & COORDS) != 0,
-                  (flags & KILL_SAMPLE) != 0};
+                  (flags & KILL_SAMPLE) != 0,
+                  (flags & NO_COUNT) == 0};
    const VkSpecializationInfo specialization = {
-      .mapEntryCount = 10,
+      .mapEntryCount = 11,
       .pMapEntries =
          (VkSpecializationMapEntry[]){
             {0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4},
-            {5, 20, 4}, {6, 24, 4}, {7, 28, 4}, {8, 32, 4}, {9, 36, 4}},
+            {5, 20, 4}, {6, 24, 4}, {7, 28, 4}, {8, 32, 4}, {9, 36, 4},
+            {10, 40, 4}},
       .dataSize = sizeof(constants),
       .pData = &constants,
    };

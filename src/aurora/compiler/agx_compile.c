@@ -20766,6 +20766,10 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
    /* The main part and such an epilog in one program. */
    const bool inline_epilog =
       multisample_stores && agx_fs_inlines_unrolled_epilog(ctx->key);
+   /* Such a program's first colour wait may be the one that begins the
+    * interlock of its main part. */
+   const bool inline_interlock = inline_epilog && ctx->any_interlock;
+   bool interlock_begun = false;
    agx_instr *loads[AGX_MAX_RTS * 8] = {0};
    agx_instr *stores[AGX_MAX_RTS * 8] = {0};
    agx_instr *stop = NULL;
@@ -20776,8 +20780,13 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
     * unchanged. Admit exactly that leading wait, depth write and signal. */
    unsigned depth_ops = 0, sample_masks = 0, testing_masks = 0;
    agx_foreach_block(ctx, block) {
-      if (tail && block != tail)
+      if (tail && block != tail) {
+         agx_foreach_instr_in_block(block, I) {
+            interlock_begun |= inline_interlock &&
+                               I->op == AGX_OPCODE_WAIT_PIX && I->writeout != 1;
+         }
          continue;
+      }
       agx_foreach_instr_in_block(block, I) {
          const bool colour_started = first_wait || load_count || store_count;
          switch (I->op) {
@@ -20800,7 +20809,14 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
                  !((ctx->key->g17p_emrt || agx3_g17p_interleaved_zs(ctx)) &&
                    multisample_stores)))
                return false;
-            if (!first_wait)
+            /* An interlock's wait begins the critical section, not the
+             * colours. The rest of the main part and the depth write follow
+             * it, in this block if no control flow is in between. The packer
+             * takes the classes there and holds them to the end of the
+             * program. */
+            if (inline_interlock)
+               interlock_begun = true;
+            else if (!first_wait)
                first_wait = I;
             break;
          case AGX_OPCODE_ZS_EMIT_AGX3:
@@ -20871,7 +20887,7 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
              * write of this part would then follow.
              *
              * An interlock in one program with its epilog is the exception.
-             * Its wait is ahead of the tail, runs on every path and covers
+             * Its wait runs on every path, maybe ahead of the tail, and covers
              * all targets until the final release, so these loads, which are
              * per sample and stay in place, have none of their own.
              *
@@ -20882,7 +20898,7 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
              * all samples. An epilog that hung had one coverage update per
              * sample, each of which took class 1 again between the colours of
              * the samples (hk_get_prolog_epilog_locked()). */
-            if (!first_wait && !(inline_epilog && ctx->any_interlock))
+            if (!first_wait && !interlock_begun)
                return false;
             if (load_count >= ARRAY_SIZE(loads) || I->nr_dests != 1 ||
                 I->nr_srcs != 2 || I->explicit_coords ||
@@ -20903,7 +20919,8 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
             break;
          case AGX_OPCODE_IMAGE_WRITE:
          case AGX_OPCODE_SCOPED_BARRIER_AGX3:
-            /* The end of the main part, ahead of the epilog. */
+            /* The end of the main part, ahead of the epilog. An interlock's
+             * critical section is part of it. */
             if (!inline_epilog || colour_started || depth_ops == 1 ||
                 depth_ops == 2)
                return false;

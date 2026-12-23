@@ -154,7 +154,11 @@ agx_reconverged_mrt_tail(agx_context *ctx)
                if (early_zs == 1 || (early_zs == 2 && !interleaved_zs) ||
                    covered_zs == 1 || covered_zs == 2)
                   return NULL;
-               tail_colour = true;
+               /* An interlock behind the last if or loop of the main part
+                * begins here, and the colours only at the first tile access.
+                * A program with spilled targets needs no tail for that. */
+               tail_colour |= !inline_multisample_epilog ||
+                              !ctx->any_interlock || ctx->key->g17p_emrt;
             }
             break;
          case AGX_OPCODE_ZS_EMIT_AGX3:
