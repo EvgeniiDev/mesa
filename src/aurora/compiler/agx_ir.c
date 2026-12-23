@@ -53,6 +53,11 @@ agx_reconverged_mrt_tail(agx_context *ctx)
    const bool inline_multisample_epilog =
       agx_fs_inlines_unrolled_epilog(ctx->key) && samples_2_4;
    const bool unrolled_epilog = multisample_epilog || inline_multisample_epilog;
+   /* Such an epilog tests each sample right before it accesses that sample's
+    * colour (agx_nir_hoist_g17p_zs_writes), in one transaction of depth and
+    * colour together. */
+   const bool interleaved_zs =
+      inline_multisample_epilog && agx3_g17p_interleaved_zs(ctx);
    if (!agx_isa_is_agx3(ctx->key->dev.encoding) ||
        ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
        (ctx->key->secondary && !multisample_epilog) || ctx->key->no_stop ||
@@ -78,6 +83,7 @@ agx_reconverged_mrt_tail(agx_context *ctx)
       return NULL;
 
    bool tile = false, stop = false, early_wait = false, early_tested = false;
+   bool tail_colour = false;
    /* On AGX3B single-sample fragments, a depth write completes its class-1
     * transaction (WAIT_PIX(1) -> ZS_EMIT_AGX3(z) -> SIGNAL_PIX(1)) within one
     * block: hoisted into the entry block before any control flow, or at the
@@ -96,7 +102,8 @@ agx_reconverged_mrt_tail(agx_context *ctx)
          switch (I->op) {
          case AGX_OPCODE_LD_TILE:
          case AGX_OPCODE_ST_TILE:
-            if (block != tail || early_zs == 1 || early_zs == 2)
+            if (block != tail || early_zs == 1 ||
+                (early_zs == 2 && !interleaved_zs))
                return NULL;
             tile = true;
             break;
@@ -119,23 +126,30 @@ agx_reconverged_mrt_tail(agx_context *ctx)
                   early_zs = 1;
                   zs_block = block;
                }
-            } else if (block != tail || early_zs == 1 || early_zs == 2) {
-               return NULL;
+            } else if (block != tail) {
+               /* An interlock in the main part. The packer takes the classes
+                * of all targets there. */
+               if (!inline_multisample_epilog || !ctx->any_interlock ||
+                   early_zs == 1 || early_zs == 2)
+                  return NULL;
+            } else {
+               if (early_zs == 1 || (early_zs == 2 && !interleaved_zs))
+                  return NULL;
+               tail_colour = true;
             }
             break;
          case AGX_OPCODE_ZS_EMIT_AGX3:
             /* An unrolled epilog writes each sample's depth and stencil in the
              * one transaction. */
-            if (block != zs_block || tile ||
-                (inline_multisample_epilog
-                    ? early_zs != 1 && early_zs != 2
-                    : early_zs != 1 || I->zs != 1))
+            if (block != zs_block || (tile && !interleaved_zs) ||
+                (inline_multisample_epilog ? early_zs != 1 && early_zs != 2
+                                           : early_zs != 1 || I->zs != 1))
                return NULL;
             early_zs = 2;
             break;
          case AGX_OPCODE_SIGNAL_PIX:
-            if (block != zs_block || tile || early_zs != 2 ||
-                I->writeout != 1)
+            if (block != zs_block || (tile && !interleaved_zs) ||
+                early_zs != 2 || I->writeout != 1)
                return NULL;
             early_zs = 3;
             early_tested = true;
@@ -151,8 +165,9 @@ agx_reconverged_mrt_tail(agx_context *ctx)
             /* Thread-private scratch and RA spill stores have no pixel-class,
              * tilebuffer, or cross-invocation side effects, so they may
              * precede the reconverged colour transaction just like
-             * STACK_LOAD and PUBLISH_TEXTURE_AGX3. */
-            if (tile)
+             * STACK_LOAD and PUBLISH_TEXTURE_AGX3. An unrolled epilog also
+             * spills between the colours of its samples. */
+            if (tile && !unrolled_epilog)
                return NULL;
             break;
          case AGX_OPCODE_SAMPLE_MASK_AGX3:
@@ -176,9 +191,13 @@ agx_reconverged_mrt_tail(agx_context *ctx)
              * Without force-early tests they precede the depth test, as the
              * API orders them; never inside an open class-1 transaction. A
              * multisample epilog is no main part and keeps them behind
-             * force-early testing. */
-            if (block == tail || tile || early_wait || early_zs == 1 ||
-                early_zs == 2 || (multisample_epilog && !early_tested))
+             * force-early testing. In one program with such an epilog, the
+             * tail can still have the end of the main part, such as a barrier
+             * behind a conditional write. */
+            if ((block == tail &&
+                 (!inline_multisample_epilog || tail_colour)) ||
+                tile || early_wait || early_zs == 1 || early_zs == 2 ||
+                (multisample_epilog && !early_tested))
                return NULL;
             break;
          case AGX_OPCODE_STOP:

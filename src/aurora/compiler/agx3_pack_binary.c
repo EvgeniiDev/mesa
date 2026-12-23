@@ -12243,6 +12243,7 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
          if (stores_started && !multi_block &&
              (!p.multisample ||
               (!agx_opcodes_info[I->op].can_eliminate &&
+               I->op != AGX_OPCODE_STACK_STORE &&
                !(interleaved_zs &&
                  (I->op == AGX_OPCODE_ZS_EMIT_AGX3 ||
                   (I->op == AGX_OPCODE_SIGNAL_PIX && I->writeout == 1))))))
@@ -16965,7 +16966,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       fragment_input_started = true;
    }
 
-   if (interleaved_zs) {
+   /* An epilog takes depth and colour together at its start. In one program
+    * with its main part, it starts at the first wait of the reconverged tail:
+    * the main's loops and memory writes stay ahead of the transaction, as in a
+    * split program. */
+   const bool interleaved_zs_in_tail =
+      interleaved_zs && agx_reconverged_mrt_tail(ctx) != NULL;
+   if (interleaved_zs && !interleaved_zs_in_tail) {
       uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len;
       if (!agx3_pixel_wait(enc, g17p_mrt.combined_classes | 1, 0, bytes,
                            &len) ||
@@ -19478,6 +19485,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                }
                if (g17p_deferred_zs_wait || wait != 0)
                   AGX3_REFUSE(I);
+               if (interleaved_zs_in_tail) {
+                  /* An interlock already holds the classes of colour. */
+                  const uint32_t classes =
+                     g17p_mrt_acquired ? 1 : g17p_mrt.combined_classes | 1;
+                  uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len;
+                  if (!g17p_colour_open ||
+                      !agx3_pixel_wait(enc, classes, 0, bytes, &len) ||
+                      !agx3_append(emission, bytes, len))
+                     AGX3_REFUSE(I);
+                  g17p_mrt_acquired = true;
+               }
                g17p_deferred_zs_wait = I;
                continue;
             }

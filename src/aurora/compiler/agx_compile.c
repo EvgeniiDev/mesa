@@ -20622,6 +20622,9 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
     * register (agx_nir_lower_g17p_tile_samples). */
    const bool multisample_stores =
       ctx->key->fs.nr_samples > 1 && !ctx->key->fs.ignore_tib_dependencies;
+   /* The main part and such an epilog in one program. */
+   const bool inline_epilog =
+      multisample_stores && agx_fs_inlines_unrolled_epilog(ctx->key);
    agx_instr *loads[AGX_MAX_RTS * 8] = {0};
    agx_instr *stores[AGX_MAX_RTS * 8] = {0};
    agx_instr *stop = NULL;
@@ -20688,7 +20691,11 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
              * (agx_nir_lower_sample_mask.c). Kill-only updates take no pixel
              * class, so any number may precede the colour transaction, as in
              * native G17P kill fragments; a SIMD group runs at most one
-             * testing update. */
+             * testing update. With force-early tests, that is the update which
+             * ends the class-1 transaction of the main part. */
+            if (inline_epilog && ctx->nir->info.fs.early_fragment_tests &&
+                depth_ops == 1 && I->imm == 3)
+               depth_ops = 0;
             if (colour_started || depth_ops ||
                 ((I->imm & 2) && testing_masks++))
                return false;
@@ -20731,8 +20738,18 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
             }
             loads[load_count++] = I;
             break;
+         case AGX_OPCODE_IMAGE_WRITE:
+         case AGX_OPCODE_SCOPED_BARRIER_AGX3:
+            /* The end of the main part, ahead of the epilog. */
+            if (!inline_epilog || colour_started || depth_ops == 1 ||
+                depth_ops == 2)
+               return false;
+            break;
          case AGX_OPCODE_ATOMIC:
          case AGX_OPCODE_DEVICE_STORE:
+            if (inline_epilog && !colour_started && depth_ops != 1 &&
+                depth_ops != 2)
+               break;
             if (tail || depth_ops != 3 || colour_started ||
                 multisample_stores ||
                 ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
@@ -20824,7 +20841,8 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
          return false;
    }
 
-   if (load_count && !first_wait)
+   /* The wait of an interlock serves the loads behind it as well. */
+   if (load_count && !first_wait && !(inline_epilog && ctx->any_interlock))
       return false;
 
    /* Constant sample masks can remove any subset of the unrolled samples.
