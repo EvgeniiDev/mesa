@@ -186,6 +186,13 @@ struct ail_layout {
     * drivers on G18G only; zero keeps the G17G-family rules. Last, so that
     * no other field moves. */
    bool g18g;
+
+   /** The compression metadata is not part of the image but in an allocation
+    * of its own. size_B covers the tiles alone, and metadata_offset_B is the
+    * distance from the tiles to the metadata, modulo 2^64. Set by Borealis,
+    * after ail_make_miptree(), for images whose memory other resources can
+    * overwrite. */
+   bool metadata_detached;
 };
 
 /* Bytes per row of 16x16 macroblocks of an interchange layout. */

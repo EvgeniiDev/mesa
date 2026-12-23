@@ -2154,6 +2154,7 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
       hk_device_memory_promote_alias_fd(dev, mem);
    hk_cover_note_write(mem, HK_COVER_WRITE_SPARSE);
    hk_sync_note_memory_va_alias_all(dev, mem);
+   hk_g17p_storage_note_sparse_bind(dev, mem);
    if (!dev->host_qcopy_enabled)
       return;
    const bool had_qcopy = p_atomic_read(&mem->has_qcopy_dst_binding);

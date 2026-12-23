@@ -201,6 +201,15 @@ struct hk_device_memory {
    bool has_buffer_va_binds;
    bool image_va_binds_all_aliased;
 
+   /* Live image plane bindings tracked by Gen9 storage+RT lazy decompression
+    * (hk_agx3b_storage_decomp.c), as an interval tree of
+    * hk_g17p_storage_mem_bind::node keyed by hk_va_bind_units(), guarded by
+    * hk_device::g17p_storage_decomp.lock. */
+   struct rb_tree g17p_storage_binds;
+   /* Atomic 0/1: a sparse bind mapped this memory into a resource with an
+    * address of its own, which the tree above does not know. */
+   uint32_t g17p_storage_sparse_alias;
+
    /* Atomic counters and live binding lists for linear-shader-image / buffer
     * memory-alias tracking, guarded by hk_device::linear_alias_lock.
     * linear_image_buffer_aliased is true while this memory contributes +1 to

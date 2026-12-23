@@ -29,7 +29,12 @@ struct hk_attachment_spans {
  * that covers all data and compression metadata bytes the hardware may read or
  * write for the requested subresources.
  *
- * Fails closed to the single whole-plane span [plane_addr, size_B) whenever:
+ * Detached metadata (ail_layout::metadata_detached) lies outside of that range,
+ * in a BO of its own, and always gets the second span: the kernel wants every
+ * span mapped, which the addresses between the two BOs need not be.
+ *
+ * Fails closed to the whole-plane span [plane_addr, size_B), plus all of the
+ * metadata if that is detached, whenever:
  *  - `allow_narrow` is false (e.g. sparse, AX03, 3D view, or pass layer count
  *    unknown/out of view bounds),
  *  - the layout is 3D (mipmapped_z), sparse_residency, interchange, or has
@@ -67,6 +72,22 @@ hk_attachment_plane_spans(const struct ail_layout *layout, uint64_t plane_addr,
       .size = size_B,
    };
    out->count = 1;
+
+   const bool detached = layout->compressed && layout->metadata_detached;
+   if (detached) {
+      const uint64_t meta_addr = plane_addr + layout->metadata_offset_B;
+      const uint64_t meta_size_B =
+         layout->compression_layer_stride_B * (uint64_t)layout->depth_px;
+      if (!meta_addr || !meta_size_B || meta_size_B > UINT64_MAX - meta_addr) {
+         out->count = 0;
+         return false;
+      }
+      out->list[1] = (struct drm_asahi_attachment){
+         .pointer = meta_addr,
+         .size = meta_size_B,
+      };
+      out->count = 2;
+   }
 
    if (!allow_narrow || layout->mipmapped_z || layout->sparse_residency)
       return true;
@@ -127,14 +148,18 @@ hk_attachment_plane_spans(const struct ail_layout *layout, uint64_t plane_addr,
    /* Data region occupies [0, data_limit). */
    uint64_t data_limit = size_B;
    if (layout->compressed) {
-      if (!layout->metadata_offset_B || layout->metadata_offset_B > size_B ||
+      if (!layout->metadata_offset_B ||
           (layout->metadata_offset_B % AIL_CACHELINE) != 0 ||
           !layout->compression_layer_stride_B ||
-          (layout->compression_layer_stride_B % AIL_CACHELINE) != 0 ||
-          layout->compression_layer_stride_B >
-             (size_B - layout->metadata_offset_B) / layout->depth_px)
+          (layout->compression_layer_stride_B % AIL_CACHELINE) != 0)
          return true;
-      data_limit = layout->metadata_offset_B;
+      if (!detached) {
+         if (layout->metadata_offset_B > size_B ||
+             layout->compression_layer_stride_B >
+                (size_B - layout->metadata_offset_B) / layout->depth_px)
+            return true;
+         data_limit = layout->metadata_offset_B;
+      }
    }
 
    if (layout->depth_px > 1) {
@@ -222,12 +247,13 @@ hk_attachment_plane_spans(const struct ail_layout *layout, uint64_t plane_addr,
       meta_size = (uint64_t)layer_count * cstride;
    }
 
-   if (!meta_size || meta_off < layout->metadata_offset_B ||
-       meta_off > size_B || meta_size > size_B - meta_off)
+   if (!meta_size ||
+       (!detached && (meta_off < layout->metadata_offset_B ||
+                      meta_off > size_B || meta_size > size_B - meta_off)))
       return true;
 
    /* If data and metadata spans are adjacent, emit one coalesced span. */
-   if (data_off + data_size == meta_off) {
+   if (!detached && data_off + data_size == meta_off) {
       out->list[0] = (struct drm_asahi_attachment){
          .pointer = plane_addr + data_off,
          .size = data_size + meta_size,
@@ -257,6 +283,9 @@ hk_attachment_plane_spans(const struct ail_layout *layout, uint64_t plane_addr,
  * and splitting would exceed the slot budget, falls back to the single
  * whole-plane span [plane_addr, plane_addr + layout->size_B) so no attachment
  * is dropped and no unrelated BOs are bridged by hk_drm_attachment_cover().
+ *
+ * That span leaves detached metadata out. Two attachments share such metadata
+ * only if they share the tiles as well, so the span orders them all the same.
  */
 static inline bool
 hk_drm_attachment_set_add_subresource(struct hk_drm_attachment_set *set,

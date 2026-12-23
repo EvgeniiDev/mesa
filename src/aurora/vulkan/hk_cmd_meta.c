@@ -10116,6 +10116,7 @@ hk_ail_layouts_identical_gpu(const struct ail_layout *a,
 {
    if (a->tiling != AIL_TILING_GPU || b->tiling != AIL_TILING_GPU ||
        a->compressed != b->compressed ||
+       a->metadata_detached || b->metadata_detached ||
        util_format_linear(a->format) != util_format_linear(b->format) ||
        a->width_px != b->width_px || a->height_px != b->height_px ||
        a->depth_px != b->depth_px || a->sample_count_sa != b->sample_count_sa ||
@@ -11563,6 +11564,8 @@ hk_xfer_begin_image_with_src(struct hk_cmd_buffer *cmd, VkImage _dst,
                              VkImage _src)
 {
    VK_FROM_HANDLE(hk_image, dst, _dst);
+   hk_g17p_storage_cmd_note_image_write(cmd, dst);
+
    uint64_t lo, hi;
    hk_image_va_range(dst, &lo, &hi);
    uint64_t bloom = hk_image_att_bloom_cmd(cmd, &dst->vk);

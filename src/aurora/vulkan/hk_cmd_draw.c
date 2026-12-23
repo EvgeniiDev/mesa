@@ -9738,6 +9738,27 @@ hk_cmd_note_alias_fd_image_view(struct hk_cmd_buffer *cmd, VkImageView _iview)
    }
 }
 
+static void
+hk_note_attachment_write(struct hk_cmd_buffer *cmd,
+                         const VkRenderingAttachmentInfo *att)
+{
+   if (!att)
+      return;
+
+   const VkImageView views[] = {
+      att->imageView,
+      att->resolveMode != VK_RESOLVE_MODE_NONE ? att->resolveImageView
+                                               : VK_NULL_HANDLE,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(views); ++i) {
+      VK_FROM_HANDLE(hk_image_view, iview, views[i]);
+      if (iview && iview->vk.image) {
+         hk_g17p_storage_cmd_note_image_write(
+            cmd, container_of(iview->vk.image, struct hk_image, vk));
+      }
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
@@ -9746,6 +9767,10 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    hk_copy_pending_drain(cmd);
 
    hk_cmd_mark_gfx_used(cmd);
+   for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; ++i)
+      hk_note_attachment_write(cmd, &pRenderingInfo->pColorAttachments[i]);
+   hk_note_attachment_write(cmd, pRenderingInfo->pDepthAttachment);
+   hk_note_attachment_write(cmd, pRenderingInfo->pStencilAttachment);
    for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {
       hk_cmd_note_alias_fd_image_view(
          cmd, pRenderingInfo->pColorAttachments[i].imageView);

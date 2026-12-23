@@ -1521,7 +1521,8 @@ hk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
     * mutable image created without a format list under the
     * hk_mutable_format_srgb_pair application option can reach this. */
    struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
-   if (image->g17p_storage_decomp &&
+   if ((image->g17p_storage_decomp ||
+        p_atomic_read(&image->g17p_storage_mem_bind_count) != 0) &&
        !(view->vk.create_flags &
          VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
        (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {

@@ -70,17 +70,46 @@ struct hk_g17p_storage_intra_cb_entry {
    struct hk_cs *after_cs;
 };
 
+/* Detached compression metadata (ail_layout::metadata_detached) of the tiles
+ * that one image, or several consistent aliases, have in application memory.
+ *
+ * An alias that takes those tiles over ends the image's contents, which leaves
+ * a metadata reset to record. By then the application may have destroyed the
+ * image, for the command buffer that activates the alias does not use it. This
+ * object holds all that the reset needs, and outlives the image for as long as
+ * a command buffer refers to it. */
+struct hk_g17p_storage_meta {
+   uint32_t refcount;
+   struct hk_device *dev;
+   struct agx_bo *bo;
+   uint64_t addr;
+   /* A live bound image with this metadata, or NULL. Guarded by
+    * hk_g17p_storage_dev_state::lock. */
+   struct hk_image *image;
+   /* Constant after the first bind. */
+   VkImageType image_type;
+   struct ail_layout layout; /* may have more levels than the image */
+   uint64_t base_addr;
+   uint16_t mip_levels;
+   uint16_t array_layers;
+   /* As hk_image::g17p_storage_uncomp_mips. */
+   uint32_t uncomp_mips;
+};
+
+/* Part of a detached metadata buffer. `range.image` is unused. */
+struct hk_g17p_storage_meta_range {
+   struct hk_g17p_storage_meta *meta;
+   struct hk_g17p_storage_dirty_entry range;
+   /* In hk_g17p_storage_cmd_state::stale_meta: this command buffer did not
+    * compress the image, so no reset is owed if the metadata is uncompressed
+    * when it is submitted. */
+   bool provisional;
+};
+
 struct hk_g17p_storage_va_range {
    uint64_t va_lo;
    uint64_t va_hi;
    const struct hk_image *keep_image;
-};
-
-struct hk_g17p_storage_mem_bind {
-   struct hk_device_memory *mem;
-   struct hk_image *image;
-   uint64_t lo;
-   uint64_t hi;
 };
 
 struct hk_g17p_storage_stats {
@@ -127,17 +156,18 @@ struct hk_g17p_storage_dev_state {
    struct util_dynarray dirty;        /* struct hk_g17p_storage_dirty_entry */
    struct util_dynarray dormant;      /* struct hk_g17p_storage_dirty_entry */
    struct util_dynarray inflight;     /* struct hk_g17p_storage_inflight */
-   struct util_dynarray mem_binds;    /* struct hk_g17p_storage_mem_bind */
    struct util_dynarray sync_signals; /* struct hk_g17p_storage_sync_signal */
    uint64_t next_inflight_id;
    uint64_t next_submit_id;
    uint64_t next_queue_id;
+   uint64_t next_storage_id;       /* last hk_image::g17p_storage_id */
    uint32_t dirty_count;           /* atomic count of dirty entries */
    uint32_t dormant_count;         /* atomic count of dormant entries */
    uint32_t inflight_count;        /* atomic count of inflight prep entries */
    uint32_t created_queue_count;   /* atomic count of created non-kick queues */
    uint32_t storage_view_gen;      /* atomic generation incremented on first STORAGE view */
-   uint32_t demote_threshold;      /* decompresses before adaptive demotion (0 = off) */
+   uint32_t demote_threshold;      /* real decompresses before adaptive demotion (0 = off) */
+   uint32_t sparse_alias;          /* atomic 0/1: any hk_device_memory::g17p_storage_sparse_alias */
    struct hk_g17p_storage_stats stats;
    bool stats_enabled;
    bool enabled;
@@ -161,6 +191,13 @@ struct hk_g17p_storage_cmd_state {
    struct util_dynarray uses;                     /* hk_g17p_storage_use */
    struct util_dynarray evict_vas_before_storage; /* hk_g17p_storage_va_range */
    struct util_dynarray evict_vas_after;          /* hk_g17p_storage_va_range */
+   /* Detached metadata of images whose contents an alias ended: still to be
+    * reset before the next storage shader, and reset by this command buffer
+    * and not compressed since. Their images may be gone, so both name the
+    * metadata, on which meta_refs holds one reference each. */
+   struct util_dynarray stale_meta;               /* hk_g17p_storage_meta_range */
+   struct util_dynarray clean_meta;               /* hk_g17p_storage_meta_range */
+   struct util_dynarray meta_refs;                /* hk_g17p_storage_meta * */
    struct util_dynarray barrier_ops;              /* uint8_t (enum hk_g17p_storage_barrier_op) */
    struct hk_cs *dormant_open_cs;
    uint32_t checked_view_gen;
@@ -217,6 +254,16 @@ void hk_g17p_storage_stats_log(const struct hk_device *dev, const char *reason);
 
 void hk_g17p_storage_note_storage_view(struct hk_device *dev,
                                        struct hk_image *image);
+/* Give `image`, about to be bound to `mem`, the metadata BO that its layout
+ * has detached. No-op for any other image. */
+VkResult hk_g17p_storage_alloc_metadata(struct hk_device *dev,
+                                        const struct hk_device_memory *mem,
+                                        struct hk_image *image);
+/* Takes over the caller's reference on `bo`. Returns NULL when out of memory. */
+struct hk_g17p_storage_meta *hk_g17p_storage_meta_create(struct hk_device *dev,
+                                                         struct agx_bo *bo,
+                                                         uint64_t addr);
+void hk_g17p_storage_meta_unref(struct hk_g17p_storage_meta *meta);
 void hk_g17p_storage_note_image_bind(struct hk_device *dev,
                                      struct hk_device_memory *mem,
                                      struct hk_image *image,
@@ -239,6 +286,12 @@ void hk_g17p_storage_dev_forget_image(struct hk_device *dev,
                                       struct hk_image *image);
 void hk_g17p_storage_dev_forget_memory(struct hk_device *dev,
                                        struct hk_device_memory *mem);
+/* A sparse bind maps `mem` into a resource with an address of its own. */
+void hk_g17p_storage_note_sparse_bind(struct hk_device *dev,
+                                      struct hk_device_memory *mem);
+/* The host writes `image`, or transitions it from an undefined layout. */
+void hk_g17p_storage_dev_note_image_write(struct hk_device *dev,
+                                          const struct hk_image *image);
 
 void hk_g17p_storage_cmd_init(struct hk_g17p_storage_cmd_state *st);
 void hk_g17p_storage_cmd_reset(struct hk_g17p_storage_cmd_state *st);
@@ -291,6 +344,12 @@ bool hk_g17p_storage_cmd_is_clean(const struct hk_g17p_storage_cmd_state *st,
 void hk_g17p_storage_cmd_evict_alias_va(struct hk_cmd_buffer *cmd,
                                         uint64_t va_lo, uint64_t va_hi,
                                         const struct hk_image *keep_image);
+/* A transfer, clear or render pass is about to write `image`. vkd3d-proton
+ * transitions a placed texture that is no attachment from UNDEFINED on its
+ * first use only, not each time an aliasing barrier hands it the memory, so the
+ * write can be the one sign that the previous occupant is gone. */
+void hk_g17p_storage_cmd_note_image_write(struct hk_cmd_buffer *cmd,
+                                          const struct hk_image *image);
 void hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
                                       const VkDependencyInfo *info);
 void hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,

@@ -507,14 +507,23 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
        info->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
       return false;
 
-   /* Exclude VK_IMAGE_CREATE_ALIAS_BIT on Gen9: an aliased storage-RT image
-    * can be overwritten via an uncompressed storage PBE after a no-init
-    * VkMemoryBarrier2 without an UNDEFINED transition, leaving stale aliased
-    * compression metadata behind. Descriptor-buffer capture/replay does not
-    * alter non-sparse image layout. */
+   /* vkd3d-proton sets VK_IMAGE_CREATE_ALIAS_BIT on every placed resource. An
+    * alias can overwrite all of the image's memory, and Gen9 storage stores do
+    * not write the metadata. Were the metadata in that memory, a store after the
+    * alias would leave the alias's bytes there for the next compressed read to
+    * decode with. The driver therefore keeps the metadata of these images in a
+    * BO of its own (ail_layout::metadata_detached), where only accesses that
+    * hk_agx3b_storage_decomp.c tracks reach it.
+    *
+    * Descriptor-buffer capture/replay does not alter non-sparse image layout,
+    * but the address of that BO does not replay. */
+   if ((info->flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+       (info->flags & VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT))
+      return false;
+
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | VK_IMAGE_CREATE_ALIAS_BIT |
       VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    const VkImageUsageFlags required_usage =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;

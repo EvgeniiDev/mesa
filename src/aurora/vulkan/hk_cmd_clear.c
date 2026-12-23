@@ -362,6 +362,7 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
    hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_image, image, _image);
    hk_cmd_note_alias_fd_image(cmd, image);
+   hk_g17p_storage_cmd_note_image_write(cmd, image);
 
    const VkClearValue value = {.color = *pColor};
    if (hk_defer_clear(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, &value,
@@ -399,6 +400,7 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
    hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_image, image, _image);
    hk_cmd_note_alias_fd_image(cmd, image);
+   hk_g17p_storage_cmd_note_image_write(cmd, image);
 
    const VkClearValue value = {.depthStencil = *pDepthStencil};
    if (rangeCount == 1 &&

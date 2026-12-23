@@ -365,6 +365,77 @@ test_fail_closed_fallbacks(void)
    assert(s.count == 0);
 }
 
+/* Metadata in a BO of its own gets a span of its own, never one that reaches
+ * over the unmapped addresses in between. */
+static void
+test_detached_metadata(void)
+{
+   const uint64_t base = UINT64_C(0x300000000);
+   const uint64_t metas[] = {UINT64_C(0x900000000), UINT64_C(0x100000000)};
+   const struct ail_layout inline_layout =
+      make_m5_layout(PIPE_FORMAT_R8G8B8A8_UNORM, 256, 256, 8, 6, true, false);
+   const uint64_t meta_size_B =
+      inline_layout.compression_layer_stride_B * inline_layout.depth_px;
+
+   for (unsigned m = 0; m < ARRAY_SIZE(metas); ++m) {
+      const uint64_t meta = metas[m];
+      struct ail_layout layout = inline_layout;
+      layout.size_B = inline_layout.metadata_offset_B;
+      layout.metadata_offset_B = meta - base;
+      layout.metadata_detached = true;
+
+      struct hk_attachment_spans whole;
+      assert(hk_attachment_plane_spans(&layout, base, 0, 1, 0, 1, false,
+                                       &whole));
+      assert(whole.count == 2);
+      assert(whole.list[0].pointer == base);
+      assert(whole.list[0].size == layout.size_B);
+      assert(whole.list[1].pointer == meta);
+      assert(whole.list[1].size == meta_size_B);
+
+      for (uint32_t layer = 0; layer < 8; ++layer) {
+         for (uint32_t level = 0; level < 6; ++level) {
+            struct hk_attachment_spans a, b, next;
+            assert(hk_attachment_plane_spans(&layout, base, level, 1, layer, 1,
+                                             true, &a));
+            assert(a.count == 2);
+            assert(a.list[0].pointer >= base);
+            assert(a.list[0].pointer + a.list[0].size <= base + layout.size_B);
+            assert(a.list[1].pointer >= meta);
+            assert(a.list[1].pointer + a.list[1].size <= meta + meta_size_B);
+
+            /* The same bytes as with the metadata behind the tiles. */
+            assert(hk_attachment_plane_spans(&inline_layout, base, level, 1,
+                                             layer, 1, true, &b));
+            if (b.count == 2) {
+               assert(a.list[0].pointer == b.list[0].pointer);
+               assert(a.list[0].size == b.list[0].size);
+               assert(a.list[1].pointer - meta ==
+                      b.list[1].pointer - base -
+                         inline_layout.metadata_offset_B);
+               assert(a.list[1].size == b.list[1].size);
+            }
+
+            if (layer < 7) {
+               assert(hk_attachment_plane_spans(&layout, base, level, 1,
+                                                layer + 1, 1, true, &next));
+               assert(!spans_overlap(&a, &next));
+            }
+         }
+      }
+
+      /* Without a slot for the metadata, the tiles alone order the passes. */
+      struct hk_drm_attachment_set set;
+      hk_drm_attachment_set_init(&set);
+      assert(hk_drm_attachment_set_add_subresource(&set, &layout, base, 0, 1, 0,
+                                                   1, true, 1, 0));
+      assert(set.complete);
+      assert(set.count == 1);
+      assert(set.list[0].pointer == base);
+      assert(set.list[0].size == layout.size_B);
+   }
+}
+
 /* Slot-budget protection: 10 distinct compressed array attachments into a
  * 16-slot budget must never drop an attachment or exceed 16 slots. */
 static void
@@ -570,6 +641,7 @@ main(void)
    test_overlapping_and_multilayer();
    test_compressed_metadata();
    test_fail_closed_fallbacks();
+   test_detached_metadata();
    test_slot_budget_fallback();
    test_capture_fragment_attachments();
    printf("hk_attachment_footprint: PASS\n");
