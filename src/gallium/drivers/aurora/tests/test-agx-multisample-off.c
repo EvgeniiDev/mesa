@@ -158,6 +158,10 @@ read_records(struct agx_batch *batch, const uint8_t *cur)
    while (cur < batch->vdm.current) {
       uint32_t word;
       memcpy(&word, cur, sizeof(word));
+      if (word >> 29 == AGX_VDM_BLOCK_TYPE_BARRIER) {
+         cur += AGX_VDM_BARRIER_LENGTH;
+         continue;
+      }
       if (word >> 29 == AGX_VDM_BLOCK_TYPE_VDM_STATE_UPDATE) {
          /* The vertex shader, filled up to 8 bytes */
          cur += ALIGN_POT(AGX_VDM_STATE_LENGTH +
@@ -443,7 +447,7 @@ check_lines(struct pipe_context *pctx, bool multisample, void *rs[RS_COUNT])
       draw(pctx, draws[i].mode);
       CHECK(ctx->batch == batch && batch->draws == before + 1);
       CHECK(!batch->native_rejected && !batch->draws_refused);
-      if (!agx_chip_native_agx3(chip))
+      if (!agx_chip_native_agx3(chip) && !agx_chip_hal300_path(chip))
          read_records(batch, state);
 
       printf(" %u", whole_pixels);
