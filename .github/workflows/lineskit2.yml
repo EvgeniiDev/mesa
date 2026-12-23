@@ -9,15 +9,16 @@ permissions:
 env:
   BEFORE: 92959d63d371db1c077e59cb3b9c9662e12f5b60
   MOVED: 4c07a5a21acdc53d569631099cc9e77b5d2cdb48
-  AFTER: 11e80a9484e802eb926bc58b509a9bed954dd8d1
+  AFTER: a17e4474f802fb7672ffcd4f6ab5dd4a1a0c05e8
   UNIFORM: bf029af6a2b020aad29c6635bd674d0ef4695aa5
   OLD: 51449547839   # moved
   OLD2: 51451679306   # uniform
+  OLD3: 51455925852   # before, with Vulkan
   H4142: 04439b0d915018025421f4dee12a8e2b31329a54
   H4101: b18c5bc44e92858fa75e1b25a645114c99196e58
   H4082OLD: 19f083cfb113763b5e79978818af9b66fab32906
   H4082: 31faa3e0f515bac4b6ac500e1ec63e7c9868cf41
-  H4132: d007faa4d8fd9684b463a9d521134af6706e0d28
+  H4132: 83faffd364c834dbf63fec6c0170642e07b5f723
   KIT: gl-lines-kit-2
 jobs:
   programs:
@@ -38,7 +39,7 @@ jobs:
           cp lines/wide-edges.{c,vert,frag} out/src/; (cd out/src; glslangValidator -V --vn vs -o vs.h wide-edges.vert; glslangValidator -V --vn fs -o fs.h wide-edges.frag; gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -o ../wide-edges wide-edges.c -lvulkan)
           echo "=== the whole script with the software renderer: everything must be right"
           cp -r out try; mkdir -p try/{before,moved,uniform,after,lib}; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json try/lib/egl.json; echo 2.30 > try/lib/GLIBC; echo x | tee try/{before,moved,uniform,after}/COMMIT; for d in before after; do cp /usr/share/vulkan/icd.d/lvp_icd*.json try/$d/icd.json; done
-          sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/; s/= 45/= 30/; s/right of 45/right of 30/; s/sleep 0.3/sleep 0/; s/\(glmsswitch\|image\|window\) 0\.4/\1 0/g' lines/run.sh > try/run.sh; chmod +x try/run.sh
+          sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/; s/= 51/= 34/; s/right of 51/right of 34/; s/sleep 0.3/sleep 0/; s/\(glmsswitch\|image\|window\) 0\.4/\1 0/g' lines/run.sh > try/run.sh; chmod +x try/run.sh
           try/run.sh | grep -v "^###" && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }; ls try/result
           grep -E "^4x" try/result/masks-before.txt | cut -c1-120
           echo "=== a sample mask that a shader sees wrongly in one of the masks must be noticed, and only there"
@@ -61,7 +62,7 @@ jobs:
   driver:
     strategy:
       matrix:
-        part: [before, after]
+        part: [after]
     name: driver ${{ matrix.part }}
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
@@ -110,6 +111,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { pattern: 'lines-*', path: parts }
       - uses: actions/download-artifact@v4
+        with: { name: lines-driver-before, path: parts/lines-driver-before, run-id: '${{ env.OLD3 }}', github-token: '${{ github.token }}' }
+      - uses: actions/download-artifact@v4
         with: { name: lines-driver-uniform, path: parts/lines-driver-uniform, run-id: '${{ env.OLD2 }}', github-token: '${{ github.token }}' }
       - uses: actions/download-artifact@v4
         with: { name: lines-driver-moved, path: parts/lines-driver-moved, run-id: '${{ env.OLD }}', github-token: '${{ github.token }}' }
@@ -120,7 +123,7 @@ jobs:
           echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > $k/lib/egl.json
           chmod +x $k/run.sh $k/{multisample-off,polygon-mode,wide-edges,sample-mask-in,glmsswitch,glmspaint}; dnf install -y -q binutils libglvnd-egl libglvnd-opengl zstd systemd >/dev/null 2>&1 || true
           readelf -V $k/*/*.so* $k/{multisample-off,polygon-mode,wide-edges,sample-mask-in,glmsswitch,glmspaint} | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1 | cut -d_ -f2 > $k/lib/GLIBC; cat $k/lib/GLIBC
-          sed -i "s|@H4082@|$H4082|; s|@H4082OLD@|$H4082OLD|; s|@MOVED@|$MOVED|; s|@UNIFORM@|$UNIFORM|; s|@H4101@|$H4101|; s|@OLDRUN@|https://github.com/${{ github.repository }}/actions/runs/$OLD|; s|@H4132@|$H4132|; s|@H4142@|$H4142|; s|@OLDRUN2@|https://github.com/${{ github.repository }}/actions/runs/$OLD2|; s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.md
+          sed -i "s|@H4082@|$H4082|; s|@H4082OLD@|$H4082OLD|; s|@MOVED@|$MOVED|; s|@UNIFORM@|$UNIFORM|; s|@H4101@|$H4101|; s|@OLDRUN@|https://github.com/${{ github.repository }}/actions/runs/$OLD|; s|@H4132@|$H4132|; s|@H4142@|$H4142|; s|@OLDRUN2@|https://github.com/${{ github.repository }}/actions/runs/$OLD2|; s|@OLDRUN3@|https://github.com/${{ github.repository }}/actions/runs/$OLD3|; s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.md
           ! grep -n '@[A-Z0-9]*@' $k/README.md
           shim=$PWD/parts/lines-driver-after/shim/libasahi_noop_drm_shim.so
           one() {   # a simulated chip; no waiting, one frame for each line of times
@@ -143,7 +146,7 @@ jobs:
           done
           echo "=== made-up GPU events with everything private in them: it must stop, and nothing of that may be in the result"
           mkdir bin; n=$(uname -n) u=$(id -un)
-          for after in 0 5 43 60 113; do   # in the first draw, in a case of the new driver, in Vulkan, with an older driver, and in the times
+          for after in 0 5 45 60 117; do   # in the first draw, in a case of the new driver, in Vulkan, with an older driver, and in the times
             printf '#!/bin/sh\ncase "$*" in *--show-cursor*) echo 0 > %s/count; echo "-- cursor: x";; *) c=$(($(cat %s/count) + 1)); echo $c > %s/count; [ $c -le %s ] || echo "[1.0] kernel: asahi 0.gpu: GPU fault: only a test, %s@%s /home/%s/kit 02:00:5e:10:00:01 192.0.2.7 2001:db8::17 serial C02TEST12345 fault_info=0x1234 end";; esac\n' "$PWD" "$PWD" "$PWD" "$after" "$u" "$n" "$u" > bin/journalctl; chmod +x bin/journalctl
             PATH=$PWD/bin:$PATH try/run.sh > stop.txt && rc=0 || rc=$?; echo "exit $rc"; grep -v '^WRONG\|^###' stop.txt | tail -5; [ $rc = 2 ]
             grep -q STOPPED try/result/RESULT.txt; grep -q 'only a test.*fault_info=0x1234 end' try/result/RESULT.txt

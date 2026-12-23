@@ -3,7 +3,7 @@
 Checks four changes for Mesa pixel by pixel, and measures what the first one costs:
 
 - [mesa#4082](https://github.com/aurora-silicon/mesa/pull/4082), `@H4082@`: with `GL_MULTISAMPLE` off, a multisampled image gets the same picture as one with a single sample.
-- [mesa#4132](https://github.com/aurora-silicon/mesa/pull/4132), `@H4132@`: M5 and M6 draw triangles as lines and points (`glPolygonMode`), and corners behind a geometry shader have the right size on all chips.
+- [mesa#4132](https://github.com/aurora-silicon/mesa/pull/4132), `@H4132@`: M5 and M6 draw triangles as lines and points (`glPolygonMode`), and on all chips the corners are as big as `glPointSize` says. On an M3 Pro they were always 1 pixel wide.
 - [mesa#4142](https://github.com/aurora-silicon/mesa/pull/4142), `@H4142@`: in Vulkan on M6, the edges of triangles are as wide as `lineWidth` says. Before, they were always 1 pixel wide.
 - [mesa#4101](https://github.com/aurora-silicon/mesa/pull/4101), `@H4101@`: tells the compiler that the sample mask and the sample positions are the same for a whole draw. No picture may change.
 
@@ -18,6 +18,7 @@ Takes about four minutes. No root, no window, no sound. It installs and changes 
 **A GPU fault is unlikely, but possible.** What is new for the hardware:
 
 - **All chips:** the bit "Primitive MSAA" for ordinary triangles, wide lines and points in multisampled images. The Vulkan driver uses it only for thin lines and conservative rasterization.
+- **All chips:** corners of triangles in another size than 1 pixel. The driver puts the size into the field for the line width.
 - **M5:** OpenGL draws triangles as lines and points for the first time. Vulkan already sends the same field. New altogether: such edges from a geometry shader.
 - **M6:** the same, and edges wider than one pixel, in OpenGL and Vulkan. No driver has sent that there yet.
 
@@ -30,15 +31,15 @@ If your user can't read the kernel log, the script says so. Then please look for
 ## What comes out
 
     mesa#4082 GL_MULTISAMPLE off   right of 42: before ??, moved ??, after 42
-    mesa#4132 triangles as lines   right of 45: before ??,           after 45
+    mesa#4132 edges and corners    right of 51: before ??,           after 51
     mesa#4142 wide edges, Vulkan   right of 12: before ??,           after 12
     mesa#4101 gl_SampleMaskIn     same as before: 108 of 108 pictures.  Checks: ...
     (a table with times)
     END: everything is right
 
-- **before:** Mesa without the changes. For mesa#4132 we expect 0 on M5 and M6, and almost 45 on the others. For mesa#4142 we expect 2 on M6 and 12 on the others.
+- **before:** Mesa without the changes. For mesa#4132 we expect 0 on M5 and M6, and 39 on the others: corners have the wrong size there. For mesa#4142 we expect 2 on M6 and 12 on the others.
 - **moved:** mesa#4082 as it was at first. It moved all samples to the centre of the pixel, and each switch of `GL_MULTISAMPLE` started a new render pass. It should be right too, but slow: about 0.014 ms for each switch on an M5 Pro.
-- **after:** mesa#4082 as it is now, with a bit for each draw and no new pass. `42`, `45` and `12` are the forecast for every Mac. Lines that start with `WRONG` name what isn't right.
+- **after:** mesa#4082 as it is now, with a bit for each draw and no new pass. `42`, `51` and `12` are the forecast for every Mac. Lines that start with `WRONG` name what isn't right.
 - **mesa#4101** is compared alone: `before` against `uniform`. The program draws with shaders that read `gl_SampleMaskIn` or `gl_SamplePosition`, with 1, 2 and 4 samples and six sample masks, five of them not all ones. After "Checks" is what the program finds by itself with each driver. Both must say PASS. If a picture differs, both versions are in `pictures/`.
 - **The times** are for one frame of 1920x1080 with 2 or 4 samples. `paint` is a window full of widgets with two switches for each, `each` is shapes with outlines. **The question is whether "after" costs the same as "before".** If a driver draws the widgets wrong, the script says that its times mean nothing.
 
@@ -57,4 +58,4 @@ Exit status: 0 everything is right, 1 something is wrong, 2 stopped early, 4 cou
 - `lib/`: the libraries that Mesa needs and the Vulkan loader, from Fedora 44
 - `multisample-off`, `polygon-mode`: the test programs from mesa#4082 and mesa#4132. `wide-edges`: the pictures for mesa#4142. `sample-mask-in`: the pictures for mesa#4101. `glmsswitch`, `glmspaint`: the times. Sources: `src/`
 
-Built on GitHub: @RUN@ (`moved`: @OLDRUN@, `uniform`: @OLDRUN2@)
+Built on GitHub: @RUN@ (`moved`: @OLDRUN@, `uniform`: @OLDRUN2@, `before`: @OLDRUN3@)

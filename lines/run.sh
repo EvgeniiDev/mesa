@@ -63,7 +63,7 @@ NODE=''; for d in /dev/dri/renderD*; do [[ $(readlink /sys/class/drm/"${d##*/}"/
 mkdir $o/pictures $o/times; touch $o/cases.txt
 mapfile -t off < <(./multisample-off list); mapfile -t fill < <(./polygon-mode list)   # needs no driver
 mapfile -t wide < <(LD_LIBRARY_PATH=$PWD/lib ./wide-edges list)
-[[ ${#off[@]} = 21 && ${#fill[@]} = 15 && ${#wide[@]} = 6 ]] || { say "NOT RUN: the test programs don't start (${#off[@]}, ${#fill[@]} and ${#wide[@]} cases): $(./multisample-off list 2>&1 | tail -1)"; exit 4; }
+[[ ${#off[@]} = 21 && ${#fill[@]} = 17 && ${#wide[@]} = 6 ]] || { say "NOT RUN: the test programs don't start (${#off[@]}, ${#fill[@]} and ${#wide[@]} cases): $(./multisample-off list 2>&1 | tail -1)"; exit 4; }
 for k in after moved uniform before; do
    run $k 20 ./multisample-off "triangles, on" > $o/case.txt; rc=$?; sleep 0.3; e=$(events | head -3)
    [[ $rc != 124 && $rc != 137 && -z $e ]] || { say "STOPPED: the first draw (\"triangles, on\", $k) hung or made a GPU event. Please don't repeat it."; [[ -z $e ]] || say "$e"; exit 2; }
@@ -92,9 +92,9 @@ rm -f $o/case.txt; rmdir $o/pictures/* $o/pictures $o/times 2>/dev/null
 grep -E '^after ([0-9]*|times) FAIL ' $o/cases.txt | sed -e 's/^after times /WRONG: times: /' -e 's/^after /WRONG: mesa#/' | tee -a $o/RESULT.txt
 all=0
 right() { grep -c "^$1 $2 PASS " $o/cases.txt; }   # driver, pull request
-[[ $(right after 4082) = 42 && $(right after 4132) = 45 && $(right after 4142) = 12 && $vulkan_ok = 1 ]] && ! grep -q '^after times FAIL ' $o/cases.txt || all=1
+[[ $(right after 4082) = 42 && $(right after 4132) = 51 && $(right after 4142) = 12 && $vulkan_ok = 1 ]] && ! grep -q '^after times FAIL ' $o/cases.txt || all=1
 say "$(printf 'mesa#4082 GL_MULTISAMPLE off   right of 42: before %2d, moved %2d, after %2d' "$(right before 4082)" "$(right moved 4082)" "$(right after 4082)")"
-say "$(printf 'mesa#4132 triangles as lines   right of 45: before %2d,           after %2d' "$(right before 4132)" "$(right after 4132)")"
+say "$(printf 'mesa#4132 edges and corners    right of 51: before %2d,           after %2d' "$(right before 4132)" "$(right after 4132)")"
 say "$(printf 'mesa#4142 wide edges, Vulkan   right of 12: before %2d,           after %2d' "$(right before 4142)" "$(right after 4142)")"
 if [[ -s $o/masks-before.txt && -s $o/masks-uniform.txt ]]; then
    n=$(wc -l < $o/masks-before.txt) same=$(grep -cxFf $o/masks-before.txt $o/masks-uniform.txt); [[ $n = "$(wc -l < $o/masks-uniform.txt)" && $n = "$same" ]] || all=1

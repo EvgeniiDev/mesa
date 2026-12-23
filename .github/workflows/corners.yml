@@ -1,0 +1,56 @@
+name: the size of the corners of triangles
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/corners.yml']
+permissions:
+  contents: read
+env:
+  REF: 83faffd364c834dbf63fec6c0170642e07b5f723
+jobs:
+  tests:
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.REF }}', persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '/(libasahi_noop_drm_shim\.so|asahi-(polygon-mode|viewport-edge|ppp-hal300-graphics-core))$' | sort -u > want.txt; cat want.txt
+          t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|undefined" | head -20 || true
+                meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed 's/.*[:/ ]\(asahi-[a-z0-9-]*\)$/\1/' | grep -E "$2" | sort -u) 2>&1 | tee t.txt | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true
+                grep -hE "test-[a-z0-9-]*.c:[0-9]+:|Assert|exceeds|encod" build/meson-logs/testlog.txt | sort | uniq -c | sort -rn | head -14 || true; }
+          t "as it is" 'polygon-mode|viewport-edge|graphics-core'; grep -qE '^Fail: +0' t.txt && bad=0 || bad=1
+          grep -hE "^1x " build/meson-logs/testlog.txt | sort | uniq -c | head -40 || true
+          s=src/gallium/drivers/aurora/agx_state.c; p=src/aurora/lib/agx_ppp_hal300_graphics_core.c; cp $s keep.c; cp $p keepp.c
+          no() { ! git diff --no-index -U0 $1 $2 | grep '^[-+] ' || true; ! cmp -s $1 $2; }
+          sed -i 's/             ? rast->corner_size$/             ? rast->line_width/' $s; no keep.c $s; t "corners take the line width, as before" polygon-mode; cp keep.c $s
+          sed -i 's/      (IS_DIRTY(PRIM) \&\& rast->polygon_mode == AGX_POLYGON_MODE_POINT);/      false;/' $s; no keep.c $s; t "M1 and M2 keep the size after another kind of primitive" polygon-mode; cp keep.c $s
+          sed -i 's/                        fields->polygon_mode != 0;/                        fields->polygon_mode == 1;/' $p; no keepp.c $p; t "the packer for M6 takes a width only for edges" 'g18g-polygon-mode|graphics-core'; cp keepp.c $p
+          sed -i 's/           batch->ctx->rast->polygon_mode != AGX_POLYGON_MODE_FILL);/           batch->ctx->rast->polygon_mode == AGX_POLYGON_MODE_LINE);/' $s; no keep.c $s; t "M5 and M6 send no size for corners, as in d007faa4" polygon-mode; cp keep.c $s
+          exit $bad
+  program:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.REF }}', persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora/tests }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgl-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
+          f=src/gallium/drivers/aurora/tests/aurora_gl_polygon_mode.c; gcc -O2 -Wall -o p $f -lEGL; export LIBGL_ALWAYS_SOFTWARE=1
+          echo "=== software renderer"; ./p && echo "exit 0" || echo "exit $?"
+          echo "=== corners in the line width, as on M3: the corner cases must notice"
+          sed 's/^   gl.PointSize(9);$/   gl.PointSize(plain ? 9 : 1);/; s/^   points(plain);$/   if (!plain) gl.PointSize(line_width); points(plain); if (!plain) gl.PointSize(1);/; s/gl.LineWidth(\([0-9]\));/gl.LineWidth(line_width = \1);/; s/^#define SIZE 256$/&\nstatic float line_width = 1;/' $f > q.c; diff $f q.c || true; gcc -O2 -o q q.c -lEGL; ./q | grep -i corner || true
