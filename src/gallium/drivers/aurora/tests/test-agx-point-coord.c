@@ -19,6 +19,7 @@
 #include "util/driconf.h"
 #include "util/u_inlines.h"
 #include "util/xmlconfig.h"
+#include "aurora/lib/agx3c_va.h"
 #include "aurora/lib/agx_vdm_ppp_state_core.h"
 #include "aurora/lib/agx_vdm_state_update_core.h"
 #include "agx_public.h"
