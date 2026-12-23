@@ -20005,7 +20005,7 @@ agx3_space_reads_after_ra(agx_context *ctx)
    if (ctx->stage == MESA_SHADER_FRAGMENT && !agx_is_g18g(&ctx->key->dev))
       agx3_space_fetch_groups(ctx);
 
-   if (ctx->stage == MESA_SHADER_VERTEX && !agx_is_g18g(&ctx->key->dev))
+   if (ctx->stage == MESA_SHADER_VERTEX)
       agx3_space_vertex_sample(ctx);
 }
 

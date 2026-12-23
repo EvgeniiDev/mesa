@@ -1160,6 +1160,34 @@ TEST(ShaderProfile, VertexClampAndScaleKeepAllDependencies)
    }
 }
 
+TEST(ShaderProfile, G18GSpacesVertexSample)
+{
+   G18GProgram p(MESA_SHADER_VERTEX);
+   agx_builder *b = p.b;
+   auto reg = [](unsigned n, unsigned channels = 1) {
+      agx_index r = agx_register(n, AGX_SIZE_32);
+      r.channels_m1 = channels - 1;
+      return r;
+   };
+   agx_instr *mul = agx_fmul_to(b, reg(16), reg(12), reg(14));
+   agx_instr *sample = agx_texture_sample_to(
+      b, reg(8), reg(4, 2), agx_zero(), agx_zero(), agx_zero(), agx_zero(),
+      agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 1, false, false, false,
+      AGX_GATHER_NONE, false);
+   agx_instr *clamp = agx_fadd_to(b, reg(8), reg(8), agx_negzero());
+   clamp->saturate = true;
+   agx_instr *load = agx_device_load_to(
+      b, reg(24), agx_uniform(4, AGX_SIZE_64), reg(22), AGX_FORMAT_I32, 1, 2,
+      false);
+   agx_stop(b);
+
+   agx3_space_reads_after_ra(p.ctx);
+   EXPECT_EQ(agx_next_op(sample), mul);
+   EXPECT_EQ(agx_next_op(mul), load);
+   EXPECT_EQ(agx_next_op(load), clamp);
+   p.encode();
+}
+
 TEST(ShaderProfile, FragmentFetchGroupUsesOnlyIndependentReadSlots)
 {
    enum Case { Good, IndexWAR, IndexWAW, CoordRAW, TexWAR, TexWAW,
