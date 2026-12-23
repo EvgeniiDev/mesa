@@ -60,7 +60,6 @@ agx_ppp_hal300_counts_32(const struct agx_ppp_hal300_graphics_fields *fields)
    return fields->fragment_varying_components << shift;
 }
 
-/* The j873 G18G packer, unchanged; chip is AGX_CHIP_G18G. */
 /* The object type field of FRAGMENT_FACE_2. Points have two, for the direction
  * of the point coordinate: 4 counts y from the top, 2 from the bottom. */
 static uint32_t
@@ -72,6 +71,7 @@ agx_ppp_hal300_object_type(const struct agx_ppp_hal300_graphics_fields *fields)
    return fields->object_type == AGX_PPP_HAL300_LINES ? 0x10000000 : 0;
 }
 
+/* The j873 G18G packer, unchanged; chip is AGX_CHIP_G18G. */
 static bool
 agx_ppp_hal300_graphics_core_pack_g18g(
    enum agx_chip chip, const struct agx_ppp_hal300_graphics_fields *fields,
