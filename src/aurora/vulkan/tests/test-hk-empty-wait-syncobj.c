@@ -1033,8 +1033,7 @@ test_host_write_flush_reads_progress(void)
 }
 
 /* A reset of the geometry heap that waits for its place in the submission takes
- * another path to the kernel. A stream without a launch, which only some chips
- * complete, needs nothing. */
+ * another path to the kernel. A stream without a launch needs nothing. */
 static void
 test_host_write_flush_streams(enum agx_chip chip)
 {
@@ -1060,11 +1059,9 @@ test_host_write_flush_streams(enum agx_chip chip)
    cs.sync.heap_slot = 0;
 
    CHECK(submit_flushes(&f, &cmd, 10, &id)); /* 13: 11 and 12 run */
-   if (hk_cdm_stream_completes(chip, 0, 1, false, false)) {
-      cs.stats.cmds = 0;
-      cs.stats.flushes = 1;
-      CHECK(!submit_flushes(&f, &cmd, 10, &id));
-   }
+   cs.stats.cmds = 0;
+   cs.stats.flushes = 1;
+   CHECK(!submit_flushes(&f, &cmd, 10, &id));
 
    vk_object_base_finish(&cmd.vk.base);
    fixture_finish(&f);
