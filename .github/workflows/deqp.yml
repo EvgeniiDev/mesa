@@ -1,0 +1,31 @@
+name: dEQP-GLES for Arm
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/deqp.yml']
+permissions:
+  contents: read
+env:
+  # Mesa's own test image, as its main branch names it (.gitlab-ci/image-tags.yml, 2026-12-23)
+  IMAGE: registry.freedesktop.org/mesa/mesa/debian/arm64_test-gl:20261218-piglit-05--20261217-xwayland--d73b6085--aec7a6ce7bb38902c70641526f6611e27141784a
+jobs:
+  extract:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          docker pull -q "$IMAGE"; docker image inspect -f '{{index .RepoDigests 0}}' "$IMAGE" | tee digest
+          docker run --rm --entrypoint bash "$IMAGE" -c 'cat /etc/debian_version; command -v deqp-runner; deqp-runner --version; ls /deqp-gles /deqp-gles/modules /deqp-gles/mustpass; du -sh /deqp-gles/modules/*; for s in gles2 gles3 gles31; do ls /deqp-gles/modules/$s; ldd /deqp-gles/modules/$s/deqp-$s; done; ldd $(command -v deqp-runner)'
+          c=$(docker create --entrypoint true "$IMAGE"); mkdir -p out/modules
+          for s in gles2 gles3 gles31; do docker cp -q $c:/deqp-gles/modules/$s out/modules/$s; done
+          docker cp -q $c:/deqp-gles/mustpass out/mustpass
+          docker cp -q -L $c:$(docker run --rm --entrypoint bash "$IMAGE" -c 'readlink -f $(command -v deqp-runner)') out/deqp-runner
+          ls out/mustpass; for f in out/mustpass/gles*; do echo "$f $(zstd -dcf "$f" | wc -l)"; done
+          rm -f out/mustpass/*khr* out/mustpass/egl*; cp digest out/
+          sudo apt-get install -y -q binutils >/dev/null; strip out/modules/*/deqp-gles* out/deqp-runner || true
+          for f in out/modules/*/deqp-gles* out/deqp-runner; do echo "$f $(stat -c %s $f) $(objdump -T $f | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"; done
+          du -sh out; tar -C out -I 'zstd -10 -T0' -cf deqp-gles-arm64.tar.zst .; ls -la *.zst; sha256sum *.zst
+      - uses: actions/upload-artifact@v4
+        with: { name: deqp-gles-arm64, path: deqp-gles-arm64.tar.zst, retention-days: 7, compression-level: 0 }
