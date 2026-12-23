@@ -7,10 +7,10 @@ permissions:
   contents: read
 env:
   BEFORE: 1003c639d3e350d802436212273cb72c0b6c6130
-  AFTER: a4f605f5297e68ae05d56f7aa2622b44cfdbb50c
-  H4082: bd20fe899054407b349803a53d74d591dfc1994e
+  AFTER: 8af6180f931b039e9416aecb1abcfc53b90c188c
+  H4082: ecc180112aadfe6263426eefc1be81da33cfffe1
   H4083: 7860b476a1d8d24e880753de53c514728e0d9f9c
-  H4093: 07bb2cf255c632dd0436e0f26caf686e6dddf65a
+  H4093: f3ad67fc1218b5154a65c6c1936f769e3783a628
 jobs:
   programs:
     runs-on: ubuntu-24.04-arm

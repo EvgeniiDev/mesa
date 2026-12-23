@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  AFTER: a4f605f5297e68ae05d56f7aa2622b44cfdbb50c
+  AFTER: 8af6180f931b039e9416aecb1abcfc53b90c188c
   UNIFORM: b18c5bc44e92858fa75e1b25a645114c99196e58
 jobs:
   x86:
@@ -59,6 +59,9 @@ jobs:
             t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|^\[[0-9]+/[0-9]+\] Linking" | tail -2
                   meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed 's/.*[:/ ]\(asahi-[a-z0-9-]*\)$/\1/' | grep -E "$2" | sort -u) 2>&1 | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true
                   grep -E "^test-agx.*:[0-9]+:|^[24]x all three" build/meson-logs/testlog.txt | sort | uniq -c || true; }
+            f=src/gallium/drivers/aurora/tests/test-agx-multisample-off.c; cp $f keep.c; sed -i 's/m6 \&\& 2 \* i == FS_ALL ? NULL : //' $f; ! git diff --quiet --no-index $f keep.c
+            t "why M6 refuses it with multisampling" 'g18g-multisample-off'; grep -A200 "test:.*g18g-multisample-off" build/meson-logs/testlog.txt | grep -iE "refus|exceeds|encode|failed|all three" | sort | uniq -c | cut -c1-300 | head || true
+            cp keep.c $f
             t "driver tests" 'multisample-off|msaa-primitives|reload-elision|repeat-draw|viewport-edge'
             x=build/$(grep agx_tests want.txt); echo "=== compiler tests"; $x --gtest_brief=1 2>&1 | tail -6 || true
             echo "=== #4082 without the change of load_active_samples_agx: only 'all three' may fail"
