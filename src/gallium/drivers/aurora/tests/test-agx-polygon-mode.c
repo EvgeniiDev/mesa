@@ -5,6 +5,7 @@
 /* Draw triangles of which only the edges or the corners are visible
  * (glPolygonMode), and check that the draw goes out with that mode, and with the
  * line width for edges or the point size for corners. Both use the same field.
+ * Filled triangles and points must send there what they always have.
  * Lines and points must go out as well, whatever the mode says (run under the
  * no-op DRM shim, one run per chip). */
 #include <fcntl.h>
@@ -16,7 +17,6 @@
 #include "aurora/lib/agx_hal200_draw_state.h"
 #include "aurora/lib/agx_ppp.h"
 #include "aurora/lib/agx_ppp_hal300_graphics_core.h"
-#include "aurora/lib/agx_uvs.h"
 #include "compiler/nir/nir_builder.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -278,6 +278,11 @@ check(struct pipe_context *pctx, void *rs[], void *gs)
    const enum agx_chip chip = agx_device(pctx->screen)->chip;
    const bool stream =
       !agx_chip_native_agx3(chip) && !agx_chip_hal300_path(chip);
+   /* What stands in the field if the draw doesn't use it: 1 pixel on M6, nothing
+    * on M5, and the line width on all others */
+   const unsigned unused = agx_chip_is_agx3d(chip)      ? 0xf
+                           : agx_chip_hal300_path(chip) ? 0
+                                                        : 0x2f;
    const struct pipe_resource templ = {
       .target = PIPE_TEXTURE_2D,
       .format = PIPE_FORMAT_R8G8B8A8_UNORM,
@@ -341,6 +346,7 @@ check(struct pipe_context *pctx, void *rs[], void *gs)
          /* 3 and 5 pixels, in steps of 1/16 */
          CHECK(!lines || faces[f].line_width == 0x2f);
          CHECK(!corners || faces[f].line_width == 0x4f);
+         CHECK(lines || corners || faces[f].line_width == unused);
       }
       puts("");
    }

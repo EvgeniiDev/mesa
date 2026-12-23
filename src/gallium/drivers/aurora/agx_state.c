@@ -6564,8 +6564,9 @@ agx_has_line_width(const struct agx_batch *batch)
            batch->ctx->rast->polygon_mode != AGX_POLYGON_MODE_FILL);
 }
 
-/* The hardware doesn't look at the point size of the vertices to draw the
- * corners of triangles. They are as big as the line width in the draw's state.
+/* The corners of triangles are as big as the line width in the draw's state. The
+ * point size of the vertices doesn't count. An M3 Pro has shown this. The other
+ * chips have the same field, so they get the size there as well.
  */
 static unsigned
 agx_line_width(const struct agx_batch *batch)
