@@ -1236,9 +1236,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
     * layer that is still completely empty at the split (measured on G17P and
     * G17S), so a pass with layers asks for both. Then it also loads and stores
     * its empty tiles if it isn't split. */
-   if (cs->cr.process_empty_tiles ||
-       (split_empty_tiles && cs->cr.layers > 1 &&
-        !(dev->dev.params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS)))
+   if (cs->cr.process_empty_tiles)
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
    /* Only a render that is its whole API pass with a complete, untruncated
