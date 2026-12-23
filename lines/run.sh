@@ -1,5 +1,5 @@
 #!/bin/bash
-# OpenGL lines, wireframes and sample masks: checks mesa#4082, mesa#4132 and mesa#4101 on M1 to M6, and what a switch of GL_MULTISAMPLE costs.
+# OpenGL lines, wireframes and sample masks: checks mesa#4082, mesa#4132, mesa#4142 (Vulkan) and mesa#4101 on M1 to M6, and what a switch of GL_MULTISAMPLE costs.
 #   ./run.sh   See README.md.
 cd "$(dirname "$(readlink -f "$0")")" || exit 4
 o=result; rm -rf "${o:?}"; mkdir $o || exit 4
@@ -11,7 +11,7 @@ for n in "$(uname -n)" "$(id -un)" "$(tr -d '\0' 2>/dev/null < /proc/device-tree
    [[ ${#n} -lt 2 || $n = root ]] || hide+=(-e "s/\b$(sed 's/[^A-Za-z0-9_-]/\\&/g' <<< "$n")\b/(name)/g")
 done 2>/dev/null
 say() { sed "${hide[@]}" <<< "$*" | tee -a $o/RESULT.txt; }
-for v in $(env | grep -oE '^(MESA_|GALLIUM_|GBM_|LIBGL_|EGL_|__EGL|AGX_|ASAHI_|AURORA_|LD_LIBRARY_PATH|LD_PRELOAD)[A-Z_a-z0-9]*'); do unset "$v"; done
+for v in $(env | grep -oE '^(MESA_|GALLIUM_|GBM_|LIBGL_|EGL_|__EGL|VK_|AGX_|HK_|BRL_|ASAHI_|AURORA_|LD_LIBRARY_PATH|LD_PRELOAD)[A-Z_a-z0-9]*'); do unset "$v"; done
 
 # Only lines that name a GPU event, since the start of this run
 bad='gpu (fault|timeout|wedged|recovery)|agx.*fault|dart.*fault|firmware (crash|panic)|channel .* timed out|device wedged|no (completion-)?stamp progress|GPU work of a client failed|refused (a )?submission|deadline exceeded|kick timeout|channel error|GPU firmware [(]|GPU cores still on|fault_(info|addr)|fail-stop|ChannelError|recovery (gen|record|exceeded|phase)|watchdog gave up'
@@ -20,7 +20,7 @@ events() { [[ -z $cursor ]] || journalctl -q -k -b --no-pager --no-hostname -o s
 
 run() {   # driver, seconds, program...
    local k=$1 most=$2; shift 2
-   env LD_LIBRARY_PATH="$PWD/$k:$PWD/lib" GBM_BACKENDS_PATH="$PWD/$k" __EGL_VENDOR_LIBRARY_FILENAMES="$PWD/lib/egl.json" MESA_SHADER_CACHE_DISABLE=true timeout -k 5 "$most" "$@" 2>&1
+   env LD_LIBRARY_PATH="$PWD/$k:$PWD/lib" GBM_BACKENDS_PATH="$PWD/$k" __EGL_VENDOR_LIBRARY_FILENAMES="$PWD/lib/egl.json" VK_DRIVER_FILES="$PWD/$k/icd.json" VK_LOADER_LAYERS_DISABLE='~implicit~' MESA_SHADER_CACHE_DISABLE=true timeout -k 5 "$most" "$@" 2>&1
 }
 try() {   # driver, title, seconds, program...: output in case.txt, exit status in rc. Fails if the Mac should not go on
    local k=$1 title=$2 most=$3 e; shift 3
@@ -51,13 +51,19 @@ masks() {   # mesa#4101 alone: is every picture the same as without it?
    mkdir $o/pictures/{before,uniform}
    try uniform "4101, save what differs" 30 ./sample-mask-in $o/masks-before.txt $o/pictures/uniform && try before "4101, save what differs" 30 ./sample-mask-in $o/masks-uniform.txt $o/pictures/before
 }
+vulkan() {   # the last program must have used the Vulkan driver of this kit
+   local id; id=$(grep -m1 '^Vulkan: ' $o/case.txt); say "$1: $id"
+   [[ $id = *"git-$(cut -c1-10 "$1/COMMIT")"* ]] || { say "The results for mesa#4142 don't count: the Vulkan driver \"$1\" didn't start"; vulkan_ok=0; }
+}
+vulkan_ok=1
 declare -A masks_end
 need=$(cat lib/GLIBC) have=$(getconf GNU_LIBC_VERSION | grep -oE '[0-9.]+$')
 [[ $(uname -m) = aarch64 && $(printf '%s\n' "$need" "$have" | sort -V | head -1) = "$need" ]] || { say "NOT RUN: this needs a 64-bit Arm Linux with glibc $need or newer, here is $(uname -m) with glibc $have"; exit 4; }
 NODE=''; for d in /dev/dri/renderD*; do [[ $(readlink /sys/class/drm/"${d##*/}"/device/driver) =~ (aurora|asahi|agx) ]] && NODE=$d; done; export NODE=${NODE:-/dev/dri/renderD128}
 mkdir $o/pictures $o/times; touch $o/cases.txt
 mapfile -t off < <(./multisample-off list); mapfile -t fill < <(./polygon-mode list)   # needs no driver
-[[ ${#off[@]} = 21 && ${#fill[@]} = 15 ]] || { say "NOT RUN: the test programs don't start (${#off[@]} and ${#fill[@]} cases): $(./multisample-off list 2>&1 | tail -1)"; exit 4; }
+mapfile -t wide < <(LD_LIBRARY_PATH=$PWD/lib ./wide-edges list)
+[[ ${#off[@]} = 21 && ${#fill[@]} = 15 && ${#wide[@]} = 6 ]] || { say "NOT RUN: the test programs don't start (${#off[@]}, ${#fill[@]} and ${#wide[@]} cases): $(./multisample-off list 2>&1 | tail -1)"; exit 4; }
 for k in after moved uniform before; do
    run $k 20 ./multisample-off "triangles, on" > $o/case.txt; rc=$?; sleep 0.3; e=$(events | head -3)
    [[ $rc != 124 && $rc != 137 && -z $e ]] || { say "STOPPED: the first draw (\"triangles, on\", $k) hung or made a GPU event. Please don't repeat it."; [[ -z $e ]] || say "$e"; exit 2; }
@@ -79,19 +85,21 @@ times() {   # three rounds, the drivers in turns, so a change of the clock hits 
       elif ((rc)); then say "no times of \"$what\": it ended early with $k (exit $rc): $(tail -1 "$f")"; skip+="$what;"; rm -f $o/times/*-"${what//[ .]/_}".txt; fi
    done; done; done
 }
-group after 4082 multisample-off "${off[@]}" && group after 4132 polygon-mode "${fill[@]}" && group moved 4082 multisample-off "${off[@]}" &&
-   group before 4082 multisample-off "${off[@]}" && group before 4132 polygon-mode "${fill[@]}" && masks && times
+group after 4082 multisample-off "${off[@]}" && group after 4132 polygon-mode "${fill[@]}" && group after 4142 wide-edges "${wide[@]}" && vulkan after && group moved 4082 multisample-off "${off[@]}" &&
+   group before 4082 multisample-off "${off[@]}" && group before 4132 polygon-mode "${fill[@]}" && group before 4142 wide-edges "${wide[@]}" && vulkan before && masks && times
 if ((!stopped)); then sleep 2; e=$(events | head -3); [[ -z $e ]] || { say "STOPPED: a GPU event in the kernel log after the last case. Please don't repeat it."; say "$e"; stopped=2; }; fi
 rm -f $o/case.txt; rmdir $o/pictures/* $o/pictures $o/times 2>/dev/null
 grep -E '^after ([0-9]*|times) FAIL ' $o/cases.txt | sed -e 's/^after times /WRONG: times: /' -e 's/^after /WRONG: mesa#/' | tee -a $o/RESULT.txt
 all=0
 right() { grep -c "^$1 $2 PASS " $o/cases.txt; }   # driver, pull request
-[[ $(right after 4082) = 42 && $(right after 4132) = 45 ]] && ! grep -q '^after times FAIL ' $o/cases.txt || all=1
+[[ $(right after 4082) = 42 && $(right after 4132) = 45 && $(right after 4142) = 12 && $vulkan_ok = 1 ]] && ! grep -q '^after times FAIL ' $o/cases.txt || all=1
 say "$(printf 'mesa#4082 GL_MULTISAMPLE off   right of 42: before %2d, moved %2d, after %2d' "$(right before 4082)" "$(right moved 4082)" "$(right after 4082)")"
 say "$(printf 'mesa#4132 triangles as lines   right of 45: before %2d,           after %2d' "$(right before 4132)" "$(right after 4132)")"
+say "$(printf 'mesa#4142 wide edges, Vulkan   right of 12: before %2d,           after %2d' "$(right before 4142)" "$(right after 4142)")"
 if [[ -s $o/masks-before.txt && -s $o/masks-uniform.txt ]]; then
    n=$(wc -l < $o/masks-before.txt) same=$(grep -cxFf $o/masks-before.txt $o/masks-uniform.txt); [[ $n = "$(wc -l < $o/masks-uniform.txt)" && $n = "$same" ]] || all=1
    say "$(printf 'mesa#4101 gl_SampleMaskIn     same as before: %d of %d pictures.  Checks: before %s; with it %s' "$same" "$n" "${masks_end[before]}" "${masks_end[uniform]}")"
+   [[ ${masks_end[before]} = PASS* && ${masks_end[uniform]} = PASS* ]] || all=1
 else all=1; say "mesa#4101 gl_SampleMaskIn     not compared"; fi
 # The middle of the three times of each line
 [[ ! -d $o/times ]] || awk '/ switches +[0-9.]+ ms +[0-9.]+ ms processor/ {
