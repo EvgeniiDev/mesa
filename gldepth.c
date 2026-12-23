@@ -9,6 +9,9 @@
 //   cull_early_*     with early_fragment_tests: only the box in front may note it
 //   cull_late_*      without: both have to
 //   *_colour, *_depthonly       with a colour image, and with depth only
+// Cover cases: a box whose shader counts in a buffer, then a nearer opaque box on top of it in the same pass. The first box was in
+// front when it was drawn, so its shader has to have run exactly once for every pixel, although nothing of it can be seen.
+//   cover_early_*, cover_late_*   with and without early_fragment_tests
 // Cut cases: a triangle in perspective with holes cut by an interpolated value, as in an alpha-tested shadow map. The depth
 // image has to be the same with and without a colour image.
 //   cut_inside       the triangle is inside the picture     cut_clipped     it reaches behind the eye
@@ -125,6 +128,31 @@ static void cull(const char *name, int early, int with_colour) {
    result(name, got[1] == (early ? 0u : 1u) && got[2] == 1u, text);
 }
 
+static void cover(const char *name, int early, int with_colour) {
+   enum { X = 60, Y = 70, W = 230, H = 190 };   // no multiple of a tile
+   char f[900], text[200]; GLuint buf; long none = 0, more = 0, wrong = 0; static unsigned zero[W * H];
+   const char *v = "#version 310 es\nuniform float z; void main() { gl_Position = vec4(float((gl_VertexID << 1) & 2) * 2.0 - 1.0, float(gl_VertexID & 2) * 2.0 - 1.0, z, 1.0); }";
+   snprintf(f, sizeof f, HEAD "%sout vec4 c; layout(std430, binding = 0) buffer Ran { uint n[]; };\n"
+      "void main() { ivec2 p = ivec2(gl_FragCoord.xy) - ivec2(%d, %d); atomicAdd(n[p.y * %d + p.x], 1u); c = vec4(1.0, 0.0, 0.0, 1.0); }", "", early ? "layout(early_fragment_tests) in;\n" : "", X, Y, W);
+   const GLuint writes = prog(v, f), covers = prog(v, "#version 310 es\nprecision highp float; out vec4 c; void main() { c = vec4(0.0, 1.0, 0.0, 1.0); }");
+   const GLuint depth = tex(GL_DEPTH_COMPONENT32F, N), colour = with_colour ? tex(GL_RGBA8, N) : 0, fb = fbo(colour, depth);
+   glGenBuffers(1, &buf); glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf); glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof zero, zero, GL_DYNAMIC_COPY);
+   glViewport(0, 0, N, N); clear(with_colour, 1); glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glEnable(GL_SCISSOR_TEST); glScissor(X, Y, W, H);
+   glUseProgram(writes); glUniform1f(glGetUniformLocation(writes, "z"), 0.5f); glDrawArrays(GL_TRIANGLES, 0, 3);
+   glUseProgram(covers); glUniform1f(glGetUniformLocation(covers, "z"), -0.5f); glDrawArrays(GL_TRIANGLES, 0, 3);
+   glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT); glFinish(); glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST);
+   const unsigned *m = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, sizeof zero, GL_MAP_READ_BIT); if (!m) DIE("can't read the buffer");
+   for (int k = 0; k < W * H; k++) { none += !m[k]; more += m[k] > 1; }
+   glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+   if (with_colour) {
+      glReadPixels(0, 0, N, N, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) { const int in = x >= X && x < X + W && y >= Y && y < Y + H; wrong += px[4 * (y * N + x)] != 0 || px[4 * (y * N + x) + 1] != (in ? 255 : 0); }
+   }
+   glDeleteBuffers(1, &buf); glDeleteFramebuffers(1, &fb); glDeleteTextures(1, &depth); if (colour) glDeleteTextures(1, &colour); glDeleteProgram(writes); glDeleteProgram(covers);
+   snprintf(text, sizeof text, "of %d pixels under the nearer box the shader missed %ld and ran more than once for %ld; %ld pixels wrong", W * H, none, more, wrong);
+   result(name, !none && !more && !wrong, text);
+}
+
 static void cut(const char *name, int clipped) {
    static unsigned char depth_px[2][N * N]; char v[1200], f[900], r[600], text[200]; long differ = 0, drawn[2] = {0, 0}, holes = 0;
    snprintf(v, sizeof v, HEAD "out vec2 u; void main() { vec4 p[3] = %s;\n"
@@ -203,6 +231,7 @@ int main(int argc, char **argv) {
    else {
       order("order_plain", PLAIN); order("order_holes", HOLES); order("order_any", ANY); order("order_greater", GREATER); order("order_less", LESS_);
       cull("cull_early_colour", 1, 1); cull("cull_early_depthonly", 1, 0); cull("cull_late_colour", 0, 1); cull("cull_late_depthonly", 0, 0);
+      cover("cover_early_colour", 1, 1); cover("cover_early_depthonly", 1, 0); cover("cover_late_colour", 0, 1); cover("cover_late_depthonly", 0, 0);
       cut("cut_inside", 0); cut("cut_clipped", 1);
    }
    printf("done: %s\n", failed ? "FAIL" : "PASS"); return failed;
