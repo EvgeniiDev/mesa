@@ -55,13 +55,6 @@ struct hk_g17p_storage_va_range {
    const struct hk_image *keep_image;
 };
 
-struct hk_g17p_storage_mem_bind {
-   struct hk_device_memory *mem;
-   struct hk_image *image;
-   uint64_t lo;
-   uint64_t hi;
-};
-
 struct hk_g17p_storage_stats {
    uint64_t admitted;
    uint64_t storage_views;
@@ -105,11 +98,11 @@ struct hk_g17p_storage_dev_state {
    struct util_dynarray dirty;        /* struct hk_g17p_storage_dirty_entry */
    struct util_dynarray dormant;      /* struct hk_g17p_storage_dirty_entry */
    struct util_dynarray inflight;     /* struct hk_g17p_storage_inflight */
-   struct util_dynarray mem_binds;    /* struct hk_g17p_storage_mem_bind */
    struct util_dynarray sync_signals; /* struct hk_g17p_storage_sync_signal */
    uint64_t next_inflight_id;
    uint64_t next_submit_id;
    uint64_t next_queue_id;
+   uint64_t next_storage_id;       /* last hk_image::g17p_storage_id */
    uint32_t dirty_count;           /* atomic count of dirty entries */
    uint32_t dormant_count;         /* atomic count of dormant entries */
    uint32_t inflight_count;        /* atomic count of inflight prep entries */
@@ -260,6 +253,12 @@ bool hk_g17p_storage_cmd_is_clean(const struct hk_g17p_storage_cmd_state *st,
 void hk_g17p_storage_cmd_evict_alias_va(struct hk_cmd_buffer *cmd,
                                         uint64_t va_lo, uint64_t va_hi,
                                         const struct hk_image *keep_image);
+/* A transfer is about to write `image`. vkd3d-proton transitions a placed
+ * texture that is no attachment from UNDEFINED on its first use only, not each
+ * time an aliasing barrier hands it the memory, so a partial copy can be the
+ * one sign that the previous occupant is gone. */
+void hk_g17p_storage_cmd_note_image_write(struct hk_cmd_buffer *cmd,
+                                          const struct hk_image *image);
 void hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
                                       const VkDependencyInfo *info);
 

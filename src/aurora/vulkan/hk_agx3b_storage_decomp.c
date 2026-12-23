@@ -46,11 +46,21 @@ range_overlaps(uint32_t a_start, uint32_t a_count,
    return a_start < (b_start + b_count) && b_start < (a_start + a_count);
 }
 
+/* Whether tiles and metadata written through one image are the other image's
+ * own: one image, or consistent aliases (hk_image::g17p_storage_id). What this
+ * file tracks is the state of the memory, so entries compare by this. */
+static inline bool
+same_storage(const struct hk_image *a, const struct hk_image *b)
+{
+   return a == b || (a && b && a->g17p_storage_id != 0 &&
+                     a->g17p_storage_id == b->g17p_storage_id);
+}
+
 static inline bool
 entry_covers(const struct hk_g17p_storage_dirty_entry *a,
              const struct hk_g17p_storage_dirty_entry *b)
 {
-   return a->image == b->image &&
+   return same_storage(a->image, b->image) &&
           range_covers(a->base_mip, a->mip_count, b->base_mip, b->mip_count) &&
           range_covers(a->base_layer, a->layer_count,
                        b->base_layer, b->layer_count);
@@ -60,7 +70,7 @@ static inline bool
 entry_overlaps(const struct hk_g17p_storage_dirty_entry *a,
                const struct hk_g17p_storage_dirty_entry *b)
 {
-   return a->image == b->image &&
+   return same_storage(a->image, b->image) &&
           range_overlaps(a->base_mip, a->mip_count,
                          b->base_mip, b->mip_count) &&
           range_overlaps(a->base_layer, a->layer_count,
@@ -140,7 +150,7 @@ dynarray_subtract_range(struct util_dynarray *arr,
 
    for (size_t i = 0; i < count; ++i) {
       const struct hk_g17p_storage_dirty_entry e = items[i];
-      if (e.image != range->image ||
+      if (!same_storage(e.image, range->image) ||
           (filter_producer_queue && e.producer_queue != producer_queue) ||
           (only_reset_only && !e.reset_only) || !entry_overlaps(&e, range)) {
          items[out++] = e;
@@ -181,7 +191,7 @@ dynarray_add_single_entry(struct util_dynarray *arr,
       if (items[i].producer_queue != entry->producer_queue)
          continue;
 
-      if (items[i].image != entry->image)
+      if (!same_storage(items[i].image, entry->image))
          continue;
 
       if (entry_covers(&items[i], entry)) {
@@ -258,7 +268,7 @@ dynarray_add_entry(struct util_dynarray *arr,
    bool overlaps_full = false;
    for (size_t i = 0; i < count; ++i) {
       if (items[i].producer_queue == entry->producer_queue &&
-          items[i].image == entry->image && !items[i].reset_only &&
+          same_storage(items[i].image, entry->image) && !items[i].reset_only &&
           entry_overlaps(&items[i], entry)) {
          if (entry_covers(&items[i], entry)) {
             if (!entry->covered_by_intra_cb)
@@ -279,7 +289,7 @@ dynarray_add_entry(struct util_dynarray *arr,
    util_dynarray_append_typed(&rem, struct hk_g17p_storage_dirty_entry, *entry);
    for (size_t i = 0; i < count; ++i) {
       if (items[i].producer_queue == entry->producer_queue &&
-          items[i].image == entry->image && !items[i].reset_only &&
+          same_storage(items[i].image, entry->image) && !items[i].reset_only &&
           entry_overlaps(&items[i], entry)) {
          if (!entry->covered_by_intra_cb)
             items[i].covered_by_intra_cb = false;
@@ -312,7 +322,7 @@ dynarray_remove_range(struct util_dynarray *arr,
 
    for (size_t i = 0; i < count; ++i) {
       const struct hk_g17p_storage_dirty_entry e = items[i];
-      if (e.image != range->image || !entry_overlaps(&e, range))
+      if (!entry_overlaps(&e, range))
          items[out++] = e;
    }
 
@@ -357,7 +367,7 @@ dynarray_evict_alias_va(struct util_dynarray *arr, uint64_t va_lo,
 
    for (size_t i = 0; i < count; ++i) {
       const struct hk_g17p_storage_dirty_entry *e = &items[i];
-      if (e->image != keep_image && e->va_lo < e->va_hi &&
+      if (!same_storage(e->image, keep_image) && e->va_lo < e->va_hi &&
           e->va_lo < va_hi && va_lo < e->va_hi) {
          evicted++;
          continue;
@@ -501,7 +511,7 @@ dev_dormant_contains_image(const struct hk_g17p_storage_dev_state *st,
                            const struct hk_image *image)
 {
    util_dynarray_foreach(&st->dormant, struct hk_g17p_storage_dirty_entry, e) {
-      if (e->image == image)
+      if (same_storage(e->image, image))
          return true;
    }
    return false;
@@ -536,7 +546,7 @@ dev_dirty_contains_image(const struct hk_g17p_storage_dev_state *st,
                          const struct hk_image *image)
 {
    util_dynarray_foreach(&st->dirty, struct hk_g17p_storage_dirty_entry, e) {
-      if (e->image == image)
+      if (same_storage(e->image, image))
          return true;
    }
    return false;
@@ -559,7 +569,7 @@ dev_evict_alias_va(struct hk_g17p_storage_dev_state *dev_st, uint64_t va_lo,
       size_t out = 0;
       for (size_t i = 0; i < count; ++i) {
          struct hk_g17p_storage_dirty_entry e = items[i];
-         if (e.image != keep_image && e.va_lo < e.va_hi &&
+         if (!same_storage(e.image, keep_image) && e.va_lo < e.va_hi &&
              e.va_lo < va_hi && va_lo < e.va_hi)
             continue;
          if (out != i) {
@@ -589,7 +599,7 @@ dev_evict_alias_va(struct hk_g17p_storage_dev_state *dev_st, uint64_t va_lo,
       size_t out = 0;
       for (size_t i = 0; i < count; ++i) {
          struct hk_g17p_storage_dirty_entry e = items[i];
-         if (e.image != keep_image && e.va_lo < e.va_hi &&
+         if (!same_storage(e.image, keep_image) && e.va_lo < e.va_hi &&
              e.va_lo < va_hi && va_lo < e.va_hi)
             continue;
          if (out != i) {
@@ -660,7 +670,6 @@ hk_g17p_storage_decomp_device_init(struct hk_device *dev, enum agx_chip chip)
    st->dirty = UTIL_DYNARRAY_INIT;
    st->dormant = UTIL_DYNARRAY_INIT;
    st->inflight = UTIL_DYNARRAY_INIT;
-   st->mem_binds = UTIL_DYNARRAY_INIT;
    st->sync_signals = UTIL_DYNARRAY_INIT;
    st->demote_threshold = 2;
    st->stats_enabled = (dev->dev.debug & AGX_DBG_PERF) != 0;
@@ -681,7 +690,6 @@ hk_g17p_storage_decomp_device_finish(struct hk_device *dev)
    util_dynarray_fini(&st->dirty);
    util_dynarray_fini(&st->dormant);
    util_dynarray_fini(&st->inflight);
-   util_dynarray_fini(&st->mem_binds);
    dev_clear_sync_signals(st);
    util_dynarray_fini(&st->sync_signals);
    p_atomic_set(&st->dirty_count, 0);
@@ -774,26 +782,16 @@ static bool make_dirty_entry(struct hk_image *image, uint32_t base_mip,
                              uint32_t layer_count,
                              struct hk_g17p_storage_dirty_entry *out);
 
-void
-hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
+static void
+promote_storage_view_locked(struct hk_g17p_storage_dev_state *st,
+                            struct hk_image *image)
 {
-   if (!dev || !image || !image->g17p_storage_decomp)
+   if (!image || !image->g17p_storage_decomp)
       return;
 
-   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
-   if (!st->initialized || !st->enabled)
-      return;
-
-   if (likely(__atomic_load_n(&image->g17p_storage_view_created,
-                              __ATOMIC_ACQUIRE) == 2u))
-      return;
-
-   simple_mtx_lock(&st->lock);
    if (__atomic_load_n(&image->g17p_storage_view_created,
-                       __ATOMIC_RELAXED) == 2u) {
-      simple_mtx_unlock(&st->lock);
+                       __ATOMIC_RELAXED) == 2u)
       return;
-   }
 
    /* Dekker store (B1): publish storage_view_created != 0 BEFORE checking
     * ever_compressed / dormant entries (B2), paired with SEQ_CST store-load
@@ -816,7 +814,7 @@ hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
                                     struct hk_g17p_storage_dirty_entry);
       size_t out = 0;
       for (size_t i = 0; i < count; ++i) {
-         if (items[i].image == image) {
+         if (same_storage(items[i].image, image)) {
             const bool skip_reset =
                demoted && items[i].reset_only &&
                image_range_meta_uncomp_safe(image, items[i].base_mip,
@@ -848,6 +846,100 @@ hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
    dev_sync_dormant_count(st);
 
    __atomic_store_n(&image->g17p_storage_view_created, 2u, __ATOMIC_RELEASE);
+}
+
+/* The live binds of other images that share a byte with `bind`. The interval
+ * only selects candidates (hk_va_bind_units()). */
+#define foreach_overlapping_bind(other, bind)                                  \
+   uinterval_tree_foreach(struct hk_g17p_storage_mem_bind, other,              \
+                          (bind)->node.interval,                               \
+                          &(bind)->mem->g17p_storage_binds, node)              \
+      if ((other)->image != (bind)->image && (other)->lo < (bind)->hi &&       \
+          (bind)->lo < (other)->hi)
+
+/* Vulkan's consistent aliases: created alike with ALIAS_BIT and bound to the
+ * same bytes, so each reads what the other wrote and shares its layout. Any
+ * other overlap leaves the second image undefined once the first is written. */
+static bool
+binds_are_consistent_aliases(const struct hk_g17p_storage_mem_bind *a,
+                             const struct hk_g17p_storage_mem_bind *b)
+{
+   if (a->lo != b->lo || a->hi != b->hi || !a->image->g17p_storage_decomp ||
+       !b->image->g17p_storage_decomp)
+      return false;
+
+   const struct vk_image *x = &a->image->vk;
+   const struct vk_image *y = &b->image->vk;
+   return (x->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+          x->create_flags == y->create_flags && x->usage == y->usage &&
+          x->format == y->format && x->extent.width == y->extent.width &&
+          x->extent.height == y->extent.height &&
+          x->mip_levels == y->mip_levels && x->array_layers == y->array_layers;
+}
+
+/* A live image that keeps using `image`'s storage once `image` is destroyed. */
+static struct hk_image *
+find_consistent_alias_locked(const struct hk_image *image)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(image->g17p_storage_binds); ++i) {
+      const struct hk_g17p_storage_mem_bind *b = &image->g17p_storage_binds[i];
+      if (!b->mem)
+         continue;
+      foreach_overlapping_bind(other, b) {
+         if (same_storage(other->image, image))
+            return other->image;
+      }
+   }
+   return NULL;
+}
+
+static void
+remove_mem_bind_locked(struct hk_g17p_storage_mem_bind *b)
+{
+   uinterval_tree_remove(&b->mem->g17p_storage_binds, &b->node);
+   b->mem = NULL;
+   assert(p_atomic_read(&b->image->g17p_storage_mem_bind_count) > 0);
+   p_atomic_dec(&b->image->g17p_storage_mem_bind_count);
+}
+
+void
+hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
+{
+   if (!dev || !image)
+      return;
+
+   if (!image->g17p_storage_decomp &&
+       p_atomic_read(&image->g17p_storage_mem_bind_count) == 0)
+      return;
+
+   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
+   if (!st->initialized || !st->enabled)
+      return;
+
+   /* view_created alone does not say that the overlapping images below were
+    * activated: an alias's view may have set it. */
+   if (likely(__atomic_load_n(&image->g17p_storage_app_view,
+                              __ATOMIC_ACQUIRE) != 0 &&
+              (!image->g17p_storage_decomp ||
+               __atomic_load_n(&image->g17p_storage_view_created,
+                               __ATOMIC_ACQUIRE) == 2u)))
+      return;
+
+   simple_mtx_lock(&st->lock);
+   promote_storage_view_locked(st, image);
+
+   /* A store through this view reaches every image that overlaps it. End the
+    * dormancy of each, so its compressed tiles are decompressed before such a
+    * store instead of over it. */
+   for (unsigned i = 0; i < ARRAY_SIZE(image->g17p_storage_binds); ++i) {
+      const struct hk_g17p_storage_mem_bind *b = &image->g17p_storage_binds[i];
+      if (!b->mem)
+         continue;
+      foreach_overlapping_bind(other, b)
+         promote_storage_view_locked(st, other->image);
+   }
+
+   __atomic_store_n(&image->g17p_storage_app_view, 1u, __ATOMIC_RELEASE);
    simple_mtx_unlock(&st->lock);
 }
 
@@ -865,31 +957,63 @@ hk_g17p_storage_note_image_bind(struct hk_device *dev,
       return;
 
    simple_mtx_lock(&st->lock);
-   struct hk_g17p_storage_mem_bind *items = st->mem_binds.data;
-   const size_t count =
-      util_dynarray_num_elements(&st->mem_binds,
-                                 struct hk_g17p_storage_mem_bind);
-   for (size_t i = 0; i < count; ++i) {
-      if (items[i].mem != mem || items[i].image == image)
-         continue;
-      if (items[i].lo < hi && lo < items[i].hi) {
-         __atomic_store_n(&image->g17p_storage_has_va_alias, 1u,
+
+   /* One bind per plane, and an image cannot be bound twice. */
+   struct hk_g17p_storage_mem_bind *b = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(image->g17p_storage_binds) && !b; ++i) {
+      if (!image->g17p_storage_binds[i].mem)
+         b = &image->g17p_storage_binds[i];
+   }
+   assert(b);
+   if (!b) {
+      simple_mtx_unlock(&st->lock);
+      return;
+   }
+
+   *b = (struct hk_g17p_storage_mem_bind){
+      .node.interval = hk_va_bind_units(lo, hi),
+      .mem = mem,
+      .image = image,
+      .lo = lo,
+      .hi = hi,
+   };
+
+   const bool self_app_view =
+      __atomic_load_n(&image->g17p_storage_app_view, __ATOMIC_ACQUIRE) != 0;
+   bool promote_self = false;
+   uint64_t storage_id = 0;
+
+   foreach_overlapping_bind(other, b) {
+      struct hk_image *const pair[2] = {image, other->image};
+      for (unsigned k = 0; k < 2; ++k) {
+         __atomic_store_n(&pair[k]->g17p_storage_has_va_alias, 1u,
                           __ATOMIC_RELEASE);
-         if (items[i].image) {
-            __atomic_store_n(&items[i].image->g17p_storage_has_va_alias, 1u,
-                             __ATOMIC_RELEASE);
-            __atomic_store_n(&items[i].image->g17p_storage_uncomp_mips, 0u,
-                             __ATOMIC_RELEASE);
-         }
+         __atomic_store_n(&pair[k]->g17p_storage_uncomp_mips, 0u,
+                          __ATOMIC_RELEASE);
+      }
+
+      if (self_app_view)
+         promote_storage_view_locked(st, other->image);
+      if (__atomic_load_n(&other->image->g17p_storage_app_view,
+                          __ATOMIC_ACQUIRE) != 0)
+         promote_self = true;
+
+      /* Consistent aliases share their entries, so they must also agree on
+       * whether those are dormant. */
+      if (binds_are_consistent_aliases(b, other)) {
+         storage_id = other->image->g17p_storage_id;
+         if (__atomic_load_n(&other->image->g17p_storage_view_created,
+                             __ATOMIC_ACQUIRE) != 0)
+            promote_self = true;
       }
    }
-   util_dynarray_append_typed(&st->mem_binds, struct hk_g17p_storage_mem_bind,
-                              ((struct hk_g17p_storage_mem_bind){
-                                 .mem = mem,
-                                 .image = image,
-                                 .lo = lo,
-                                 .hi = hi,
-                              }));
+
+   if (image->g17p_storage_decomp)
+      image->g17p_storage_id = storage_id ? storage_id : ++st->next_storage_id;
+   if (promote_self)
+      promote_storage_view_locked(st, image);
+
+   uinterval_tree_insert(&mem->g17p_storage_binds, &b->node);
    p_atomic_inc(&image->g17p_storage_mem_bind_count);
    simple_mtx_unlock(&st->lock);
 }
@@ -1006,6 +1130,11 @@ hk_g17p_storage_dev_forget_image(struct hk_device *dev, struct hk_image *image)
       return;
 
    simple_mtx_lock(&st->lock);
+
+   /* The memory outlives this image. A consistent alias still reads it, so its
+    * entries pass to that alias instead of being dropped. */
+   struct hk_image *heir = find_consistent_alias_locked(image);
+
    if (st->dirty.size != 0) {
       struct hk_g17p_storage_dirty_entry *items = st->dirty.data;
       const size_t count =
@@ -1013,8 +1142,13 @@ hk_g17p_storage_dev_forget_image(struct hk_device *dev, struct hk_image *image)
                                     struct hk_g17p_storage_dirty_entry);
       size_t out = 0;
       for (size_t i = 0; i < count; ++i) {
-         if (items[i].image != image)
-            items[out++] = items[i];
+         if (items[i].image == image) {
+            if (!heir)
+               continue;
+            items[i].image = heir;
+            p_atomic_set(&heir->g17p_storage_dev_dirty, 1);
+         }
+         items[out++] = items[i];
       }
       st->dirty.size = out * sizeof(struct hk_g17p_storage_dirty_entry);
       dev_sync_dirty_count(st);
@@ -1026,26 +1160,21 @@ hk_g17p_storage_dev_forget_image(struct hk_device *dev, struct hk_image *image)
                                     struct hk_g17p_storage_dirty_entry);
       size_t out = 0;
       for (size_t i = 0; i < count; ++i) {
-         if (items[i].image != image)
-            items[out++] = items[i];
+         if (items[i].image == image) {
+            if (!heir)
+               continue;
+            items[i].image = heir;
+            __atomic_store_n(&heir->g17p_storage_ever_compressed, 1u,
+                             __ATOMIC_SEQ_CST);
+         }
+         items[out++] = items[i];
       }
       st->dormant.size = out * sizeof(struct hk_g17p_storage_dirty_entry);
       dev_sync_dormant_count(st);
    }
-   if (p_atomic_read(&image->g17p_storage_mem_bind_count) != 0) {
-      if (st->mem_binds.size != 0) {
-         struct hk_g17p_storage_mem_bind *items = st->mem_binds.data;
-         const size_t count =
-            util_dynarray_num_elements(&st->mem_binds,
-                                       struct hk_g17p_storage_mem_bind);
-         size_t out = 0;
-         for (size_t i = 0; i < count; ++i) {
-            if (items[i].image != image)
-               items[out++] = items[i];
-         }
-         st->mem_binds.size = out * sizeof(struct hk_g17p_storage_mem_bind);
-      }
-      p_atomic_set(&image->g17p_storage_mem_bind_count, 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(image->g17p_storage_binds); ++i) {
+      if (image->g17p_storage_binds[i].mem)
+         remove_mem_bind_locked(&image->g17p_storage_binds[i]);
    }
    p_atomic_set(&image->g17p_storage_dev_dirty, 0);
    __atomic_store_n(&image->g17p_storage_ever_compressed, 0u, __ATOMIC_RELEASE);
@@ -1107,25 +1236,9 @@ hk_g17p_storage_dev_forget_memory(struct hk_device *dev,
       st->dormant.size = out * sizeof(struct hk_g17p_storage_dirty_entry);
       dev_sync_dormant_count(st);
    }
-   if (st->mem_binds.size != 0) {
-      struct hk_g17p_storage_mem_bind *items = st->mem_binds.data;
-      const size_t count =
-         util_dynarray_num_elements(&st->mem_binds,
-                                    struct hk_g17p_storage_mem_bind);
-      size_t out = 0;
-      for (size_t i = 0; i < count; ++i) {
-         if (items[i].mem == mem) {
-            if (items[i].image) {
-               assert(p_atomic_read(
-                         &items[i].image->g17p_storage_mem_bind_count) > 0);
-               p_atomic_dec(&items[i].image->g17p_storage_mem_bind_count);
-            }
-            continue;
-         }
-         items[out++] = items[i];
-      }
-      st->mem_binds.size = out * sizeof(struct hk_g17p_storage_mem_bind);
-   }
+   rb_tree_foreach_safe(struct hk_g17p_storage_mem_bind, b,
+                        &mem->g17p_storage_binds, node.node)
+      remove_mem_bind_locked(b);
    util_dynarray_foreach(&st->inflight, struct hk_g17p_storage_inflight, inf) {
       if (inf->mem == mem)
          inf->forgotten = true;
@@ -1344,7 +1457,7 @@ hk_g17p_storage_cmd_mark_dirty(struct hk_cmd_buffer *cmd,
             &st->dormant_dirty, struct hk_g17p_storage_dirty_entry);
          size_t out = 0;
          for (size_t i = 0; i < count; ++i) {
-            if (items[i].image == image)
+            if (same_storage(items[i].image, image))
                dynarray_add_entry(&st->dirty, &items[i]);
             else
                items[out++] = items[i];
@@ -1522,6 +1635,19 @@ hk_g17p_storage_cmd_evict_alias_va(struct hk_cmd_buffer *cmd,
    if (!st->uses_storage_shader && st->uncomp_writes.size == 0)
       dynarray_add_va_range(&st->evict_vas_before_storage, va_lo, va_hi,
                             keep_image);
+}
+
+void
+hk_g17p_storage_cmd_note_image_write(struct hk_cmd_buffer *cmd,
+                                     const struct hk_image *image)
+{
+   if (!cmd || !image ||
+       !__atomic_load_n(&image->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE))
+      return;
+
+   uint64_t va_lo = 0, va_hi = 0;
+   hk_image_va_range(image, &va_lo, &va_hi);
+   hk_g17p_storage_cmd_evict_alias_va(cmd, va_lo, va_hi, image);
 }
 
 enum hk_g17p_storage_barrier_op
@@ -2541,7 +2667,7 @@ dynarray_subtract_superseded(struct hk_device *dev, struct util_dynarray *arr,
 
    for (size_t i = 0; i < count; ++i) {
       const struct hk_g17p_storage_dirty_entry e = items[i];
-      if (e.image != range->image || !entry_overlaps(&e, range)) {
+      if (!entry_overlaps(&e, range)) {
          items[out++] = e;
          continue;
       }
@@ -2602,8 +2728,7 @@ entry_has_live_foreign_overlap_slice(
 {
    for (size_t j = start; j < end; ++j) {
       const struct hk_g17p_storage_dirty_entry *other = &items[j];
-      if (other->image != e->image || other->producer_queue == queue ||
-          !entry_overlaps(other, e))
+      if (other->producer_queue == queue || !entry_overlaps(other, e))
          continue;
       if (!entry_producer_retired(dev, other) &&
           !queue_observed_covers_producer(queue, other))

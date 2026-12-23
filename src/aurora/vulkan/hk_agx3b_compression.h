@@ -507,14 +507,21 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
        info->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
       return false;
 
-   /* Exclude VK_IMAGE_CREATE_ALIAS_BIT on Gen9: an aliased storage-RT image
-    * can be overwritten via an uncompressed storage PBE after a no-init
-    * VkMemoryBarrier2 without an UNDEFINED transition, leaving stale aliased
-    * compression metadata behind. Descriptor-buffer capture/replay does not
-    * alter non-sparse image layout. */
+   /* vkd3d-proton sets VK_IMAGE_CREATE_ALIAS_BIT on every placed resource.
+    * hk_agx3b_storage_decomp.c tracks what an alias does to the image.
+    *
+    * One case stays broken: an alias overwrites the image, and a storage store
+    * follows without a transition from UNDEFINED. Gen9 storage descriptors are
+    * uncompressed, so the store leaves the overwritten metadata in place and
+    * the next compressed read decodes with it. Vulkan requires that transition,
+    * and D3D12 requires a clear, discard or full copy of a placed render target,
+    * where vkd3d-proton makes it. vulkan_storage_alias.c's "no-init" groups omit
+    * it, and failed on Gen9 when this flag was admitted before.
+    *
+    * Descriptor-buffer capture/replay does not alter non-sparse image layout. */
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | VK_IMAGE_CREATE_ALIAS_BIT |
       VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    const VkImageUsageFlags required_usage =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;

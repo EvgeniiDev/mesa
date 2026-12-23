@@ -563,6 +563,11 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
    const bool expect_r11_mip_array =
       !nocompress && hk_chip_supports_compressed_storage_pbe(dev->dev.chip) &&
       agx_chip_m5_layer_operand(dev->dev.chip);
+   /* Gen9 compresses the same images through lazy decompression. Its storage
+    * descriptors stay uncompressed, so the Gen10 checks below do not apply. */
+   const bool expect_r11_compressed =
+      expect_r11_mip_array ||
+      (!nocompress && agx_chip_native_agx3(dev->dev.chip));
    const uint64_t base_addr = UINT64_C(0x4000100000);
 
    /* 1. 32 layers x 6 levels (512x256 R11G11B10F 2D array): compressed levels
@@ -590,7 +595,7 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &arr, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
-      assert(layout->compressed == expect_r11_mip_array);
+      assert(layout->compressed == expect_r11_compressed);
 
       if (expect_r11_mip_array) {
          assert(layout->page_aligned_layers);
@@ -737,7 +742,7 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &cube, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
-      assert(layout->compressed == expect_r11_mip_array);
+      assert(layout->compressed == expect_r11_compressed);
 
       if (expect_r11_mip_array) {
          assert(layout->page_aligned_layers);
@@ -774,8 +779,8 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
    }
 
    /* 3. Mutable-format and raw-NaN cast contracts: listing only R11G11B10F
-    * compresses on G17C; listing an incompatible format (R32_UINT) or omitting
-    * the format list stays uncompressed everywhere. */
+    * compresses on G17C and Gen9; listing an incompatible format (R32_UINT) or
+    * omitting the format list stays uncompressed everywhere. */
    {
       const VkFormat r11_only[] = { VK_FORMAT_B10G11R11_UFLOAT_PACK32 };
       const VkFormat r11_and_r32u[] = {
@@ -804,7 +809,7 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
       VkImage image = VK_NULL_HANDLE;
       assert(hk_CreateImage(device, &mut, NULL, &image) == VK_SUCCESS);
       assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
-             expect_r11_mip_array);
+             expect_r11_compressed);
       hk_DestroyImage(device, image, NULL);
 
       fmt_list.viewFormatCount = ARRAY_SIZE(r11_and_r32u);
@@ -953,8 +958,8 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
 
    /* 512x512 and 128x128 6-face B10G11R11_UFLOAT_PACK32 storage cubemaps
     * (single-level, page-aligned layers) compress on M5 (packed-float R11
-    * tiles) and stay plain on HAL200 and G18G; RGBA16F storage cubemaps
-    * compress across all Gen10 / HAL300 parts (M5 and G18G). */
+    * tiles) and on Gen9 (lazy decompression) and stay plain on G18G; RGBA16F
+    * storage cubemaps compress on all of them. */
    const uint32_t cube_sizes[] = { 512, 128 };
    for (unsigned i = 0; i < ARRAY_SIZE(cube_sizes); ++i) {
       VkImageCreateInfo cube = {
@@ -978,7 +983,8 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &cube, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
-      assert(layout->compressed == expect_r11);
+      assert(layout->compressed ==
+             (expect_r11 || agx_chip_native_agx3(dev->dev.chip)));
       if (expect_r11) {
          assert(layout->page_aligned_layers);
          assert(!layout->writeable_image);

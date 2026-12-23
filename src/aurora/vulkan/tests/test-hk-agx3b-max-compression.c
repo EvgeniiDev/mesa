@@ -327,6 +327,7 @@ check_agx3b_end_to_end(enum agx_chip chip)
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 256, 256, 4, storage_rt);
       srt.arrayLayers = 6;
       srt.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+                  VK_IMAGE_CREATE_ALIAS_BIT |
                   VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
       assert(hk_CreateImage(device, &srt, NULL, &img_h) == VK_SUCCESS);
       img = hk_image_from_handle(img_h);
@@ -342,15 +343,14 @@ check_agx3b_end_to_end(enum agx_chip chip)
          env.pdev, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 0,
          color_rt | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT));
 
-      /* Negative exclusions for B10G11R11: 3D, MSAA, storage-only, ALIAS on
-       * storage+RT, host transfer, disjoint. */
-      VkImageCreateInfo negs[6] = {
+      /* Negative exclusions for B10G11R11: 3D, MSAA, storage-only, host
+       * transfer, disjoint. */
+      VkImageCreateInfo negs[5] = {
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1, color_rt),
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1, color_rt),
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1,
                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                     VK_IMAGE_USAGE_TRANSFER_DST_BIT),
-         make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1, storage_rt),
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1,
                  color_rt | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT),
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1, color_rt),
@@ -358,8 +358,7 @@ check_agx3b_end_to_end(enum agx_chip chip)
       negs[0].imageType = VK_IMAGE_TYPE_3D;
       negs[0].extent.depth = 4;
       negs[1].samples = VK_SAMPLE_COUNT_2_BIT;
-      negs[3].flags = VK_IMAGE_CREATE_ALIAS_BIT;
-      negs[5].flags = VK_IMAGE_CREATE_DISJOINT_BIT;
+      negs[4].flags = VK_IMAGE_CREATE_DISJOINT_BIT;
       for (unsigned n = 0; n < ARRAY_SIZE(negs); ++n) {
          assert(hk_CreateImage(device, &negs[n], NULL, &img_h) == VK_SUCCESS);
          assert(!hk_image_from_handle(img_h)->planes[0].layout.compressed);
