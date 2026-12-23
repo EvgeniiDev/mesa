@@ -6740,13 +6740,10 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
       return;
 
    /* FFMAs reading each value, for the AGX3C half register operands below.
-    * AGX3B handles its own unmodified F32 scalar-register form separately.
-    * G18G (AGX3C re-encoded as agx3d) keeps its existing half legalization
-    * below, as the mixed-half form has no exact-result validation on the
-    * re-encoded path. */
+    * AGX3B handles its own unmodified F32 scalar-register form separately. */
    const unsigned nr_values = ctx->alloc;
    unsigned *ffma_reads = NULL;
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g) {
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       ffma_reads = calloc(MAX2(nr_values, 1), sizeof(*ffma_reads));
       if (ffma_reads) {
          agx_foreach_instr_global(ctx, I) {
@@ -6961,6 +6958,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
                                         I->src[s].type == AGX_INDEX_REGISTER))
             continue;
          if (agx3c_native_half_gpr && I->src[s].type == AGX_INDEX_NORMAL &&
+             !(g18g && (I->src[s].abs || I->src[s].neg)) &&
              I->src[s].value < nr_values && ffma_reads[I->src[s].value] >= 2)
             continue;
 
@@ -6970,9 +6968,10 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
       }
 
       /* G18G's (G17G-family) native half widening is exact, including
-       * source modifiers. Widen before the full-register FMA to preserve its
-       * single rounding; do not split the fused operation into multiply and
-       * add. The modifier workarounds below describe other instruction forms.
+       * source modifiers, which the half operands above do not take. Widen
+       * before the full-register FMA to preserve its single rounding; do not
+       * split the fused operation into multiply and add. The modifier
+       * workarounds below describe other instruction forms.
        */
       if (g18g)
          continue;
