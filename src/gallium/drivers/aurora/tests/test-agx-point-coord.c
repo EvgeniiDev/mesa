@@ -73,6 +73,8 @@ static const struct {
     TEX0 | COLOR, INTERP_MODE_SMOOTH, .replace = true},
 };
 
+/* Both shaders are a program's own, not the driver's: only those get the
+ * driver's variants for uniform colors. */
 static nir_shader *
 build_vs(uint64_t writes)
 {
@@ -90,6 +92,7 @@ build_vs(uint64_t writes)
                        .io_semantics.location = slot,
                        .io_semantics.num_slots = 1);
    }
+   b.shader->info.internal = false;
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
@@ -131,6 +134,7 @@ build_fs(unsigned c)
                     .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DATA0,
                     .io_semantics.num_slots = 1);
+   b.shader->info.internal = false;
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
