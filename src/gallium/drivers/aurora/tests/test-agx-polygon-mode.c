@@ -15,6 +15,7 @@
 #include "aurora/lib/agx_hal200_draw_state.h"
 #include "aurora/lib/agx_ppp.h"
 #include "aurora/lib/agx_ppp_hal300_graphics_core.h"
+#include "aurora/lib/agx_uvs.h"
 #include "compiler/nir/nir_builder.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -196,6 +197,9 @@ build_vs(void)
    nir_variable *out = nir_create_variable_with_location(
       b.shader, nir_var_shader_out, VARYING_SLOT_POS, glsl_vec4_type());
    nir_store_var(&b, out, pos, 0xf);
+   nir_variable *color = nir_create_variable_with_location(
+      b.shader, nir_var_shader_out, VARYING_SLOT_VAR0, glsl_vec4_type());
+   nir_store_var(&b, color, nir_vec4(&b, x, y, x, nir_imm_float(&b, 1.0)), 0xf);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
@@ -209,7 +213,7 @@ build_gs(void)
       nir_create_passthrough_gs(&agx_nir_options, vs, MESA_PRIM_TRIANGLES,
                                 MESA_PRIM_TRIANGLE_STRIP, false, false, false);
    ralloc_free(vs);
-   CHECK(gs->info.outputs_written == VARYING_BIT_POS);
+   CHECK(gs->info.outputs_written == (VARYING_BIT_POS | VARYING_BIT_VAR(0)));
    nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
    return gs;
 }
@@ -219,7 +223,13 @@ build_fs(void)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   &agx_nir_options, "color");
-   nir_store_output(&b, nir_imm_vec4(&b, 0.25, 0.5, 0.75, 1.0),
+   nir_def *bary = nir_load_barycentric_pixel(
+      &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *color = nir_load_interpolated_input(
+      &b, 4, 32, bary, nir_imm_int(&b, 0), .base = 0,
+      .dest_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+   nir_store_output(&b, color,
                     nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
                     .src_type = nir_type_float32,
                     .io_semantics = {
@@ -330,6 +340,13 @@ check(struct pipe_context *pctx, void *rs[], void *gs)
       CHECK(!batch->native_rejected && !batch->draws_refused);
       if (stream)
          read_records(batch, state);
+      /* The point size moves the color behind it. */
+      if (ctx->gs) {
+         struct agx_varyings_vs linked = {0};
+         agx_assign_uvs(&linked, &ctx->gs->gs_copy->uvs, 0, 0);
+         CHECK(batch->uniforms.uvs_index[VARYING_SLOT_VAR0] ==
+               linked.slots[VARYING_SLOT_VAR0]);
+      }
 
       const bool triangles =
          u_reduced_prim(draws[i].prim) == MESA_PRIM_TRIANGLES;
