@@ -3112,6 +3112,7 @@ if with_tests
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
+    install : true,
     gnu_symbol_visibility : 'hidden',
   )
 
@@ -3180,6 +3181,7 @@ if with_tests
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
+    install : true,
     gnu_symbol_visibility : 'hidden',
   )
 
