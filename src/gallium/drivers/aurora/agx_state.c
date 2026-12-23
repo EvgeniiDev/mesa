@@ -12869,6 +12869,14 @@ agx_m5_precomp_video_decode(enum libagx_program program)
    }
 }
 
+/* The kernels that count the pipeline statistics of a draw (agx_ia_update()) */
+static bool
+agx_m5_precomp_statistics(enum libagx_program program)
+{
+   return program == LIBAGX_INCREMENT_IA ||
+          program == LIBAGX_INCREMENT_IA_RESTART;
+}
+
 static bool
 agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
 {
@@ -13230,12 +13238,13 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
       return;
    }
 
-   /* M5 launches AVD video decode kernels (independent of GPU tessellation)
-    * and the tessellation/geometry kernels (as hk does), refusing the batch
-    * for every other one instead of dereferencing a missing program on the
-    * AGX2 path below. */
+   /* M5 launches AVD video decode and statistics kernels (independent of GPU
+    * tessellation) and the tessellation/geometry kernels (as hk does), refusing
+    * the batch for every other one instead of dereferencing a missing program
+    * on the AGX2 path below. */
    if (agx_chip_g17_m5(dev->chip)) {
       if (cs && (agx_m5_precomp_video_decode(program) ||
+                 agx_m5_precomp_statistics(program) ||
                  (agx_m5_gpu_tess(batch->ctx) &&
                   agx_m5_precomp_admitted(program, batch->ctx->in_tess))))
          agx_launch_precomp_g17_m5(batch, grid, barrier, cs, args, arg_size);
@@ -18280,6 +18289,36 @@ agx_ensure_cmdbuf_has_space(struct agx_batch *batch, struct agx_encoder *enc,
    enc->end = enc->current + size;
 }
 
+/* M5 submits each dispatch from where it was recorded, so the compute stream of
+ * a batch cannot be continued in another buffer. A draw that launches kernels
+ * goes in a new batch if this one has little room left. */
+static bool
+agx_m5_compute_stream_full(const struct agx_batch *batch)
+{
+   return agx_chip_g17_m5(agx_device(batch->ctx->base.screen)->chip) &&
+          batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000;
+}
+
+/* Whether a kernel counts the input assembly statistics of this draw. It runs
+ * before tessellation is lowered, so it counts the patches and not what comes
+ * out of them. The draw of the CPU stages' output is not the application's:
+ * agx_swtnl_draw() counts that one. A draw that M5 repeats for each attachment
+ * counts once. */
+static bool
+agx_draw_needs_ia_update(const struct agx_context *ctx)
+{
+   return ctx->active_queries && !ctx->in_tess && !ctx->swtnl_inner &&
+          !(ctx->g17g_mrt_split && ctx->g17g_mrt_pass) &&
+          !ctx->active_draw_without_restart &&
+          (ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_VERTICES] ||
+           ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_PRIMITIVES] ||
+           ctx->pipeline_statistics[PIPE_STAT_QUERY_VS_INVOCATIONS] ||
+           ((ctx->pipeline_statistics[PIPE_STAT_QUERY_C_PRIMITIVES] ||
+             ctx->pipeline_statistics[PIPE_STAT_QUERY_C_INVOCATIONS]) &&
+            !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
+            !ctx->stage[MESA_SHADER_GEOMETRY].shader));
+}
+
 static void
 agx_ia_update(struct agx_batch *batch, const struct pipe_draw_info *info,
               uint64_t draw, uint64_t ib, uint64_t ib_range_el)
@@ -18333,6 +18372,33 @@ agx_ia_update(struct agx_batch *batch, const struct pipe_draw_info *info,
                           ia_primitives, vs_invocations, c_prims, c_invs, draw,
                           info->mode, ctx->patch_vertices);
    }
+}
+
+/* Count a direct draw that has nothing else for the GPU to do. */
+static void
+agx_ia_update_without_draw(struct agx_context *ctx,
+                           const struct pipe_draw_info *info,
+                           const struct pipe_draw_start_count_bias *draw)
+{
+   struct agx_batch *batch = agx_get_batch(ctx);
+   if (unlikely(batch && agx_m5_compute_stream_full(batch))) {
+      agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
+      batch = agx_get_batch(ctx);
+   }
+   if (unlikely(!batch))
+      return;
+
+   uint64_t ib = 0;
+   size_t ib_range_el = 1;
+   if (info->index_size) {
+      size_t ib_extent = 0;
+      ib = agx_index_buffer_ptr(batch, info, draw, &ib_extent);
+      ib_range_el = ib_extent / info->index_size;
+   }
+
+   const uint32_t desc[] = {draw->count, info->instance_count, 0};
+   agx_ia_update(batch, info, agx_pool_upload(&batch->pool, desc, sizeof(desc)),
+                 ib, ib_range_el);
 }
 
 static uint64_t
@@ -19019,6 +19085,17 @@ agx_upload_draw_params(struct agx_batch *batch,
    }
 }
 
+/* Where the kernels that tessellate count. A draw that M5 repeats for each
+ * attachment counts once. */
+static uint64_t
+agx_tess_query_address(struct agx_batch *batch, struct agx_query *query)
+{
+   const struct agx_context *ctx = batch->ctx;
+   const bool repeated = ctx->g17g_mrt_split && ctx->g17g_mrt_pass;
+
+   return agx_get_query_address(batch, repeated ? NULL : query);
+}
+
 static void
 agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
                  unsigned drawid_offset,
@@ -19094,10 +19171,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    if (unlikely(!batch))
       return;
 
-   /* M5 submits each dispatch from where it was recorded, so its control
-    * stream cannot be continued in another buffer: start a new batch first. */
    const bool m5 = agx_chip_g17_m5(dev->chip);
-   if (m5 && batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000) {
+   if (agx_m5_compute_stream_full(batch)) {
       agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
       batch = agx_get_batch(ctx);
       if (unlikely(!batch))
@@ -19160,7 +19235,7 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct poly_tess_params params = {
       .heap = heap,
       .tcs_stride_el = tcs->tess.output_stride / 4,
-      .statistic = agx_get_query_address(
+      .statistic = agx_tess_query_address(
          batch, ctx->pipeline_statistics[PIPE_STAT_QUERY_DS_INVOCATIONS]),
       .input_patch_size = patch_vertices,
       .output_patch_size = tcs->tess.output_patch_size,
@@ -19279,9 +19354,9 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    agx_launch(batch, tcs_grid, agx_workgroup(tcs->tess.output_patch_size, 1, 1),
               ctx->tcs, NULL, MESA_SHADER_TESS_CTRL, 0, 0);
 
-   uint64_t c_prims = agx_get_query_address(
+   uint64_t c_prims = agx_tess_query_address(
       batch, ctx->pipeline_statistics[PIPE_STAT_QUERY_C_PRIMITIVES]);
-   uint64_t c_invs = agx_get_query_address(
+   uint64_t c_invs = agx_tess_query_address(
       batch, ctx->pipeline_statistics[PIPE_STAT_QUERY_C_INVOCATIONS]);
 
    /* Primitives generated: elsewhere a passthrough geometry shader counts
@@ -19289,7 +19364,7 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
     * poly_increment_counters() skips a null pointer. */
    uint64_t prims_generated =
       m5 && ctx->active_queries && ctx->prims_generated[0]
-         ? agx_get_query_address(batch, ctx->prims_generated[0])
+         ? agx_tess_query_address(batch, ctx->prims_generated[0])
          : 0;
 
    /* If there's a geometry shader, it will increment the clipper stats.
@@ -22973,8 +23048,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
 
    /* With rasterization discarded, a G17G draw whose vertex shader writes no
-    * memory has nothing left for the GPU. Only the primitives-generated count
-    * remains. */
+    * memory has nothing left for the GPU. Only the queries that count the draw
+    * remain. */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
        ctx->rast->base.rasterizer_discard && !indirect &&
        !ctx->stage[MESA_SHADER_VERTEX].shader->info.writes_memory &&
@@ -22984,6 +23059,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
         !agx_last_uncompiled_vgt(ctx)->has_xfb_info)) {
       if (ctx->active_queries && ctx->prims_generated[0])
          agx_primitives_update_direct(ctx, info, draws);
+      if (agx_draw_needs_ia_update(ctx))
+         agx_ia_update_without_draw(ctx, info, draws);
       return;
    }
 
@@ -23048,6 +23125,15 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
    if (unlikely(!batch))
       return;
+
+   /* Before anything of this draw is in the batch */
+   const bool needs_ia_update = agx_draw_needs_ia_update(ctx);
+   if (unlikely(needs_ia_update && agx_m5_compute_stream_full(batch))) {
+      agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
+      batch = agx_get_batch(ctx);
+      if (unlikely(!batch))
+         return;
+   }
    batch->g17g_prims += prims;
 
    /* Whatever this draw encodes ends a recorded draw. The vertex program it
@@ -23080,21 +23166,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          agx_index_buffer_ptr(batch, info, indirect ? NULL : draws, &ib_extent);
    }
 
-   /* Increment IA statistics before lowering tessellation. This ensures we
-    * count the patches instead of counting the tessellated outputs. The draw of
-    * the CPU stages' output is not the application's: agx_swtnl_draw() counts
-    * that one.
-    */
-   if (ctx->active_queries && !ctx->in_tess && !ctx->swtnl_inner &&
-       !ctx->active_draw_without_restart &&
-       (ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_VERTICES] ||
-        ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_PRIMITIVES] ||
-        ctx->pipeline_statistics[PIPE_STAT_QUERY_VS_INVOCATIONS] ||
-        ((ctx->pipeline_statistics[PIPE_STAT_QUERY_C_PRIMITIVES] ||
-          ctx->pipeline_statistics[PIPE_STAT_QUERY_C_INVOCATIONS]) &&
-         !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
-         !ctx->stage[MESA_SHADER_GEOMETRY].shader))) {
-
+   if (needs_ia_update) {
       uint64_t ptr;
       if (indirect) {
          ptr = agx_indirect_buffer_ptr(batch, indirect);
