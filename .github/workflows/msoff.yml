@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  REF: c9a2925c00df5099b494da3aba437915ed3adacd
+  REF: cd3bd53ad8b0b874f0f6d1805c82e313ca165153
   BASE: 03217a78071859c6f122890caed553ba15e71820
 jobs:
   tests:
@@ -81,11 +81,15 @@ jobs:
           ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)(libasahi_noop_drm_shim\.so|aurora-gl-multisample-off|libEGL[^/]*\.so[.0-9]*|libgallium[^/]*\.so|libgbm\.so[.0-9]*|dri_gbm\.so)$' | sort -u > want.txt; cat want.txt
           ninja -C build $(cat want.txt) 2>&1 | tail -2
           echo "compiled in $((SECONDS - t)) s"
-          shim=$(find build -name "libasahi_noop_drm_shim.so" | head -1); prog=$(find build -name aurora-gl-multisample-off -type f | head -1)
+          dnf install -y -q libglvnd-devel gcc >/dev/null 2>&1 || dnf install -y libglvnd-devel gcc | tail -3
+          gcc -O2 -Iinclude -o prog src/gallium/drivers/aurora/tests/aurora_gl_multisample_off.c -lEGL
+          b=$PWD/build; mkdir lib; cp -L $b/src/egl/libEGL_mesa.so.0.0.0 lib/libEGL_mesa.so.0; cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/; cp -L $b/src/gbm/libgbm.so.1.0.0 lib/libgbm.so.1
+          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
           for g in g18g g17s g17p; do
             echo "=== $g"
-            LD_PRELOAD=$PWD/$shim ASAHI_SHIM_CHIP=$g ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true ASAHI_MESA_DEBUG=perf \
-              timeout 120 meson devenv -C build "$PWD/$prog" > out-$g.txt 2>&1 || echo "exit $?"
-            grep -E "Aurora|Apple|PASS|FAIL|failed|SKIP" out-$g.txt | head -20 || true
-            echo "--- counted"; grep -vE "PASS|FAIL" out-$g.txt | sed -E 's/0x[0-9a-f]+/X/g' | sort | uniq -c | sort -rn | head -25
+            LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json \
+              ASAHI_SHIM_CHIP=$g ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true ASAHI_MESA_DEBUG=perf \
+              timeout 60 ./prog > out-$g.txt 2>&1 || echo "exit $?"
+            grep -E "PASS|FAIL|failed|SKIP|Mesa" out-$g.txt | head -20 || true
+            echo "--- counted"; grep -vE "PASS|FAIL" out-$g.txt | sed -E 's/0x[0-9a-f]+/X/g; s/[0-9]+x[0-9]+/WxH/g' | sort | uniq -c | sort -rn | head -25 || true
           done
