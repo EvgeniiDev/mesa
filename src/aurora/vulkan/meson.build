@@ -1249,6 +1249,18 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_dispatch_precomp'])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_viewport_remap_draw_test = executable('hk_viewport_remap_draw_test',
+    [files('tests/test-hk-viewport-remap-draw.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args])
   hk_m5_task_writes_draw_test = executable('hk_m5_task_writes_draw_test',
     [files('tests/test-hk-m5-task-writes-draw.c'), libagx[1],
       libagx_shaders[0]],
@@ -1347,6 +1359,13 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args])
+  hk_tiled_batch_drain_device_test = executable(
+    'hk_tiled_batch_drain_device_test',
+    files('tests/test-hk-tiled-batch-drain-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args])
   hk_xfer_overlap_device_test = executable('hk_xfer_overlap_device_test',
     files('tests/test-hk-xfer-overlap-device.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1378,6 +1397,18 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_line_width_device_test = executable('hk_line_width_device_test',
+    [files('tests/test-hk-line-width-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_fs2cs_secondary_device_test = executable('hk_fs2cs_secondary_device_test',
     [files('tests/test-hk-fs2cs-secondary-device.c'), libagx[1],
       libagx_shaders[0]],
@@ -1388,7 +1419,9 @@ if with_tests
       idep_vulkan_runtime_headers, idep_vulkan_util_headers,
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
-    link_args : [hk_test_ld_args])
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_fs2cs_dispatch_m5', '-Wl,--wrap=hk_fs2cs_dispatch_g17p',
+      '-Wl,--wrap=hk_fs2cs_dispatch_agx2', '-Wl,--wrap=hk_fs2cs_replay_draw'])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_input_attachment_wait_device_test = executable(
     'hk_input_attachment_wait_device_test',
@@ -1629,7 +1662,9 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
-      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+      '-Wl,--wrap=hk_device_ensure_geometry_heap',
+      '-Wl,--wrap=agx_compile_shader_nir',
+      '-Wl,--wrap=agx_compile_shader_nir_capture_ex']), suite : ['asahi'])
   test('hk_reads_external_memory', executable('hk_reads_external_memory_test',
     files('tests/test-hk-reads-external-memory.c'), hk_bvh_spv,
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2741,6 +2776,15 @@ if with_tests
   )
 
   executable(
+    'aurora-viewport-range',
+    files('tests/aurora_viewport_range.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
     'aurora-restart-switch',
     files('tests/aurora_restart_switch.c'),
     include_directories : [inc_include],
@@ -3392,6 +3436,30 @@ if with_tests
     'hk-vulkan-gs-query-resubmit',
     files('tests/hk_vulkan_gs_query_resubmit.c'),
     hk_vulkan_gs_query_resubmit_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_gs_append_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'geom' : ['-S', 'geom', '-DGEOM=1'],
+    'frag' : ['-S', 'frag'],
+  }
+    hk_vulkan_gs_append_spv += custom_target(
+      'hk_vulkan_gs_append_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_gs_append.glsl',
+      output : 'hk_vulkan_gs_append_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_gs_append = executable(
+    'hk-vulkan-gs-append',
+    files('tests/hk_vulkan_gs_append.c'),
+    hk_vulkan_gs_append_spv,
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), dep_m],
     c_args : [c_msvc_compat_args],
