@@ -888,7 +888,7 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
-  foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g17p', 't6041']
+  foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g17p', 't6041', 'g17s', 'g18g']
     test(
       'asahi-' + chip + '-gallium-interchange-shared-bo',
       prog_python,
@@ -900,6 +900,7 @@ if with_tests and with_tools.contains('drm-shim')
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'AGX_TEST_INTERCHANGE_SHARED_BO=1',
+        'ASAHI_SHIM_G18_COMPUTE_RESOURCES=1', 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
       ],
       suite : ['asahi'],
     )
