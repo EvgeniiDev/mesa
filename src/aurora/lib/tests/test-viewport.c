@@ -267,6 +267,14 @@ struct corner {
    double x, y, w;
 };
 
+/* What the vertex shader writes for x or y, given in pixels. */
+static float
+to_clip(double x, float w, float start, float size)
+{
+   const double scale = 0.5 * size;
+   return (float)((x - (start + scale)) / scale * w);
+}
+
 /* One edge of a triangle as the A18 Pro draws it (#4085): cut at the guard band
  * of the viewport, then moved into the range of window coordinates. Returns
  * false if the hardware loses the triangle. If @remap, with the viewport of
@@ -288,8 +296,8 @@ draw_edge(const float vp[4], const struct corner in[2], bool remap,
    for (unsigned i = 0; i < 2; ++i) {
       const float w = in[i].w;
       const float pos[2] = {
-         (float)((in[i].x - app[0].translate) / app[0].scale * w),
-         (float)((in[i].y - app[1].translate) / app[1].scale * w),
+         to_clip(in[i].x, w, vp[0], vp[2]),
+         to_clip(in[i].y, w, vp[1], vp[3]),
       };
       /* What agx_nir_lower_viewport_remap() does. */
       for (unsigned c = 0; c < 2; ++c)
@@ -310,6 +318,8 @@ draw_edge(const float vp[4], const struct corner in[2], bool remap,
       if (d[1] < 0.0)
          t[1] = MIN2(t[1], d[0] / (d[0] - d[1]));
    }
+   if (t[0] >= t[1])
+      return true; /* The same, past a corner of the guard band. */
 
    for (unsigned i = 0; i < 2; ++i) {
       double at[3];
@@ -331,8 +341,17 @@ draw_edge(const float vp[4], const struct corner in[2], bool remap,
 
 /* How far, in pixels, the edge is off anywhere in a framebuffer. */
 static double
-edge_error(const float vp[4], const struct corner in[2], bool remap)
+edge_error(const float vp[4], const struct corner wanted[2], bool remap)
 {
+   /* The positions are floats, so that is where the corners really are. */
+   struct corner in[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      const double w = in[i].w = wanted[i].w;
+      const double sx = 0.5 * vp[2], sy = 0.5 * vp[3];
+      in[i].x = vp[0] + sx + sx * to_clip(wanted[i].x, w, vp[0], vp[2]) / w;
+      in[i].y = vp[1] + sy + sy * to_clip(wanted[i].y, w, vp[1], vp[3]) / w;
+   }
+
    struct corner out[2] = {in[0], in[1]};
    if (!draw_edge(vp, in, remap, out))
       return INFINITY;

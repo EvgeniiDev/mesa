@@ -119,15 +119,16 @@ agx_viewport_pixel_range(float a, float b, uint8_t inset_low,
    *max = agx_clamp_viewport_coord(ceilf(MAX2(a, b) - first), limit);
 }
 
-/* The hardware keeps window coordinates in fixed point, which ends at
+/* The hardware keeps window coordinates in a range that ends at
  * AGX_MAX_WINDOW_COORD. It moves a corner that lies further out back to the
  * end, which bends the edges that meet there, and drops the triangle if the
- * corner is far enough out.
+ * corner is too far to the right of the range or below it.
  *
- * Before that it cuts primitives at a guard band around the viewport, a quarter
- * of its size on each side. So no corner gets out of the range if the guard band
- * does not. With a viewport inside of the largest framebuffer, 16384 pixels, it
- * never does: that is what the range is made for.
+ * Before that it cuts primitives at a guard band around the viewport. That is
+ * between a sixth and a quarter of the viewport's size on each side, so this
+ * counts on a quarter. No corner gets out of the range if the guard band does
+ * not, and with a viewport inside of the largest framebuffer, 16384 pixels, it
+ * never does.
  */
 #define AGX_MIN_WINDOW_COORD  (-4096.0f)
 #define AGX_MAX_WINDOW_COORD  20480.0f

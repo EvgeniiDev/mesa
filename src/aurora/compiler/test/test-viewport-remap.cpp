@@ -21,7 +21,7 @@ store(nir_builder *b, unsigned slot, nir_def *v, unsigned component = 0)
    nir_store_output(b, v, nir_imm_int(b, 0),
                     .write_mask = nir_component_mask(v->num_components),
                     .component = component,
-                    .src_type = nir_type_uint | v->bit_size,
+                    .src_type = (nir_alu_type)(nir_type_uint | v->bit_size),
                     .io_semantics = {.location = slot, .num_slots = 1});
    return nir_instr_as_intrinsic(nir_builder_last_instr(b));
 }
