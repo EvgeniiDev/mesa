@@ -423,11 +423,11 @@ main(void)
          .chip = AGX_CHIP_G15P,
          .params.features = DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS,
       };
-      assert(!hk_dev_has_sample_locations(&g18_old));
+      assert(!agx_has_sample_locations(&g18_old));
       assert(!hk_dev_has_variable_sample_locations(&g18_old));
-      assert(hk_dev_has_sample_locations(&g18_new));
+      assert(agx_has_sample_locations(&g18_new));
       assert(hk_dev_has_variable_sample_locations(&g18_new));
-      assert(hk_dev_has_sample_locations(&g15p_bit));
+      assert(agx_has_sample_locations(&g15p_bit));
       assert(!hk_dev_has_variable_sample_locations(&g15p_bit));
    }
 

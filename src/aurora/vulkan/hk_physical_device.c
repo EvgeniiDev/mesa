@@ -388,7 +388,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_robustness2 = true,
       /* G18G requires DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS so older G18G
        * kernels that refuse non-default sample positions stay gated off. */
-      .EXT_sample_locations = hk_dev_has_sample_locations(dev),
+      .EXT_sample_locations = agx_has_sample_locations(dev),
       .EXT_sampler_filter_minmax = true,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
