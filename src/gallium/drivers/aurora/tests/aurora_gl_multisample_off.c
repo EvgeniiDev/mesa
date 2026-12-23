@@ -17,6 +17,8 @@
  * gl_SampleMaskIn has only bit 0, and gl_SampleMask is ignored, just as in an
  * image with one sample.
  *
+ * With the name of a case, it draws only that one. "list" prints the names.
+ *
  * Exit status: 0 pass, 1 fail, 2 error, 77 skipped (no OpenGL 3.2 with
  * compatibility).
  */
@@ -229,6 +231,21 @@ sample_mask(void)
                   "}\n");
 }
 
+/* gl_SampleID makes the shader run once per sample, and that changes what the
+ * other two are. */
+static void
+all_variables(void)
+{
+   triangles_with("void main() {\n"
+                  "   if ((int(gl_FragCoord.x) / 4 + gl_SampleID) % 4 == 0)\n"
+                  "      discard;\n"
+                  "   result = vec4(color * (1.0 - 0.25 * gl_SampleID), 1);\n"
+                  "   if (gl_SampleMaskIn[0] != 1)\n"
+                  "      result.rgb = 1 - result.rgb;\n"
+                  "   gl_SampleMask[0] = 1;\n"
+                  "}\n");
+}
+
 /* The triangles between two draws with GL_MULTISAMPLE on, in one pass. Those
  * cover whole pixels, so they are right in both kinds of image. */
 static void
@@ -272,6 +289,7 @@ static const struct {
    {"gl_SampleID, off", sample_id, false, true},
    {"gl_SampleMaskIn, off", sample_mask_in, false, true},
    {"gl_SampleMask, off", sample_mask, false, true},
+   {"all three and discard, off", all_variables, false, true},
    {"triangles, on", triangles, true, true, true},
 };
 
@@ -350,8 +368,16 @@ test(unsigned i, unsigned samples, GLuint fetch)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+   const unsigned num_cases = sizeof(cases) / sizeof(cases[0]);
+   const char *only = argc > 1 ? argv[1] : NULL;
+   if (only && !strcmp(only, "list")) {
+      for (unsigned i = 0; i < num_cases; ++i)
+         puts(cases[i].name);
+      return 0;
+   }
+
    EGLDisplay dpy = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
                                           EGL_DEFAULT_DISPLAY, NULL);
    CHECK(eglInitialize(dpy, NULL, NULL) && eglBindAPI(EGL_OPENGL_API));
@@ -397,7 +423,9 @@ main(void)
    for (unsigned samples = 2; samples <= 4; samples *= 2) {
       if (samples > max_samples)
          continue;
-      for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      for (unsigned i = 0; i < num_cases; ++i) {
+         if (only && strcmp(only, cases[i].name))
+            continue;
          failed += !test(i, samples, fetch);
          ++count;
       }
