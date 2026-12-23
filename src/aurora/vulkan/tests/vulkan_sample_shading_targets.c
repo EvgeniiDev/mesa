@@ -87,6 +87,8 @@ enum {
    KILL_SAMPLE = 1 << 28,
    /* With DEPTH: exports stencil, too. */
    STENCIL = 1 << 29,
+   /* The sample mask has the first two samples. */
+   FIRST_TWO = 1 << 30,
 };
 
 static const struct {
@@ -176,6 +178,8 @@ static const struct {
    {"writes, sample discard, early tests, alpha to coverage, last one x",
     LAST_X | WRITES | KILL_SAMPLE | EARLY_TESTS | ALPHA_TO_COVERAGE},
    {"blend, depth, stencil", BLEND | DEPTH | STENCIL},
+   {"depth, first two samples", DEPTH | FIRST_TWO},
+   {"blend, depth, first two samples", BLEND | DEPTH | FIRST_TWO},
 };
 
 static const struct {
@@ -692,7 +696,9 @@ create_pipeline(unsigned f, uint32_t targets, uint32_t flags,
                                                : samples,
                .sampleShadingEnable = VK_TRUE,
                .minSampleShading = 1,
-               .pSampleMask = flags & SAMPLE_MASK ? &(VkSampleMask){0x5} : NULL,
+               .pSampleMask = flags & SAMPLE_MASK ? &(VkSampleMask){0x5}
+                              : flags & FIRST_TWO ? &(VkSampleMask){0x3}
+                                                  : NULL,
                .alphaToCoverageEnable = (flags & ALPHA_TO_COVERAGE) != 0,
             },
          .pDepthStencilState =

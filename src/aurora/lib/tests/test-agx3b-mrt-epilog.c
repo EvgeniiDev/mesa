@@ -1309,7 +1309,7 @@ each_sample_apart(nir_shader *s, nir_intrinsic_op op, unsigned src,
    return true;
 }
 
-enum late_mask { LATE_NONE, LATE_API, LATE_SHADER };
+enum late_mask { LATE_NONE, LATE_API, LATE_API_FIRST_TWO, LATE_SHADER };
 
 enum kept_kind {
    NO_OUTPUT,
@@ -1341,7 +1341,9 @@ test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
    const bool a2c = kind >= A2C_MASK_NONE;
    const bool output = kind != NO_OUTPUT && kind != NO_OUTPUT_WRITE_OFF;
    const unsigned wanted =
-      BITFIELD_MASK(samples) & (late == LATE_API ? 0x5 : 0xf);
+      BITFIELD_MASK(samples) & (late == LATE_API             ? 0x5
+                                : late == LATE_API_FIRST_TWO ? 0x3
+                                                             : 0xf);
    const unsigned targets = formats[1] == PIPE_FORMAT_NONE ? 1 : 2;
 
    struct agx_fs_epilog_key key = {.nr_samples = samples};
@@ -1366,7 +1368,8 @@ test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
       }
    }
    key.blend.alpha_to_coverage = a2c;
-   key.defer_api_sample_mask = late == LATE_API;
+   key.defer_api_sample_mask =
+      late == LATE_API || late == LATE_API_FIRST_TWO;
    key.api_sample_mask = wanted;
    key.link.sample_mask_after_force_early = late == LATE_SHADER;
    key.link.write_z = zs & 1;
@@ -1461,9 +1464,10 @@ test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
            agx_chip_name(chip), samples, kept_kinds[kind],
            util_format_short_name(formats[0]), targets > 1 ? " and another" : "",
            zs,
-           late == LATE_NONE  ? "no late mask"
-           : late == LATE_API ? "API mask 0x5"
-                              : "mask from the shader",
+           late == LATE_NONE            ? "no late mask"
+           : late == LATE_API           ? "API mask 0x5"
+           : late == LATE_API_FIRST_TWO ? "API mask 0x3"
+                                        : "mask from the shader",
            apart ? "samples apart" : "samples share a tile access", zs_samples,
            zs_once ? "" : ", some twice",
            zs_first ? "" : ", not all ahead of the tile", updates,
@@ -1495,9 +1499,14 @@ test_kept_samples(void)
          for (unsigned late = LATE_NONE; late <= LATE_SHADER; ++late)
             for (unsigned zs = 0; zs < 4; ++zs)
                for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f)
-                  for (unsigned samples = 2; samples <= 4; samples *= 2, ++total)
+                  for (unsigned samples = 2; samples <= 4; samples *= 2) {
+                     /* The mask of a whole pixel is not a late one. */
+                     if (late == LATE_API_FIRST_TWO && samples == 2)
+                        continue;
                      wrong += !test_kept_epilog(chips[c], samples, kind, zs,
                                                 late, formats[f]);
+                     ++total;
+                  }
    if (wrong)
       fprintf(stderr, "kept samples: %u of %u epilogs wrong\n", wrong, total);
    return !wrong;

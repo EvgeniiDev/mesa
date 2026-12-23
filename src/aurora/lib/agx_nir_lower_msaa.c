@@ -1844,11 +1844,14 @@ hoist_zs_writes(nir_shader *shader, bool interleave_depth)
 
          /* Static sample unrolling can prove that an API mask excludes this
           * sample. A zero-coverage Z/S store is no operation; retaining it
-          * would instead make the backend issue a DEPTHF for that sample. */
+          * would instead make the backend issue a DEPTHF for that sample. What
+          * is left is not a complete sample set, even if it looks like one:
+          * the first two samples of four are not a 2x pixel. */
          if (nir_src_is_const(intr->src[0]) &&
              nir_src_as_uint(intr->src[0]) == 0) {
             nir_instr_remove(instr);
             progress = true;
+            interleave_depth = false;
             continue;
          }
 
