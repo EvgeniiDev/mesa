@@ -6,8 +6,8 @@ on:
 permissions:
   contents: read
 env:
-  REF: ecddd41b0fb1cedb725615fbf300cd91bce471eb
-  BASE: 7635282d0dbe6d98dd1e6b41aecb4a9b44d0c63c
+  REF: 5e482be0e24895e039f68017b21d0c4c6e8f0999
+  BASE: c20a04d3c05f024aa492df45292e1f0ca46d7081
 jobs:
   picture:
     name: program, software renderer
@@ -76,10 +76,12 @@ jobs:
             cp keep.c $s
             cp keepn.c $n; sed -i '/case nir_intrinsic_load_barycentric_centroid:/{N;/at_sample/d}' $n; changed keepn.c $n; git diff --no-index -U0 keepn.c $n | grep '^-' || true
             t "centroid and interpolateAtSample don't count" multisample-off
-            cp keepn.c $n; v=src/compiler/nir/nir_divergence_analysis.c; cp $v keepv.c; sed -i '/load_api_sample_mask_agx/d' $v; changed keepv.c $v
-            t "NIR doesn't know the API sample mask" multisample-off
+            cp keepn.c $n; t=src/gallium/drivers/aurora/tests/test-agx-viewport-edge.c; sed -i 's/const bool skip = .*/const bool skip = false;/' $t; git diff --stat -- $t
+            t "the viewport's edge with several samples on M6 too" g18g-viewport-edge
             exit $bad
           fi
+          # mesa#4101, or M5 stops at gl_SampleMaskIn with one sample
+          sed -i 's/^   case nir_intrinsic_load_sample_positions_agx:$/&\n   case nir_intrinsic_load_api_sample_mask_agx:/' src/compiler/nir/nir_divergence_analysis.c; git diff --stat
           ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)(libasahi_noop_drm_shim\.so|libEGL[^/]*\.so[.0-9]*|libgallium[^/]*\.so|libgbm\.so[.0-9]*|dri_gbm\.so)$' | sort -u > want.txt
           ninja -C build $(cat want.txt) 2>&1 | tail -1
           dnf install -y -q libglvnd-devel gcc >/dev/null 2>&1 || true
