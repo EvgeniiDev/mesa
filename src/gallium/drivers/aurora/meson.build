@@ -149,7 +149,7 @@ if with_tests
       'aurora-gl-multisample-primitives',
       files('tests/aurora_gl_multisample_primitives.c'),
       include_directories : [inc_include],
-      dependencies : [dep_aurora_egl],
+      dependencies : [dep_aurora_egl, dep_m],
       c_args : [c_msvc_compat_args],
       gnu_symbol_visibility : 'hidden',
     )

@@ -16798,11 +16798,12 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       !(fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_OTHER);
    /* Native1121 psdiscard (Apple M6, verified capture 1121, run 1128): a
     * sample-shaded fragment discarding per sample at 2x/4x on one RGBA8
-    * target without depth is a punch-through triangle draw (PPP 0x02000062
-    * word 1 0x44000200) whose fragment holds class 1 from its first update
-    * and kills/updates each sample with the staging-0/staging-2 movmsk words
-    * (agx_compile.c, AGX_G18_SAMPLE_MASK_SAMPLE). Admit exactly that shape:
-    * every mask update of the program is the per-sample form. */
+    * target without depth is a punch-through draw (PPP 0x02000062 word 1
+    * 0x44000200, captured with triangles) whose fragment holds class 1 from
+    * its first update and kills/updates each sample with the
+    * staging-0/staging-2 movmsk words (agx_compile.c,
+    * AGX_G18_SAMPLE_MASK_SAMPLE). Admit only programs whose mask updates all
+    * have the per-sample form, with any primitive. */
    const bool unrolled_colour_sample_discard =
       unrolled_colour &&
       !fs->b.info.early_fragment_tests &&
