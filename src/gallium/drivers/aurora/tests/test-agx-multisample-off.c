@@ -121,7 +121,7 @@ enum fs {
    FS_ID, /* a color from gl_SampleID */
    FS_ID_ZERO,
    FS_MASK_IN, /* a color from gl_SampleMaskIn[0] */
-   FS_MASK_IN_BIT0,
+   FS_COVERED, /* what gl_SampleMaskIn[0] is with one sample */
    FS_COUNT,
 };
 
@@ -136,8 +136,10 @@ build_fs(enum fs fs)
       value = nir_load_sample_id(&b);
    } else if (fs == FS_MASK_IN) {
       value = nir_load_sample_mask_in(&b);
-   } else if (fs == FS_MASK_IN_BIT0) {
-      value = nir_b2i32(&b, nir_ine_imm(&b, nir_load_sample_mask_in(&b), 0));
+   } else if (fs == FS_COVERED) {
+      value = nir_b2i32(&b, nir_inot(&b, nir_load_helper_invocation(&b, 1)));
+      value = nir_iand(&b, value,
+                       nir_u2u32(&b, nir_load_api_sample_mask_agx(&b)));
    }
 
    nir_def *red = nir_fmul_imm(&b, nir_u2f32(&b, value), 0.0625);

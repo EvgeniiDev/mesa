@@ -270,24 +270,15 @@ drop_sample_mask_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 static bool
-lower_pixel_coverage(nir_builder *b, nir_intrinsic_instr *intr,
-                     UNUSED void *data)
+lower_active_samples_to_all(nir_builder *b, nir_intrinsic_instr *intr,
+                            UNUSED void *data)
 {
-   if (intr->intrinsic == nir_intrinsic_load_active_samples_agx) {
-      b->cursor = nir_before_instr(&intr->instr);
-      nir_def_replace(&intr->def, nir_imm_intN_t(b, 0xff, intr->def.bit_size));
-      return true;
-   }
+   if (intr->intrinsic != nir_intrinsic_load_active_samples_agx)
+      return false;
 
-   if (intr->intrinsic == nir_intrinsic_load_sample_mask_in) {
-      b->cursor = nir_after_instr(&intr->instr);
-      nir_def *covered = nir_ine_imm(b, &intr->def, 0);
-      nir_def_rewrite_uses_after(&intr->def,
-                                 nir_b2iN(b, covered, intr->def.bit_size));
-      return true;
-   }
-
-   return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_intN_t(b, 0xff, intr->def.bit_size));
+   return true;
 }
 
 /*
@@ -313,9 +304,11 @@ agx_nir_lower_multisample_off(nir_shader *shader, bool per_pixel)
    shader->info.fs.uses_discard = discards;
 
    if (per_pixel) {
-      const nir_lower_single_sampled_options options = {0};
-      progress |= nir_shader_intrinsics_pass(shader, lower_pixel_coverage,
-                                             nir_metadata_control_flow, NULL);
+      const nir_lower_single_sampled_options options = {
+         .lower_sample_mask_in = true,
+      };
+      progress |= nir_shader_intrinsics_pass(
+         shader, lower_active_samples_to_all, nir_metadata_control_flow, NULL);
       progress |= nir_lower_single_sampled(shader, &options);
       progress |= shader->info.fs.uses_sample_shading;
       shader->info.fs.uses_sample_shading = false;
