@@ -289,6 +289,17 @@ agx_compile_bg_eot_nir(const struct agx_device *dev, nir_shader *shader,
       return false;
    }
 
+   /* Probe only, never to be merged: print each background and end-of-tile program. */
+   if (getenv("AURORA_PROBE_PROGRAMS")) {
+      fprintf(stderr, "PROGRAM %s samples=%u sample_B=%u layered=%u size=%u main=%u@%u gprs=%u staging=%u ",
+              shader->info.stage == MESA_SHADER_COMPUTE ? "eot" : "bg",
+              tib ? tib->nr_samples : 0, tib ? tib->sample_size_B : 0,
+              tib ? tib->layered : 0, bin->info.binary_size, bin->info.main_size,
+              bin->info.main_offset, bin->info.nr_gprs, bin->info.agx3_staging_halfs);
+      for (unsigned i = 0; i < bin->info.binary_size; i++)
+         fprintf(stderr, "%02x", ((const uint8_t *)bin->binary)[i]);
+      fprintf(stderr, "\n");
+   }
    ralloc_free(shader);
    return true;
 }

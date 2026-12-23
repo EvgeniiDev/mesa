@@ -1599,6 +1599,20 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          if (r.flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES)
             rflags |= DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
          pkt.body.render_flags = rflags;
+         /* Probe only, never to be merged. */
+         if (getenv("AURORA_PROBE_RENDERS"))
+            fprintf(stderr,
+                    "RENDER %ux%u layers=%u samples=%u sample_B=%u tile=%ux%u "
+                    "empty_tiles=%u split_empty=%u flags=%#x zls=%#llx "
+                    "ppp=%#x msctl=%#llx bg=%#x:%08x%08x eot=%#x:%08x%08x\n",
+                    r.width_px, r.height_px, r.layers, r.samples,
+                    r.sample_size_B, r.utile_width_px, r.utile_height_px,
+                    !!(rflags & DRM_AURORA_RENDER_PROCESS_EMPTY_TILES),
+                    !!(rflags & DRM_AURORA_RENDER_SPLIT_EMPTY_TILES), r.flags,
+                    (unsigned long long)r.zls_ctrl, r.ppp_ctrl,
+                    (unsigned long long)r.ppp_multisamplectl, r.bg.usc & 63,
+                    r.bg_rsrc_spec_hi, r.bg.rsrc_spec, r.eot.usc & 63,
+                    r.bg_eot_rsrc_spec_hi, r.eot.rsrc_spec);
 
          pkt.body.bg.usc_offset = r.bg.usc;
          pkt.body.bg.rsrc_spec =

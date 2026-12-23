@@ -28,6 +28,7 @@
 
 #ifndef __OPENCL_VERSION__
 #include <stdbool.h>
+#include <stdlib.h>
 #endif
 
 /* Instruction set. Apple's compiler names these agx2 and agx3, and the low
@@ -1825,6 +1826,11 @@ agx_chip_gen9_color_compression(enum agx_chip chip)
 static inline bool
 agx_chip_uncovered_tile_ms_defect(enum agx_chip chip)
 {
+#ifndef __OPENCL_VERSION__
+   /* Probe only, never to be merged: act as if the hardware were right. */
+   if (getenv("AURORA_PROBE_KEEP_WIDE"))
+      return false;
+#endif
    return agx_chip_info(chip)->quirks & AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT;
 }
 
@@ -1841,6 +1847,11 @@ static inline bool
 agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
                                          unsigned samples)
 {
+#ifndef __OPENCL_VERSION__
+   /* Probe only, never to be merged: keep loaded colours in the tile. */
+   if (getenv("AURORA_PROBE_KEEP_LOADS"))
+      return false;
+#endif
    const unsigned quirks = agx_chip_info(chip)->quirks;
    if (samples == 2 &&
        ((quirks & AGX_QUIRK_RELOAD_2X_CLEAN) ||
