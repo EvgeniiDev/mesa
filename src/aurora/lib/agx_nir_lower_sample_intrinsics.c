@@ -239,3 +239,87 @@ agx_nir_lower_sample_intrinsics_wide(nir_shader *shader,
    return nir_shader_intrinsics_pass(shader, lower, nir_metadata_control_flow,
                                      (void *)&args);
 }
+
+static bool
+drop_sample_mask_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   bool *discards = data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+      *discards = true;
+      return false;
+
+   case nir_intrinsic_store_output:
+      if (nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_SAMPLE_MASK)
+         return false;
+      break;
+
+   case nir_intrinsic_demote_samples:
+      break;
+
+   default:
+      return false;
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_pixel_coverage(nir_builder *b, nir_intrinsic_instr *intr,
+                     UNUSED void *data)
+{
+   if (intr->intrinsic == nir_intrinsic_load_active_samples_agx) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def, nir_imm_intN_t(b, 0xff, intr->def.bit_size));
+      return true;
+   }
+
+   if (intr->intrinsic == nir_intrinsic_load_sample_mask_in) {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *covered = nir_ine_imm(b, &intr->def, 0);
+      nir_def_rewrite_uses_after(&intr->def,
+                                 nir_b2iN(b, covered, intr->def.bit_size));
+      return true;
+   }
+
+   return false;
+}
+
+/*
+ * Lower an OpenGL fragment shader for draws without multisampling
+ * (GL_MULTISAMPLE is off) into a multisampled target. gl_SampleMask is ignored
+ * then. With per_pixel, the shader also runs once for all samples of a pixel,
+ * which look like a single one: gl_SampleID is zero, and gl_SampleMaskIn has
+ * only bit 0.
+ *
+ * It doesn't matter if agx_nir_lower_sample_intrinsics() ran before. But this
+ * has to come before the lowering of discards, because up to there only
+ * gl_SampleMask demotes samples.
+ */
+bool
+agx_nir_lower_multisample_off(nir_shader *shader, bool per_pixel)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+
+   bool discards = false;
+   bool progress = nir_shader_intrinsics_pass(
+      shader, drop_sample_mask_output, nir_metadata_control_flow, &discards);
+   shader->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
+   shader->info.fs.uses_discard = discards;
+
+   if (per_pixel) {
+      const nir_lower_single_sampled_options options = {0};
+      progress |= nir_shader_intrinsics_pass(shader, lower_pixel_coverage,
+                                             nir_metadata_control_flow, NULL);
+      progress |= nir_lower_single_sampled(shader, &options);
+      progress |= shader->info.fs.uses_sample_shading;
+      shader->info.fs.uses_sample_shading = false;
+   }
+
+   return progress;
+}

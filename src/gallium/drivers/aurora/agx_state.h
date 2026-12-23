@@ -433,6 +433,7 @@ struct agx_uncompiled_shader {
       bool writes_clip_distance;
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
+      bool reads_sample_mask_in;
 
       /* Static fullscreen-triangle and fullscreen-quad coverage analysis for
        * inputless vertex shaders:
@@ -1060,7 +1061,10 @@ struct asahi_fs_shader_key {
     * inline_uniforms is set.
     */
    uint32_t inlined_uniforms[MAX_INLINABLE_UNIFORMS];
-   uint8_t nr_samples;
+   uint8_t nr_samples : 7;
+   /* The target has several samples, but the draw is not multisampled, and the
+    * shader would notice (agx_nir_lower_multisample_off). */
+   bool multisample_off : 1;
    bool custom_borders;
    /* G17G: keep colour output g17g_mrt_output - 1 alone, at location 0
     * (agx_g17g_split_mrt). Zero keeps every output. */
