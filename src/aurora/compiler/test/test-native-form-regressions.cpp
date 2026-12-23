@@ -6299,6 +6299,185 @@ TEST(NativeForms, M5TaskPaddedNestedBarrierWaitsForNoPaddingLane)
    }
 }
 
+enum m5_handle_use {
+   M5_HANDLE_IMAGE_STORE,
+   M5_HANDLE_IMAGE_LOAD,
+   M5_HANDLE_IMAGE_ATOMIC,
+   M5_HANDLE_TEXTURE,
+   M5_HANDLE_USES,
+};
+
+/* Use a descriptor at coordinate x and return what it read, or x. */
+static nir_def *
+m5_use_handle(nir_builder *b, enum m5_handle_use use, nir_def *image,
+              nir_def *sampler, nir_def *x)
+{
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *coord = nir_vec4(b, x, zero, zero, zero);
+   switch (use) {
+   case M5_HANDLE_IMAGE_STORE:
+      nir_bindless_image_store(b, image, coord, zero, nir_vec4(b, x, x, x, x),
+                               zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .access = ACCESS_COHERENT,
+                               .src_type = nir_type_uint32);
+      return x;
+   case M5_HANDLE_IMAGE_LOAD:
+      return nir_channel(b, agx_test_bindless_image_load(b, 4, 32, image, coord,
+         zero, zero, GLSL_SAMPLER_DIM_2D, PIPE_FORMAT_R32_UINT, ACCESS_COHERENT,
+         nir_type_uint32), 0);
+   case M5_HANDLE_IMAGE_ATOMIC:
+      return nir_bindless_image_atomic(b, 32, image, coord, zero, x,
+                                       .image_dim = GLSL_SAMPLER_DIM_2D,
+                                       .format = PIPE_FORMAT_R32_UINT,
+                                       .access = ACCESS_COHERENT,
+                                       .atomic_op = nir_atomic_op_iadd);
+   default: {
+      nir_tex_instr *tex = nir_tex_instr_create(b->shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_uint32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                       nir_u2f32(b, nir_vec2(b, x, zero)));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(b, &tex->instr);
+      return nir_channel(b, &tex->def, 0);
+   }
+   }
+}
+
+static void
+m5_workgroup_barrier(nir_builder *b)
+{
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_image);
+}
+
+/* The mask around the API body of a padded workgroup is split at a top-level
+ * barrier, so a descriptor handle made ahead of the barrier no longer
+ * dominates the uses behind it. They need a handle of their own: a phi of
+ * handles names no descriptor (mesa#3700). */
+TEST(NativeForms, M5MeshPaddedBarrierKeepsDescriptorHandles)
+{
+   const struct { unsigned threads, vertices; } sizes[] = {
+      {1, 3}, {16, 32}, {3, 3}, {32, 32}};
+   for (auto size : sizes) {
+      for (unsigned first = 0; first < M5_HANDLE_USES; ++first) {
+         for (unsigned second = 0; second < M5_HANDLE_USES; ++second) {
+            for (bool dynamic : {false, true}) {
+               SCOPED_TRACE(testing::Message()
+                            << size.threads << " invocations, "
+                            << size.vertices << " vertices, uses " << first
+                            << " and " << second << ", dynamic " << dynamic);
+               nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
+                  &agx_nir_options, "mesh handles across a barrier");
+               b.shader->info.workgroup_size[0] = size.threads;
+               b.shader->info.workgroup_size[1] =
+                  b.shader->info.workgroup_size[2] = 1;
+               b.shader->info.mesh.max_vertices_out = size.vertices;
+               b.shader->info.mesh.max_primitives_out = 1;
+               b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+               b.shader->info.io_lowered = true;
+               b.shader->info.outputs_written =
+                  VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES;
+               b.shader->info.per_primitive_outputs =
+                  VARYING_BIT_PRIMITIVE_INDICES;
+
+               nir_def *offset = dynamic
+                  ? nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x2000000))
+                  : nir_imm_int(&b, 64);
+               nir_def *image = agx_test_bindless_image_agx(&b, offset, 2);
+               nir_def *sampler = nir_bindless_sampler_agx(&b,
+                  nir_imm_int(&b, 32), nir_imm_intN_t(&b, 5, 16));
+               nir_def *x = nir_load_local_invocation_index(&b);
+               x = m5_use_handle(&b, (enum m5_handle_use)first, image, sampler, x);
+               m5_workgroup_barrier(&b);
+               x = m5_use_handle(&b, (enum m5_handle_use)second, image, sampler, x);
+               nir_set_vertex_and_primitive_count(&b,
+                  nir_iadd_imm(&b, nir_iand_imm(&b, x, 0), 3),
+                  nir_imm_int(&b, 1), nir_imm_int(&b, 0));
+
+               bool lowered = agx_nir_lower_m5_mesh_triangle_probe(b.shader);
+               EXPECT_TRUE(lowered);
+               if (lowered) {
+                  nir_validate_shader(b.shader, "mesh handles across a barrier");
+                  EXPECT_EQ(b.shader->info.workgroup_size[0], size.vertices);
+                  const struct agx_test_handles n =
+                     agx_test_count_handles(b.shader);
+                  EXPECT_EQ(n.phi_srcs, 0u);
+                  /* One handle still serves an unpadded body. */
+                  if (size.threads == size.vertices) {
+                     EXPECT_EQ(n.count, 2u);
+                  } else {
+                     EXPECT_GE(n.count, 3u);
+                  }
+               }
+               ralloc_free(b.shader);
+            }
+         }
+      }
+   }
+}
+
+/* The same split in a padded task shader, and a launch inside a loop: the
+ * launch ends the invocation, and once that return is a break, a handle made
+ * behind it no longer dominates the code after the loop. */
+TEST(NativeForms, M5TaskKeepsDescriptorHandles)
+{
+   for (unsigned threads : {1u, 2u, 3u, 32u}) {
+      for (unsigned use = 0; use < M5_HANDLE_USES; ++use) {
+         for (bool loop : {false, true}) {
+            SCOPED_TRACE(testing::Message() << threads << " invocations, use "
+                                            << use << ", loop " << loop);
+            nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TASK,
+               &agx_nir_options, "task handles");
+            b.shader->info.workgroup_size[0] = threads;
+            b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+            nir_def *x = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x2000000));
+            nir_def *image, *sampler;
+            auto handles = [&]() {
+               image = agx_test_bindless_image_agx(&b, nir_imm_int(&b, 64), 2);
+               sampler = nir_bindless_sampler_agx(&b, nir_imm_int(&b, 32),
+                                                  nir_imm_intN_t(&b, 5, 16));
+            };
+            if (loop) {
+               nir_loop *l = nir_push_loop(&b);
+               nir_push_if(&b, nir_ieq_imm(&b, nir_load_global(&b, 1, 32,
+                                 nir_imm_int64(&b, 0x2000040)), 7));
+               nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1));
+               nir_jump(&b, nir_jump_halt);
+               nir_pop_if(&b, NULL);
+               handles();
+               x = m5_use_handle(&b, (enum m5_handle_use)use, image, sampler, x);
+               nir_break_if(&b, nir_ult_imm(&b, x, 100));
+               nir_pop_loop(&b, l);
+            } else {
+               handles();
+               x = m5_use_handle(&b, (enum m5_handle_use)use, image, sampler, x);
+               m5_workgroup_barrier(&b);
+            }
+            x = m5_use_handle(&b, (enum m5_handle_use)use, image, sampler, x);
+            nir_launch_mesh_workgroups(&b,
+               nir_vec3(&b, x, nir_imm_int(&b, 1), nir_imm_int(&b, 1)));
+
+            bool lowered = agx_nir_lower_m5_task(b.shader, 0, false);
+            EXPECT_TRUE(lowered);
+            if (lowered) {
+               nir_validate_shader(b.shader, "task handles");
+               EXPECT_EQ(agx_test_count_handles(b.shader).phi_srcs, 0u);
+            }
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 TEST(NativeForms, M5MeshPaddedNestedBarrierWaitsForNoPaddingLane)
 {
    /* 1x1x1024 takes the same path without padding: its barriers still order
@@ -13652,6 +13831,169 @@ TEST(NativeForms, Agx3SrsqrtLegalizationAndG17GComputeCompile)
                   util_dynarray_fini(&bin);
                   ralloc_free(mem);
                }
+            }
+         }
+      }
+   }
+}
+
+/* Clamps and saturates of an absolute value, compiled as a compute and as a
+ * fragment shader for G16G, G17S and G18G. clamp(|x|, 0, 1) is one native
+ * f32add on each of them, sat(|x| + -0.0); G18G refused it (#3671). The other
+ * forms are the ones that reach the packer next to it: a constant or a
+ * register added or multiplied in, the value read as a half, as a uniform, or
+ * computed in the constant program. */
+TEST(AGX3NativeFormRegressions, SaturatedAbsoluteValuesCompileOnEveryAgx3)
+{
+   enum { FULL, WIDENED_HALF, HALF, UNIFORM, CONSTANT_PROGRAM, NUM_SOURCES };
+   static const char *const sources[] = {"full", "widened half", "half",
+                                         "uniform", "constant program"};
+   static const char *const forms[] = {
+      "clamp(|x|)",    "nclamp(|x|)",     "nclamp(-|x|)",
+      "sat(|x| + .5)", "sat(1 - |x|)",    "sat(|x| * 2)",
+      "sat(-|x| * -2)", "sat(|x| + y)",   "sat(y - |x|)",
+      "sat(|x| * y)",  "sat(|x| * y + .5)", "sat(1 - |x| * y)",
+      "sat(|x| * 2 + y)", "sat(y * 2 - |x|)",
+   };
+   const struct {
+      enum agx_chip chip;
+      const agx3_table *table;
+      signed (*length)(const uint8_t *, size_t, const char **);
+   } targets[] = {
+      {AGX_CHIP_G16G, &agx3b_table, agx3b_instr_length},
+      {AGX_CHIP_G17S, &agx3c_table, agx3c_instr_length},
+      {AGX_CHIP_G18G, &agx3d_table, agx3d_instr_length},
+   };
+
+   for (const auto &t : targets) {
+      for (mesa_shader_stage stage :
+           {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
+         for (unsigned source = 0; source < NUM_SOURCES; ++source) {
+            for (unsigned form = 0; form < ARRAY_SIZE(forms); ++form) {
+               SCOPED_TRACE(testing::Message()
+                            << agx_chip_name(t.chip) << " "
+                            << _mesa_shader_stage_to_string(stage) << " "
+                            << sources[source] << " " << forms[form]);
+               nir_builder b = nir_builder_init_simple_shader(
+                  stage, &agx_nir_options, "saturated_abs");
+               nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+               nir_def *index = nir_imm_int(&b, 0);
+               if (stage == MESA_SHADER_COMPUTE) {
+                  b.shader->info.workgroup_size[0] = 32;
+                  b.shader->info.workgroup_size[1] = 1;
+                  b.shader->info.workgroup_size[2] = 1;
+                  index = nir_channel(
+                     &b, nir_load_global_invocation_id(&b, 32), 0);
+               }
+
+               const bool half = source == HALF || source == WIDENED_HALF;
+               nir_def *in[2];
+               for (unsigned i = 0; i < 2; ++i) {
+                  in[i] = _nir_build_load_agx(
+                     &b, 1, half ? 16 : 32, base, nir_iadd_imm(&b, index, i),
+                     {.access = ACCESS_CAN_REORDER, .base = half ? 1 : 2,
+                      .format = half ? PIPE_FORMAT_R16_UINT
+                                     : PIPE_FORMAT_R32_UINT});
+                  if (source == WIDENED_HALF)
+                     in[i] = nir_f2f32(&b, in[i]);
+               }
+               nir_def *x = in[0], *y = in[1];
+               if (source == UNIFORM || source == CONSTANT_PROGRAM)
+                  x = nir_load_preamble(&b, 1, 32, .base = 8);
+
+               const unsigned bits = x->bit_size;
+               auto k = [&](double value) {
+                  return nir_imm_floatN_t(&b, value, bits);
+               };
+               auto clamp = [&](nir_def *value, unsigned math) {
+                  b.fp_math_ctrl = math;
+                  value = nir_fclamp(&b, value, k(0.0), k(1.0));
+                  b.fp_math_ctrl = 0;
+                  return value;
+               };
+               const unsigned nclamp =
+                  nir_fp_preserve_nan | nir_fp_preserve_inf;
+               nir_def *a = nir_fabs(&b, x), *r = NULL;
+               switch (form) {
+               case 0: r = clamp(a, nir_fp_preserve_inf); break;
+               case 1: r = clamp(a, nclamp); break;
+               case 2: r = clamp(nir_fneg(&b, a), nclamp); break;
+               case 3: r = nir_fsat(&b, nir_fadd(&b, a, k(0.5))); break;
+               case 4: r = nir_fsat(&b, nir_fsub(&b, k(1.0), a)); break;
+               case 5: r = nir_fsat(&b, nir_fmul(&b, a, k(2.0))); break;
+               case 6:
+                  r = nir_fsat(&b, nir_fmul(&b, nir_fneg(&b, a), k(-2.0)));
+                  break;
+               case 7: r = nir_fsat(&b, nir_fadd(&b, a, y)); break;
+               case 8: r = nir_fsat(&b, nir_fsub(&b, y, a)); break;
+               case 9: r = nir_fsat(&b, nir_fmul(&b, a, y)); break;
+               case 10: r = nir_fsat(&b, nir_ffma(&b, a, y, k(0.5))); break;
+               case 11:
+                  r = nir_fsat(&b, nir_ffma(&b, nir_fneg(&b, a), y, k(1.0)));
+                  break;
+               case 12: r = nir_fsat(&b, nir_ffma(&b, a, k(2.0), y)); break;
+               case 13:
+                  r = nir_fsat(&b, nir_ffma(&b, y, k(2.0), nir_fneg(&b, a)));
+                  break;
+               }
+               /* A later use of x, as in the shader that found this. */
+               nir_def *later = nir_fmul(&b, x, y);
+               if (bits == 16) {
+                  r = nir_f2f32(&b, r);
+                  later = nir_f2f32(&b, later);
+               }
+
+               agx_shader_key key = {};
+               agx_device_key_set_target(&key.dev, t.chip);
+               key.reserved_preamble = 16;
+               key.no_preamble = source != CONSTANT_PROGRAM;
+               if (stage == MESA_SHADER_COMPUTE) {
+                  _nir_build_store_agx(
+                     &b, nir_vec2(&b, r, later), base, index,
+                     {.access = ACCESS_COHERENT, .base = 2,
+                      .format = PIPE_FORMAT_R32_UINT});
+               } else {
+                  nir_store_local_pixel_agx(
+                     &b,
+                     nir_vec4(&b, r, later, nir_imm_float(&b, 0.0f),
+                              nir_imm_float(&b, 1.0f)),
+                     nir_imm_intN_t(&b, 0xff, 16), nir_undef(&b, 2, 16), 0,
+                     0xf, PIPE_FORMAT_R8_UNORM);
+                  b.shader->info.outputs_written =
+                     BITFIELD64_BIT(FRAG_RESULT_DATA0);
+                  key.fs.nr_samples = 1;
+               }
+
+               if (key.dev.encoding == AGX_ISA_ENCODING_AGX3B)
+                  agx_preprocess_nir_g17p(b.shader);
+               else
+                  agx_preprocess_nir_m5_chip(b.shader, t.chip);
+               agx_shader_part part = {};
+               const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+               EXPECT_TRUE(ok) << agx3_last_pack_refusal();
+
+               if (ok && source == FULL && form < 2) {
+                  const uint8_t *code = (const uint8_t *)part.binary;
+                  unsigned native = 0;
+                  for (unsigned off = 0; off < part.info.main_size;) {
+                     const int len = t.length(
+                        code + off, part.info.main_size - off, NULL);
+                     ASSERT_GT(len, 0) << "at " << off;
+                     uint64_t f[AGX3_MAX_FIELDS] = {};
+                     if (agx3_decode(t.table, code + off, len, AGX3_MN_f32add,
+                                     f) >= 0 && f[14]) {
+                        const bool second = f[42] == 1;
+                        EXPECT_EQ(f[second ? 30 : 47], 1u);
+                        EXPECT_EQ(f[second ? 31 : 48], 0u);
+                        EXPECT_EQ(f[second ? 34 : 17], 0x80u);
+                        ++native;
+                     }
+                     off += len;
+                  }
+                  EXPECT_EQ(native, 1u);
+               }
+               free(part.binary);
+               ralloc_free(b.shader);
             }
          }
       }

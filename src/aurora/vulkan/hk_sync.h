@@ -164,6 +164,23 @@ enum hk_sync_kind {
 
 #define HK_SYNC_NUM_KINDS 12
 
+/* The graphics stages in the order of the pipeline, as coarse as a dependency
+ * chain through them is tracked (hk_cs::pending_gfx_chain). A second scope
+ * includes all logically later stages and a first scope all logically earlier
+ * ones, so a barrier continues a chain if its latest source stage is the
+ * earliest stage the chain has reached, or a later one. */
+enum hk_sync_gfx_stage {
+   HK_SYNC_GFX_STAGE_NONE = 0,
+   /* Indirect draw parameters and conditional rendering. */
+   HK_SYNC_GFX_STAGE_INDIRECT,
+   /* Index and vertex attribute fetch. */
+   HK_SYNC_GFX_STAGE_VERTEX_INPUT,
+   /* Vertex to mesh shaders, and transform feedback. */
+   HK_SYNC_GFX_STAGE_PRE_RASTER,
+   /* Fragment work and attachment accesses. */
+   HK_SYNC_GFX_STAGE_FRAGMENT,
+};
+
 static inline uint16_t
 hk_sync_with_xfer_mem(uint16_t kind, bool is_vdm)
 {
@@ -207,6 +224,20 @@ hk_sync_full_kinds(uint16_t kinds)
                   HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_VB |
                   HK_SYNC_GFX_VTX_UBO
              : kinds;
+}
+
+/* The classes whose carried requirements a dependency on the kinds in prior
+ * takes over. What earlier command buffers made work of those kinds wait for
+ * comes before this dependency's first scope, so it comes before its second
+ * scope too, whether or not such work was recorded in between: COPY ->
+ * FRAGMENT at the end of one command buffer and FRAGMENT -> COPY at the start
+ * of the next order the two copies. barrier_source_dependencies_from_req()
+ * does the same within a command buffer. Timestamps and query resets are in
+ * no pipeline barrier's scope and start no chain. */
+static inline uint16_t
+hk_sync_chain_kinds(uint16_t prior)
+{
+   return hk_sync_full_kinds(prior & ~(HK_SYNC_STAMP | HK_SYNC_QRESET));
 }
 
 /* Subqueue index: 0 render (VDM), 1 compute (CDM). */
@@ -1380,6 +1411,17 @@ void hk_sync_dependency_kinds(const VkDependencyInfo *info, bool image_class,
  * stage in its destination scope. */
 bool hk_sync_dependency_has_host_access(const VkDependencyInfo *info);
 
+/* Whether a memory or buffer barrier of the dependency continues the chain of
+ * cs, an open compute stream (hk_cs::pending_gfx_chain), to compute work that
+ * may read memory other than through shader loads, such as descriptor buffers.
+ * Ask before hk_sync_note_gfx_chain() for the same dependency. */
+bool hk_sync_dependency_chains_cdm_fetch(const struct hk_cs *cs,
+                                         const VkDependencyInfo *info);
+
+/* Record the graphics stages that the dependency makes wait for writes which
+ * cs, an open compute stream or NULL, has yet to flush. */
+void hk_sync_note_gfx_chain(struct hk_cs *cs, const VkDependencyInfo *info);
+
 /* The first synchronization scopes, as kinds, of the barriers of a dependency
  * that perform a device-to-host domain operation. Zero when none does, or
  * when their first scopes hold no device work. */
@@ -1771,6 +1813,12 @@ bool hk_sync_resolve_submit(struct hk_queue *queue,
  * hk_sync_cmd_kinds() for those after it in the submission. A driver-added
  * flush opening the payload (first_cdm_is_flush) is not counted. */
 uint16_t hk_sync_queue_kinds(const struct hk_sync_queue *q, unsigned sq);
+
+/* The classes whose requirement carried on subqueue sq goes beyond the one
+ * that compute and transfer streams of the next submission both take anyway.
+ * Only through these does a chain (hk_sync_chain_kinds()) add a wait to such a
+ * stream. */
+uint16_t hk_sync_queue_carried(const struct hk_sync_queue *q, unsigned sq);
 
 /* The barrier fields of the compute command that ends a submission with the
  * host flush its command buffers deferred (hk_sync_defer_host_flush()),

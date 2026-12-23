@@ -65,7 +65,6 @@ static const struct debug_named_value agx_debug_options[] = {
    {"nosched",   AGX_DBG_NOSCHED,   "Do not schedule the shader"},
    {"spill",     AGX_DBG_SPILL,     "Spill (almost) everything"},
    {"nopromote", AGX_DBG_NOPROMOTE, "Do not promote constants to uniforms"},
-   {"latecov",   AGX_DBG_LATECOV,   "Keep G17P coverage updates at the end of the fragment"},
    {"refuse",    AGX_DBG_REFUSE,    "Name refused instructions, without dumping shaders"},
    {"nocmatk",   AGX_DBG_NOCMATK,   "Keep K in order in 16x16 cooperative matrix A and B operands"},
    DEBUG_NAMED_VALUE_END
@@ -12849,15 +12848,18 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    struct agx_cycle_estimate cycles = agx_estimate_cycles(ctx);
    uint32_t old_preamble_inst = stats->preamble_inst;
 
+   /* The count the shader is launched with. ctx->max_reg is the last index. */
+   const unsigned nr_gprs = ctx->out->nr_gprs;
+
    *stats = (struct agx2_stats){
       .alu = cycles.alu,
       .fscib = cycles.f_scib,
       .ic = cycles.ic,
       .code_size = binary->size,
-      .gprs = ctx->max_reg,
+      .gprs = nr_gprs,
       .uniforms = ctx->out->push_count,
       .scratch = ctx->scratch_size_B,
-      .threads = agx_occupancy_for_register_count(ctx->max_reg).max_threads,
+      .threads = agx_occupancy_for_register_count(nr_gprs).max_threads,
       .loops = ctx->loop_count,
       .preamble_inst = old_preamble_inst,
       .loop_immediates = ctx->loop_immediates,
@@ -22764,6 +22766,57 @@ agx_save_sched_snapshot(struct agx_pre_ilp_snapshot *snap,
    slot->key = *ctx->key;
 }
 
+/* On AGX3 an interlock belongs to the pixel transaction, which
+ * agx3_pack_binary.c opens once, at the first colour wait, and closes at the
+ * end of the program. Inside control flow, that wait would leave out the
+ * fragments that take another path: SPIR-V may begin the interlock in each arm
+ * of an if, and agx_fast_link() relies on every path having opened the
+ * transaction. Begin the interlock ahead of the outermost if or loop around
+ * the first colour wait instead, which only lengthens the critical section.
+ * agx_wait_pixel_mask() then finds the classes held at every later wait.
+ */
+static void
+agx_nir_begin_interlock_uniformly(nir_function_impl *impl)
+{
+   nir_block *first = NULL;
+   bool interlock = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_begin_invocation_interlock:
+            interlock = true;
+            break;
+         case nir_intrinsic_load_local_pixel_agx:
+         case nir_intrinsic_store_local_pixel_agx:
+         case nir_intrinsic_load_sample_groups_agx:
+            break;
+         default:
+            continue;
+         }
+
+         if (!first)
+            first = block;
+      }
+   }
+
+   if (!interlock)
+      return;
+
+   nir_cf_node *node = &first->cf_node;
+   while (node->parent->type != nir_cf_node_function)
+      node = node->parent;
+
+   if (node->type == nir_cf_node_block)
+      return;
+
+   nir_builder b = nir_builder_at(nir_before_cf_node(node));
+   nir_begin_invocation_interlock(&b);
+}
+
 static bool
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
@@ -22923,6 +22976,9 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    /* AGX3 uniform control-flow hints need divergence metadata for this final
     * IR. AGX2 keeps upstream's conservative hints. */
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2) {
+      if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
+         agx_nir_begin_interlock_uniformly(impl);
+
       nir_divergence_analysis(nir);
       nir_metadata_require(impl,
                            nir_metadata_dominance | nir_metadata_block_index);
@@ -28525,9 +28581,8 @@ agx_assert_preoptimized_epilog_invariants(const nir_shader *nir)
 static bool
 agx3_native_f2bf(const nir_shader *nir, const struct agx_shader_key *key)
 {
-   /* Verified on AGX3C (M5) and AGX3D (G18G) silicon; keep AGX3B (M4) on
-    * software RTNE until verified on M4 hardware. */
-   if (key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
+   /* AGX2 has no bf16 destination type. */
+   if (!agx_isa_is_agx3(key->dev.encoding))
       return false;
    /* Hardware f32 -> bf16 flushes FP32 subnormal inputs to signed zero; keep
     * software RTNE when the shader asks for FP32 denorm preservation. */
@@ -32117,14 +32172,14 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
 
    if (is_agx3) {
       if (agx3_native_f2bf(nir, key)) {
-         /* AGX3C (M5 and G18G) executes f32 -> bf16 directly via f32add with
+         /* AGX3 executes f32 -> bf16 directly via f32add with
           * dest_type = 4 (bf16) and src1 = -0.0. Keep f2bf native for
           * agx_emit_alu() and optimizer fusion; lower only bf2f (zero-pad
           * low half). */
          NIR_PASS(_, nir, agx_nir_lower_bf2f);
       } else if (!pre_preamble_optimized) {
-         /* AGX3B or FP32 DenormPreserve: f2bf rounds to nearest even
-          * in software; the shared lowering handles exact bf2f widening. */
+         /* FP32 DenormPreserve: f2bf rounds to nearest even in software;
+          * the shared lowering handles exact bf2f widening. */
          NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
       }
 

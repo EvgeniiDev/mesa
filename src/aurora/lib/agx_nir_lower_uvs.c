@@ -255,6 +255,13 @@ gather_components(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return false;
 }
 
+void
+agx_nir_link_unread_distances(nir_shader *s, uint64_t fs_inputs_read)
+{
+   s->info.perspective_varyings |=
+      AGX_DISTANCE_SLOTS & ~fs_inputs_read & ~s->info.linear_varyings;
+}
+
 /* Count the same slot extents as UVS lowering, before scalarization. */
 unsigned
 agx_nir_user_words(nir_shader *s)
@@ -412,19 +419,24 @@ agx_assign_uvs(struct agx_varyings_vs *varyings,
 {
    *varyings = (struct agx_varyings_vs){0};
 
-   /* Layer/viewport are always flat-shaded. Of the other special varyings
+   /* Layer, viewport and primitive ID are always flat-shaded. Of the others,
     * only the legacy GL ones can be: glShadeModel(GL_FLAT) makes the
     * colours flat (the state tracker lowers it to flat COL0/COL1 inputs),
     * and compatibility GLSL may redeclare them, the back colours, fog or the
     * texture coordinates flat. Counting such a slot as smooth gives a VARYING
     * COUNTS word that disagrees with its flat CF binding, which the HAL300
-    * single-mode varying record cannot express. Position, point size and
-    * clip/cull distances are never flat. */
-   flat_mask &= BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) |
+    * single-mode varying record cannot express. Position and point size are
+    * never flat.
+    *
+    * SPIR-V can decorate clip and cull distances Flat. The clipper copies a
+    * flat word of the provoking vertex to each vertex that it makes, but
+    * interpolates a smooth one, which for a clip distance gives 0 there. */
+   flat_mask &= AGX_DISTANCE_SLOTS | BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) |
                 BITFIELD64_RANGE(VARYING_SLOT_COL0,
                                  VARYING_SLOT_TEX7 - VARYING_SLOT_COL0 + 1) |
                 VARYING_BIT_BFC0 | VARYING_BIT_BFC1;
-   flat_mask |= VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT;
+   flat_mask |=
+      VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_ID;
    if (layout->mesh_primitive_page)
       flat_mask |= BITFIELD64_BIT(AGX_MESH_PRIMITIVE_PAGE_SLOT);
 

@@ -2937,8 +2937,9 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           * commands recorded before it (hk_cdm_alias_scope()), or through
           * another device's, process's or API's mapping of the same pages,
           * which Vulkan orders after this work only at a submission
-          * boundary. Submit packing keeps the scope only at a packet's end
-          * while no resource may alias. The end of a G17P command already
+          * boundary. Submit packing keeps the scope at a packet's end, and
+          * between two members unless both use only the memory's own address
+          * (hk_pack_runs()). The end of a G17P command already
           * publishes its writes to every address (bt xsub with the second
           * address created while the writer runs reads exact), so G17P
           * streams end with their own records. */
@@ -3839,6 +3840,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (!defer_att)
       hk_cdm_flush_deferred_att(cmd, cs);
    const bool alias_scope = hk_cmd_alias_scope(cmd);
+   /* A chain such as COPY -> FRAGMENT then FRAGMENT -> COMPUTE starts at this
+    * stream even though its last barrier names only graphics stages. Shaders
+    * that use only buffers may skip a flush the stream still owes, but the
+    * fetch of their descriptors may not. */
+   const bool chains_fetch =
+      hk_sync_dependency_chains_cdm_fetch(cs, pDependencyInfo);
    const bool gfx_open = cmd->current_cs.gfx ||
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
@@ -3932,8 +3939,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_dependency_is_compute_stream_ssbo_ex(pDependencyInfo,
                                               ssbo_barrier_flags);
    const bool weak_only =
-      HK_PERF(dev, WEAKBARRIER) || no_cache_flush || pure_ssbo_weak ||
-      disjoint_fs2cs_att_only;
+      no_cache_flush || pure_ssbo_weak || disjoint_fs2cs_att_only;
    const bool weak_scope_ok =
       disjoint_fs2cs_att_only
          ? true
@@ -3941,12 +3947,15 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          ? ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
                           (fs2cs_stream ? HK_SYNC_GFX : 0))) &&
             dst_kinds && !xfer_forgets_to_gfx)
-      : pure_ssbo_weak
-         ? ((src_kinds & HK_SYNC_COMPUTE) && (dst_kinds & HK_SYNC_COMPUTE))
-         : (src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
-            dst_kinds && !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
-            !hk_sync_xfer_pending(&cmd->sync));
+         : ((src_kinds & HK_SYNC_COMPUTE) && (dst_kinds & HK_SYNC_COMPUTE));
    const bool weak_alias_ok = !alias_scope || no_cache_flush;
+   /* Copies and fills that reach their memory through its only address see
+    * each other's writes without memory scope, whatever else is mapped at a
+    * second one. That holds for a dependency whose scopes are all transfers
+    * and a stream in which nothing else awaits a memory-scoped flush. */
+   const bool one_address_xfer =
+      cs && cs->one_address_cmds == cs->stats.cmds &&
+      hk_copy_pending_barrier_keeps(pDependencyInfo);
    if (defer_att) {
       /* No record and no change to what the next launch may overlap: the next
        * pass, launch or dependency decides (hk_cdm_defer_att_barrier()). */
@@ -3964,13 +3973,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * flush when the barrier is execution-only/WAR, a pure compute-stream
        * SSBO barrier (on chips with AGX_CAP_CDM_PURE_SSBO_WEAK, no prior image
        * accesses or buffer-only barrier with no live linear shader images, and
-       * no VA aliasing), or when testing ordering-only compute barriers. Pure
-       * execution/WAR barriers have no write availability or read visibility
-       * accesses even under VA aliasing, so they need neither memory scope now
-       * nor a later alias patch site. */
+       * no VA aliasing). Pure execution/WAR barriers have no write availability
+       * or read visibility accesses even under VA aliasing, so they need
+       * neither memory scope now nor a later alias patch site. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-      if (pure_ssbo_weak && !no_cache_flush && !HK_PERF(dev, WEAKBARRIER) &&
+      if (pure_ssbo_weak && !no_cache_flush &&
           cs->current == cs->weak_barrier_end) {
          cs->pending_ssbo_barrier_end = cs->current;
          cs->pending_ssbo_image_flush = true;
@@ -4037,7 +4045,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs->pending_xfer_visibility_flush = true;
    } else if (cs && cs->has_unflushed_xfer_write &&
               !cmd->state.cs.cdm_stream_has_images &&
-              agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
+              agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+              (!alias_scope || one_address_xfer) &&
               !HK_PERF(dev, FULLCDMBARRIER) &&
               hk_cdm_flush_recorded(dev) && !init && !gfx_open &&
               !cmd->state.as_build_recording && !cs->as_build &&
@@ -4052,14 +4061,20 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * coherent global-store transfers and pure-SSBO compute consumers see
        * ordered, coherent memory while arming pending_xfer_requires_global_store
        * so PBE, image, texel, RT, indirect-arg, or stream-end consumers
-       * materialize the strong cache flush. */
+       * materialize the strong cache flush. Where memory may have a second
+       * address, only transfers that use no other address stay deferred
+       * (pending_xfer_one_address): everything else, and the end of the
+       * stream, takes the memory-scoped flush. The record is then no patch
+       * site, which would turn it into that flush at submission. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
          cs->pending_xfer_visibility_flush = true;
          cs->pending_xfer_requires_global_store = true;
+         cs->pending_xfer_one_address |= alias_scope;
       }
-      hk_cdm_note_alias_site(cmd, cs);
+      if (!alias_scope)
+         hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && agx_cdm_ordering_memory_scope(&dev->dev) &&
               src_kinds == HK_SYNC_COMPUTE && dst_kinds &&
               !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
@@ -4076,8 +4091,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
    } else if (cs &&
-              (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
-                            (fs2cs_stream ? HK_SYNC_GFX : 0))) &&
+              ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
+                             (fs2cs_stream ? HK_SYNC_GFX : 0))) ||
+               chains_fetch) &&
               dst_kinds) {
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
@@ -4095,6 +4111,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                  hk_sync_image_class(cmd));
+   hk_sync_note_gfx_chain(cs, pDependencyInfo);
+
    /* The dependency was dealt with in the stream above: it is flushed or
     * pending_att_flush stands for it. */
    if (cs && cs == cmd->current_cs.cs &&
@@ -5427,27 +5445,24 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
             b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1;
          const bool clip_slot = b->slot == VARYING_SLOT_CLIP_DIST0 ||
                                 b->slot == VARYING_SLOT_CLIP_DIST1;
-         /* gl_PrimitiveID that no vertex shader writes is not a UVS word at
-          * all: agx_link_varyings_vs_fs() gives its binding
+         /* gl_PrimitiveID that the hardware vertex program does not write is
+          * not a UVS word at all: agx_link_varyings_vs_fs() gives its binding
           * AGX_COEFFICIENT_SOURCE_PRIMITIVE_ID and asks the VDM to generate
           * the value, which hk_flush_dynamic_state() already plumbs through
           * generate_primitive_id. Admit it as a system coefficient beside
           * FragCoord Z and 1/W -- scalar, flat, and indexing no vertex
-          * output. A VS-written gl_PrimitiveID would take the ordinary user
-          * word path instead and stays refused, having no witness. A mesh
-          * shader's per-primitive gl_PrimitiveID is a flat user word of the
-          * primitive's private vertices (agx_m5_mesh_gather_varyings) and
-          * links like any other user word below. */
-         const bool mesh_primitive_id =
-            ((mesh && vs->info.stage == MESA_SHADER_MESH) ||
-             gfx->conservative_gs != NULL) &&
-            b->slot == VARYING_SLOT_PRIMITIVE_ID &&
-            gfx->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID] &&
-            b->count == 1 && b->offset == 0 && !b->smooth && !b->perspective;
-         if (b->slot == VARYING_SLOT_PRIMITIVE_ID && !mesh_primitive_id) {
-            if (gfx->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID] ||
-                b->count != 1 || b->offset != 0 || b->smooth || b->perspective)
-               return false;
+          * output.
+          *
+          * One that it writes is a flat user word and links like any other
+          * below. Mesh shaders write one, and so do geometry shaders: the
+          * application's, and those that the driver adds, which pass on the
+          * patch index from the evaluation shader (poly_nir_lower_tes()). */
+         const bool primitive_id = b->slot == VARYING_SLOT_PRIMITIVE_ID;
+         if (primitive_id &&
+             (b->count != 1 || b->offset != 0 || b->smooth || b->perspective))
+            return false;
+         if (primitive_id &&
+             !gfx->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID]) {
             ++user_bindings;
             next_cf += b->count;
             continue;
@@ -5515,7 +5530,7 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
          const bool stipple_slot =
             b->slot == AGX_LINE_STIPPLE_SLOT && b->offset == 0 &&
             b->count == 2 && !b->smooth && !b->perspective;
-         const bool user_slot = primitive_page || mesh_primitive_id ||
+         const bool user_slot = primitive_page || primitive_id ||
                                 stipple_slot ||
                                 (b->slot >= VARYING_SLOT_VAR0 &&
                                  b->slot <= VARYING_SLOT_VAR31) ||
