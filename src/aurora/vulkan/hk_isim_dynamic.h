@@ -258,7 +258,8 @@ isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
          if (!vertex || op->offset || op->count != 2)
             return false;
       } else if (op->binding == ISIM_LOAD_MESH_GRID) {
-         if (!vertex || op->offset || op->count != 4)
+         if (!vertex || (op->offset && op->offset != ISIM_MESH_GRID_THREADS) ||
+             op->count != 4)
             return false;
       } else if (op->binding == ISIM_LOAD_BLEND_CONSTANT) {
          /* The four blend-colour floats, filled at draw time. */
@@ -546,8 +547,8 @@ isim_decode_pixel(struct isim_recipe *out, const uint8_t *p, size_t n)
  * written (tests/metal/native/dynamic.py release_ok()): gate bit 9; from bit
  * 2, two bits per colour partition (isim_colour_partitions), which the
  * loader releases unless a written slot owns it; bits 0-1 for coverage (bit 0
- * clear: sample mask; bit 1 is clear only in 0x2f0). 0 is a recipe with no
- * fragment. */
+ * clear: sample mask; both clear: isim_keeps_class_1(), and the fragment
+ * orders a colour). 0 is a recipe with no fragment. */
 static bool
 isim_release_ok(unsigned written, unsigned release)
 {
@@ -564,7 +565,7 @@ isim_release_ok(unsigned written, unsigned release)
    }
    return !(release & ~0x2ffu) && (release & 0x200) &&
           (release & 0xfc) == (0xfc ^ colours) &&
-          ((release & 3) >= 2 || release == 0x2f0);
+          ((release & 3) >= 2 || (!(release & 3) && colours));
 }
 
 /* Record SAMPLING: per stage, vertex then fragment, u16 compare, u16 one_d,
@@ -669,14 +670,23 @@ isim_validate_arguments(const struct isim_recipe *r)
 }
 
 /* Record IMAGES (ISR2.md, tests/metal/native/images.py): u8 version 1, u32
- * the fragment's written textures as Metal slots. */
+ * the fragment's written textures as Metal slots. Version 2, where one is no
+ * 2D (or 1D) texture: then u32 those written as an array, u32 as a cube, u32
+ * as a 3D texture. */
 static bool
 isim_decode_images(struct isim_recipe *out, const uint8_t *p, size_t n)
 {
-   if (n != 5 || p[0] != 1)
+   if (!(n == 5 && p[0] == 1) && !(n == 17 && p[0] == 2))
       return false;
    out->images = isim_u32(p + 1);
-   return out->images != 0;
+   if (n == 5)
+      return out->images != 0;
+   out->images_layered = isim_u32(p + 5);
+   out->images_cube = isim_u32(p + 9);
+   out->images_volume = isim_u32(p + 13);
+   const uint32_t flat = out->images_layered | out->images_cube;
+   return (flat | out->images_volume) && !((flat | out->images_volume) & ~out->images) &&
+          !(flat & out->images_volume);
 }
 
 /* The fragment names its image table (pointer 50) exactly when record
@@ -739,14 +749,14 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
        !isim_validate_images(r))
       return false;
    /* 1, 2, 4 or 8 samples (record PIXEL); depth and stencil formats were
-    * checked by isim_decode_depth. Fragment flags need a fragment, and a
-    * depth, stencil or coverage update owns pixel class 1, so the loader
-    * must not release it. */
+    * checked by isim_decode_depth. Every flag but the vertex stage's needs a
+    * fragment, and a depth, stencil or coverage update owns pixel class 1, so
+    * the loader must not release it. */
    if ((r->samples != 1 && r->samples != 2 && r->samples != 4 && r->samples != 8) ||
        (r->flags & ~(ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_BLEND_CONSTANT |
                      ISIM_RECIPE_WRITES_MEMORY | ISIM_RECIPE_EARLY_TESTS |
-                     ISIM_RECIPE_OWNS_PIXEL)) ||
-       (r->flags && !isim_recipe_fragment(r)) ||
+                     ISIM_RECIPE_OWNS_PIXEL | ISIM_RECIPE_VERTEX_WRITES_MEMORY)) ||
+       ((r->flags & ~ISIM_RECIPE_VERTEX_WRITES_MEMORY) && !isim_recipe_fragment(r)) ||
        /* Early tests belong to a storing fragment, and only one that keeps
         * the depth it is given (depth mode UNCHANGED). */
        ((r->flags & ISIM_RECIPE_EARLY_TESTS) &&
@@ -756,15 +766,16 @@ isim_validate_recipe(const struct isim_recipe *r, bool legacy)
         (r->release & 1)))
       return false;
    /* The loader of a fragment that owns every class releases none. The
-    * fragment owns class 0 as well, so its tests run late
-    * (writes_sample_mask): it takes no EARLY_TESTS, which asks for them
-    * before its stores. */
+    * fragment owns class 0 as well (writes_sample_mask), but the depth mode
+    * says where its tests run, as for one that owns fewer: with EARLY_TESTS
+    * the mode is that of the same fragment without stores
+    * (agx_ppp_fragment_depth_mode()). A tile function has no tests. */
    if (owned)
       return !r->release &&
              (r->classes || (r->imageblock_B && r->tile) ||
               /* A tile function that only copies tile memory out. */
               (r->tile && (r->flags & ISIM_RECIPE_WRITES_MEMORY))) &&
-             !(r->flags & ISIM_RECIPE_EARLY_TESTS);
+             !(r->tile && (r->flags & ISIM_RECIPE_EARLY_TESTS));
    /* Tile memory: a fragment that stores colour may order other partitions
     * than its written slots (read-only [[color(n)]], raster order groups);
     * any release whose loader Borealis can reproduce is accepted. */
@@ -849,6 +860,7 @@ enum isim_dispatch_version {
 enum isim_dispatch_flag {
    ISIM_DISPATCH_MATCHES_TILE = 1, /* threadgroupSizeMatchesTileSize */
    ISIM_DISPATCH_HELPER = 2,       /* isim_recipe::tile_helper */
+   ISIM_DISPATCH_LAYERED = 4,      /* isim_recipe::tile_layered */
 };
 
 /* Record FUNCTIONS (ISR2.md, ftab.render_record): u8 version 1, u8 stage 1,
@@ -891,7 +903,8 @@ isim_decode_functions_record(struct isim_recipe *out, const uint8_t *p, size_t n
       return false;
    for (unsigned i = 0; i < f->ptr_count; i++) {
       f->bindings[i] = p[at + i];
-      if (f->bindings[i] != 255 && f->bindings[i] >= out->buffers)
+      if (f->bindings[i] != 255 && f->bindings[i] != ISIM_LOAD_DEPTH_RANGE &&
+          f->bindings[i] >= out->buffers)
          return false;
    }
    const unsigned end = f->ptr_base + 4u * f->ptr_count;
@@ -990,16 +1003,18 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
          out.imageblock_B = ok ? p[0] : 0;
          break;
       case ISIM_RECORD_DISPATCH:
-         /* A helper is always a strip that matches the tile. */
+         /* A helper always matches the tile. */
          ok = n == 2 &&
               (p[0] == ISIM_DISPATCH_TRIANGLE || p[0] == ISIM_DISPATCH_STRIP) &&
-              (!(p[1] & ~(unsigned)ISIM_DISPATCH_MATCHES_TILE) ||
-               (p[0] == ISIM_DISPATCH_STRIP &&
-                p[1] == (ISIM_DISPATCH_MATCHES_TILE | ISIM_DISPATCH_HELPER)));
+              !(p[1] & ~(ISIM_DISPATCH_MATCHES_TILE | ISIM_DISPATCH_HELPER |
+                         ISIM_DISPATCH_LAYERED)) &&
+              (!(p[1] & ISIM_DISPATCH_HELPER) ||
+               (p[1] & ISIM_DISPATCH_MATCHES_TILE));
          out.tile_strip = ok && p[0] == ISIM_DISPATCH_STRIP;
          out.tile = ok;
          out.tile_matches = ok && (p[1] & ISIM_DISPATCH_MATCHES_TILE);
          out.tile_helper = ok && (p[1] & ISIM_DISPATCH_HELPER);
+         out.tile_layered = ok && (p[1] & ISIM_DISPATCH_LAYERED);
          break;
       case ISIM_RECORD_SAMPLING: ok = isim_decode_sampling(&out, p, n); break;
       case ISIM_RECORD_IMAGES: ok = isim_decode_images(&out, p, n); break;
@@ -1050,11 +1065,17 @@ isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
    /* A post-tessellation program has no vertex ID: no VERTEX record. */
    if (out.tess && out.vertex_size)
       return false;
-   /* A tile function runs as a single-sampled fragment that owns its pixels
-    * (tile.py own_pixels) behind a vertex program that fetches nothing. */
-   if (out.tile && (out.tess || out.vertex_size || out.samples != 1 ||
+   /* A tile function runs as a fragment that owns its pixels (tile.py
+    * own_pixels) behind a vertex program that fetches nothing. The two
+    * triangles of a strip share the pixels of its diagonal, with some of the
+    * samples each, and would run the function twice in them: with several
+    * samples a pixel it is the triangle that covers the pass, for a helper
+    * too, which is a strip otherwise. */
+   if (out.tile && (out.tess || out.vertex_size ||
+                    (out.samples != 1 && out.tile_strip) ||
+                    (out.samples == 1 && out.tile_helper && !out.tile_strip) ||
                     !out.rt_count || !(out.flags & ISIM_RECIPE_OWNS_PIXEL) ||
-                    (out.flags & ISIM_RECIPE_ZS_FLAGS)))
+                    (out.flags & (ISIM_RECIPE_ZS_FLAGS | ISIM_RECIPE_VERTEX_WRITES_MEMORY))))
       return false;
    if (out.imageblock_B && (legacy || !isim_block_recipe_ok(&out)))
       return false;

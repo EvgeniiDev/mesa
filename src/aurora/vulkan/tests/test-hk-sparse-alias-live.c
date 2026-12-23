@@ -11,8 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "aurora/lib/agx_device_aurora.h"
-
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -499,42 +497,9 @@ test_failed_vm_bind_fails_safe(void)
    destroy_test_device(dev);
 }
 
-/* Only a sparse residency buffer whose unbound pages are left unmapped drops
- * stores. Without soft faults, or on a chip that takes them on drm/aurora
- * alone and runs elsewhere, the scratch page takes those stores. */
-static void
-test_drops_unbound_stores(void)
-{
-   struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
-   struct hk_device *dev = make_test_device(&fill, &zero);
-   struct agx_aurora_v2_state aurora = {0};
-   struct agx_va va = {.addr = UINT64_C(0x4000000000), .size_B = AIL_PAGESIZE};
-   struct hk_buffer buf = {.va = &va};
-
-   assert(!hk_buffer_drops_unbound_stores(dev, &buf));
-   buf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
-   assert(!hk_buffer_drops_unbound_stores(dev, &buf));
-   buf.vk.create_flags |= VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
-   assert(hk_buffer_drops_unbound_stores(dev, &buf));
-
-   dev->dev.params.features = 0;
-   assert(!hk_buffer_drops_unbound_stores(dev, &buf));
-   dev->dev.params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
-
-   dev->dev.chip = AGX_CHIP_G15S;
-   assert(!hk_buffer_drops_unbound_stores(dev, &buf));
-   dev->dev.aurora_v2 = &aurora;
-   assert(hk_buffer_drops_unbound_stores(dev, &buf));
-
-   buf.va = NULL;
-   assert(!hk_buffer_drops_unbound_stores(dev, &buf));
-   destroy_test_device(dev);
-}
-
 int
 main(void)
 {
-   test_drops_unbound_stores();
    test_single_va_routing_ro_shadow_skip_and_canonical_sparse();
    test_concurrent_unbind_holds_alias_live_until_all_complete();
    test_direct_mix_active_zero_cleanup_and_freed_handle_reuse();

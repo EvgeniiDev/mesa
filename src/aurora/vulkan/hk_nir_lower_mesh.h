@@ -32,6 +32,35 @@ hk_mesh_launch_rows(uint32_t x)
    return (per / slices) * slices;
 }
 
+/* Software task stage: a task's children go out in rows of as many as the
+ * largest task has, at most this many (hk_task_rows() in hk_shader.c). */
+#define HK_TASK_CHILD_ROW 32768
+
+/* The tasks of a software task draw whose rows its launches hold, when the
+ * largest of them has max_children children. The later ones launch none. */
+static inline uint32_t
+hk_task_launched(uint32_t max_children, uint32_t tasks)
+{
+   if (!max_children)
+      return tasks;
+   const uint32_t x =
+      max_children < HK_TASK_CHILD_ROW ? max_children : HK_TASK_CHILD_ROW;
+   const uint32_t task_rows = (max_children - 1) / HK_TASK_CHILD_ROW + 1;
+   const uint32_t held =
+      hk_mesh_launch_rows(x) * HK_MESH_LAUNCHES_MAX / task_rows;
+   return tasks < held ? tasks : held;
+}
+
+/* The most bytes of a known task grid's entries that the recording allocates
+ * (hk_upload_task_record()); more come from the geometry heap. */
+#define HK_TASK_POOL_ENTRIES_B (1u << 30)
+
+static inline bool
+hk_task_entries_in_pool(uint64_t tasks, uint32_t stride_B)
+{
+   return tasks * stride_B <= HK_TASK_POOL_ENTRIES_B;
+}
+
 /* The most mesh workgroups one gen1 launch runs: on G17P a launch of 2^20 or
  * more runs none (G15S and G16G are taken to match). HK_MESH_LAUNCH_WGS keeps
  * Borealis' own launches a power of two below that, and its programs rebuild
@@ -106,7 +135,17 @@ struct hk_mesh_info {
     * together always agree. */
    bool m5_no_grid_record;
 
-   
+   /* M5: HK_TASK_VARIANT_MAIN does not hold the API task shader, which writes
+    * memory and so must run exactly once per workgroup. It launches the
+    * children and hands on the payload that HK_TASK_VARIANT_SW recorded
+    * (hk_build_m5_task_replay()). */
+   bool m5_task_replay;
+
+   /* G17P: the shader has ray queries, which only its compute variant
+    * (HK_MESH_VARIANT_SW) runs. The hardware variant holds the interface with
+    * the fragment shader and must not be drawn with. */
+   bool rays_in_compute;
+
    /* Task payload slot footprint in bytes:
     * - G17P: software-task ring entry stride
     *   (LIBAGX_TASK_ENTRY_PAYLOAD_B + ALIGN_POT(task_payload_size, 16)).
@@ -114,4 +153,8 @@ struct hk_mesh_info {
     *   ((grid_record ? AGX_M5_TASK_RECORD_PAYLOAD_BYTES : 0) +
     *    task_payload_size), passed to agx_vdm_m5_mesh_set_task_payload(). */
    uint32_t payload_size_B;
+
+   /* Per-workgroup global staging stride in bytes for HK_MESH_VARIANT_SW when
+    * outputs + API shared memory exceed 32 KiB threadgroup memory, else 0. */
+   uint32_t sw_staging_stride_B;
 };

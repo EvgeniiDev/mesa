@@ -73,7 +73,7 @@ enum poly_gs_side_effects {
    POLY_GS_SIDE_EFFECTS_MAIN,
    /* Use POLY_GS_SIDE_EFFECTS_MAIN only when the shader has no unlowered ray
     * queries, replay drops every API side effect, and replay retains no
-    * non-Poly memory/UBO/image/texture loads, barriers, subgroup/quadgroup
+    * application memory/UBO/image/texture loads, barriers, subgroup/quadgroup
     * ops, or shader clocks; otherwise fall back to
     * POLY_GS_SIDE_EFFECTS_REPLAY. */
    POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT,
@@ -101,6 +101,8 @@ bool poly_nir_lower_tcs(struct nir_shader *tcs,
 bool poly_nir_lower_tcs_with_options(struct nir_shader *tcs,
                                      bool can_ignore_shader_out_barriers,
                                      bool compact_levels);
+
+bool poly_nir_write_tes_patch_id(struct nir_shader *tes);
 
 bool poly_nir_lower_tes(struct nir_shader *tes, bool to_hw_vs);
 
@@ -130,6 +132,11 @@ struct poly_passthrough_gs_key {
    /* Also write POLY_BARYCENTRIC_SLOT (bit 0) and/or
     * POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT (bit 1) */
    uint8_t barycentrics;
+
+   /* Also write gl_PrimitiveID, which the VS/TES does not: the index of the
+    * input primitive. For draws that rasterize several primitives for each of
+    * these, which the hardware would number instead. */
+   bool primitive_id;
 
    /* Transform feedback buffer strides */
    uint8_t xfb_stride[MAX_XFB_BUFFERS];

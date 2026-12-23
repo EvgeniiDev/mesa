@@ -5,7 +5,8 @@
 
 /* Host test of Metal tile functions and explicit imageblocks: records DISPATCH
  * and 15 (tests/metal/native/ISR2.md in the iSim tree), and the move of colour
- * tile accesses to the pass's layout (hk_isim_tiles.h).
+ * tile accesses to the pass's layout (hk_isim_tiles.h). Records PIXEL and
+ * IMAGES of ordinary fragments as well.
  *
  * Every recipe and instruction is built here field by field; none is compiler
  * output. */
@@ -44,6 +45,7 @@ struct recipe {
    unsigned classes, flags, release, samples;
    unsigned shift; /* of the struct's offsets */
    unsigned colours; /* RGBA16Float ones behind the BGRA8 one */
+   bool vertex_only; /* no fragment stage */
 };
 
 #define OWNED (ISIM_RECIPE_OWNS_PIXEL | ISIM_RECIPE_WRITES_MEMORY)
@@ -89,7 +91,8 @@ encode(const struct recipe *r, struct blob *o)
    put(&core, 0, 1);
    put(&core, r->release, 2);
    put_stage(&core, true);
-   put_stage(&core, false);
+   if (!r->vertex_only)
+      put_stage(&core, false);
 
    *o = (struct blob){.b = "ISR2", .n = 4};
    put(o, 4 + !!r->block + !!r->dispatch_size, 1);
@@ -164,12 +167,15 @@ test_every_dispatch_record(void)
          struct recipe t = plain;
          t.dispatch[0] = version;
          t.dispatch[1] = flags;
-         const bool ok = ((version == 1 || version == 2) && flags <= 1) ||
-                         (version == 2 && flags == 3);
+         /* Flag 4, the layers, goes with each of the others. */
+         const unsigned which = flags & ~4u;
+         const bool ok = ((version == 1 || version == 2) && which <= 1) ||
+                         (version == 2 && which == 3);
          CHECK(decode(&t, &r) == ok);
          if (ok)
             CHECK(r.tile && r.tile_matches == (flags & 1) &&
-                  r.tile_helper == (flags == 3) &&
+                  r.tile_helper == (which == 3) &&
+                  r.tile_layered == !!(flags & 4) &&
                   r.tile_strip == (version == 2));
       }
       /* Every other size of the record. */
@@ -200,9 +206,6 @@ test_pixels_and_the_imageblock_word(void)
       CHECK(!decode(&t, &r));
    }
    t = plain;
-   t.samples = 4;
-   CHECK(!decode(&t, &r));
-   t = plain;
    t.release = 0x2f3;
    CHECK(!decode(&t, &r));
 
@@ -226,6 +229,35 @@ test_pixels_and_the_imageblock_word(void)
    }
 }
 
+/* In a pass with several samples a pixel only the triangle runs a tile function
+ * once for each: no strip, for a helper either, and no explicit imageblock. */
+static void
+test_multisampled_functions(void)
+{
+   struct isim_recipe r;
+   for (unsigned samples = 0; samples <= 16; samples++) {
+      for (unsigned version = 1; version <= 2; version++) {
+         for (unsigned flags = 0; flags < 4; flags++) {
+            struct recipe t = plain;
+            t.samples = samples;
+            t.dispatch[0] = version;
+            t.dispatch[1] = flags;
+            const bool count = samples == 1 || samples == 2 || samples == 4 || samples == 8;
+            const bool ok = flags != 2 && (samples == 1 ? version == 2 || flags <= 1 : count && version == 1);
+            CHECK(decode(&t, &r) == ok);
+            if (ok)
+               CHECK(r.tile && r.samples == samples && r.tile_strip == (version == 2) &&
+                     r.tile_helper == (flags == 3));
+            t.flags = OWNED;
+            CHECK(decode(&t, &r) == ok);
+            t.block = 4;
+            t.classes = 0;
+            CHECK(decode(&t, &r) == (samples == 1 && version == 2 && (flags == 1 || flags == 3)));
+         }
+      }
+   }
+}
+
 /* DISPATCH v2: a tile function copies tile memory out without storing any, or
  * stores it, the word included; a helper (flag 2) does one of the two with an
  * explicit imageblock, whose attachments it sees as colours, so it may store
@@ -237,7 +269,8 @@ test_helpers(void)
    for (unsigned helper = 0; helper < 2; helper++) {
       for (unsigned block = 0; block <= 24; block += block ? 20 : 4) {
          for (unsigned classes = 0; classes < 8; classes++) {
-            for (unsigned flags = 0; flags < 2048; flags++) {
+            /* No tile function has a vertex program that stores. */
+            for (unsigned flags = 0; flags < 4096; flags++) {
                struct recipe t = plain;
                t.dispatch[1] = helper ? 3 : 1;
                t.block = block;
@@ -260,6 +293,91 @@ test_helpers(void)
                if (ok)
                   CHECK(r.tile_helper == !!helper && r.imageblock_B == block);
             }
+         }
+      }
+   }
+}
+
+/* A vertex program that stores to buffers, alone or before a fragment: the one
+ * flag that needs no fragment, beside any of the fragment's own. */
+static void
+test_vertex_writes(void)
+{
+   struct isim_recipe r;
+   struct recipe t = {.samples = 1, .vertex_only = true};
+   for (unsigned flags = 0; flags < 8192; flags++) {
+      t.flags = flags;
+      const bool ok = !(flags & ~ISIM_RECIPE_VERTEX_WRITES_MEMORY);
+      CHECK(decode(&t, &r) == ok);
+      if (ok)
+         CHECK(r.flags == flags && !r.stages[1].size && !isim_recipe_fragment(&r));
+   }
+   t = (struct recipe){.samples = 1, .classes = 1, .release = 0x2f3};
+   for (unsigned flags = 0; flags < 2048; flags++) {
+      t.flags = flags;
+      const bool ok = decode(&t, &r);
+      t.flags = flags | ISIM_RECIPE_VERTEX_WRITES_MEMORY;
+      CHECK(decode(&t, &r) == ok);
+      if (ok)
+         CHECK(r.flags == t.flags && r.stages[1].size);
+      t.flags = flags | 1u << 12;
+      CHECK(!decode(&t, &r));
+   }
+   t.flags = ISIM_RECIPE_WRITES_MEMORY | ISIM_RECIPE_EARLY_TESTS | ISIM_RECIPE_VERTEX_WRITES_MEMORY;
+   CHECK(decode(&t, &r));
+}
+
+/* A storing fragment that owns every pixel class tests early where Apple's
+ * depth mode says so. A tile function has no tests (test_pixels_...). */
+static void
+test_early_tests_of_an_owned_fragment(void)
+{
+   struct isim_recipe r;
+   struct recipe t = {.samples = 1, .classes = 1, .release = 0, .flags = OWNED};
+   CHECK(decode(&t, &r));
+   t.flags = OWNED | ISIM_RECIPE_EARLY_TESTS;
+   CHECK(decode(&t, &r) && r.flags == t.flags);
+   const unsigned refused[] = {
+      /* No store, a depth of its own, and a loader that releases a class. */
+      ISIM_RECIPE_OWNS_PIXEL | ISIM_RECIPE_EARLY_TESTS,
+      OWNED | ISIM_RECIPE_EARLY_TESTS | ISIM_RECIPE_WRITES_DEPTH,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(refused); i++) {
+      t.flags = refused[i];
+      CHECK(!decode(&t, &r));
+   }
+   t.flags = OWNED | ISIM_RECIPE_EARLY_TESTS;
+   t.release = 0x2f3;
+   CHECK(!decode(&t, &r));
+}
+
+/* Record IMAGES: the types of version 2 are of written textures, a 3D one is
+ * nothing else, and one of them is not 2D. */
+static void
+test_written_texture_types(void)
+{
+   for (unsigned version = 0; version < 4; version++) {
+      for (unsigned bits = 0; bits < 1 << 12; bits++) {
+         /* Three textures; the high half of each word as well. */
+         const uint32_t word[4] = {(bits & 7) * 0x10001u, (bits >> 3 & 7) * 0x10001u,
+                                   (bits >> 6 & 7) * 0x10001u, (bits >> 9 & 7) * 0x10001u};
+         struct blob o = {0};
+         put(&o, version, 1);
+         for (unsigned i = 0; i < 4; i++)
+            put(&o, word[i], 4);
+         struct isim_recipe r = {0};
+         const uint32_t any = word[1] | word[2] | word[3];
+         const bool ok = version == 2 && any && !(any & ~word[0]) && !((word[1] | word[2]) & word[3]);
+         CHECK(isim_decode_images(&r, o.b, 17) == ok);
+         if (ok)
+            CHECK(r.images == word[0] && r.images_layered == word[1] &&
+                  r.images_cube == word[2] && r.images_volume == word[3]);
+         r = (struct isim_recipe){0};
+         CHECK(isim_decode_images(&r, o.b, 5) == (version == 1 && word[0]));
+         CHECK(!r.images_layered && !r.images_cube && !r.images_volume);
+         for (unsigned n = 0; n < 24; n++) {
+            if (n != 5 && n != 17)
+               CHECK(!isim_decode_images(&r, o.b, n));
          }
       }
    }
@@ -348,6 +466,28 @@ test_blocks_beside_colours(void)
                const bool place = form == 2 ? at == end || (bytes == 4 && at == ALIGN_POT(end, 8))
                                             : at == ALIGN_POT(end, 8) || at == ALIGN_POT(end, 16);
                CHECK(decode(&t, &r) == (ok && place));
+            }
+         }
+      }
+   }
+}
+
+/* Which pipelines draw in which passes: the pass's own struct, or none and
+ * no colour in the slots of the pass's. Normal, patch and mesh draws ask the
+ * same function. */
+static void
+test_which_pass_a_pipeline_fits(void)
+{
+   for (unsigned pass = 0; pass <= 64; pass += 4) {
+      const unsigned slots = isim_block_slots(pass);
+      if (pass && !slots)
+         continue;
+      for (unsigned colours = 1; colours + slots <= 8; colours++) {
+         for (unsigned pipeline = 0; pipeline <= 64; pipeline += 4) {
+            for (unsigned rts = 0; rts <= 8; rts++) {
+               const bool ok = pipeline ? pipeline == pass
+                                        : !pass || rts <= colours;
+               CHECK(isim_block_fits(pipeline, rts, pass, colours + slots) == ok);
             }
          }
       }
@@ -502,6 +642,34 @@ test_multisampled_accesses_move(void)
    }
 }
 
+/* Which colour partitions Apple's release mask leaves to the fragment, and
+ * whether classes 0 and 1 stay with it: bit 1 never goes without bit 0. */
+static void
+test_release_masks(void)
+{
+   static const struct {
+      uint16_t release;
+      uint8_t partitions;
+      bool keeps;
+   } masks[] = {
+      {0x2f3, 1, false}, {0x2f2, 1, false}, {0x2cf, 2, false}, {0x2c3, 3, false},
+      {0x203, 7, false}, {0x2e3, 3, false}, {0x2f0, 1, true},  {0x2cc, 2, true},
+      {0x2c0, 3, true},  {0x23c, 4, true},  {0x230, 5, true},  {0x20c, 6, true},
+      {0x200, 7, true},  {0x2ff, 0, false}, {0x2fe, 0, false}, {0x2fc, 0, true},
+      {0x2f1, 0, false}, {0x2c1, 0, false}, {0x201, 0, false}, {0x0f0, 0, true},
+      {0x3f0, 0, true},  {0, 0, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(masks); i++) {
+      CHECK(isim_release_partitions(masks[i].release) == masks[i].partitions);
+      CHECK(isim_keeps_class_1(masks[i].release) == masks[i].keeps);
+   }
+   /* The recipe names what is written, the mask what the fragment orders. */
+   CHECK(isim_release_ok(1, 0x2f0) && isim_release_ok(3, 0x2c0) &&
+         isim_release_ok(5, 0x230) && isim_release_ok(7, 0x200));
+   CHECK(!isim_release_ok(3, 0x2f0) && !isim_release_ok(1, 0x2c0) &&
+         !isim_release_ok(3, 0x2c1) && !isim_release_ok(0, 0x2fc));
+}
+
 static void
 test_cut_and_padded_blobs(void)
 {
@@ -519,12 +687,18 @@ main(void)
 {
    test_every_dispatch_record();
    test_pixels_and_the_imageblock_word();
+   test_multisampled_functions();
    test_helpers();
+   test_vertex_writes();
+   test_early_tests_of_an_owned_fragment();
+   test_written_texture_types();
    test_block_sizes();
    test_blocks_beside_colours();
+   test_which_pass_a_pipeline_fits();
    test_members_move_with_their_slot();
    test_multisampled_accesses_move();
    test_cut_and_padded_blobs();
+   test_release_masks();
    printf("hk_isim_tile: all tests passed\n");
    return 0;
 }

@@ -106,6 +106,8 @@ struct vk_build_config {
    bool updateable;
    bool u64_keys;
    bool packed_u64_keys;
+   /* Give Morton codes the same cell size on every axis. */
+   bool uniform_morton;
    bool late_pair_compression;
    uint32_t build_flags;
 };
@@ -167,6 +169,12 @@ struct vk_acceleration_structure_build_args {
     * can lose on large ones. 0 = never.
     */
    uint32_t hploc_shuffle_max_leaves;
+   /* Top-level H-PLOC builds larger than that look for a merge partner among
+    * 5 neighbours on each side instead of 16, also by subgroup shuffles. The
+    * tree differs, but its surface area cost stays within a few percent. A
+    * top level is usually rebuilt every frame, so its build time counts.
+    */
+   bool hploc_short_search_tlas;
 };
 
 struct vk_acceleration_structure_build_ops {
@@ -206,6 +214,11 @@ struct vk_acceleration_structure_build_ops {
 
    const uint32_t *leaf_spirv_override;
    size_t leaf_spirv_override_size;
+
+   /* Replaces the fused leaf and Morton pass. Unlike leaf_spirv_override, this
+    * does not turn that pass off. */
+   const uint32_t *leaf_morton_spirv_override;
+   size_t leaf_morton_spirv_override_size;
 
    const uint32_t *pair_triangles_spirv_override;
    size_t pair_triangles_spirv_override_size;

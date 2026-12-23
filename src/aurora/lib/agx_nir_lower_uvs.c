@@ -92,6 +92,11 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    nir_def *value = intr->src[0].ssa;
    nir_def *offset = intr->src[1].ssa;
+   const bool const_offset = nir_src_is_const(intr->src[1]);
+   if (const_offset) {
+      sem.location += nir_src_as_uint(intr->src[1]);
+      sem.num_slots = 1;
+   }
 
    value = upconvert_uvs_value(b, intr, value);
 
@@ -109,8 +114,9 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    else
       base = nir_imm_intN_t(b, ctx->layout->group_offs[group], 16);
 
-   nir_def *index = nir_iadd(b, nir_iadd_imm(b, base, component),
-                             nir_imul_imm(b, nir_u2u16(b, offset), 4));
+   nir_def *index = nir_iadd_imm(b, base, component);
+   if (!const_offset)
+      index = nir_iadd(b, index, nir_imul_imm(b, nir_u2u16(b, offset), 4));
 
    /* LAYER is consumed only by the shared fixed-function scalar. VIEWPORT
     * additionally needs an ordinary flat varying only when the next shader
@@ -140,16 +146,15 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       unsigned c = 4 * (sem.location - VARYING_SLOT_CLIP_DIST0) + component;
 
       if (c < b->shader->info.clip_distance_array_size) {
-         nir_def *clip_index = nir_iadd_imm(
-            b, nir_imul_imm(b, nir_u2u16(b, offset), 4), clip_base + c);
+         nir_def *clip_index =
+            const_offset
+               ? nir_imm_intN_t(b, clip_base + c, 16)
+               : nir_iadd_imm(b, nir_imul_imm(b, nir_u2u16(b, offset), 4),
+                              clip_base + c);
 
          nir_store_uvs_agx(b, value, clip_index);
       }
    }
-
-   /* Combined clip/cull used */
-   assert(sem.location != VARYING_SLOT_CULL_DIST0);
-   assert(sem.location != VARYING_SLOT_CULL_DIST1);
 
    return true;
 }
@@ -223,14 +228,18 @@ gather_components(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
    unsigned component = nir_intrinsic_component(intr);
 
+   const bool const_offset = nir_src_is_const(intr->src[1]);
+   const unsigned loc =
+      const_offset ? sem.location + nir_src_as_uint(intr->src[1]) : sem.location;
+
    /* VIEWPORT remains a fixed-function output when it is not consumed by the
     * next shader. In that case only the packed layer/viewport scalar below is
     * allocated; it is not also a user varying. */
-   if (sem.location == VARYING_SLOT_VIEWPORT && sem.no_varying)
+   if (loc == VARYING_SLOT_VIEWPORT && sem.no_varying)
       return false;
 
-   if (nir_src_is_const(intr->src[1])) {
-      unsigned loc = sem.location + nir_src_as_uint(intr->src[1]);
+   if (const_offset) {
+      assert(loc < ARRAY_SIZE(layout->components));
       unsigned end = component + util_last_bit(nir_intrinsic_write_mask(intr));
       layout->components[loc] = MAX2(layout->components[loc], end);
    } else {
@@ -240,6 +249,27 @@ gather_components(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    return false;
+}
+
+void
+agx_nir_link_unread_distances(nir_shader *s, uint64_t fs_inputs_read)
+{
+   s->info.perspective_varyings |=
+      AGX_DISTANCE_SLOTS & ~fs_inputs_read & ~s->info.linear_varyings;
+}
+
+void
+agx_nir_link_distances(nir_shader *producer, const nir_shader *fs)
+{
+   assert(fs->info.stage == MESA_SHADER_FRAGMENT);
+
+   producer->info.linear_varyings =
+      (producer->info.linear_varyings & ~AGX_DISTANCE_SLOTS) |
+      (fs->info.linear_varyings & AGX_DISTANCE_SLOTS);
+   producer->info.perspective_varyings =
+      (producer->info.perspective_varyings & ~AGX_DISTANCE_SLOTS) |
+      (fs->info.perspective_varyings & AGX_DISTANCE_SLOTS);
+   agx_nir_link_unread_distances(producer, fs->info.inputs_read);
 }
 
 /* Count the same slot extents as UVS lowering, before scalarization. */
@@ -399,19 +429,24 @@ agx_assign_uvs(struct agx_varyings_vs *varyings,
 {
    *varyings = (struct agx_varyings_vs){0};
 
-   /* Layer/viewport are always flat-shaded. Of the other special varyings
+   /* Layer, viewport and primitive ID are always flat-shaded. Of the others,
     * only the legacy GL ones can be: glShadeModel(GL_FLAT) makes the
     * colours flat (the state tracker lowers it to flat COL0/COL1 inputs),
     * and compatibility GLSL may redeclare them, the back colours, fog or the
     * texture coordinates flat. Counting such a slot as smooth gives a VARYING
     * COUNTS word that disagrees with its flat CF binding, which the HAL300
-    * single-mode varying record cannot express. Position, point size and
-    * clip/cull distances are never flat. */
-   flat_mask &= BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) |
+    * single-mode varying record cannot express. Position and point size are
+    * never flat.
+    *
+    * SPIR-V can decorate clip and cull distances Flat. The clipper copies a
+    * flat word of the provoking vertex to each vertex that it makes, but
+    * interpolates a smooth one, which for a clip distance gives 0 there. */
+   flat_mask &= AGX_DISTANCE_SLOTS | BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) |
                 BITFIELD64_RANGE(VARYING_SLOT_COL0,
                                  VARYING_SLOT_TEX7 - VARYING_SLOT_COL0 + 1) |
                 VARYING_BIT_BFC0 | VARYING_BIT_BFC1;
-   flat_mask |= VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT;
+   flat_mask |=
+      VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_ID;
    if (layout->mesh_primitive_page)
       flat_mask |= BITFIELD64_BIT(AGX_MESH_PRIMITIVE_PAGE_SLOT);
 
@@ -542,7 +577,10 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
                                             : AGX_SHADE_MODEL_LINEAR;
          } else if (b.explicit_vertex) {
             assert(b.vertex <= 2);
-            unsigned hw_vertex = (provoking_vertex + b.vertex) % 3;
+            /* Only first-provoking triangle fans (provoking == 1) rotate the
+             * Vulkan PerVertexKHR vertex order relative to hardware (0,1,2). */
+            unsigned hw_vertex =
+               provoking_vertex == 1 ? (b.vertex + 1) % 3 : b.vertex;
             cfg.shade_model = translate_flat_shade_model(hw_vertex);
          } else {
             cfg.shade_model = translate_flat_shade_model(provoking_vertex);

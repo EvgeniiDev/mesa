@@ -211,19 +211,27 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
    uint bounds[6];
    for (uint i = 0; i < 6; ++i)
       bounds[i] = DEREF(REF(uint32_t)(blas + 80ul + uint64_t(i) * 4ul));
+   /* An ALLOW_UPDATE TLAS retains instances of a BLAS with no nodes to enter:
+    * its readiness word at +160 is zero. Mask 0 keeps traversal out of it
+    * until an update of the TLAS finds it live. */
+   uint blas_ready = DEREF(REF(uint32_t)(blas + 160ul));
+   uint inst_mask = blas_ready != 0u ? custom_and_mask >> 24 : 0u;
    uvec2 blas_words = unpackUint2x32(blas);
    uvec2 relative = unpackUint2x32(transform - record_offset);
    store128(record, uvec4(26u, DEREF(REF(uint32_t)(blas + 176ul)), sbt >> 24,
-                          custom_and_mask >> 24));
+                          inst_mask));
    store128(record + 16ul, uvec4(w[0], w[1], w[2], w[3]));
    store128(record + 32ul, uvec4(w[4], w[5], w[6], w[7]));
    store128(record + 48ul, uvec4(w[8], w[9], w[10], w[11]));
    store128(record + 64ul, uvec4(bounds[0], bounds[1], bounds[2], bounds[3]));
    store128(record + 80ul, uvec4(bounds[4], bounds[5], blas_words.x, blas_words.y));
-   /* The instance index is a 32-bit word of its own, at 100. */
+   /* The instance index is a 32-bit word of its own, at 100. Store
+    * sbt_offset_and_flags inline in the unused trailing word at 112 so Gen1
+    * shaders can read instance_sbt_index from the hot 128-byte instance record
+    * without chasing the relative transform pointer. */
    store128(record + 96ul, uvec4(custom_and_mask & 0xffffffu, index,
                                  relative.x, relative.y));
-   store128(record + 112ul, uvec4(0u));
+   store128(record + 112ul, uvec4(sbt, 0u, 0u, 0u));
    /* Vulkan-only metadata lives outside the native 128-byte instance
     * record: the transform, then the instance's SBT word at 48. */
    uint64_t transform_address = output_bvh + transform;
@@ -235,6 +243,23 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
    store128(output_bvh + pointers + 16ul * uint64_t(index),
             uvec4(pointer.x, pointer.y, 1u, 0u));
 }
+
+#if defined(HK_AGX3_REFIT_DIRECT_FAST_F32) || defined(HK_AGX3_REFIT_DIRECT_FAST_F16)
+#ifdef HK_AGX3_REFIT_DIRECT_FAST_F16
+TYPE(f16vec3, 2);
+#endif
+
+vec3
+load_vertex_direct_fast(uint64_t addr)
+{
+#ifdef HK_AGX3_REFIT_DIRECT_FAST_F16
+   /* Read exactly xyz even when the vertex is only two-byte aligned. */
+   return vec3(DEREF(REF(f16vec3)(addr)));
+#else
+   return DEREF(REF(vec3)(addr));
+#endif
+}
+#endif
 
 void
 main()
@@ -431,6 +456,34 @@ main()
 #endif
             geometry_flags = geom.geometry_id;
             my_primitive = local_prim;
+#if defined(HK_AGX3_REFIT_DIRECT_FAST_F32) || defined(HK_AGX3_REFIT_DIRECT_FAST_F16)
+            uvec3 indices = local_prim * 3u + uvec3(0u, 1u, 2u);
+            if (geom.index_format == VK_INDEX_TYPE_UINT16) {
+               indices = uvec3(DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.x))),
+                               DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.y))),
+                               DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.z))));
+            } else if (geom.index_format == VK_INDEX_TYPE_UINT32) {
+               indices = uvec3(DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.x))),
+                               DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.y))),
+                               DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.z))));
+            }
+            /* vk_fill_geometry_data folds firstVertex and primitiveOffset into
+             * the vertex and index addresses for both paths. */
+            vec3 v0 = load_vertex_direct_fast(geom.data + uint64_t(indices.x) * uint64_t(geom.stride));
+            vec3 v1 = load_vertex_direct_fast(geom.data + uint64_t(indices.y) * uint64_t(geom.stride));
+            vec3 v2 = load_vertex_direct_fast(geom.data + uint64_t(indices.z) * uint64_t(geom.stride));
+            /* An updatable structure keeps an inactive triangle as zero
+             * vertices (VK_BUILD_FLAG_ALWAYS_ACTIVE). */
+            if (any(isnan(v0)) || any(isnan(v1)) || any(isnan(v2))) {
+               tri[0] = vec3(0.0);
+               tri[1] = vec3(0.0);
+               tri[2] = vec3(0.0);
+            } else {
+               tri[0] = v0;
+               tri[1] = v1;
+               tri[2] = v2;
+            }
+#else
             triangle_vertices vertices =
                load_vertices(geom.data,
                              load_indices(geom.indices, geom.index_format, local_prim),
@@ -450,6 +503,7 @@ main()
                inactive = inactive || any(isnan(vertices.vertex[i]));
             for (uint v = 0; v < 3; ++v)
                tri[v] = inactive ? vec3(0.0) : vertices.vertex[v].xyz;
+#endif
          }
 #elif defined(HK_AGX3_REFIT)
          if (args.triangles != 0ul) {
@@ -551,12 +605,32 @@ main()
    vec3 node_hi = max(block_hi, subgroupShuffleXor(block_hi, 4u));
    uint type0 = subgroupShuffle(my_type, gl_SubgroupInvocationID & ~7u);
 
-   /* Fit the root word and QTB header before any lane writes its output. */
-   vec3 base, qbase = vec3(0);
-   uvec3 exponent, qexp = uvec3(0);
+   /* Fit the QTB header into 3 packed uint32s so block_lo/block_hi (6 floats)
+    * die before root_word(), and publish refit parent bounds right after
+    * fit_root() so node_lo/node_hi (6 floats) also die before root_word()
+    * (overwritten with HK_AGX3_FAILED_BOUNDS below on failure). */
+   uvec3 qtb_hdr = uvec3(0u);
+   if (live && loaded_bad == 0u && leaf && lane < count) {
+      vec3 qbase;
+      uvec3 qexp;
+      if (fit_qtb(block_lo, block_hi, qbase, qexp)) {
+         qtb_hdr = uvec3(6u | (qexp.z << 8) | (floatBitsToUint(qbase.x) & 0xffff0000u),
+                         (floatBitsToUint(qbase.y) >> 16) |
+                            (floatBitsToUint(qbase.z) & 0xffff0000u),
+                         qexp.x | (qexp.y << 8));
+      } else {
+         my_bad |= HK_AGX3_LEAF_RANGE;
+      }
+   }
+   vec3 base;
+   uvec3 exponent;
    uint64_t my_root = 0ul;
    if (live && loaded_bad == 0u) {
       bool ok = fit_root(node_lo, node_hi, base, exponent);
+#ifdef HK_AGX3_REFIT
+      if (lane == 0 && ok)
+         store_aabb(uint64_t(INDEX(vk_aabb, args.bounds, record.position)), node_lo, node_hi);
+#endif
       if (ok) {
 #if defined(HK_AGX3_REFIT)
          uint cs = child_slot;
@@ -565,10 +639,6 @@ main()
 #endif
          my_root = root_word(lane, count, kind, type0, cs,
                              args.slot_bias, base, exponent, my_lo, my_hi, ok);
-      }
-      if (leaf && lane < count) {
-         bool qtb_ok = fit_qtb(block_lo, block_hi, qbase, qexp);
-         ok = ok && qtb_ok;
       }
       if (!ok)
          my_bad |= HK_AGX3_LEAF_RANGE;
@@ -588,6 +658,9 @@ main()
       }
       return;
    }
+
+   if (lane == 0 && uint64_t(args.status) != 0ul)
+      DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_SUCCESS;
 
    /* Every lane stores its root word before starting child output. */
 #if !defined(HK_AGX3_REFIT)
@@ -671,14 +744,16 @@ main()
       uint64_t qtb = children + uint64_t(HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block)) * 64ul;
 #endif
       if (in_block == 0u) {
-         store128(qtb, uvec4(6u | (qexp.z << 8) | (floatBitsToUint(qbase.x) & 0xffff0000u),
-                             (floatBitsToUint(qbase.y) >> 16) |
-                                (floatBitsToUint(qbase.z) & 0xffff0000u),
-                             qexp.x | (qexp.y << 8), 0u));
+         store128(qtb, uvec4(qtb_hdr, 0u));
          uint present = min(4u, count - block * 4u);
          for (uint w = 4u + present * 3u; w < 16u; ++w)
             store32(qtb + uint64_t(w) * 4ul, 0u);
       }
+      vec3 qbase = vec3(uintBitsToFloat(qtb_hdr.x & 0xffff0000u),
+                        uintBitsToFloat(qtb_hdr.y << 16),
+                        uintBitsToFloat(qtb_hdr.y & 0xffff0000u));
+      uvec3 qexp = uvec3(qtb_hdr.z & 0xffu, qtb_hdr.z >> 8,
+                         (qtb_hdr.x >> 8) & 0xffu);
       /* QTB vertices are stored in reverse order, z/y/x per vertex.
        * An unpaired record repeats its final vertex. */
       vec3 inv_step = uintBitsToFloat(HK_AGX3_M5_QTB_INV_STEP_BITS(qexp));
@@ -694,13 +769,5 @@ main()
                            HK_AGX3_M5_QTB_WORD1(v2, v1),
                            HK_AGX3_M5_QTB_WORD2(v1, v0));
       store96(qtb + 16ul + uint64_t(in_block * 12u), packed);
-   }
-   if (lane == 0) {
-      if (uint64_t(args.status) != 0ul)
-         DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_SUCCESS;
-#ifdef HK_AGX3_REFIT
-      /* Its parent's encoding reads these (agx3_refit.comp). */
-      store_aabb(uint64_t(INDEX(vk_aabb, args.bounds, record.position)), node_lo, node_hi);
-#endif
    }
 }

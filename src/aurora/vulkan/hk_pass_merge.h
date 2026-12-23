@@ -9,6 +9,7 @@
 #include "hk_sync.h"
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 /* Whether intra-command-buffer render-pass continuation and pass merging are
  * enabled on this chip. Shared across AGX2 (G13/G14), native AGX3B
@@ -598,9 +599,11 @@ struct hk_pass_merge_pass_desc {
 
 struct hk_pass_merge_subset_result {
    uint8_t active_color_mask;
+   uint8_t deferred_color_mask;
    bool active_depth;
    bool active_stencil;
    bool is_subset;
+   bool color_added;
    bool color_eot_changed;
    bool zls_changed;
    bool any_resolve;
@@ -677,6 +680,43 @@ hk_pass_merge_slot_continues(const struct hk_pass_merge_att_desc *next,
    return NULL;
 }
 
+/* Whether a VkRenderingAttachmentInfo::pNext chain contains only no-op
+ * structures whose omission leaves hk_begin_rendering() behavior identical.
+ * Mesa's vk_common_CmdBeginRenderPass() always chains a stack-allocated
+ * VkRenderingAttachmentFlagsInfoKHR (typically with flags == 0) onto each
+ * attachment; allowing no-op chains lets deferred-color continuations snapshot
+ * the attachment with pNext = NULL instead of holding stack pointers or
+ * rejecting every vkCmdBeginRenderPass() caller. */
+static inline bool
+hk_pass_merge_att_pnext_is_noop(const void *pNext)
+{
+   const void *cur = pNext;
+   while (cur != NULL) {
+      VkBaseInStructure hdr;
+      memcpy(&hdr, cur, sizeof(hdr));
+      switch (hdr.sType) {
+      case VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR: {
+         VkRenderingAttachmentFlagsInfoKHR f;
+         memcpy(&f, cur, sizeof(f));
+         if (f.flags != 0)
+            return false;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT: {
+         VkAttachmentFeedbackLoopInfoEXT loop;
+         memcpy(&loop, cur, sizeof(loop));
+         if (loop.feedbackLoopEnable)
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+      cur = hdr.pNext;
+   }
+   return true;
+}
+
 /* Evaluate whether `next` may continue `prev` in the same tile pass, allowing
  * `next` to bind any non-empty subset of `prev`'s tile-resident attachments
  * on chips where hk_pass_merge_subset_supported() holds. Returns NULL if
@@ -726,30 +766,113 @@ hk_pass_merge_eval_subset(enum agx_chip chip,
       return why;
    }
 
-   const uint32_t max_color =
-      prev->color_count > next->color_count ? prev->color_count
-                                            : next->color_count;
-   static const struct hk_pass_merge_att_desc empty_att = {0};
-   for (uint32_t i = 0; i < max_color; ++i) {
-      const struct hk_pass_merge_att_desc *p =
-         i < prev->color_count ? &prev->color[i] : &empty_att;
-      const struct hk_pass_merge_att_desc *n =
-         i < next->color_count ? &next->color[i] : &empty_att;
-      bool active = false;
-      why = hk_pass_merge_slot_continues(
-         n, p, prev->samples, true, true, prev->whole_attachments,
-         prev->width, prev->height, allow_subset, &active, &out->is_subset,
-         &out->color_eot_changed, &out->any_resolve);
-      if (why) {
-         out->slot = "color";
-         return why;
-      }
-      if (active)
+   /* Depth/stencil-only Pass 1 -> Color(CLEAR/DONT_CARE) + Depth/Stencil Pass 2:
+    * Pass 1 had zero colour attachments (0B colour tilebuffer, no colour
+    * writeouts), so upgrading the tilebuffer to hold Pass 2's newly added
+    * single-sample cleared/discarded colour attachment(s) keeps Pass 1's draws
+    * untouched while eliminating the depth/stencil DRAM store+reload round trip.
+    */
+   if (allow_subset && prev->color_count == 0 && next->color_count > 0 &&
+       (out->active_depth || out->active_stencil) &&
+       prev->samples == 1 && prev->layer_count == 1 &&
+       prev->whole_attachments) {
+      for (uint32_t i = 0; i < next->color_count; ++i) {
+         const struct hk_pass_merge_att_desc *n = &next->color[i];
+         if (!n->iview)
+            continue;
+         if (n->samples != 1) {
+            out->slot = "color";
+            return "sample count";
+         }
+         if (n->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+             n->load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+            out->slot = "color";
+            return "load op";
+         }
+         /* DONT_CARE + STORE_OP_NONE triggers the background-load workaround
+          * (no_store_wa), which reads prior memory contents. */
+         if (n->load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+             n->store_op == VK_ATTACHMENT_STORE_OP_NONE) {
+            out->slot = "color";
+            return "store op";
+         }
+         if (n->resolve_mode != VK_RESOLVE_MODE_NONE) {
+            out->slot = "color";
+            return "resolve";
+         }
+         if (n->flags != 0) {
+            out->slot = "color";
+            return "flags";
+         }
+         if (n->feedback_loop ||
+             n->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+            out->slot = "color";
+            return "feedback loop";
+         }
          out->active_color_mask |= (uint8_t)(1u << i);
+      }
+      if (out->active_color_mask) {
+         out->color_added = true;
+         out->color_eot_changed = true;
+      }
+   } else {
+      const uint32_t max_color =
+         prev->color_count > next->color_count ? prev->color_count
+                                               : next->color_count;
+      static const struct hk_pass_merge_att_desc empty_att = {0};
+      for (uint32_t i = 0; i < max_color; ++i) {
+         const struct hk_pass_merge_att_desc *p =
+            i < prev->color_count ? &prev->color[i] : &empty_att;
+         const struct hk_pass_merge_att_desc *n =
+            i < next->color_count ? &next->color[i] : &empty_att;
+         bool active = false;
+         why = hk_pass_merge_slot_continues(
+            n, p, prev->samples, true, true, prev->whole_attachments,
+            prev->width, prev->height, allow_subset, &active, &out->is_subset,
+            &out->color_eot_changed, &out->any_resolve);
+         if (why) {
+            /* Speculative unwritten-color continuation: if Pass 2 binds a
+             * different colour attachment with LOAD/NONE loadOp and STORE/NONE
+             * storeOp (no resolve, no feedback, non-aliasable), leave it
+             * inactive in the continued stream and materialize Pass 2 lazily
+             * only if a draw or clear actually writes that slot. */
+            if (allow_subset && n->iview &&
+                (!strcmp(why, "view") || !strcmp(why, "presence")) &&
+                (n->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                 n->load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
+                (n->store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+                 n->store_op == VK_ATTACHMENT_STORE_OP_NONE) &&
+                n->resolve_mode == VK_RESOLVE_MODE_NONE && n->flags == 0 &&
+                !n->feedback_loop && !n->aliasable &&
+                n->layout != VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT &&
+                n->samples == prev->samples) {
+               out->deferred_color_mask |= (uint8_t)(1u << i);
+               out->is_subset = true;
+               continue;
+            }
+            out->slot = "color";
+            return why;
+         }
+         if (active)
+            out->active_color_mask |= (uint8_t)(1u << i);
+      }
    }
 
    if (!out->active_color_mask && !out->active_depth && !out->active_stencil)
       return "no active attachments";
+
+   if (out->deferred_color_mask &&
+       (out->active_color_mask != 0 ||
+        (out->active_depth &&
+         prev->depth.store_op != VK_ATTACHMENT_STORE_OP_STORE) ||
+        (out->active_stencil &&
+         prev->stencil.store_op != VK_ATTACHMENT_STORE_OP_STORE) ||
+        (next->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
+        out->color_added || out->color_eot_changed || out->zls_changed ||
+        out->any_resolve)) {
+      out->slot = "color";
+      return "view";
+   }
 
    return NULL;
 }
@@ -823,8 +946,23 @@ hk_pass_merge_ordered_subset_refusal(
    if (why)
       return why;
 
-   const bool layout_proof =
+   bool layout_proof =
       hk_pass_merge_resident_excludes_descriptors(chip, prev);
+   if (prev->color_count == 0 && next->color_count > 0) {
+      for (uint32_t i = 0; i < next->color_count; ++i) {
+         const struct hk_pass_merge_att_desc *n = &next->color[i];
+         if (!n->iview)
+            continue;
+         if (n->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
+            return "feedback loop layout";
+         if (n->feedback_loop)
+            return "feedback loop";
+         if (att_available && n->aliasable)
+            return "aliasable image";
+         if (!hk_pass_merge_layout_excludes_descriptors(n->layout))
+            layout_proof = false;
+      }
+   }
    if (layout_proof_out)
       *layout_proof_out = layout_proof;
    if (att_available && !layout_proof) {
@@ -833,6 +971,31 @@ hk_pass_merge_ordered_subset_refusal(
       if (descriptor_set_bound)
          return "descriptor set bound";
    }
+   return NULL;
+}
+
+/* When Pass 1 had depth/stencil-only draws that kept tag writes enabled with
+ * OPAQUE or PUNCH_THROUGH pass types, the ISP may skip the tile background
+ * shader on covered pixels. Adding LOAD_OP_CLEAR colour attachments therefore
+ * requires either emitting an ordered translucent fullscreen clear draw at the
+ * Pass 1 -> Pass 2 boundary (on AGX3 when conditional rendering is inactive)
+ * or refusing the colour-adding merge. */
+static inline const char *
+hk_pass_merge_color_add_boundary_clear(enum agx_chip chip,
+                                       bool no_color_hsr_skips_bg,
+                                       uint8_t added_color_clear_mask,
+                                       bool conditional_active,
+                                       bool *need_boundary_clear_out)
+{
+   *need_boundary_clear_out = false;
+   if (!no_color_hsr_skips_bg || !added_color_clear_mask)
+      return NULL;
+   /* Only native AGX3 command streams (HAL200/HAL300) consume
+    * gfx->effective_fragment_pass_type to force cmd->in_clear_attachments to
+    * AGX_PASS_TYPE_TRANSLUCENT (flushing Pass 1 HSR tags before clearing). */
+   if (!agx_chip_agx3_path(chip) || conditional_active)
+      return "hsr bg clear skip";
+   *need_boundary_clear_out = true;
    return NULL;
 }
 

@@ -4,7 +4,7 @@
  *
  * Which mesh grids go out as one launch (hk_mesh_launch_fits()): Borealis'
  * own mesh programs at HK_MESH_LAUNCH_WGS, an imported mesh program's draw at
- * HK_MESH_ONE_LAUNCH_WGS.
+ * HK_MESH_ONE_LAUNCH_WGS. Also what a software task draw's launches hold.
  */
 
 #include <stdio.h>
@@ -21,6 +21,17 @@ check(uint32_t x, uint32_t y, uint32_t z, uint32_t limit, bool want)
    if (got != want) {
       fprintf(stderr, "(%u, %u, %u) at %u: fits %d, want %d\n", x, y, z,
               limit, got, want);
+      failures++;
+   }
+}
+
+static void
+check_tasks(uint32_t max_children, uint32_t tasks, uint32_t want)
+{
+   const uint32_t got = hk_task_launched(max_children, tasks);
+   if (got != want) {
+      fprintf(stderr, "%u tasks of up to %u children: %u launched, want %u\n",
+              tasks, max_children, got, want);
       failures++;
    }
 }
@@ -61,6 +72,32 @@ main(void)
    /* A launch of Borealis' own rows never holds more than one launch can. */
    if (HK_MESH_LAUNCH_WGS > HK_MESH_ONE_LAUNCH_WGS) {
       fprintf(stderr, "HK_MESH_LAUNCH_WGS is past one launch\n");
+      failures++;
+   }
+
+   /* Every task has as many rows as the one with the most children needs. A
+    * launch holds 524 rows of 1000 and 15 of 32768, a draw ten launches. */
+   check_tasks(1000, 5240, 5240);
+   check_tasks(1000, 5300, 5240);
+   check_tasks(1, 5300, 5300);
+   check_tasks(1, 1u << 22, 1u << 22);
+   check_tasks(32768, 151, 150);
+   check_tasks(32769, 76, 75);
+   check_tasks(1048575, 4, 4);
+   check_tasks(1048575, 5, 4);
+   check_tasks(0xffffffffu, 1, 0);
+   /* No task has children, so none are missing. */
+   check_tasks(0, 1u << 22, 1u << 22);
+   check_tasks(0, 0, 0);
+
+   /* The entries of 65,535 tasks with 16 KiB of payload are 16 bytes each past
+    * what a recording allocates; one task fewer than the limit fits. */
+   if (hk_task_entries_in_pool(65535, 16400) ||
+       !hk_task_entries_in_pool(65472, 16400) ||
+       hk_task_entries_in_pool(1u << 22, 16400) ||
+       !hk_task_entries_in_pool(1u << 22, 256) ||
+       hk_task_entries_in_pool((1u << 22) + 1, 256)) {
+      fprintf(stderr, "wrong limit of a recording's task entries\n");
       failures++;
    }
 

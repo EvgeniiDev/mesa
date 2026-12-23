@@ -487,3 +487,304 @@ TEST_F(PreamblePriority, TopLevelComputeGuardNotPenalizedOnAGX3B)
    EXPECT_GT(main_loads(b.shader, 1), 0u);
    ralloc_free(b.shader);
 }
+
+/* Verify the clone-skipping fast-path in surviving_branches() preserves exact
+ * branch survival semantics for:
+ *  1. Divergent-ALU-limit cold branches (exceeding flatten.limit),
+ *  2. Nested collapsible ifs (nir_opt_collapse_if collapses outer into inner
+ *     so the collapsible pair keeps /8 weight and beats a non-collapsible
+ *     2-level nested branch at /64 weight). */
+TEST_F(PreamblePriority, SurvivingBranchFastPathMatchesExactFlattenSemantics)
+{
+   /* 1. Single-block if with > flatten.limit (64) divergent ALU ops stays cold. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "div_alu");
+      nir_def *div = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_push_if(&b, nir_ine_imm(&b, ubo_load(&b, 1, 0), 0));
+      nir_def *acc = div;
+      for (unsigned i = 0; i < 260; ++i)
+         acc = nir_fadd(&b, acc, ubo_load(&b, 1, 4096 + 4 * i));
+      nir_pop_if(&b, NULL);
+      consume(&b, nir_if_phi(&b, acc, zero));
+
+      for (unsigned i = 0; i < 8; ++i)
+         consume(&b, ubo_load(&b, 4, 16 * (i + 1)));
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+      EXPECT_EQ(main_loads(b.shader, 4), 0u);
+      EXPECT_GT(main_loads(b.shader, 1), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Collapsible nested if (`if (c1) { if (c2) { ... } }`, /8 after collapse)
+    *    beats non-collapsible 2-level nested if (`if (c1) { store; if (c2) ... }`,
+    *    /64) under saturated AGX3B preamble. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "collapse");
+      nir_def *c1 = nir_ine_imm(&b, ubo_load(&b, 1, 0), 0);
+      nir_def *c2 = nir_ine_imm(&b, ubo_load(&b, 1, 4), 0);
+
+      /* Non-collapsible 2-level branch (store in outer then block): /64 weight. */
+      nir_push_if(&b, c1);
+      consume(&b, nir_imm_int(&b, 1));
+      nir_push_if(&b, c2);
+      for (unsigned i = 0; i < 260; ++i)
+         consume(&b, ubo_load(&b, 1, 4096 + 4 * i));
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      /* Collapsible 2-level branch (empty outer then/else): collapses to 1 level (/8). */
+      nir_push_if(&b, c1);
+      nir_push_if(&b, c2);
+      for (unsigned i = 0; i < 8; ++i)
+         consume(&b, ubo_load(&b, 4, 16 * (i + 1)));
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+      EXPECT_EQ(main_loads(b.shader, 4), 0u);
+      EXPECT_GT(main_loads(b.shader, 1), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* On AGX3C, compute and vertex preambles expand past 480 halves up to 504
+ * halves while respecting explicit caps and reserving room below 512 for hot
+ * promoted constants in main. */
+TEST_F(PreamblePriority, Agx3cComputeExpandsTo504AndReservesHotConstants)
+{
+   /* 1. Without hot constants in main, AGX3C compute fills past 480 up to 504. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c_cs504");
+      for (unsigned i = 0; i < 260; ++i)
+         consume(&b, ubo_load(&b, 1, 4 * i));
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, &flatten));
+      EXPECT_GT(sizes[0], 480u);
+      EXPECT_LE(sizes[0], 504u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Explicit caller cap (such as the 476-half fog reserve) is preserved. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c_cs476");
+      for (unsigned i = 0; i < 260; ++i)
+         consume(&b, ubo_load(&b, 1, 4 * i));
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble_capped(b.shader, sizes, true, true, false,
+                                              false, 476u, &flatten));
+      EXPECT_LE(sizes[0], 476u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. With >= 12 hot loop 32-bit float constants in main, AGX3C compute
+    *    reserves 24 halves below AGX_NUM_UNIFORMS (512 -> <= 488). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c_cs_const_reserve");
+      nir_def *gid = nir_u2f32(
+         &b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0));
+      for (unsigned i = 0; i < 260; ++i)
+         consume(&b, ubo_load(&b, 1, 4 * i));
+
+      nir_push_loop(&b);
+      nir_def *acc = gid;
+      for (unsigned i = 0; i < 12; ++i)
+         acc = nir_fadd(&b, acc, nir_imm_float(&b, 1.37f + (float)i * 0.13f));
+      consume(&b, acc);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, &flatten));
+      EXPECT_LE(sizes[0], 488u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(PreamblePriority, AGX3CPreamble480RollbackHeuristic)
+{
+   struct agx_shader_info base = {};
+   struct agx_shader_info expanded = {};
+
+   /* Unchanged occupancy (248 halves -> 384 threads) with added spills: roll back */
+   base.nr_gprs = 248;
+   base.stats.spills = 113;
+   base.stats.fills = 197;
+   base.ra_spill_ops = 310;
+   base.scratch_size = 64;
+
+   expanded = base;
+   expanded.stats.spills = 120;
+   expanded.stats.fills = 192;
+   expanded.ra_spill_ops = 312;
+   EXPECT_TRUE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+
+   /* Unchanged occupancy (136 halves -> 768 threads) with added spills: roll back */
+   base = {};
+   base.nr_gprs = 136;
+   base.stats.spills = 22;
+   base.stats.fills = 23;
+   base.ra_spill_ops = 45;
+   base.scratch_size = 24;
+
+   expanded = base;
+   expanded.stats.spills = 25;
+   expanded.stats.fills = 26;
+   expanded.ra_spill_ops = 51;
+   EXPECT_TRUE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+
+   /* Improved occupancy tier keeps expanded 504 budget even if spills exist */
+   base = {};
+   base.nr_gprs = 160;
+   base.stats.spills = 10;
+   base.stats.fills = 10;
+   base.ra_spill_ops = 20;
+
+   expanded = base;
+   expanded.nr_gprs = 144;
+   expanded.stats.spills = 12;
+   expanded.stats.fills = 12;
+   expanded.ra_spill_ops = 24;
+   EXPECT_FALSE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+
+   /* Unchanged occupancy with fewer spills keeps expanded 504 budget */
+   base = {};
+   base.nr_gprs = 184;
+   base.stats.spills = 20;
+   base.stats.fills = 20;
+   base.ra_spill_ops = 40;
+
+   expanded = base;
+   expanded.stats.spills = 16;
+   expanded.stats.fills = 16;
+   expanded.ra_spill_ops = 32;
+   EXPECT_FALSE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+}
+
+TEST_F(PreamblePriority, SurvivingBranchInsideLoopBeatsOuterColdAndPreLoop)
+{
+   auto spec_ubo = [](nir_builder *b, unsigned comps, unsigned off) {
+      return nir_load_ubo(b, comps, 32, nir_imm_int(b, 0), nir_imm_int(b, off),
+                          .access = ACCESS_CAN_SPECULATE,
+                          .align_mul = 4, .range = 1 << 16);
+   };
+
+   /* Inside a loop, a surviving branch gets /2 instead of /8 so its loop-scaled
+    * weight (8 / 2 = 4.0) lets vec4 loads (benefit/size 1.5) beat unconditional
+    * pre-loop vec2 loads (weight 1.0, benefit/size 0.75); with /8 they would
+    * drop to 0.375 and lose. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "loop_if_vs_preloop");
+      nir_def *cond = nir_ine_imm(&b, ubo_load(&b, 1, 0), 0);
+
+      for (unsigned i = 0; i < 150; ++i)
+         consume(&b, ubo_load(&b, 2, 4096 + 8 * i));
+
+      nir_push_loop(&b);
+      nir_push_if(&b, cond);
+      for (unsigned i = 0; i < 8; ++i)
+         consume(&b, spec_ubo(&b, 4, 16 * (i + 1)));
+      nir_pop_if(&b, NULL);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+      EXPECT_EQ(main_loads(b.shader, 4), 0u);
+      EXPECT_GT(main_loads(b.shader, 2), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* Unconditional loop-body loads (weight 8.0) still beat a loop-internal
+    * surviving branch (weight 4.0) of the same width under saturated preamble. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "loop_uncond_vs_if");
+      nir_def *cond = nir_ine_imm(&b, ubo_load(&b, 1, 0), 0);
+
+      nir_push_loop(&b);
+      nir_push_if(&b, cond);
+      for (unsigned i = 0; i < 150; ++i)
+         consume(&b, spec_ubo(&b, 2, 4096 + 8 * i));
+      nir_pop_if(&b, NULL);
+      for (unsigned i = 0; i < 8; ++i)
+         consume(&b, spec_ubo(&b, 2, 16 + 8 * i));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+      /* All 8 unconditional loop loads (offsets 16..72) must be hoisted. */
+      unsigned uncond_left = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ubo &&
+                nir_src_as_uint(intr->src[1]) >= 16 && nir_src_as_uint(intr->src[1]) < 1024)
+               uncond_left++;
+         }
+      }
+      EXPECT_EQ(uncond_left, 0u);
+      EXPECT_GT(main_loads(b.shader, 2), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* A ray kernel that repeats one load at many sites four ifs deep saves more
+ * than one top-level load does, so that load wins the last uniforms. */
+static nir_shader *
+repeated_deep_load_shader(bool traces_rays)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "repeat");
+   for (unsigned i = 0; i < 280; ++i)
+      consume(&b, ubo_load(&b, 1, 4096 + 4 * i));
+
+   nir_def *id = nir_load_local_invocation_index(&b);
+   if (traces_rays) {
+      nir_enter_query_agx(&b);
+      nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
+                            nir_imm_int64(&b, 0x200), nir_imm_int(&b, 0),
+                            nir_imm_int(&b, 0), id);
+   }
+
+   /* Sibling branches, so that no copy dominates another. */
+   for (unsigned i = 0; i < 200; ++i) {
+      for (unsigned depth = 0; depth < 4; ++depth)
+         nir_push_if(&b, nir_ieq_imm(&b, id, 4 * i + depth));
+      consume(&b, nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
+                               nir_imm_int(&b, 16),
+                               .access = ACCESS_CAN_SPECULATE,
+                               .align_mul = 4, .range = 1 << 16));
+      for (unsigned depth = 0; depth < 4; ++depth)
+         nir_pop_if(&b, NULL);
+   }
+   return b.shader;
+}
+
+TEST_F(PreamblePriority, RepeatedDeepLoadWinsInAGX3CRayKernels)
+{
+   for (bool traces_rays : {false, true}) {
+      SCOPED_TRACE(traces_rays);
+      nir_shader *s = repeated_deep_load_shader(traces_rays);
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(s, sizes, true, true, NULL));
+      EXPECT_EQ(main_loads(s, 2), traces_rays ? 0u : 200u);
+      EXPECT_GT(main_loads(s, 1), 0u);
+      ralloc_free(s);
+   }
+}

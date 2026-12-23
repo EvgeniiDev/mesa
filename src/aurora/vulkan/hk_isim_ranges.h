@@ -434,6 +434,12 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
          const unsigned b = f->bindings[j];
          if (b == 255)
             continue;
+         if (b == ISIM_LOAD_DEPTH_RANGE) {
+            pointers[j] = isim_depth_ranges(cmd);
+            if (!pointers[j])
+               return false;
+            continue;
+         }
          if (b >= r->buffers || b >= ARRAY_SIZE(cmd->state.gfx.vb) ||
              !vb[b].range || (vb[b].addr & 3))
             return false;
@@ -487,16 +493,34 @@ isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
          sources[count] = HK_G17P_RANGE_SOURCE_ISIM;
          addr = isim_range_address(cmd, shader, HK_ISIM_RANGE_ATTRIBUTE_STRIDE, j);
       } else if (b == ISIM_LOAD_MESH_GRID &&
-                 shader->info.stage == MESA_SHADER_MESH && op->count == 4) {
+                 shader->info.stage == MESA_SHADER_MESH && op->count == 4 &&
+                 !op->offset) {
          /* The grid this draw publishes (hk_draw_mesh_native), whole: an
           * indirect draw's arguments or the uploaded counts, of a grid the
           * importer accepts only where one launch publishes it
-          * (isim_mesh_grid_ok()). */
-         const uint64_t grid = cmd->state.gfx.mesh.grid;
+          * (isim_mesh_grid_ok()). Behind an object function's kernel the
+          * program reads the task record's address and the number of the
+          * launch instead (hk_draw_mesh_sw_task()). */
+         const struct hk_api_shader *task = cmd->state.gfx.shaders[MESA_SHADER_TASK];
+         const uint64_t grid = task && task->variants[0].info.isim_compute
+                                  ? cmd->state.gfx.mesh.object_params
+                                  : cmd->state.gfx.mesh.grid;
          if (!grid)
             return false;
          sources[count] = HK_G17P_RANGE_SOURCE_UPLOADED;
          addr = hk_pool_upload(cmd, &grid, sizeof(grid), 8);
+      } else if (b == ISIM_LOAD_MESH_GRID &&
+                 shader->info.stage == MESA_SHADER_TASK && op->count == 4) {
+         /* An object function's grid is the draw's, and its threadgroups have
+          * the size the pipeline was imported with. */
+         const uint64_t words = op->offset
+                                   ? hk_pool_upload(cmd, shader->info.mesh.local_size,
+                                                    3 * sizeof(uint32_t), 4)
+                                   : cmd->state.gfx.mesh.grid;
+         if (!words)
+            return false;
+         sources[count] = HK_G17P_RANGE_SOURCE_UPLOADED;
+         addr = hk_pool_upload(cmd, &words, sizeof(words), 8);
       } else if (b == ISIM_LOAD_HEAP_INDEX) {
          /* Heap mode: the resource index of each bound texture or sampler,
           * which is where the runtime placed it in the heaps. */

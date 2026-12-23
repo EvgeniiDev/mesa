@@ -192,6 +192,26 @@ poly_heap_try_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
    return true;
 }
 
+/* As poly_heap_try_alloc_offs() for a caller that does without the allocation
+ * when there is no room. The heap is then not marked as overflowed, which can
+ * lose the device, and *MiB_out is the size of a heap that would have had
+ * room. The cursor may move between the look and the allocation: allocations
+ * running at the same time only share the quarter that stays free.
+ */
+static inline bool
+poly_heap_try_alloc_optional(global struct poly_heap *heap, uint64_t size_B,
+                             uint *offs_out, uint *MiB_out)
+{
+   const uint used = atomic_load((volatile global atomic_uint *)&heap->bottom);
+
+   if (poly_heap_optional_fits(used, size_B, heap->size / POLY_HEAP_UNIT_B) &&
+       poly_heap_try_alloc_offs(heap, size_B, offs_out))
+      return true;
+
+   *MiB_out = poly_heap_optional_MiB(used, size_B);
+   return false;
+}
+
 /* Allocate size_B bytes at an align_B-aligned offset from the heap base
  * (align_B a power of two). Offsets are always POLY_HEAP_UNIT_B-aligned;
  * a larger alignment over-allocates so the offset can be rounded up.
@@ -409,9 +429,15 @@ struct poly_geometry_params {
    uint32_t per_vertex_stride_B;
    uint64_t per_vertex_buffer;
    uint64_t per_vertex_outputs;
+
+   /* Half-pixel overestimation in NDC plus 1/256 px subpixel rounding margin
+    * ((1 + 1/128) / |viewport.width|, (1 + 1/128) / |viewport.height|) for
+    * VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT. */
+   float conservative_ndc_half_x;
+   float conservative_ndc_half_y;
 } PACKED;
-static_assert(sizeof(struct poly_geometry_params) == 92 * 4,
-              "struct poly_geometry_params must be 92 words");
+static_assert(sizeof(struct poly_geometry_params) == 94 * 4,
+              "struct poly_geometry_params must be 94 words");
 
 static inline void
 poly_geometry_params_init(struct poly_geometry_params *p,

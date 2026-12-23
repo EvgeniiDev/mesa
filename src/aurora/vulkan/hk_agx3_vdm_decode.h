@@ -61,17 +61,29 @@ extern "C" {
  * reads_storage_images in hk_shader_info, to 68 / 54 / 49 when hk_shader_info
  * gains fs.per_vertex_inputs and the mesh per-primitive storage size, to
  * 69 / 55 / 50 for Gen4 lazy LOD-bias twin flags and source blobs, and to
- * 70 / 56 / 51 for variant_flags5 lazy sampler minmax state and source blobs. */
-#define HK_AGX3_SHADER_BINARY_VERSION 70u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 56u
+ * 70 / 56 / 51 for variant_flags5 lazy sampler minmax state and source blobs,
+ * and to 71 / 57 / 52 when every shader record ends in its fragment
+ * first-provoking-fan form (fs.needs_first_fan_variant). 72 / 58 / 53 add
+ * the API shader's pre-lowering physical-address coverage proof. 73 / 59 / 54
+ * store per-term vertex position coefficients and diagnostics. 74 / 60 / 55
+ * add row scales, coefficient arithmetic and failed operand opcodes.
+ * 75 / 61 / 56 store the bounded vertex position program.
+ * 76 / 62 / 57 add a per-binding firstInstance stride.
+ * 77 / 63 / 58 store per-shader minmax_set_mask for descriptor-scoped
+ * sampler min/max emulation. 79 / 65 / 60 store what Tier 1 compiles from with
+ * a Tier 0 shader. 80 / 66 / 61 say whether an M5 object program replays a task
+ * kernel (hk_mesh_info::m5_task_replay). */
+#define HK_AGX3_SHADER_BINARY_VERSION 80u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 66u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
  * masks, reads_external_memory, reads_texel_buffers, folded passthrough
  * geometry shader markers, reads_ubo, reads_storage_images,
- * fs.per_vertex_inputs, Gen4 lazy LOD-bias twin state, and variant_flags5
- * lazy sampler minmax state. */
-#define HK_AGX2_SHADER_BINARY_VERSION 51u
+ * fs.per_vertex_inputs, Gen4 lazy LOD-bias twin state, variant_flags5
+ * lazy sampler minmax state and minmax_set_mask, the first-provoking-fan
+ * record, what Tier 1 compiles from, and m5_task_replay. */
+#define HK_AGX2_SHADER_BINARY_VERSION 61u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)
@@ -91,6 +103,12 @@ hk_shader_binary_version(enum agx_chip chip)
 #define HK_AGX3_G17P_MAX_UVS_WORDS 139u
 #define HK_AGX3_G17P_MAX_USER_WORDS 125u
 #define HK_AGX3_G17P_MAX_COEFFICIENTS 127u
+
+/* The words of a vertex that the hardware interpolates, 31 vec4. M4 and M5 Pro
+ * lose the device with 125 (#1558, #3763). A vertex program can still write
+ * HK_AGX3_G17P_MAX_USER_WORDS if the fragment shader reads none of them.
+ */
+#define HK_MAX_INTERPOLATED_WORDS 124u
 
 bool hk_agx3_vdm_program_cache_serialize(
    struct blob *blob, const struct agx_vdm_state_update_program_info *info);
@@ -137,8 +155,9 @@ bool hk_agx3_g17p_vertex_program_info(
    const struct hk_agx3_g17p_vertex_compile_info *compiler_info,
    struct agx_vdm_state_update_program_info *program);
 
-/* HAL300 hardware vertex profiles: position, optional point size, and one
- * float4 user color. No preamble. Pre-HAL300 flag bits are always absent. */
+/* As hk_agx3_g17p_vertex_program_info(), on the chips whose HAL300 records
+ * native captures witness (agx_chip_hal300_records()). Pre-HAL300 flag bits
+ * are always absent. */
 bool hk_agx3_g17g_vertex_program_info(
    enum agx_chip chip,
    const struct hk_agx3_g17p_vertex_compile_info *compiler_info,

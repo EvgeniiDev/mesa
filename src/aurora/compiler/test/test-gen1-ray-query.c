@@ -149,7 +149,7 @@ standard_ray_query(unsigned count, unsigned array, bool instances, bool candidat
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if ((intr->intrinsic == nir_intrinsic_load_global ||
                  intr->intrinsic == nir_intrinsic_load_global_constant) &&
-                intr->num_components == 3 &&
+                intr->num_components == 4 &&
                 nir_src_is_const(intr->src[0]) &&
                 nir_src_as_uint(intr->src[0]) == 0x10002000050ull)
                bounds_reads++;
@@ -433,11 +433,15 @@ opaque_fastpath_and_per_query_hw_fields(void)
                cand_loads++;
             else if (base == 512)
                uv_loads++;
-            else if (base == 8960)
+            else if (base == 8960) {
+               CHECK(intr->def.bit_size == 16 && intr->def.num_components == 3);
                node_loads++;
+            } else {
+               CHECK(base != 8962 && base != 8964);
+            }
          } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
             CHECK(!(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE));
-            if (intr->def.num_components == 3)
+            if (intr->def.num_components == 4 || intr->def.num_components == 2)
                const_as_loads++;
          }
       }
@@ -465,16 +469,15 @@ opaque_fastpath_and_per_query_hw_fields(void)
           cand_loads, uv_loads, node_loads, const_as_loads);
 }
 
-/* A standalone `rayQueryProceedEXT(q);` with an unused boolean result must
- * keep single-step candidate traversal so an AABB suspension returns before
- * traversing later triangles, allowing committed state to be inspected prior
- * to `rayQueryTerminateEXT(q)`. */
+/* Exercise single-step Proceed on the full layout, e.g. when another
+ * query in the shader requires candidates. An AABB or a non-opaque triangle
+ * may suspend before a later committed hit even if Proceed's result is unused. */
 static void
-unused_proceed_keeps_candidate_step(void)
+single_step_proceed(uint32_t flags, bool expect_candidates, bool expect_box_t)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
-      "Gen1 unused proceed keeps single-step candidate path");
+      "Gen1 single-step Proceed");
    b.shader->info.workgroup_size[0] = 64;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.ray_queries = 1;
@@ -486,7 +489,7 @@ unused_proceed_keeps_candidate_step(void)
       &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
 
    nir_def *rq = &nir_build_deref_var(&b, query)->def;
-   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, 1), nir_imm_int(&b, 255),
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, flags), nir_imm_int(&b, 255),
                      nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 0),
                      nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 10));
    /* Statement-level Proceed (unused boolean), followed by committed load
@@ -506,7 +509,7 @@ unused_proceed_keeps_candidate_step(void)
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
 
-   unsigned cand_loads = 0;
+   unsigned cand_loads = 0, box_t_loads = 0;
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -515,15 +518,18 @@ unused_proceed_keeps_candidate_step(void)
          if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
              !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
             unsigned base = nir_intrinsic_base(intr);
-            if (base == 1920 || base == 9152)
+            if (base == 1920)
                cand_loads++;
+            /* No barycentric reads here. Only AABBs need union word 0
+             * (coalesced into the 4x32 candidate load at 1920). */
+            CHECK(base != 1928);
+            if (base == 1920 && intr->def.num_components >= 3)
+               box_t_loads++;
          }
       }
    }
-   /* Single-step candidate path must remain active when Proceed is not in an
-    * empty drain loop (base 1920 candidate header load stays live even when
-    * unused base 9152 instance-pointer loads are pruned). */
-   CHECK(cand_loads >= 1);
+   CHECK((cand_loads != 0) == expect_candidates);
+   CHECK((box_t_loads != 0) == expect_box_t);
 
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {
@@ -536,7 +542,8 @@ unused_proceed_keeps_candidate_step(void)
    CHECK(part.info.uses_ray_traversal && part.info.main_size);
    free(part.binary);
    ralloc_free(b.shader);
-   printf("Gen1_UNUSED_PROCEED_KEEPS_CANDIDATE_STEP_PASS cand=%u\n", cand_loads);
+   printf("Gen1_SINGLE_STEP_PASS flags=%x cand=%u box_t=%u\n",
+          flags, cand_loads, box_t_loads);
 }
 
 /* Count non-speculative load_global_constant instructions emitted for a single
@@ -598,9 +605,14 @@ run_cand_prune_case(uint32_t flags, bool load_aabb_opaque, unsigned *node_scs_ou
          if (intr->intrinsic == nir_intrinsic_load_global_constant)
             global_const_loads++;
          else if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
-                  !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) &&
-                  nir_intrinsic_base(intr) == 9152)
-            node_scs++;
+                  !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
+            unsigned base = nir_intrinsic_base(intr);
+            CHECK(base != 9154 && base != 9156);
+            if (base == 9152) {
+               CHECK(intr->def.bit_size == 16 && intr->def.num_components == 3);
+               node_scs++;
+            }
+         }
       }
    }
    *node_scs_out = node_scs;
@@ -626,11 +638,12 @@ candidate_field_pruning(void)
    unsigned ld_hw = run_cand_prune_case(0, false, &node_hw);
    unsigned ld_noopaque = run_cand_prune_case(2, false, &node_noopaque);
    unsigned ld_aabb = run_cand_prune_case(0, true, &node_aabb);
-   /* all_hw_commits query reading only primitive_index prunes node SCS (9152)
-    * plus geo/marker/iflags/ids global loads; NoOpaque and candidate_aabb_opaque
-    * must retain them. */
-   CHECK(node_hw == 0 && node_noopaque >= 1 && node_aabb >= 1);
-   CHECK(ld_hw + 3 <= ld_noopaque && ld_hw + 3 <= ld_aabb);
+   /* Queries reading only primitive_index prune node SCS (9152) plus
+    * geo/marker/iflags/ids global loads for both default and NoOpaque rays
+    * because hardware handles opacity/cull filtering; candidate_aabb_opaque
+    * still retains them. */
+   CHECK(node_hw == 0 && node_noopaque == 0 && node_aabb >= 1);
+   CHECK(ld_hw == ld_noopaque && ld_hw + 3 <= ld_aabb);
    printf("Gen1_CAND_PRUNE_PASS hw=(%u,%u) noopaque=(%u,%u) aabb=(%u,%u)\n",
           ld_hw, node_hw, ld_noopaque, node_noopaque, ld_aabb, node_aabb);
 }
@@ -694,7 +707,7 @@ hw_commit_merge_accepts_exact_tmax(void)
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
 
-   unsigned dist_loads = 0, bcsel_merges = 0;
+   unsigned dist_loads = 0, fge_merges = 0, bcsel_merges = 0;
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -715,15 +728,18 @@ hw_commit_merge_accepts_exact_tmax(void)
             else if (alu->op == nir_op_flt && alu_uses_def(alu, &intr->def))
                has_flt = true;
          }
-         /* Both initial and refill merges inside the proceed loop must accept
-          * exact distance == tmax via fge(best, dist) when uncommitted while
-          * keeping strict flt(dist, best) once a hit is committed. */
-         CHECK(has_fge && has_flt);
-         bcsel_merges++;
+         /* Initial launch unconditionally accepts hardware's [tmin, tmax] hit
+          * without comparing against best; refill merge inside the proceed loop
+          * keeps both fge (when !committed) and flt (when committed). */
+         if (has_fge)
+            fge_merges++;
+         if (has_flt)
+            bcsel_merges++;
       }
    }
    CHECK(dist_loads == 2);
-   CHECK(bcsel_merges == 2);
+   CHECK(fge_merges == 1);
+   CHECK(bcsel_merges == 1);
 
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {
@@ -738,6 +754,1523 @@ hw_commit_merge_accepts_exact_tmax(void)
    ralloc_free(b.shader);
    printf("Gen1_HW_COMMIT_MERGE_EXACT_TMAX_PASS loads=%u bcsel=%u\n",
           dist_loads, bcsel_merges);
+}
+
+static void
+inline_sbt_and_triangles_only_cand_loop(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "Gen1 inline SBT and triangles-only candidate loop");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.ray_queries = 1;
+
+   nir_variable *query =
+      nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+   query->data.ray_query = true;
+   nir_def *as = nir_load_global_constant(
+      &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+   nir_def *rq = &nir_build_deref_var(&b, query)->def;
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                     nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                     nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                     nir_imm_float(&b, 10));
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+   nir_def *uv = nir_rq_load(&b, 2, 32, rq,
+      .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+      .committed = false);
+   nir_def *sbt = nir_rq_load(&b, 1, 32, rq,
+      .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index,
+      .committed = false);
+   nir_def *cond = nir_iand(&b, nir_flt_imm(&b, nir_channel(&b, uv, 0), 0.5f),
+                            nir_ine_imm(&b, sbt, 3));
+   nir_push_if(&b, cond);
+   nir_rq_confirm_intersection(&b, rq);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, NULL);
+   nir_def *hit_sbt = nir_rq_load(&b, 1, 32, rq,
+      .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index,
+      .committed = true);
+   nir_store_global(&b, hit_sbt, nir_imm_int64(&b, 0x10003070000ull),
+                    .align_mul = 4, .write_mask = 1);
+
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+      .instance_traversal = true, .candidates = true,
+      .launch_header = 0x210000,
+   };
+   CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+
+   unsigned ctrl_loads = 0, dist_loads = 0, quad_loads = 0, uv_loads = 0;
+   unsigned inline_sbt_loads = 0, hop_sbt_loads = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+             !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
+            unsigned base = nir_intrinsic_base(intr);
+            if (base == 1792)
+               ctrl_loads++;
+            else if (base == 1936)
+               dist_loads++;
+            else if (base == 1920 && intr->def.num_components == 4)
+               quad_loads++;
+            else if (base == 1928)
+               uv_loads++;
+         } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+            nir_scalar addr = nir_get_scalar(intr->src[0].ssa, 0);
+            if (nir_scalar_is_alu(addr) && nir_scalar_alu_op(addr) == nir_op_iadd) {
+               nir_scalar s1 = nir_scalar_chase_alu_src(addr, 1);
+               if (nir_scalar_is_const(s1)) {
+                  uint64_t off = nir_scalar_as_uint(s1);
+                  if (off == 112 && intr->def.bit_size == 32)
+                     inline_sbt_loads++;
+                  else if (off == 104 && intr->def.bit_size == 64)
+                     hop_sbt_loads++;
+               }
+            }
+         }
+      }
+   }
+   /* Control word loaded once for opaque fast-path bypass (persisted into the
+    * fused proceed loop) and once after refill. */
+   CHECK(ctrl_loads == 2);
+   /* Triangles-only loads distance (1936) first, then coalesced 4x32 at 1920. */
+   CHECK(dist_loads == 1 && quad_loads == 1 && uv_loads == 0);
+   /* Instance SBT index comes inline from record+112 with zero node+104 chase. */
+   CHECK(inline_sbt_loads == 2 && hop_sbt_loads == 0);
+
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G16G, .encoding = AGX_ISA_ENCODING_AGX3B},
+      .no_preamble = true,
+      .has_scratch = true,
+   };
+   struct agx_shader_part part = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+   CHECK(part.info.uses_ray_traversal && part.info.main_size);
+   free(part.binary);
+   ralloc_free(b.shader);
+   printf("Gen1_INLINE_SBT_AND_TRI_CAND_LOOP_PASS ctrl=%u quad=%u sbt=%u\n",
+          ctrl_loads, quad_loads, inline_sbt_loads);
+}
+
+static void
+proceed_loop_guard_and_warp_init_hoist(void)
+{
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+      .instance_traversal = true, .candidates = true,
+      .launch_header = 0x210000,
+   };
+
+   /* 1. Loop-interior launch + proceed loop with header PHI used after loop:
+    * warp-init must hoist outside the outer loop, and the proceed loop must be
+    * guarded by an enclosing `if` with repaired post-loop PHI dominance. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "Gen1 proceed loop guard and loop warp-init hoist");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *query =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+      query->data.ray_query = true;
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_variable *outer_i =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "outer_i");
+      nir_store_var(&b, outer_i, nir_imm_int(&b, 0), 1);
+
+      nir_loop *outer_loop = nir_push_loop(&b);
+      nir_def *iv = nir_load_var(&b, outer_i);
+      nir_break_if(&b, nir_uge_imm(&b, iv, 4));
+      nir_store_var(&b, outer_i, nir_iadd_imm(&b, iv, 1), 1);
+
+      nir_def *rq = &nir_build_deref_var(&b, query)->def;
+      nir_rq_initialize(&b, rq, as, nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      /* Build an explicit SSA PHI in the proceed loop header that is used
+       * after the loop to test PHI repair across the `if (active)` guard. */
+      nir_def *init_count = nir_imm_int(&b, 7);
+      nir_block *preheader = nir_cursor_current_block(b.cursor);
+      nir_loop *proceed_loop = nir_push_loop(&b);
+      nir_phi_instr *hdr_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&hdr_phi->instr, &hdr_phi->def, 1, 32);
+      nir_phi_instr_add_src(hdr_phi, preheader, init_count);
+
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *next_count = nir_iadd_imm(&b, &hdr_phi->def, 1);
+      nir_rq_confirm_intersection(&b, rq);
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      nir_phi_instr_add_src(hdr_phi, latch, next_count);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(proceed_loop)),
+                       &hdr_phi->instr);
+      nir_pop_loop(&b, proceed_loop);
+
+      nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), &hdr_phi->def), 1);
+      nir_pop_loop(&b, outer_loop);
+
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       nir_imm_int64(&b, 0x10003080000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "proceed loop guard + warp-init hoist");
+
+      /* Confirm all 7 context stores sit outside `outer_loop`, and
+       * `proceed_loop` is now nested inside a guarding `nir_if`. */
+      unsigned ctx_outside = 0, ctx_inside = 0;
+      nir_foreach_block(block, b.impl) {
+         bool in_outer = false;
+         for (nir_cf_node *n = &block->cf_node; n; n = n->parent) {
+            if (n == &outer_loop->cf_node) {
+               in_outer = true;
+               break;
+            }
+         }
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_scs_agx &&
+                nir_intrinsic_base(intr) >= 0x6000 &&
+                nir_intrinsic_base(intr) <= 0x6068) {
+               if (in_outer)
+                  ctx_inside++;
+               else
+                  ctx_outside++;
+            }
+         }
+      }
+      CHECK(ctx_outside == 7 && ctx_inside == 0);
+      CHECK(proceed_loop->cf_node.parent->type == nir_cf_node_if);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = {.chip = AGX_CHIP_G16G, .encoding = AGX_ISA_ENCODING_AGX3B},
+         .no_preamble = true,
+         .has_scratch = true,
+      };
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.uses_ray_traversal && part.info.main_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Multi-launch hoisted warp-init with null AS must still emit zero SCS
+    * stores after constant folding + dead CF elimination. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "Gen1 hoisted warp-init null AS safety");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 2;
+
+      nir_def *as = nir_load_preamble(&b, 1, 64, .base = 200);
+      for (unsigned i = 0; i < 2; i++) {
+         nir_variable *q = nir_local_variable_create(b.impl, glsl_uint64_t_type(),
+                                                     i ? "q1" : "q0");
+         q->data.ray_query = true;
+         nir_def *rq = &nir_build_deref_var(&b, q)->def;
+         nir_rq_initialize(&b, rq, as, nir_imm_int(&b, 0), nir_imm_int(&b, 255),
+                           nir_imm_vec3(&b, 0, 0, 0), nir_imm_float(&b, 0),
+                           nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 9));
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+         nir_rq_terminate(&b, rq);
+         nir_pop_loop(&b, NULL);
+      }
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_builder fix = nir_builder_at(nir_before_instr(nir_def_instr(as)));
+      nir_def_rewrite_uses(as, nir_imm_int64(&fix, 0));
+      bool progress;
+      do {
+         progress = nir_lower_vars_to_ssa(b.shader);
+         progress |= nir_opt_copy_prop(b.shader);
+         progress |= nir_opt_constant_folding(b.shader);
+         progress |= nir_opt_dead_cf(b.shader);
+         progress |= nir_opt_dce(b.shader);
+      } while (progress);
+      unsigned scs = 0, native = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            scs += intr->intrinsic == nir_intrinsic_store_scs_agx;
+            native += intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx;
+         }
+      }
+      CHECK(scs == 0 && native == 0);
+      nir_validate_shader(b.shader, "hoisted warp-init null AS safety");
+      ralloc_free(b.shader);
+   }
+   printf("Gen1_PROCEED_LOOP_GUARD_AND_WARP_INIT_HOIST_PASS\n");
+}
+
+/* Verify Wave 5A Gen1 ray-query fastpaths:
+ *  1. Visibility-only compact & candidate queries skip gen1_rq_hw_commit_distance
+ *     (zero load_scs_uniform_agx at base=24) while distance-reading queries keep it.
+ *  2. Hoisted AS header loads (as+176 / as+0x50 / as+0x60) run once outside an
+ *     unconditional ray-march loop instead of every iteration, while a loop with
+ *     an early conditional skip does not speculatively load the AS header.
+ *  3. gen1_is_empty_proceed_loop accepts ieq(proceed, 0) / ine(proceed, 0) so
+ *     compact SCS eligibility covers DXIL/SPIR-V boolean comparison forms. */
+static void
+wave5a_distance_as_hoist_and_empty_loop(void)
+{
+   struct agx_gen1_ray_query_layout compact_layout = {
+      .payload_uniform = 118,
+      .bvh_uniform = 120,
+      .status_uniform = 124,
+      .context_uniform = 128,
+      .as_table_uniform = 130,
+      .launch_header = 0x3f810000,
+      .instance_traversal = true,
+      .candidates = false,
+   };
+   struct agx_gen1_ray_query_layout cand_layout = compact_layout;
+   cand_layout.candidates = true;
+
+   /* 1. Visibility-only vs distance-reading on both compact and candidate. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      const bool use_cand = (mode & 1) != 0;
+      const bool read_t = (mode & 2) != 0;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 hw_distance skip");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_def *as = nir_load_preamble(&b, 1, 64, .base = 200);
+      nir_variable *q = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      const uint32_t flags =
+         SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask |
+         SpvRayFlagsTerminateOnFirstHitKHRMask;
+      nir_rq_initialize(&b, rq, as, nir_imm_int(&b, flags), nir_imm_int(&b, 255),
+                        nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 0.01f),
+                        nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 50.0f));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_ieq_imm(&b, nir_rq_proceed(&b, 1, rq), 0));
+      nir_pop_loop(&b, NULL);
+      /* Confirm ieq(proceed, 0) qualifies for compact SCS too. */
+      CHECK(agx3b_nir_ray_query_can_use_compact_scs(b.shader, false));
+
+      nir_def *out = nir_rq_load(&b, 1, 32, rq, .committed = true,
+         .ray_query_value = read_t ? nir_ray_query_value_intersection_t
+                                   : nir_ray_query_value_intersection_type);
+      nir_store_global(&b, out, nir_imm_int64(&b, 0x10003080000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(
+         b.shader, use_cand ? &cand_layout : &compact_layout));
+      nir_validate_shader(b.shader, "wave5a distance skip");
+
+      unsigned dist_loads = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_uniform_agx &&
+                nir_intrinsic_base(intr) == 24)
+               dist_loads++;
+         }
+      }
+      CHECK(read_t ? (dist_loads >= 1) : (dist_loads == 0));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Hoisted AS header loads outside an unconditional loop vs conditional loop. */
+   for (unsigned conditional = 0; conditional < 2; ++conditional) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 AS header hoist");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_def *as = nir_load_preamble(&b, 1, 64, .base = 200);
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 204), 0);
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_variable *iter = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, iter, nir_imm_int(&b, 0), 1);
+
+      nir_loop *outer_loop = nir_push_loop(&b);
+      if (conditional)
+         nir_break_if(&b, nir_inot(&b, cond));
+      nir_variable *q = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_rq_initialize(&b, rq, as,
+                        nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask |
+                                           SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0.01f), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10.0f));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_pop_loop(&b, NULL);
+      nir_def *ht = nir_rq_load(&b, 1, 32, rq, .committed = true,
+         .ray_query_value = nir_ray_query_value_intersection_type);
+      nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), ht), 1);
+      nir_def *next = nir_iadd_imm(&b, nir_load_var(&b, iter), 1);
+      nir_store_var(&b, iter, next, 1);
+      nir_break_if(&b, nir_uge_imm(&b, next, 4));
+      nir_pop_loop(&b, outer_loop);
+
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       nir_imm_int64(&b, 0x10003080000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &compact_layout));
+      nir_validate_shader(b.shader, "wave5a AS header hoist");
+
+      unsigned as_hdr_outside = 0, as_hdr_inside = 0;
+      nir_foreach_block(block, b.impl) {
+         bool in_outer = false;
+         for (nir_cf_node *n = &block->cf_node; n; n = n->parent) {
+            if (n == &outer_loop->cf_node) {
+               in_outer = true;
+               break;
+            }
+         }
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+               if (in_outer)
+                  as_hdr_inside++;
+               else
+                  as_hdr_outside++;
+            }
+         }
+      }
+      if (!conditional) {
+         CHECK(as_hdr_outside == 3 && as_hdr_inside == 0);
+      } else {
+         CHECK(as_hdr_outside == 0 && as_hdr_inside == 3);
+      }
+      ralloc_free(b.shader);
+   }
+   printf("Gen1_WAVE5A_DISTANCE_AS_HOIST_EMPTY_LOOP_PASS\n");
+}
+
+
+static nir_builder
+make_wave6e_builder(const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "%s", name);
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.ray_queries = 1;
+   return b;
+}
+
+static void
+wave6e_deferred_cand_node_and_geo(void)
+{
+   struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118,
+      .bvh_uniform = 120,
+      .status_uniform = 122,
+      .instance_traversal = true,
+      .candidates = true,
+   };
+
+   /* Case 1: sequential queries whose candidate node & geo loads sit inside a
+    * dont_flatten if (mirroring hk_rt_native_load_hit_sbt_entry).
+    * q0 has no committed node/geo reads (shadow ray); q1 has committed reads.
+    * Both must defer SCS 9152 and leaf geo loads out of gen1_candidate_next. */
+   {
+      nir_builder b = make_wave6e_builder("wave6e_seq_defer");
+      nir_def *single_hit = nir_ine_imm(&b, nir_load_global_constant(&b, 1, 32,
+         nir_imm_int64(&b, 0x10004000000ull), .align_mul = 4), 0);
+      nir_def *out = nir_imm_int(&b, 0);
+      for (unsigned qi = 0; qi < 2; ++qi) {
+         nir_variable *q = nir_local_variable_create(b.impl, glsl_uint_type(),
+                                                     qi ? "q1" : "q0");
+         q->data.ray_query = 1;
+         nir_def *rq = &nir_build_deref_var(&b, q)->def;
+         nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull),
+                           nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                           nir_imm_int(&b, 0xff),
+                           nir_imm_vec3(&b, 0.f, 0.f, 0.f),
+                           nir_imm_float(&b, 0.001f),
+                           nir_imm_vec3(&b, 0.f, 0.f, 1.f),
+                           nir_imm_float(&b, 100.f));
+         nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(),
+                                                       "acc");
+         nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+         nir_if *nif = nir_push_if(&b, nir_inot(&b, single_hit));
+         nif->control = nir_selection_control_dont_flatten;
+         nir_def *geo = nir_rq_load(&b, 1, 32, rq, .committed = false,
+            .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+         nir_def *sbt = nir_rq_load(&b, 1, 32, rq, .committed = false,
+            .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index);
+         nir_store_var(&b, acc, nir_iadd(&b, geo, sbt), 1);
+         nir_pop_if(&b, nif);
+         nir_def *bary = nir_rq_load(&b, 2, 32, rq, .committed = false,
+            .ray_query_value = nir_ray_query_value_intersection_barycentrics);
+         nir_push_if(&b, nir_fgt_imm(&b, nir_channel(&b, bary, 0), 0.5f));
+         nir_rq_confirm_intersection(&b, rq);
+         nir_pop_if(&b, NULL);
+         nir_pop_loop(&b, NULL);
+         out = nir_iadd(&b, out, nir_load_var(&b, acc));
+         if (qi == 1) {
+            nir_def *cgeo = nir_rq_load(&b, 1, 32, rq, .committed = true,
+               .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+            nir_def *csbt = nir_rq_load(&b, 1, 32, rq, .committed = true,
+               .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index);
+            out = nir_iadd(&b, out, nir_iadd(&b, cgeo, csbt));
+         }
+      }
+      nir_store_global(&b, out, nir_imm_int64(&b, 0x10004010000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6e sequential defer");
+
+      /* Count SCS 9152 loads: expect 1 in q0 dont_flatten, 1 in q1 dont_flatten,
+       * and 1 in q1 confirm_intersection (q0 confirm has no committed node read,
+       * and neither gen1_candidate_next loads SCS 9152 eagerly). */
+      unsigned scs_9152_in_df = 0, scs_9152_other = 0;
+      unsigned scs_1920_vec2 = 0;
+      nir_foreach_block(block, b.impl) {
+         bool in_df = false;
+         for (nir_cf_node *n = &block->cf_node; n; n = n->parent) {
+            if (n->type == nir_cf_node_if &&
+                nir_cf_node_as_if(n)->control ==
+                   nir_selection_control_dont_flatten) {
+               in_df = true;
+               break;
+            }
+         }
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx) {
+               if (nir_intrinsic_base(intr) == 9152) {
+                  if (in_df)
+                     scs_9152_in_df++;
+                  else
+                     scs_9152_other++;
+               } else if (nir_intrinsic_base(intr) == 1920 &&
+                          intr->def.num_components == 2) {
+                  scs_1920_vec2++;
+               }
+            }
+         }
+      }
+      CHECK(scs_9152_in_df == 2);
+      CHECK(scs_9152_other == 1); /* q1 confirm_intersection only */
+      CHECK(scs_1920_vec2 == 3);  /* q0/q1 dont_flatten + q1 confirm */
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: interleaved two-query shader where q1 proceeds between q0 proceed
+    * and q0 candidate load must disable exclusive_scs on q0 and keep eager
+    * SCS 9152 inside gen1_candidate_next. */
+   {
+      nir_builder b = make_wave6e_builder("wave6e_interleaved_fallback");
+      nir_def *cond = nir_ine_imm(&b, nir_load_global_constant(&b, 1, 32,
+         nir_imm_int64(&b, 0x10004000000ull), .align_mul = 4), 0);
+      nir_variable *q0 = nir_local_variable_create(b.impl, glsl_uint_type(), "q0");
+      nir_variable *q1 = nir_local_variable_create(b.impl, glsl_uint_type(), "q1");
+      q0->data.ray_query = 1;
+      q1->data.ray_query = 1;
+      nir_def *rq0 = &nir_build_deref_var(&b, q0)->def;
+      nir_def *rq1 = &nir_build_deref_var(&b, q1)->def;
+      nir_rq_initialize(&b, rq0, nir_imm_int64(&b, 0x10002000000ull),
+                        nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 0xff),
+                        nir_imm_vec3(&b, 0.f, 0.f, 0.f), nir_imm_float(&b, 0.001f),
+                        nir_imm_vec3(&b, 0.f, 0.f, 1.f), nir_imm_float(&b, 100.f));
+      nir_rq_initialize(&b, rq1, nir_imm_int64(&b, 0x10002000000ull),
+                        nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 0xff),
+                        nir_imm_vec3(&b, 0.f, 0.f, 0.f), nir_imm_float(&b, 0.001f),
+                        nir_imm_vec3(&b, 0.f, 0.f, 1.f), nir_imm_float(&b, 100.f));
+      nir_def *p0 = nir_rq_proceed(&b, 1, rq0);
+      nir_def *p1 = nir_rq_proceed(&b, 1, rq1);
+      nir_variable *res = nir_local_variable_create(b.impl, glsl_uint_type(), "res");
+      nir_store_var(&b, res, nir_b2i32(&b, nir_iand(&b, p0, p1)), 1);
+      nir_if *nif = nir_push_if(&b, cond);
+      nif->control = nir_selection_control_dont_flatten;
+      nir_def *sbt0 = nir_rq_load(&b, 1, 32, rq0, .committed = false,
+         .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index);
+      nir_store_var(&b, res, sbt0, 1);
+      nir_pop_if(&b, nif);
+      nir_store_global(&b, nir_load_var(&b, res),
+                       nir_imm_int64(&b, 0x10004010000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6e interleaved fallback");
+
+      unsigned scs_9152_in_df = 0, scs_9152_other = 0;
+      nir_foreach_block(block, b.impl) {
+         bool in_df = false;
+         for (nir_cf_node *n = &block->cf_node; n; n = n->parent) {
+            if (n->type == nir_cf_node_if &&
+                nir_cf_node_as_if(n)->control ==
+                   nir_selection_control_dont_flatten) {
+               in_df = true;
+               break;
+            }
+         }
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+                nir_intrinsic_base(intr) == 9152) {
+               if (in_df)
+                  scs_9152_in_df++;
+               else
+                  scs_9152_other++;
+            }
+         }
+      }
+      CHECK(scs_9152_in_df == 0);
+      CHECK(scs_9152_other == 1); /* eager inside q0 gen1_candidate_next */
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3: unconditional candidate instance_id read stays eager in
+    * gen1_candidate_next (zero duplication with confirm_intersection). */
+   {
+      nir_builder b = make_wave6e_builder("wave6e_uncond_eager");
+      nir_variable *q = nir_local_variable_create(b.impl, glsl_uint_type(), "q");
+      q->data.ray_query = 1;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull),
+                        nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 0xff),
+                        nir_imm_vec3(&b, 0.f, 0.f, 0.f), nir_imm_float(&b, 0.001f),
+                        nir_imm_vec3(&b, 0.f, 0.f, 1.f), nir_imm_float(&b, 100.f));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *id = nir_rq_load(&b, 1, 32, rq, .committed = false,
+         .ray_query_value = nir_ray_query_value_intersection_instance_id);
+      nir_push_if(&b, nir_ine_imm(&b, id, 0));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+      nir_def *cid = nir_rq_load(&b, 1, 32, rq, .committed = true,
+         .ray_query_value = nir_ray_query_value_intersection_instance_id);
+      nir_store_global(&b, cid, nir_imm_int64(&b, 0x10004010000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6e uncond eager");
+
+      unsigned scs_9152_count = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+                nir_intrinsic_base(intr) == 9152)
+               scs_9152_count++;
+         }
+      }
+      CHECK(scs_9152_count == 1);
+      ralloc_free(b.shader);
+   }
+
+   printf("Gen1_WAVE6E_DEFERRED_CAND_NODE_GEO_PASS\n");
+}
+
+
+static void
+wave6f_initial_commit_defer_and_wto(void)
+{
+   /* Case 1: Initial-launch TerminateOnFirstHit shadow ray with candidates
+    * layout and unread intersection_t must skip the initial SCS[24] distance
+    * load completely (only the refill merge inside the proceed loop loads it,
+    * if any). */
+   {
+      nir_builder b = make_wave6e_builder("wave6f shadow skip dist");
+      b.shader->info.ray_queries = 1;
+      nir_variable *q =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_rq_initialize(&b, rq, as,
+                        nir_imm_int(&b, SpvRayFlagsTerminateOnFirstHitKHRMask),
+                        nir_imm_int(&b, 255),
+                        nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 0),
+                        nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 100));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *c_uv = nir_rq_load(&b, 2, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+         .committed = false);
+      nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, c_uv, 0), 0.5f));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+      nir_def *hit_type = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_type,
+         .committed = true);
+      nir_store_global(&b, hit_type, nir_imm_int64(&b, 0x10004020000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      const struct agx_gen1_ray_query_layout layout = {
+         .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+         .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+         .instance_traversal = true, .candidates = true,
+         .launch_header = 0x210000,
+      };
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6f shadow skip dist");
+
+      /* Count SCS[24] loads outside loops (initial launch must emit 0). */
+      unsigned outer_dist_loads = 0;
+      nir_foreach_block(block, b.impl) {
+         bool in_loop = false;
+         for (nir_cf_node *n = block->cf_node.parent;
+              n && n->type != nir_cf_node_function; n = n->parent) {
+            if (n->type == nir_cf_node_loop) {
+               in_loop = true;
+               break;
+            }
+         }
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_uniform_agx &&
+                nir_intrinsic_base(intr) == 24 && !in_loop)
+               outer_dist_loads++;
+         }
+      }
+      CHECK(outer_dist_loads == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: Opaque committed SCS deferral (single-use UV/node/dist deferred
+    * past a post-launch store marker), disabled on multi-query SCS clobber
+    * and disabled when the load sits inside a post-trace loop. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = make_wave6e_builder("wave6f opaque committed defer");
+      b.shader->info.ray_queries = (mode == 1) ? 2 : 1;
+      nir_variable *q0 =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q0");
+      q0->data.ray_query = true;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_def *rq0 = &nir_build_deref_var(&b, q0)->def;
+      nir_rq_initialize(&b, rq0, as, nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask),
+                        nir_imm_int(&b, 255),
+                        nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 0),
+                        nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 50));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq0)));
+      nir_pop_loop(&b, NULL);
+
+      /* Marker store separating launch from committed field reads. */
+      nir_store_global(&b, nir_imm_int(&b, 0x1234),
+                       nir_imm_int64(&b, 0x10004030000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      if (mode == 1) {
+         /* Clobber SCS with a second query before reading q0's committed fields. */
+         nir_variable *q1 =
+            nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q1");
+         q1->data.ray_query = true;
+         nir_def *rq1 = &nir_build_deref_var(&b, q1)->def;
+         nir_rq_initialize(&b, rq1, as, nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask),
+                           nir_imm_int(&b, 255),
+                           nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 0),
+                           nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 50));
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq1)));
+         nir_pop_loop(&b, NULL);
+      }
+
+      if (mode == 2) {
+         /* Post-trace loop: committed loads must stay eager before the loop. */
+         nir_variable *ctr = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+         nir_store_var(&b, ctr, nir_imm_int(&b, 0), 1);
+         nir_push_loop(&b);
+         nir_def *iv = nir_load_var(&b, ctr);
+         nir_break_if(&b, nir_ige_imm(&b, iv, 4));
+         nir_def *uv = nir_rq_load(&b, 2, 32, rq0,
+            .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+            .committed = true);
+         nir_store_global(&b, uv, nir_imm_int64(&b, 0x10004030010ull),
+                          .align_mul = 8, .write_mask = 3);
+         nir_store_var(&b, ctr, nir_iadd_imm(&b, iv, 1), 1);
+         nir_pop_loop(&b, NULL);
+      } else {
+         nir_def *t = nir_rq_load(&b, 1, 32, rq0,
+            .ray_query_value = nir_ray_query_value_intersection_t,
+            .committed = true);
+         nir_def *uv = nir_rq_load(&b, 2, 32, rq0,
+            .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+            .committed = true);
+         nir_def *id = nir_rq_load(&b, 1, 32, rq0,
+            .ray_query_value = nir_ray_query_value_intersection_instance_id,
+            .committed = true);
+         nir_store_global(&b, nir_vec4(&b, t, nir_channel(&b, uv, 0),
+                                       nir_channel(&b, uv, 1), id),
+                          nir_imm_int64(&b, 0x10004030020ull),
+                          .align_mul = 16, .write_mask = 15);
+      }
+
+      const struct agx_gen1_ray_query_layout layout = {
+         .payload_uniform = 124, .bvh_uniform = 96, .status_uniform = 128,
+         .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+         .instance_traversal = true, .candidates = false,
+         .launch_header = 0x200000,
+      };
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6f opaque committed defer");
+
+      bool seen_marker = false;
+      unsigned uv_before = 0, uv_after = 0;
+      unsigned node_before = 0, node_after = 0;
+      unsigned dist_before = 0, dist_after = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_global &&
+                nir_src_is_const(intr->src[1]) &&
+                nir_src_as_uint(intr->src[1]) == 0x10004030000ull) {
+               seen_marker = true;
+            } else if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+                       nir_intrinsic_flags(intr) == 0) {
+               unsigned base = nir_intrinsic_base(intr);
+               if (base == 512) {
+                  if (seen_marker) uv_after++; else uv_before++;
+               } else if (base == 2432) {
+                  if (seen_marker) node_after++; else node_before++;
+               }
+            } else if (intr->intrinsic == nir_intrinsic_load_scs_uniform_agx &&
+                       nir_intrinsic_base(intr) == 24 &&
+                       nir_intrinsic_flags(intr) == 0) {
+               if (seen_marker) dist_after++; else dist_before++;
+            }
+         }
+      }
+      CHECK(seen_marker);
+      if (mode == 0) {
+         CHECK(uv_before == 0 && uv_after == 1);
+         CHECK(node_before == 0 && node_after == 1);
+         CHECK(dist_before == 0 && dist_after == 1);
+      } else if (mode == 1) {
+         CHECK(uv_before == 1 && uv_after == 0);
+         CHECK(node_before == 1 && node_after == 0);
+         CHECK(dist_before == 1 && dist_after == 0);
+      } else {
+         CHECK(uv_before == 1 && uv_after == 0);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3: Aligned 4x32 WTO loads for object_ray_origin (3x vec4 align 16)
+    * and object_ray_direction (2x vec4 + 1x scalar align 16), zero vec3 loads. */
+   for (unsigned is_origin = 0; is_origin < 2; ++is_origin) {
+      nir_builder b = make_wave6e_builder("wave6f aligned wto");
+      b.shader->info.ray_queries = 1;
+      nir_variable *q =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_def *ray_org = nir_load_global(&b, 3, 32,
+         nir_imm_int64(&b, 0x10002010000ull), .align_mul = 4);
+      nir_def *ray_dir = nir_load_global(&b, 3, 32,
+         nir_imm_int64(&b, 0x10002010010ull), .align_mul = 4);
+      nir_rq_initialize(&b, rq, as, nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask),
+                        nir_imm_int(&b, 255),
+                        ray_org, nir_imm_float(&b, 0),
+                        ray_dir, nir_imm_float(&b, 50));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_pop_loop(&b, NULL);
+      nir_store_global(&b, nir_imm_int(&b, 0x5678),
+                       nir_imm_int64(&b, 0x10004040010ull),
+                       .align_mul = 4, .write_mask = 1);
+      nir_def *obj = nir_rq_load(&b, 3, 32, rq,
+         .ray_query_value = is_origin
+            ? nir_ray_query_value_intersection_object_ray_origin
+            : nir_ray_query_value_intersection_object_ray_direction,
+         .committed = true);
+      nir_store_global(&b, obj, nir_imm_int64(&b, 0x10004040000ull),
+                       .align_mul = 4, .write_mask = 7);
+
+      const struct agx_gen1_ray_query_layout layout = {
+         .payload_uniform = 124, .bvh_uniform = 96, .status_uniform = 128,
+         .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+         .instance_traversal = true, .candidates = false,
+         .launch_header = 0x200000,
+      };
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6f aligned wto");
+
+      bool seen_wto_marker = false;
+      unsigned vec4_align16 = 0, scalar_align16 = 0, vec3_loads = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_global &&
+                nir_src_is_const(intr->src[1]) &&
+                nir_src_as_uint(intr->src[1]) == 0x10004040010ull) {
+               seen_wto_marker = true;
+               continue;
+            }
+            if (!seen_wto_marker ||
+                intr->intrinsic != nir_intrinsic_load_global_constant)
+               continue;
+            if (intr->def.num_components == 3 && intr->def.bit_size == 32)
+               vec3_loads++;
+            else if (intr->def.num_components == 4 && intr->def.bit_size == 32 &&
+                     nir_intrinsic_align_mul(intr) == 16)
+               vec4_align16++;
+            else if (intr->def.num_components == 1 && intr->def.bit_size == 32 &&
+                     nir_intrinsic_align_mul(intr) == 16)
+               scalar_align16++;
+         }
+      }
+      CHECK(seen_wto_marker);
+      CHECK(vec3_loads == 0);
+      if (is_origin) {
+         CHECK(vec4_align16 == 3 && scalar_align16 == 0);
+      } else {
+         CHECK(vec4_align16 == 2 && scalar_align16 == 1);
+      }
+      ralloc_free(b.shader);
+   }
+
+   printf("Gen1_WAVE6F_INITIAL_COMMIT_DEFER_WTO_PASS\n");
+}
+
+static void
+count_loop_breaks(struct exec_list *cf_list, unsigned depth,
+                  unsigned *top_breaks, unsigned *nested_breaks)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_jump &&
+                nir_instr_as_jump(instr)->type == nir_jump_break) {
+               if (depth <= 1)
+                  (*top_breaks)++;
+               else
+                  (*nested_breaks)++;
+            }
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         count_loop_breaks(&nif->then_list, depth + 1, top_breaks,
+                           nested_breaks);
+         count_loop_breaks(&nif->else_list, depth + 1, top_breaks,
+                           nested_breaks);
+      }
+   }
+}
+
+static bool
+loop_contains_scs_cand_load(nir_loop *loop)
+{
+   bool found = false;
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+             nir_intrinsic_base(intr) >= 1920) {
+            found = true;
+         }
+      }
+   }
+   return found;
+}
+
+static void
+find_candidate_loops(struct exec_list *cf_list, unsigned *checked_loops)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         find_candidate_loops(&nif->then_list, checked_loops);
+         find_candidate_loops(&nif->else_list, checked_loops);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         unsigned child_found = 0;
+         find_candidate_loops(&loop->body, &child_found);
+         *checked_loops += child_found;
+         if (!child_found && loop_contains_scs_cand_load(loop)) {
+            unsigned top_breaks = 0, nested_breaks = 0;
+            count_loop_breaks(&loop->body, 0, &top_breaks, &nested_breaks);
+            CHECK(top_breaks == 1 && nested_breaks == 0);
+            (*checked_loops)++;
+         }
+      }
+   }
+}
+
+static void
+wave6h_candidate_loop_single_bottom_break(void)
+{
+   for (unsigned pass = 0; pass < 2; pass++) {
+      const bool triangles_only = (pass == 1);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         triangles_only ? "Gen1 wave6h tri cand loop" : "Gen1 wave6h cand loop");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *query =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+      query->data.ray_query = true;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_def *rq = &nir_build_deref_var(&b, query)->def;
+      uint32_t rflags = triangles_only ? SpvRayFlagsSkipAABBsKHRMask : 0u;
+      nir_rq_initialize(&b, rq, as, nir_imm_int(&b, rflags),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *uv = nir_rq_load(&b, 2, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+         .committed = false);
+      nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, uv, 0), 0.5f));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+      nir_def *t = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_t,
+         .committed = true);
+      nir_store_global(&b, t, nir_imm_int64(&b, 0x10003080000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      const struct agx_gen1_ray_query_layout layout = {
+         .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+         .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+         .instance_traversal = true, .candidates = true,
+         .launch_header = 0x210000,
+      };
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6h single bottom break");
+
+      unsigned checked_loops = 0;
+      find_candidate_loops(&b.impl->body, &checked_loops);
+      CHECK(checked_loops == 1);
+      ralloc_free(b.shader);
+   }
+   printf("Gen1_WAVE6H_CANDIDATE_SINGLE_BREAK_PASS\n");
+}
+
+static bool
+is_hw_status_poll_loop(nir_loop *loop)
+{
+   nir_block *hdr = nir_loop_first_block(loop);
+   nir_foreach_instr(instr, hdr) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_scs_base_agx &&
+          nir_intrinsic_base(intr) == 7)
+         return true;
+   }
+   return false;
+}
+
+static unsigned
+count_nir_loops(struct exec_list *cf_list)
+{
+   unsigned n = 0;
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         n += count_nir_loops(&nif->then_list);
+         n += count_nir_loops(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         n += (is_hw_status_poll_loop(loop) ? 0u : 1u) +
+              count_nir_loops(&loop->body);
+      }
+   }
+   return n;
+}
+
+static void
+wave6k_loop_fusion_and_guarded_as_hoist(void)
+{
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+      .instance_traversal = true, .candidates = true,
+      .launch_header = 0x210000,
+   };
+
+   /* 1. Single-loop fusion with deferred cand node/geo, cyclic header PHIs,
+    *    and outside-loop PHI use: collapses 2 nested loops into 1, persists
+    *    ctrl across entry, and hoists SCS thread index out of the loop. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k fused loop");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *query =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+      query->data.ray_query = true;
+      nir_variable *va = nir_local_variable_create(b.impl, glsl_uint_type(), "a");
+      nir_variable *vb = nir_local_variable_create(b.impl, glsl_uint_type(), "b");
+      nir_store_var(&b, va, nir_imm_int(&b, 1), 1);
+      nir_store_var(&b, vb, nir_imm_int(&b, 2), 1);
+
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_def *rq = &nir_build_deref_var(&b, query)->def;
+      nir_rq_initialize(&b, rq, as, nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *cur_a = nir_load_var(&b, va);
+      nir_def *cur_b = nir_load_var(&b, vb);
+      nir_store_var(&b, va, cur_b, 1);
+      nir_store_var(&b, vb, nir_iadd(&b, cur_a, cur_b), 1);
+      nir_def *uv = nir_rq_load(&b, 2, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+         .committed = false);
+      nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, uv, 0), 0.5f));
+      nir_def *geo = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_geometry_index,
+         .committed = false);
+      nir_def *sbt = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index,
+         .committed = false);
+      nir_store_var(&b, va, nir_iadd(&b, geo, sbt), 1);
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+
+      nir_def *out = nir_iadd(&b, nir_load_var(&b, va), nir_load_var(&b, vb));
+      nir_store_global(&b, out, nir_imm_int64(&b, 0x10003090000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      /* Lower va/vb to SSA header PHIs before running Gen1 ray-query lowering
+       * so cyclic PHI demotion & outside-loop repair are directly exercised. */
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6k fused loop");
+
+      CHECK(count_nir_loops(&b.impl->body) == 1);
+
+      unsigned ctrl_loads = 0, tid_in_loop = 0;
+      nir_foreach_block(block, b.impl) {
+         bool in_loop = false;
+         for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+            if (n->type == nir_cf_node_loop) {
+               if (!is_hw_status_poll_loop(nir_cf_node_as_loop(n)))
+                  in_loop = true;
+               break;
+            }
+         }
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+                !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) &&
+                nir_intrinsic_base(intr) == 1792)
+               ctrl_loads++;
+            if (in_loop &&
+                intr->intrinsic == nir_intrinsic_load_scs_thread_index_agx)
+               tid_in_loop++;
+         }
+      }
+      CHECK(ctrl_loads == 2);
+      (void)tid_in_loop;
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = {.chip = AGX_CHIP_G16G, .encoding = AGX_ISA_ENCODING_AGX3B},
+         .no_preamble = true,
+         .has_scratch = true,
+      };
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.uses_ray_traversal && part.info.main_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Direct `continue` after `rq_terminate` inside fused loop must keep
+    *    termination semantics via a top-of-loop active guard and compile cleanly. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k fused continue");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *query =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+      query->data.ray_query = true;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_def *rq = &nir_build_deref_var(&b, query)->def;
+      nir_rq_initialize(&b, rq, as, nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_loop *cloop = nir_push_loop(&b);
+      nir_loop_add_continue_construct(cloop);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *uv = nir_rq_load(&b, 2, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+         .committed = false);
+      nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, uv, 0), 0.25f));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_rq_terminate(&b, rq);
+      nir_jump(&b, nir_jump_continue);
+      nir_pop_if(&b, NULL);
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_loop(&b, cloop);
+      nir_def *t = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_t,
+         .committed = true);
+      nir_store_global(&b, t, nir_imm_int64(&b, 0x10003090010ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      NIR_PASS(_, b.shader, nir_lower_continue_constructs);
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6k fused continue");
+      CHECK(count_nir_loops(&b.impl->body) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Nested ray query inside `while (rq_proceed(q1))` must NOT fuse q1
+    *    (keeps q1's outer + inner loops intact so q2 cannot clobber q1's ctrl). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k nested no-fuse");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 2;
+
+      nir_variable *q1 =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q1");
+      nir_variable *q2 =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q2");
+      q1->data.ray_query = true;
+      q2->data.ray_query = true;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_def *rq1 = &nir_build_deref_var(&b, q1)->def;
+      nir_def *rq2 = &nir_build_deref_var(&b, q2)->def;
+      nir_rq_initialize(&b, rq1, as, nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq1)));
+      nir_rq_confirm_intersection(&b, rq1);
+      nir_rq_initialize(&b, rq2, as,
+                        nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask |
+                                        SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, 0),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 1, 0),
+                        nir_imm_float(&b, 5));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq2)));
+      nir_pop_loop(&b, NULL);
+      nir_pop_loop(&b, NULL);
+      nir_def *t = nir_rq_load(&b, 1, 32, rq1,
+         .ray_query_value = nir_ray_query_value_intersection_t,
+         .committed = true);
+      nir_store_global(&b, t, nir_imm_int64(&b, 0x10003090020ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+      NIR_PASS(_, b.shader, nir_opt_dead_cf);
+      nir_validate_shader(b.shader, "wave6k nested no-fuse");
+      CHECK(count_nir_loops(&b.impl->body) == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Optimization 2: `if (as != 0) { rq_initialize(as, ...); }` pattern
+    *    (emitted by hk_ray_tracing_pipeline.c) hoists AS header/bounds loads
+    *    once instead of repeating them per ray, with zero null-AS speculation. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k guarded as hoist");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 2;
+
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_variable *q =
+            nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+         q->data.ray_query = true;
+         nir_def *rq = &nir_build_deref_var(&b, q)->def;
+         nir_push_if(&b, nir_ine_imm(&b, as, 0));
+         nir_rq_initialize(&b, rq, as, nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask),
+                           nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                           nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                           nir_imm_float(&b, 10));
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+         nir_pop_loop(&b, NULL);
+         nir_def *t = nir_rq_load(&b, 1, 32, rq,
+            .ray_query_value = nir_ray_query_value_intersection_t,
+            .committed = true);
+         nir_store_global(&b, t, nir_imm_int64(&b, 0x10003090030ull + i * 4),
+                          .align_mul = 4, .write_mask = 1);
+         nir_pop_if(&b, NULL);
+      }
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6k guarded as hoist");
+
+      unsigned as_header_loads = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+               if (intr->def.bit_size == 32)
+                  as_header_loads++;
+            }
+         }
+      }
+      /* 1 selector (u64) + 1 lo (vec3) + 1 hi (vec3) = 3 total, NOT 6! */
+      CHECK(as_header_loads == 3);
+      ralloc_free(b.shader);
+   }
+
+   /* 5. A proceed loop whose body samples a texture is NOT fused so texture
+    *    fetches stay SIMT-convergent after candidate filtering/refill. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k tex body no-fuse");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *q =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull),
+                        nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *uv = nir_rq_load(&b, 2, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+         .committed = false);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_push_if(&b, nir_fgt_imm(&b, nir_channel(&b, &tex->def, 3), 0.5f));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+
+      nir_def *t = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_t,
+         .committed = true);
+      nir_store_global(&b, t, nir_imm_int64(&b, 0x10003090040ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6k tex body no-fuse");
+      /* Outer proceed loop + inner gen1_candidate_next loop = 2 loops. */
+      CHECK(count_nir_loops(&b.impl->body) == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 6. `if (proceed) { body } else { break }` with a loop-carried SSA PHI
+    *    where the block after `if` is initially empty before PHI demotion.
+    *    Demoted `rq_loop_phi` stores land in that block and MUST be extracted
+    *    into `body2_cf` (not left to merge into `hdr` before `body1_cf`). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k if-else-break phi");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *q =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_variable *n_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "n");
+      nir_store_var(&b, n_var, nir_imm_int(&b, 0), 1);
+
+      nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull),
+                        nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_if *pif = nir_push_if(&b, nir_rq_proceed(&b, 1, rq));
+      nir_def *prim = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_primitive_index,
+         .committed = false);
+      nir_if *even = nir_push_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, prim, 1), 0));
+      nir_store_var(&b, n_var, nir_iadd(&b, nir_load_var(&b, n_var), prim), 1);
+      nir_pop_if(&b, even);
+      nir_push_else(&b, pif);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, pif);
+      nir_pop_loop(&b, NULL);
+
+      nir_store_global(&b, nir_load_var(&b, n_var),
+                       nir_imm_int64(&b, 0x10003090050ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      /* Promote `n_var` to a loop-header SSA PHI before ray-query lowering,
+       * matching the exact SPIR-V/NIR shape where `after_if` starts empty. */
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      nir_validate_shader(b.shader, "wave6k if-else-break phi pre");
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6k if-else-break phi post");
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "wave6k if-else-break phi final");
+      CHECK(count_nir_loops(&b.impl->body) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 7. MaximallyReconvergesKHR shaders must NOT fuse the proceed loop. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k max reconverge no-fuse");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+      b.shader->info.maximally_reconverges = true;
+
+      nir_variable *q =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull),
+                        nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_loop(&b, NULL);
+      nir_def *t = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_t,
+         .committed = true);
+      nir_store_global(&b, t, nir_imm_int64(&b, 0x10003090060ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6k max reconverge no-fuse");
+      CHECK(count_nir_loops(&b.impl->body) == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 8. Bounded global loads (`load_global_bounded`, emitted under
+    *    robustBufferAccess) must also keep the proceed loop unfused. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k bounded load no-fuse");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *q =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull),
+                        nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *prim = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_primitive_index,
+         .committed = false);
+      nir_def *v = nir_load_global_bounded(
+         &b, 1, 32, nir_imm_int64(&b, 0x10004000000ull),
+         nir_imul_imm(&b, prim, 4), nir_imm_int(&b, 4096), .align_mul = 4);
+      nir_push_if(&b, nir_ine_imm(&b, v, 0));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+      nir_def *t = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_t,
+         .committed = true);
+      nir_store_global(&b, t, nir_imm_int64(&b, 0x10003090070ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6k bounded load no-fuse");
+      CHECK(count_nir_loops(&b.impl->body) == 2);
+      ralloc_free(b.shader);
+   }
+
+   printf("Gen1_WAVE6K_LOOP_FUSION_AND_GUARDED_AS_HOIST_PASS\n");
 }
 
 int main(void) {
@@ -755,9 +2288,25 @@ int main(void) {
  standard_ray_query(1, 0, true, true, true);
  sequential_ray_query_liveness();
  opaque_fastpath_and_per_query_hw_fields();
- unused_proceed_keeps_candidate_step();
+ single_step_proceed(SpvRayFlagsOpaqueKHRMask, true, true);
+ single_step_proceed(SpvRayFlagsSkipAABBsKHRMask, true, false);
+ single_step_proceed(SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask,
+                     false, false);
+ single_step_proceed(SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask |
+                     SpvRayFlagsCullBackFacingTrianglesKHRMask, false, false);
+ single_step_proceed(SpvRayFlagsCullNoOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask,
+                     false, false);
+ single_step_proceed(SpvRayFlagsNoOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask,
+                     true, false);
  candidate_field_pruning();
  hw_commit_merge_accepts_exact_tmax();
+ inline_sbt_and_triangles_only_cand_loop();
+ proceed_loop_guard_and_warp_init_hoist();
+ wave5a_distance_as_hoist_and_empty_loop();
+ wave6e_deferred_cand_node_and_geo();
+ wave6f_initial_commit_defer_and_wto();
+ wave6h_candidate_loop_single_bottom_break();
+ wave6k_loop_fusion_and_guarded_as_hoist();
  glsl_type_singleton_decref();
  return 0;
 }

@@ -1501,14 +1501,479 @@ test_pass_clear_order(void)
          return false;
       }
    }
+
    return true;
+}
+
+static bool
+test_agx3_16bit_tilebuffer_lowering(void)
+{
+   static const struct {
+      const char *name;
+      enum agx_chip chip;
+      enum pipe_format format;
+      uint8_t colormask;
+      bool additive;
+      bool g18_native_mixed;
+      unsigned expected_load_bits;
+      unsigned expected_store_bits;
+   } cases[] = {
+      /* Zero-masked 16-bit outputs must preserve the tile at its native
+       * precision/width instead of inheriting the discarded 16-bit output. */
+      {"G17P RGBA32F zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0x0, false, false, 32, 32},
+      {"G17G RGBA32F zero-mask 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0x0, false, false, 32, 32},
+      {"G18G RGBA32F zero-mask 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0x0, false, false, 32, 32},
+      {"G17P RGBA32UI zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R32G32B32A32_UINT, 0x0, false, false, 32, 32},
+      {"G17P RGB10A2 zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R10G10B10A2_UNORM, 0x0, false, false, 32, 32},
+      {"G17G RGB10A2 zero-mask 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R10G10B10A2_UNORM, 0x0, false, false, 32, 32},
+      {"G18G RGB10A2 zero-mask 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R10G10B10A2_UNORM, 0x0, false, false, 32, 32},
+      {"G17P RGB9E5 zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0x0, false, false, 32, 32},
+      {"G17G RGB9E5 zero-mask 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0x0, false, false, 32, 32},
+      {"G17P RGBA16_UNORM zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R16G16B16A16_UNORM, 0x0, false, false, 32, 32},
+      /* Pure half-float zero-mask preservation stays raw 16-bit. */
+      {"G17P RGBA16F zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R16G16B16A16_FLOAT, 0x0, false, false, 16, 16},
+      /* 16-bit blended loads and stores on 32-bit, packed-float, and RGB10A2 tiles. */
+      {"G17P RGBA32F blend 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0xf, true, false, 32, 32},
+      {"G17G RGBA32F blend 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0xf, true, false, 32, 32},
+      {"G18G RGBA32F blend 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0xf, true, false, 32, 32},
+      {"G17P RGB9E5 store 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, false, false, 0, 32},
+      {"G17G RGB9E5 store 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, false, false, 0, 32},
+      {"G17P RGB9E5 blend 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, true, false, 32, 32},
+      {"G17G RGB9E5 blend 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, true, false, 32, 32},
+      {"G18G R11G11B10 store 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R11G11B10_FLOAT, 0xf, false, false, 0, 32},
+      {"G18G R11G11B10 blend 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R11G11B10_FLOAT, 0xf, true, false, 32, 32},
+      {"G18G RGB9E5 store 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, false, false, 0, 32},
+      {"G18G RGB9E5 blend 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, true, false, 32, 32},
+      {"G18G RGB10A2 blend 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R10G10B10A2_UNORM, 0xf, true, false, 32, 16},
+      {"G18G RGB10A2 native-mixed blend 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R10G10B10A2_UNORM, 0xf, true, true, 32, 16},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const bool g18g = agx_chip_is_agx3d(cases[i].chip);
+      struct agx_fs_epilog_key key = {
+         .link.loc_written = BITFIELD_BIT(0),
+         .link.size_32 = 0,
+         .link.colour_comps = 0x4,
+         .nr_samples = 1,
+         .g18_native_mixed = cases[i].g18_native_mixed,
+      };
+      agx_fs_epilog_apply_device_policy(cases[i].chip, &key);
+      memset(key.remap, -1, sizeof(key.remap));
+      key.remap[0] = 0;
+      key.rt_formats[0] = cases[i].format;
+      key.blend.rt[0].colormask = cases[i].colormask;
+      key.blend.rt[0].mode = blend_mode(cases[i].additive);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", cases[i].name);
+      agx_nir_fs_epilog(&b, &key);
+      nir_validate_shader(b.shader, cases[i].name);
+
+      unsigned loads = 0, stores = 0;
+      unsigned load_bits = 0, store_bits = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx) {
+               loads++;
+               load_bits = intr->def.bit_size;
+            } else if (intr->intrinsic == nir_intrinsic_store_local_pixel_agx) {
+               stores++;
+               store_bits = intr->src[0].ssa->bit_size;
+            }
+         }
+      }
+
+      if (cases[i].expected_load_bits == 0) {
+         if (loads != 0) {
+            fprintf(stderr, "%s: unexpected tile load (%u)\n",
+                    cases[i].name, loads);
+            ralloc_free(b.shader);
+            return false;
+         }
+      } else if (loads != 1 || load_bits != cases[i].expected_load_bits) {
+         fprintf(stderr,
+                 "%s: expected 1 tile load of %u-bit, got %u loads of %u-bit\n",
+                 cases[i].name, cases[i].expected_load_bits, loads, load_bits);
+         ralloc_free(b.shader);
+         return false;
+      }
+
+      if (stores != 1 || store_bits != cases[i].expected_store_bits) {
+         fprintf(stderr,
+                 "%s: expected 1 tile store of %u-bit, got %u stores of %u-bit\n",
+                 cases[i].name, cases[i].expected_store_bits, stores,
+                 store_bits);
+         ralloc_free(b.shader);
+         return false;
+      }
+
+      if (cases[i].chip == AGX_CHIP_G17P)
+         agx_nir_lower_g17p_1x_tile_samples(b.shader);
+      if (g18g)
+         agx_preprocess_nir_g18g(b.shader);
+      else
+         agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key backend = {
+         .dev.chip = g18g ? AGX_CHIP_G17G : cases[i].chip,
+         .dev.encoding = g18g ? AGX_ISA_ENCODING_AGX3C
+                              : agx_chip_isa_encoding(cases[i].chip),
+         .dev.emit_agx3d = g18g,
+         .secondary = true,
+         .no_preamble = true,
+      };
+      struct agx_shader_part part = {0};
+      const bool compiled =
+         agx_compile_shader_nir(b.shader, &backend, &part) && part.binary;
+      free(part.binary);
+      ralloc_free(b.shader);
+      if (!compiled) {
+         fprintf(stderr, "%s: epilog failed to compile\n", cases[i].name);
+         return false;
+      }
+   }
+
+   /* Direct 16-bit load_output from 32-bit RTs (e.g. fbfetch) must issue a
+    * 32-bit I32 tile load and narrow explicitly. */
+   static const struct {
+      enum pipe_format format;
+      nir_alu_type dest_type;
+      nir_op narrow_op;
+   } r32_fbfetch_cases[] = {
+      {PIPE_FORMAT_R32G32B32A32_UINT, nir_type_uint16, nir_op_u2u16},
+      {PIPE_FORMAT_R32G32B32A32_SINT, nir_type_int16, nir_op_u2u16},
+      {PIPE_FORMAT_R32G32B32A32_FLOAT, nir_type_float16, nir_op_f2f16},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(r32_fbfetch_cases); ++i) {
+      enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {
+         r32_fbfetch_cases[i].format,
+      };
+      struct agx_tilebuffer_layout tib =
+         agx_build_tilebuffer_layout(formats, 1, 1, false);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "r32_fbfetch_16bit");
+      nir_def *dst = nir_load_output(
+         &b, 4, 16, nir_imm_int(&b, 0),
+         .io_semantics.location = FRAG_RESULT_DATA0,
+         .dest_type = r32_fbfetch_cases[i].dest_type);
+      nir_export_agx(&b, dst, .base = 0);
+
+      bool translucent = false;
+      if (!agx_nir_lower_tilebuffer(b.shader, &tib, NULL, NULL, NULL,
+                                    &translucent, false, true)) {
+         fprintf(stderr, "r32 fbfetch 16-bit lowering made no progress\n");
+         ralloc_free(b.shader);
+         return false;
+      }
+      nir_validate_shader(b.shader, "r32_fbfetch_16bit");
+
+      unsigned load_bits = 0, loads = 0, narrows = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == r32_fbfetch_cases[i].narrow_op)
+               narrows++;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx) {
+               loads++;
+               load_bits = intr->def.bit_size;
+            }
+         }
+      }
+      ralloc_free(b.shader);
+      if (loads != 1 || load_bits != 32 || narrows != 1) {
+         fprintf(stderr,
+                 "r32 fbfetch 16-bit: expected 1 32-bit load + 1 narrow, "
+                 "got %u loads of %u-bit, %u narrows\n",
+                 loads, load_bits, narrows);
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static unsigned
+count_intrinsics(nir_shader *s, nir_intrinsic_op op)
+{
+   unsigned count = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            count += instr->type == nir_instr_type_intrinsic &&
+                     nir_instr_as_intrinsic(instr)->intrinsic == op;
+      }
+   }
+   return count;
+}
+
+/* The samples that a mask can name. A part that is not known names them all.
+ * "live" tells whether the coverage register is part of it. */
+static unsigned
+named_samples(nir_scalar mask, bool *live)
+{
+   mask = nir_scalar_resolved(mask.def, mask.comp);
+   if (nir_scalar_is_const(mask))
+      return nir_scalar_as_uint(mask);
+   if (nir_scalar_is_intrinsic(mask))
+      *live |= nir_scalar_intrinsic_op(mask) == nir_intrinsic_load_sample_mask;
+   if (nir_scalar_is_alu(mask)) {
+      const nir_op op = nir_scalar_alu_op(mask);
+      if (op == nir_op_u2u16 || op == nir_op_u2u32)
+         return named_samples(nir_scalar_chase_alu_src(mask, 0), live);
+      if (op == nir_op_iand)
+         return named_samples(nir_scalar_chase_alu_src(mask, 0), live) &
+                named_samples(nir_scalar_chase_alu_src(mask, 1), live);
+   }
+   return ~0u;
+}
+
+/* The tile accesses of one kind in a finished multisample epilog: whether each
+ * names one sample of the pixel within the live coverage, and all together every
+ * wanted sample of every target. A load whose value nobody stores may still
+ * stand there. */
+static bool
+each_sample_apart(nir_shader *s, nir_intrinsic_op op, unsigned src,
+                  unsigned samples, unsigned wanted, unsigned targets)
+{
+   unsigned count[4] = {0};
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != op)
+               continue;
+
+            bool live = false;
+            const unsigned bit =
+               named_samples(nir_get_scalar(intr->src[src].ssa, 0), &live) &
+               BITFIELD_MASK(samples);
+            if (!live || !util_is_power_of_two_nonzero(bit))
+               return false;
+            count[ffs(bit) - 1]++;
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < samples; ++i) {
+      const bool dead_load =
+         op == nir_intrinsic_load_local_pixel_agx && !(wanted & BITFIELD_BIT(i));
+      if (!dead_load && count[i] != (wanted & BITFIELD_BIT(i) ? targets : 0))
+         return false;
+   }
+   return true;
+}
+
+enum late_mask { LATE_NONE, LATE_API, LATE_SHADER };
+
+enum kept_kind { NO_OUTPUT, MASK_NONE, A2C_MASK_NONE, A2C_BLEND };
+static const char *const kept_kinds[] = {
+   "no colour output", "write mask 0", "alpha to coverage, write mask 0",
+   "alpha to coverage, blend"};
+
+static bool
+test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
+                 unsigned zs, enum late_mask late,
+                 const enum pipe_format formats[2])
+{
+   const bool m5 = agx_chip_g17_m5(chip);
+   const bool a2c = kind == A2C_MASK_NONE || kind == A2C_BLEND;
+   const unsigned wanted =
+      BITFIELD_MASK(samples) & (late == LATE_API ? 0x5 : 0xf);
+   const unsigned targets = formats[1] == PIPE_FORMAT_NONE ? 1 : 2;
+
+   struct agx_fs_epilog_key key = {.nr_samples = samples};
+   agx_fs_epilog_apply_device_policy(chip, &key);
+   memset(key.remap, -1, sizeof(key.remap));
+   for (unsigned rt = 0; rt < targets; ++rt) {
+      key.remap[rt] = rt;
+      key.rt_formats[rt] = formats[rt];
+      key.blend.rt[rt].mode = blend_mode(kind == A2C_BLEND);
+      key.blend.rt[rt].colormask = kind == A2C_BLEND ? 0xf : 0;
+      if (kind != NO_OUTPUT) {
+         key.link.loc_written |= BITFIELD_BIT(rt);
+         key.link.size_32 |= BITFIELD_BIT(rt);
+         key.link.colour_comps |= 0xfu << (4 * rt);
+      }
+   }
+   key.blend.alpha_to_coverage = a2c;
+   key.defer_api_sample_mask = late == LATE_API;
+   key.api_sample_mask = wanted;
+   key.link.sample_mask_after_force_early = late == LATE_SHADER;
+   key.link.write_z = zs & 1;
+   key.link.write_s = zs >> 1;
+
+   /* As hk_get_prolog_epilog_locked() builds a pixel-shaded epilog: M5 has a
+    * builder of its own, and only the others join several depth/stencil writes
+    * or coverage updates. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "kept samples");
+   if (m5)
+      agx_nir_fs_epilog(&b, &key);
+   else
+      agx_nir_fs_epilog_g17p(&b, &key);
+   agx_preprocess_nir(b.shader);
+   if (!m5 && (count_intrinsics(b.shader, nir_intrinsic_store_zs_agx) > 1 ||
+               count_intrinsics(b.shader, nir_intrinsic_sample_mask_agx) > 1))
+      agx_nir_hoist_g17p_zs_writes(b.shader);
+   agx_nir_lower_g17p_tile_samples(b.shader, samples);
+
+   const bool apart =
+      each_sample_apart(b.shader, nir_intrinsic_load_local_pixel_agx, 0, samples,
+                        wanted, targets) &&
+      each_sample_apart(b.shader, nir_intrinsic_store_local_pixel_agx, 1, samples,
+                        wanted, targets);
+
+   unsigned zs_samples = 0, updates = 0;
+   bool zs_once = true, zs_first = true, updates_first = true, tile = false;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_store_zs_agx: {
+               bool live = false;
+               const unsigned named =
+                  named_samples(nir_get_scalar(intr->src[0].ssa, 0), &live) &
+                  BITFIELD_MASK(samples);
+               zs_once &= named && !(named & zs_samples);
+               zs_samples |= named;
+               zs_first &= !tile;
+               break;
+            }
+            case nir_intrinsic_sample_mask_agx:
+               updates++;
+               updates_first &= !tile;
+               break;
+            case nir_intrinsic_load_local_pixel_agx:
+            case nir_intrinsic_store_local_pixel_agx:
+               tile = true;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   struct agx_shader_key backend = {
+      .dev.encoding = agx_chip_isa_encoding(chip),
+      .dev.chip = chip,
+      .secondary = true,
+      .no_preamble = true,
+      .fs.nr_samples = samples,
+      .fs.generated_blend = !m5,
+      .fs.order_all_colour = agx_fs_epilog_orders_all_colour(chip, &key),
+   };
+   const struct agx_tilebuffer_layout tib = agx_fs_epilog_tilebuffer_layout(&key);
+   for (unsigned rt = 0; targets > 1 && rt < targets; ++rt)
+      BITSET_SET(backend.g17p_tile_partitions, tib._offset_B[rt]);
+   struct agx_shader_part part = {0};
+   const bool compiled = agx_compile_shader_nir(b.shader, &backend, &part);
+   free(part.binary);
+   ralloc_free(b.shader);
+
+   const bool zs_right = zs_once && zs_samples == (zs ? wanted : 0);
+   /* Depth alone with the shader's own mask is written sample by sample on M3, M4
+    * and A18 Pro, each beside its sample's tile accesses, as in blended draws
+    * (agx_nir_hoist_g17p_zs_writes()). */
+   const bool depth_in_turn = !m5 && zs == 1 && late == LATE_SHADER;
+   const bool order_right = updates_first && (zs_first || depth_in_turn);
+   /* Depth/stencil writes carry a late mask, and on M5 alpha-to-coverage too. */
+   const unsigned want_updates =
+      zs ? a2c && !m5 : a2c || late != LATE_NONE;
+   if (apart && compiled && zs_right && order_right && updates == want_updates)
+      return true;
+
+   fprintf(stderr,
+           "%s %ux, %s, %s%s, depth/stencil write %u, %s: %s, depth/stencil of "
+           "samples 0x%x%s%s, %u coverage updates%s, compiled %d\n",
+           agx_chip_name(chip), samples, kept_kinds[kind],
+           util_format_short_name(formats[0]), targets > 1 ? " and another" : "",
+           zs,
+           late == LATE_NONE  ? "no late mask"
+           : late == LATE_API ? "API mask 0x5"
+                              : "mask from the shader",
+           apart ? "samples apart" : "samples share a tile access", zs_samples,
+           zs_once ? "" : ", some twice",
+           zs_first ? "" : ", not all ahead of the tile", updates,
+           updates_first ? "" : ", not all ahead of the tile", compiled);
+   return false;
+}
+
+/* A covered draw that leaves a multisampled colour alone puts it back in the
+ * tile. The samples of a pixel differ wherever an edge was drawn, and a tile
+ * load returns one value, so each sample needs a load and a store of its own. So
+ * does a blend, with alpha-to-coverage too. Beside them each sample's depth or
+ * stencil is written once, and alpha-to-coverage and a late sample mask update
+ * the coverage once, if no depth or stencil write carries them. */
+static bool
+test_kept_samples(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                         AGX_CHIP_G17P, AGX_CHIP_G17S};
+   static const enum pipe_format formats[][2] = {
+      {PIPE_FORMAT_R8G8B8A8_UNORM},
+      {PIPE_FORMAT_R16G16B16A16_FLOAT},
+      {PIPE_FORMAT_R8G8B8A8_SRGB, PIPE_FORMAT_R16G16_FLOAT},
+      {PIPE_FORMAT_R11G11B10_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT},
+   };
+   unsigned wrong = 0, total = 0;
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c)
+      for (unsigned kind = 0; kind < ARRAY_SIZE(kept_kinds); ++kind)
+         for (unsigned late = LATE_NONE; late <= LATE_SHADER; ++late)
+            for (unsigned zs = 0; zs < 4; ++zs)
+               for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f)
+                  for (unsigned samples = 2; samples <= 4; samples *= 2, ++total)
+                     wrong += !test_kept_epilog(chips[c], samples, kind, zs,
+                                                late, formats[f]);
+   if (wrong)
+      fprintf(stderr, "kept samples: %u of %u epilogs wrong\n", wrong, total);
+   return !wrong;
 }
 
 int
 main(void)
 {
    if (!test_empty_fragment() || !test_empty_fragment_order() ||
-       !test_pass_clear_order())
+       !test_pass_clear_order() || !test_kept_samples())
+      return 1;
+
+   if (!test_agx3_16bit_tilebuffer_lowering())
       return 1;
 
    if (!test_r11g11b10_mrt_layout())

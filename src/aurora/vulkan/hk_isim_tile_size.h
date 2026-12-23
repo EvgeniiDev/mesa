@@ -31,6 +31,19 @@ isim_block_slot_B(unsigned bytes, unsigned slot)
    return bytes - 16 * slot < 16 ? bytes - 16 * slot : 16;
 }
 
+/* Whether a pipeline with pipeline_B bytes of explicit imageblock may draw in
+ * a pass with pass_B bytes and `attachments` colour attachments, the
+ * struct's included. A pipeline that names no imageblock leaves the pass's
+ * alone, as long as none of its rt_count colours lies in the struct's slots:
+ * every imported fragment is a translucent one, which hides nothing earlier. */
+static inline bool
+isim_block_fits(unsigned pipeline_B, unsigned rt_count, unsigned pass_B,
+                unsigned attachments)
+{
+   return pipeline_B == pass_B ||
+          (!pipeline_B && rt_count + isim_block_slots(pass_B) <= attachments);
+}
+
 static inline enum pipe_format
 isim_block_format(unsigned slot_B)
 {

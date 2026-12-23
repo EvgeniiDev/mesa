@@ -18,6 +18,7 @@
 #include "hk_queue.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_frame_anatomy.h"
 #include "hk_physical_device.h"
 #include "hk_sync.h"
 #include "util/u_atomic.h"
@@ -562,7 +563,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
                               : VK_ERROR_UNKNOWN;
       }
 
-      if (agx_chip_agx3bc_path(dev->dev.chip) &&
+      if (agx_chip_agx3_path(dev->dev.chip) &&
           (buffer->vk.create_flags &
            VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
          const uint64_t entries = DIV_ROUND_UP(vma_size_B, AIL_PAGESIZE);
@@ -698,8 +699,9 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       }
    }
 
-   if (hk_buffer_drops_unbound_stores(dev, buffer))
-      p_atomic_inc(&dev->unbound_store_buffers);
+   if (buffer->va)
+      hk_alias_range_add(dev, &buffer->alias_range, buffer->va->addr,
+                         buffer->vk.size);
 
    if (hk_buffer_in_sparse_list(buffer)) {
       u_rwlock_wrlock(&dev->sparse_buffers.lock);
@@ -744,7 +746,8 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    if (!buffer)
       return;
 
-   hk_device_quiesce_lost_submissions(dev);
+   hk_device_quiesce_buffer_submissions(dev, _buffer);
+   hk_alias_range_remove(dev, &buffer->alias_range);
 
    if (hk_buffer_in_sparse_list(buffer)) {
       u_rwlock_wrlock(&dev->sparse_buffers.lock);
@@ -767,9 +770,6 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
       hk_update_physical_sparse_map(dev, buffer->va->addr,
          align64(buffer->vk.size, AIL_PAGESIZE), false);
 
-   if (hk_buffer_drops_unbound_stores(dev, buffer))
-      p_atomic_dec(&dev->unbound_store_buffers);
-
    if (buffer->va) {
       agx_va_free(&dev->dev, buffer->va, true);
       if (buffer->sparse_alias_tracked) {
@@ -787,7 +787,10 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    }
    agx_bo_unreference(&dev->dev, buffer->sparse_map);
 
+   if (unlikely(buffer->cover_reject))
+      hk_frame_anatomy_forget_buffer(dev, buffer);
    hk_sync_note_buffer_destroy(dev, buffer);
+   hk_device_memory_note_buffer_destroy(dev, buffer);
 
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
 }
@@ -883,6 +886,68 @@ unsupported:
       };
 }
 
+/* Register private direct bindings even before the first draw input. A
+ * writable descriptor may be obtained by address before an alias is bound.
+ * Keep device-private descriptor targets distinguishable from unknown VAs. */
+static const char *
+hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
+                          struct hk_device_memory *mem, uint64_t offset)
+{
+   if (!dev->dev.ops.bo_mmap_independent) {
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
+      return "no_independent_map";
+   }
+   if (!buffer->va_bind_tracked || buffer->vk.create_flags) {
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
+      return buffer->vk.create_flags ? "create_flags" : "untracked_binding";
+   }
+   if (!mem->bo || !mem->bo->va || !mem->vk.size ||
+       mem->vk.size > mem->bo->size || offset > mem->vk.size ||
+       buffer->vk.size > mem->vk.size - offset ||
+       hk_device_memory_addr(mem) > UINT64_MAX - mem->vk.size) {
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
+      return "allocation_bounds";
+   }
+
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   const char *reject = !pdev || mem->vk.memory_type_index >= pdev->mem_type_count
+      ? "memory_type"
+      : hk_cover_memory_reject(mem,
+           pdev->mem_types[mem->vk.memory_type_index].propertyFlags);
+   const VkBufferUsageFlags2 usage = buffer->vk.usage;
+   const VkBufferUsageFlags2 allowed =
+      VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+      VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
+      VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+      VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR |
+      VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT;
+
+   if (reject)
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
+   else if (!usage || (usage & ~allowed))
+      hk_cover_note_range(mem, offset, buffer->vk.size, HK_COVER_WRITE_USAGE);
+   if (usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)
+      p_atomic_set(&mem->cover_bda, true);
+
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   if (!mem->cover_size) {
+      mem->cover_size = mem->vk.size;
+      mem->cover_reject = reject;
+      mem->cover_private = !reject && (mem->bo->flags & AGX_BO_GPU_CACHED);
+      rb_tree_insert(&dev->cover_inputs, &mem->cover_node, hk_cover_input_order);
+   }
+   simple_mtx_unlock(&dev->image_va_binds_lock);
+   return reject;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                      const VkBindBufferMemoryInfo *pBindInfos)
@@ -896,6 +961,15 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
          hk_sync_note_buffer_va_bind(dev, buffer, mem,
                                      pBindInfos[i].memoryOffset);
+         hk_device_memory_note_buffer_bind(dev, mem, buffer);
+
+         const uint64_t offset = pBindInfos[i].memoryOffset;
+         const char *reject = hk_cover_note_buffer_bind(dev, buffer, mem, offset);
+         if (unlikely(reject && dev->frame_anatomy)) {
+            uint64_t addr = buffer->va ? hk_buffer_address_ro(buffer, 0)
+                                       : hk_device_memory_addr(mem) + offset;
+            hk_frame_anatomy_reject_buffer(dev, buffer, mem, addr, reject);
+         }
 
          if (mem->alias_fd) {
             buffer->alias_fd = true;
@@ -1000,6 +1074,9 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          assert(buffer->vk.device_address == 0);
          buffer->vk.device_address =
             hk_device_memory_addr(mem) + pBindInfos[i].memoryOffset;
+         buffer->gpu_cached =
+            dev->dev.aurora_v2 != NULL && mem->bo != NULL &&
+            agx_aurora_cache_mapping(mem->bo->flags);
          if (!(mem->bo->flags &
                (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
             buffer->storage_backing_handle = mem->bo->handle;

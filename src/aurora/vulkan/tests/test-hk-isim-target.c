@@ -29,9 +29,11 @@ main(void)
       enum agx_chip chips[2];
       unsigned count;
    } targets[] = {
+      {"g15g", AGX_ISA_ENCODING_AGX3B, {AGX_CHIP_G15G}, 1},
       {"g15s", AGX_ISA_ENCODING_AGX3B, {AGX_CHIP_G15S, AGX_CHIP_G15C}, 2},
       {"g16g", AGX_ISA_ENCODING_AGX3B, {AGX_CHIP_G16G}, 1},
       {"g17p", AGX_ISA_ENCODING_AGX3B, {AGX_CHIP_G17P}, 1},
+      {"g17g", AGX_ISA_ENCODING_AGX3C, {AGX_CHIP_G17G}, 1},
       {"g17s", AGX_ISA_ENCODING_AGX3C, {AGX_CHIP_G17S, AGX_CHIP_G17C}, 2},
    };
    unsigned named = 0;

@@ -54,7 +54,6 @@ enum agx_dbg {
    AGX_DBG_RESOURCE = BITFIELD_BIT(10),
    AGX_DBG_BATCH = BITFIELD_BIT(11),
    AGX_DBG_NOWC = BITFIELD_BIT(12),
-   AGX_DBG_SYNCTVB = BITFIELD_BIT(13),
    AGX_DBG_SMALLTILE = BITFIELD_BIT(14),
    AGX_DBG_NOMSAA = BITFIELD_BIT(15),
    AGX_DBG_NOSHADOW = BITFIELD_BIT(16),
@@ -229,6 +228,9 @@ struct agx_device {
    /* Device handle */
    int fd;
 
+   /* Host physical RAM in bytes (0 when unknown, e.g., unit-test mocks). */
+   uint64_t total_ram_B;
+
    /* VM handle */
    uint32_t vm_id;
 
@@ -338,6 +340,7 @@ struct agx_device {
       struct u_cnd_monotonic idle_cond;
       thrd_t idle_thread;
       bool idle_started, idle_stop, idle_pending;
+      uint64_t idle_wakes, idle_scans;
 
       /* First cached object whose purge advice still needs checking. */
       uint32_t next_unadvised;
@@ -760,6 +763,7 @@ bool agx_probe_high_priority(struct agx_device *dev);
 bool agx_device_vm_failed(struct agx_device *dev);
 const int32_t *agx_vm_status_word(struct agx_device *dev);
 bool agx_compute_ray_query(const struct agx_device *dev);
+bool agx_g18_compute_ray_query(const struct agx_device *dev);
 
 int agx_import_sync_file(struct agx_device *dev, struct agx_bo *bo, int fd);
 int agx_export_sync_file(struct agx_device *dev, struct agx_bo *bo);
@@ -786,7 +790,7 @@ struct agx_device_key agx_gather_device_key(const struct agx_device *dev);
 static inline bool
 agx_stream_sampler_state(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G15G &&
+   return agx_chip_native_g15(dev->chip) &&
           dev->params.gpu_hal_generation == DRM_ASAHI_GPU_HAL_200;
 }
 
@@ -978,6 +982,32 @@ static inline bool
 agx_g18_graphics_scratch(const struct agx_device *dev)
 {
    return (dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH) != 0;
+}
+
+/* Classic and AGX3D submission can reject ZLS bit 0 even on eligible
+ * passes. The backend folds implicit support into the device features.
+ *
+ * Two drm/asahi runtimes drive the M5. The G17 one takes the bit without a
+ * feature of its own, and always reports its render resource lists. The older
+ * one for firmware 25G76 compares the depth control word with the values it
+ * knows and refuses the submission (ENOTSUPP). It reports neither.
+ *
+ * Keep the existing G17P path, which predates the feature bit. */
+static inline bool
+agx_has_zls_depth_only(const struct agx_device *dev)
+{
+   if (!agx_chip_zls_depth_only(dev->chip))
+      return false;
+
+   if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC ||
+       agx_chip_is_agx3d(dev->chip))
+      return dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+
+   if (agx_chip_g17_m5(dev->chip))
+      return (dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY) ||
+             agx_m5_render_resources(dev);
+
+   return true;
 }
 
 static inline bool

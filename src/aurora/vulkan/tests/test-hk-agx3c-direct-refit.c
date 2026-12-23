@@ -355,7 +355,8 @@ struct as {
 };
 
 static void
-write_vertices(void *data, bool half, uint32_t triangles, uint32_t phase)
+write_vertices(void *data, bool half, uint32_t triangles, uint32_t phase,
+               float scale)
 {
    for (uint32_t v = 0; v < triangles * 3u; ++v) {
       float xyz[4] = {
@@ -364,10 +365,16 @@ write_vertices(void *data, bool half, uint32_t triangles, uint32_t phase)
          v % 211 == 210 ? NAN : (float)(v % 101) * 0.25f - phase,
          1.0f,
       };
+      for (unsigned a = 0; a < 3; ++a)
+         xyz[a] *= scale;
       if (v % 17 == 0)
          xyz[0] = -0.0f;
       if (v % 19 == 0)
          xyz[1] = +0.0f;
+      /* From -127 steps of 32 to just above zero, the extent rounds down to
+       * 127 steps and the top of that grid stays below the maximum. */
+      if (phase == 3)
+         xyz[1] = v % 3 == 0 ? -4064.0f : v % 3 == 1 ? 0x1p-14f : -1.0f;
       if (half) {
          uint16_t *vertex = (uint16_t *)data + v * 4;
          for (unsigned a = 0; a < 4; ++a)
@@ -380,7 +387,7 @@ write_vertices(void *data, bool half, uint32_t triangles, uint32_t phase)
 
 static void
 run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
-         uint32_t capacity, bool multiple, bool skewed)
+         uint32_t capacity, bool multiple, bool skewed, float scale)
 {
    enum { DENSE, SCAN, COPY_PLAN, NUM_AS };
    ctx->used = 0;
@@ -543,9 +550,9 @@ run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
    for (uint32_t j = 0; j < jobs; ++j)
       legacy_jobs[j].leaf_job = 0;
 
-   for (uint32_t phase = 0; phase < 3; ++phase) {
-      write_vertices(vertices0, half0, n0, phase);
-      write_vertices(vertices1, half1, n1, phase);
+   for (uint32_t phase = 0; phase < 4; ++phase) {
+      write_vertices(vertices0, half0, n0, phase, scale);
+      write_vertices(vertices1, half1, n1, phase, scale);
       const uint32_t count = phase == 0 ? 2 : NUM_AS;
       const uint32_t grid_count =
          DIV_ROUND_UP(count * tasks[0].max_groups, REFIT_GROUP_LIMIT);
@@ -657,12 +664,16 @@ main(void)
    }
 
    for (enum refit_mode mode = GENERIC; mode <= F32; ++mode) {
-      run_case(&ctx, mode, 0, 32, false, false);
-      run_case(&ctx, mode, 1, 1, false, false);
-      run_case(&ctx, mode, 4, 13, true, false);
-      run_case(&ctx, mode, 257, 511, true, true);
-      run_case(&ctx, mode, 8191, 8191, true, false);
+      run_case(&ctx, mode, 0, 32, false, false, 1.0f);
+      run_case(&ctx, mode, 1, 1, false, false, 1.0f);
+      run_case(&ctx, mode, 4, 13, true, false, 1.0f);
+      run_case(&ctx, mode, 257, 511, true, true, 1.0f);
+      run_case(&ctx, mode, 8191, 8191, true, false, 1.0f);
    }
+
+   /* Bounds whose surface area is above the float32 range. */
+   run_case(&ctx, GENERIC, 64, 64, false, false, 1e19f);
+   run_case(&ctx, F32, 64, 64, false, false, 1e19f);
 
    finish(&ctx);
    return 0;

@@ -27,6 +27,7 @@
 #include "libagx_shaders.h"
 #include "decode.h"
 #include "hk_cmd_buffer.h"
+#include "hk_draw_coverage.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_compute_pair.h"
 #include "hk_compute_pair_interval.h"
@@ -65,7 +66,6 @@
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
-#include "util/u_call_once.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 
@@ -76,9 +76,6 @@
 #include "vk_fence.h"
 #include "vk_semaphore.h"
 #include "vk_sync.h"
-
-DEBUG_GET_ONCE_BOOL_OPTION(aurora_zls_depth_only,
-                           "AURORA_ENABLE_ZLS_DEPTH_ONLY", true)
 
 /* Signal scope includes all earlier commands on this Vulkan queue. A DRM
  * timeline point retains its predecessor fence chain; an individual submit's
@@ -628,19 +625,21 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    int fd = dev->dev.fd;
 
    if (dev->host_qcopy_enabled && submit->wait_count > 0 &&
-       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+       unlikely(p_atomic_read(&dev->host_qcopy_signal_inflight) > 0)) {
       VkResult wait_res = hk_host_qcopy_wait_pending_inputs(dev, submit);
       if (wait_res != VK_SUCCESS)
          return wait_res;
    }
 
    /* If an earlier submission on this queue has an in-flight host-CPU async
-    * query copy, prepare a 0-op FIFO barrier job and duplicate all output
-    * syncobjs before mutating empty_wait_syncobj so allocation or duplication
-    * failure never drops a dependency or publishes signals early. */
+    * query copy (writing a VkBuffer or owning deferred user signals), prepare
+    * a 0-op FIFO barrier job and duplicate all output syncobjs before mutating
+    * empty_wait_syncobj so allocation or duplication failure never drops a
+    * dependency or publishes signals early. Pure ts_alias jobs do not own
+    * signals or touch VkBuffers and do not require signal deferral. */
    struct hk_host_qcopy_job *host_job = NULL;
    if (dev->host_qcopy_enabled && submit->signal_count > 0 &&
-       unlikely(p_atomic_read(&queue->host_qcopy.inflight) > 0)) {
+       unlikely(p_atomic_read(&queue->host_qcopy.signal_barrier_inflight) > 0)) {
       if (!hk_host_qcopy_worker_ensure(dev, queue))
          return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       host_job = hk_host_qcopy_job_alloc_empty(dev, submit->signal_count,
@@ -836,7 +835,7 @@ hk_gen1_scs_programs(struct hk_device *dev, const struct hk_cs *cs,
    return n;
 }
 
-static void
+static bool
 asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
                        bool no_query_access,
                        struct drm_asahi_cmd_compute *cmd)
@@ -873,10 +872,14 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
    }
 
    if (cs->scratch.cs.main || cs->scratch.cs.preamble) {
-      cmd->helper.data = dev->scratch.cs.buf->va->addr;
+      uint64_t scratch_va = 0;
+      if (!hk_device_acquire_scratch_va(dev, MESA_SHADER_COMPUTE, &scratch_va))
+         return false;
+      cmd->helper.data = scratch_va;
       cmd->helper.cfg = cs->scratch.cs.preamble ? (1 << 16) : 0;
       cmd->helper.binary = agx_helper_program(&dev->bg_eot);
    }
+   return true;
 }
 
 /* Fill a compute command of the submission at queue->drm.timeline_value and
@@ -884,14 +887,17 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
  * decided by the query words the stream touches, against the stamps still
  * pending on the device (renders and compute commands earlier in this
  * submission included), not by query_access. */
-static void
+static bool
 hk_queue_fill_cdm_command(struct hk_device *dev, struct hk_queue *queue,
                           struct hk_cs *cs, struct drm_asahi_cmd_compute *cmd)
 {
    const uint64_t point = queue->drm.timeline_value;
-   asahi_fill_cdm_command(dev, cs,
-                          !hk_query_stamps_conflict(dev, queue, point, cs), cmd);
+   if (!asahi_fill_cdm_command(dev, cs,
+                               !hk_query_stamps_conflict(dev, queue, point, cs),
+                               cmd))
+      return false;
    hk_query_stamps_note_cs(dev, queue, point, cs);
+   return true;
 }
 
 static void
@@ -916,14 +922,7 @@ hk_queue_emit_absorbed_timestamps(struct hk_device *dev,
 bool
 hk_attachmentless_render(const struct hk_cs *cs)
 {
-   /* A multisample layout reserves one empty sample without any colour
-    * attachment (agx_build_tilebuffer_layout_with_limits()), so its
-    * sample_size_B is no attachment: vkd3d-proton's multisample passes
-    * without render targets must be sized from their draws too. A
-    * single-sample layout with storage keeps counting as one.
-    */
-   if ((cs->tib.sample_size_B != 0 && cs->tib.nr_samples <= 1) ||
-       cs->cr.process_empty_tiles ||
+   if (cs->cr.process_empty_tiles ||
        cs->cr.depth.buffer || cs->cr.depth.meta ||
        cs->cr.stencil.buffer || cs->cr.stencil.meta)
       return false;
@@ -936,6 +935,21 @@ hk_attachmentless_render(const struct hk_cs *cs)
       if (cs->tib.logical_format[i] != PIPE_FORMAT_NONE)
          return false;
    }
+
+   /* A multisample layout reserves one empty sample without any colour
+    * attachment (agx_build_tilebuffer_layout_with_limits()), and M5's native
+    * imageblock likewise reserves one eight-byte sample for a layered
+    * colourless pass (agx_build_tilebuffer_layout_internal()), so their
+    * sample_size_B is no attachment: vkd3d-proton's multisample and layered
+    * M5 passes without render targets must be sized from their draws too.
+    * Any other single-sample layout with storage keeps counting as one.
+    */
+   const bool reserved_empty_sample =
+      cs->tib.nr_samples > 1 ||
+      (cs->tib.native_imageblock && cs->tib.layered &&
+       cs->tib.sample_size_B == 8);
+   if (cs->tib.sample_size_B != 0 && !reserved_empty_sample)
+      return false;
 
    return true;
 }
@@ -1006,19 +1020,9 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
     * output, and trace t4 only covered depth-only passes without stencil, so
     * restrict it to colour-free, stencil-free single-sample depth passes
     * without shader memory writes. */
-   if (!agx_chip_zls_depth_only(dev->chip) ||
+   if (!agx_has_zls_depth_only(dev) ||
        c->samples != 1 || !cs->cr.depth.buffer || cs->cr.stencil.buffer ||
        cs->m5_shader_writes_memory || hk_render_has_color_attachments(cs))
-      return;
-
-   /* Older Classic-submission (G15/G16) kernels reject bit 0 even for eligible
-    * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
-   if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
-       !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
-      return;
-
-   /* AURORA_ENABLE_ZLS_DEPTH_ONLY=0 opts out on AGX3B chips. */
-   if (!agx_chip_g17_m5(dev->chip) && !debug_get_option_aurora_zls_depth_only())
       return;
 
    agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);
@@ -1030,9 +1034,9 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
    }
 }
 
-static void
+static bool
 asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
-                       struct drm_asahi_cmd_render *c)
+                       const struct hk_bg_eot *bg, struct drm_asahi_cmd_render *c)
 {
    memset(c, 0, sizeof(*c));
 
@@ -1118,7 +1122,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
     * render pass whose known primitive count is at most four, and never for
     * a continued pass or one with uncounted (indirect, mesh) work. This
     * stream's bound counts every draw of the whole pass, so it proves that. */
-   if (agx_chip_agx3bc_path(dev->dev.chip) &&
+   if (agx_chip_is_admitted(dev->dev.chip) &&
        (dev->dev.params.features & DRM_ASAHI_FEATURE_FEW_PRIMITIVES) &&
        cs->g17p_pass_begins && cs->g17p_pass_ends &&
        cs->g17p_primitive_bound <= 4) {
@@ -1132,9 +1136,9 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
        cs->g17p_mesh_output)
       c->flags |= DRM_ASAHI_RENDER_MESH_OUTPUT;
 
-   if (agx_chip_g17_m5(dev->dev.chip))
-      c->flags |= hk_m5_shader_write_class_flags(dev->dev.params.features,
-                                                cs->m5_shader_writes_memory);
+   c->flags |= hk_m5_shader_write_class_flags(
+      dev->dev.params.features,
+      cs->m5_shader_writes_memory || (cs->sync.kind & HK_SYNC_GFX_MEM));
 
    if ((dev->dev.debug & AGX_DBG_NOCLUSTER) &&
        !agx_chip_native_hal200(dev->dev.chip)) {
@@ -1154,11 +1158,20 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
     * hope this is good enough in practice. This only affects a case that would
     * otherwise be guaranteed broken.
     *
+    * On HAL300 chips (M5 and G18G), compact 32-bit TA/deflake pointers
+    * constrain kernel TVB/tiler allocations to the 4 GiB driver VA window
+    * (agx_m5_va_layout()), so 16384x16384x32 can still exhaust that window
+    * when a pass cannot be bounded from its draws (especially with 32x16 or
+    * 16x16 tiles). Clamp tighter there.
+    *
     * XXX: Hack for vkd3d-proton.
     */
    if (c->layers == 2048 && c->width_px == 16384 && c->height_px == 16384) {
       mesa_log(MESA_LOG_WARN, MESA_LOG_TAG, "Clamping massive framebuffer");
-      c->layers = 32;
+      if (agx_chip_hal300_path(dev->dev.chip))
+         c->layers = (c->utile_width_px < 32 || c->utile_height_px < 32) ? 4 : 16;
+      else
+         c->layers = 32;
    }
 
    c->ppp_multisamplectl = cs->ppp_multisamplectl;
@@ -1168,14 +1181,14 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    c->isp_merge_upper_x = fui(tan_60 / c->width_px);
    c->isp_merge_upper_y = fui(tan_60 / c->height_px);
 
-   c->bg.usc = cs->cr.bg.main.usc | 4;
+   c->bg.usc = bg->usc | 4;
    c->eot.usc = cs->cr.eot.main.usc | 4;
    c->partial_bg.usc = cs->cr.bg.partial.usc | 4;
    c->partial_eot.usc = cs->cr.eot.partial.usc | 4;
 
    hk_drm_render_resource_specs_pack(
       &(struct hk_drm_render_resource_specs){
-         .bg = cs->cr.bg.main.rsrc_spec,
+         .bg = bg->rsrc_spec,
          .eot = cs->cr.eot.main.rsrc_spec,
          .partial_bg = cs->cr.bg.partial.rsrc_spec,
          .partial_eot = cs->cr.eot.partial.rsrc_spec,
@@ -1195,23 +1208,32 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    if (cs->cr.process_empty_tiles)
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
-   /* Only a render that is its whole API pass: the streams hk splits one
-    * pass into carry no barrier between them and rely on the kernel's
-    * attachment ordering. */
+   /* Only a render that is its whole API pass with a complete, untruncated
+    * fragment attachment list: the streams hk splits one pass into carry no
+    * barrier between them, and prefix narrowing relies on the attachment list
+    * covering every written attachment. */
    if (cs->cr.whole_attachments && cs->g17p_pass_begins &&
        cs->g17p_pass_ends && !cs->m5_continued_pass &&
+       cs->fragment_attachments.complete &&
+       cs->fragment_attachments.count <= dev->dev.params.max_attachments &&
        (dev->dev.params.features & DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS))
       c->flags |= DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS;
 
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
+      uint64_t scratch_va = 0;
+      if (!hk_device_acquire_scratch_va(dev, MESA_SHADER_VERTEX, &scratch_va))
+         return false;
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
-      c->vertex_helper.data = dev->scratch.vs.buf->va->addr;
+      c->vertex_helper.data = scratch_va;
       c->vertex_helper.cfg = cs->scratch.vs.preamble ? (1 << 16) : 0;
       c->vertex_helper.binary = agx_helper_program(&dev->bg_eot);
    }
 
    if (cs->scratch.fs.main || cs->scratch.fs.preamble) {
-      c->fragment_helper.data = dev->scratch.fs.buf->va->addr;
+      uint64_t scratch_va = 0;
+      if (!hk_device_acquire_scratch_va(dev, MESA_SHADER_FRAGMENT, &scratch_va))
+         return false;
+      c->fragment_helper.data = scratch_va;
       c->fragment_helper.cfg = cs->scratch.fs.preamble ? (1 << 16) : 0;
       c->fragment_helper.binary = agx_helper_program(&dev->bg_eot);
    }
@@ -1242,6 +1264,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
          slots[i]->offset = cs->oq_stamp[i].offset_B;
       }
    }
+   return true;
 }
 
 static void
@@ -1377,7 +1400,7 @@ static inline unsigned
 max_commands_per_submit(struct hk_device *dev)
 {
    unsigned limit = hk_drm_submit_command_limit(
-      agx_chip_supports_submit_batching(dev->dev.chip) && !HK_PERF(dev, NOBATCH),
+      !HK_PERF(dev, NOBATCH),
       dev->dev.params.max_commands_per_submission);
    return dev->submit_batch_size ? MIN2(limit, dev->submit_batch_size) : limit;
 }
@@ -2108,6 +2131,7 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
       return;
    if (mem->alias_fd)
       hk_device_memory_promote_alias_fd(dev, mem);
+   hk_cover_note_write(mem, HK_COVER_WRITE_SPARSE);
    hk_sync_note_memory_va_alias_all(dev, mem);
    if (!dev->host_qcopy_enabled)
       return;
@@ -2152,6 +2176,7 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
       if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
          cur_mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
          hk_sparse_note_mem_alias(device, cur_mem, false);
+         hk_device_memory_note_sparse_buffer_bind(device, cur_mem);
       }
 
       hk_add_bind(&b, cur_mem, bind->pBinds[i].resourceOffset,
@@ -2505,7 +2530,7 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
       queue->drm.async_submit = false;
    }
 
-   /* Native AGX3 and M5 admit GPU work at the API entrypoint, before semaphore
+   /* Native AGX3, M5, and drm/aurora admit GPU work at the API entrypoint, before semaphore
     * payloads move (hk_queue_admits_at_entry). Other devices retain admission
     * in the serialized driver callback. Host-only synchronization does not
     * need a kernel scheduling context. */
@@ -2583,7 +2608,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
 static bool
 hk_queue_admits_at_entry(const struct hk_device *dev)
 {
-   return agx_chip_agx3_path(dev->dev.chip);
+   return dev->dev.aurora_v2 != NULL || agx_chip_agx3_path(dev->dev.chip);
 }
 
 static inline struct hk_queue *
@@ -3020,6 +3045,122 @@ hk_sibling_packed_atomic_busy(struct hk_device *dev, struct hk_queue *queue,
    return true;
 }
 
+/* Whether another non-emulated queue on the same device currently has
+ * in-flight GPU work on a kernel queue. A dormant queue (drm.id == UINT32_MAX)
+ * has never submitted to a kernel queue and has no in-flight work. */
+static bool
+hk_other_queue_in_flight(struct hk_device *dev, struct hk_queue *other)
+{
+   if (p_atomic_read(&other->drm.id) == UINT32_MAX)
+      return false;
+
+   const uint64_t submitted = p_atomic_read_u64(&other->drm.timeline_value);
+   if (!submitted)
+      return false;
+
+   if (p_atomic_read(&other->drm.signalled_value) >= submitted)
+      return false;
+
+   uint64_t done = 0;
+   if (!hk_queue_query_progress(dev, other, submitted, NULL, &done))
+      return true;
+   return done < submitted;
+}
+
+/* Wait for a point of another queue's timeline. The kernel refuses two points
+ * of one timeline in a submission, so a second wait raises the first. */
+static void
+hk_drm_insert_timeline_wait(struct drm_asahi_sync *syncs, unsigned *wait_count,
+                            unsigned tail, uint32_t syncobj, uint64_t point)
+{
+   for (unsigned i = 0; i < *wait_count; ++i) {
+      if (syncs[i].sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ &&
+          syncs[i].handle == syncobj) {
+         syncs[i].timeline_value = MAX2(syncs[i].timeline_value, point);
+         return;
+      }
+   }
+
+   memmove(&syncs[*wait_count + 1], &syncs[*wait_count], tail * sizeof(*syncs));
+   syncs[(*wait_count)++] = (struct drm_asahi_sync){
+      .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+      .handle = syncobj,
+      .timeline_value = point,
+   };
+}
+
+/* Geometry heap slots across queues.
+ *
+ * All queues share the slots, and a recording keeps the slots it was given.
+ * Two queues therefore use one slot when a simultaneous-use command buffer is
+ * pending on both, or when the ring hands a slot out again. hk_sync orders
+ * the uses of a slot within one queue. Between queues, a submission waits on
+ * the GPU for the last submission that used any of its slots, unless that
+ * one has completed.
+ *
+ * A submission holds the locks of its slots, taken in ascending order, from
+ * here until the kernel has it and it is recorded as their last user. So two
+ * threads cannot both miss each other's submission, and a recorded point is
+ * always one the kernel can wait for. Waits only name submissions the kernel
+ * already has, so they cannot form a cycle.
+ */
+static void
+hk_heap_slots_lock(struct hk_device *dev, uint8_t slots)
+{
+   u_foreach_bit(s, slots)
+      simple_mtx_lock(&dev->heap_slot_users[s].lock);
+}
+
+static void
+hk_heap_slots_unlock(struct hk_device *dev, uint8_t slots)
+{
+   u_foreach_bit(s, slots)
+      simple_mtx_unlock(&dev->heap_slot_users[s].lock);
+}
+
+/* Append the waits to syncs. Returns whether there are any, and sets
+ * *external if one of them may depend on the host or on external work. */
+static bool
+hk_heap_slots_wait(struct hk_device *dev, const struct hk_queue *queue,
+                   uint8_t slots, struct drm_asahi_sync *syncs,
+                   unsigned *wait_count, bool *external)
+{
+   bool waits = false;
+
+   u_foreach_bit(s, slots) {
+      struct hk_heap_slot_user *user = &dev->heap_slot_users[s];
+      simple_mtx_assert_locked(&user->lock);
+      if (!user->queue || user->queue == queue)
+         continue;
+
+      uint64_t done = 0;
+      if (hk_queue_query_progress(dev, user->queue, user->point, NULL,
+                                  &done) &&
+          done >= user->point)
+         continue;
+
+      hk_drm_insert_timeline_wait(syncs, wait_count, 0,
+                                  user->queue->drm.syncobj, user->point);
+      *external |= user->external;
+      waits = true;
+   }
+
+   return waits;
+}
+
+static void
+hk_heap_slots_set_user(struct hk_device *dev, struct hk_queue *queue,
+                       uint8_t slots, bool external)
+{
+   u_foreach_bit(s, slots) {
+      struct hk_heap_slot_user *user = &dev->heap_slot_users[s];
+      simple_mtx_assert_locked(&user->lock);
+      user->queue = queue;
+      user->point = queue->drm.timeline_value;
+      user->external = external;
+   }
+}
+
 static bool
 hk_qcopy_is_pure_query_copy_cs(const struct hk_cs *cs)
 {
@@ -3030,8 +3171,7 @@ hk_qcopy_is_pure_query_copy_cs(const struct hk_cs *cs)
           !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
           !cs->timestamp.vtx_end.handle && !cs->imm_writes.size &&
           !cs->gen1_native_rq && !cs->m5_native_rq && !cs->as_build &&
-          !cs->uses_global_atomics && !cs->g18_dispatch_sealed &&
-          cs->compute_resources.size == 0;
+          !cs->uses_global_atomics && !cs->g18_dispatch_sealed;
 }
 
 /* ---------------- Host-CPU Async Query Copy ---------------- */
@@ -3171,15 +3311,55 @@ hk_host_ts_alias_execute(const struct hk_host_ts_alias_op *ops,
    __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
-void
-hk_host_qcopy_execute_ops(struct hk_device *dev,
-                          const struct hk_host_qcopy_op *ops,
-                          unsigned op_count, const int32_t *stop_flag)
+/* Whether every queue on dev has drained its GPU submissions and every other
+ * queue's host-qcopy worker is idle. Used on HAL300 (M5 and G18G) to detect
+ * survivable GPU recovery victims that completed with error without writing
+ * their timestamp slots, matching hk_queues_idle() in hk_query_pool.c. */
+static bool
+hk_host_qcopy_other_work_idle(struct hk_device *dev,
+                              const struct hk_queue *self_queue)
+{
+   vk_foreach_queue(vk_queue, &dev->vk) {
+      struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
+
+      if (vk_queue->submit.submits.next != NULL) {
+         mtx_lock(&vk_queue->submit.mutex);
+         const bool queued = !list_is_empty(&vk_queue->submit.submits);
+         mtx_unlock(&vk_queue->submit.mutex);
+         if (queued)
+            return false;
+      }
+
+      const uint64_t submitted = p_atomic_read_u64(&queue->drm.timeline_value);
+      if (submitted > p_atomic_read_u64(&queue->drm.signalled_value)) {
+         uint64_t point = 0;
+         if (!queue->drm.syncobj ||
+             drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &point, 1))
+            return false;
+         hk_queue_note_signalled(queue, point);
+         if (point < submitted)
+            return false;
+      }
+
+      if (queue != self_queue &&
+          p_atomic_read(&queue->host_qcopy.inflight) > 0)
+         return false;
+   }
+   return true;
+}
+
+static void
+hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
+                             const struct hk_queue *self_queue,
+                             const struct hk_host_qcopy_op *ops,
+                             unsigned op_count, const int32_t *stop_flag)
 {
    if (!ops || !op_count)
       return;
 
    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+   const bool victims = dev && agx_chip_hal300_path(dev->dev.chip);
 
    for (unsigned i = 0; i < op_count; ++i) {
       const struct hk_host_qcopy_op *op = &ops[i];
@@ -3193,14 +3373,19 @@ hk_host_qcopy_execute_ops(struct hk_device *dev,
             (const uint64_t *)(src_base + (size_t)q * op->pool_stride);
          uint64_t val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
          bool avail = (val != LIBAGX_QUERY_UNAVAILABLE);
+         bool victim_never = false;
 
          if (unlikely(!avail && wait && dev)) {
-            /* Honor VK_QUERY_RESULT_WAIT_BIT without giving up after a timeout
-             * or when queues appear idle: keep waiting until the slot becomes
-             * available, the device is lost, or the worker is shutting down. */
+            /* Honor VK_QUERY_RESULT_WAIT_BIT until the slot becomes available,
+             * the device is lost, or the worker is shutting down. On HAL300
+             * (M5 and G18G), also detect survivable GPU recovery victims
+             * (matching hk_query_wait_for_available()) so a victim command that
+             * never writes its timestamp cannot permanently deadlock the
+             * worker. */
             uint32_t spins = 0;
             uint64_t sleep_ns = 10000;
             uint64_t next_status_check = 0;
+            uint64_t next_idle_check = 0;
             while (!avail) {
                if ((stop_flag && p_atomic_read(stop_flag)) ||
                    vk_device_is_lost_no_report(&dev->vk))
@@ -3214,6 +3399,25 @@ hk_host_qcopy_execute_ops(struct hk_device *dev,
                         return;
                      next_status_check = now + 50000000ull;
                   }
+                  if (victims && now >= next_idle_check) {
+                     if (hk_host_qcopy_other_work_idle(dev, self_queue)) {
+                        val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
+                        avail = (val != LIBAGX_QUERY_UNAVAILABLE);
+                        if (avail)
+                           break;
+                        if (dev->vk.check_status &&
+                            dev->vk.check_status(&dev->vk) != VK_SUCCESS)
+                           return;
+                        mesa_logw_once(
+                           "host_qcopy query %u became unavailable for good: "
+                           "all submitted work completed without writing it "
+                           "(a command the kernel failed as a recovery victim)",
+                           op->first_query + q);
+                        victim_never = true;
+                        break;
+                     }
+                     next_idle_check = now + 500000ull; /* 500 us */
+                  }
                   struct timespec ts = {0, (long)sleep_ns};
                   nanosleep(&ts, NULL);
                   sleep_ns = MIN2(sleep_ns * 2, 1000000u);
@@ -3224,11 +3428,25 @@ hk_host_qcopy_execute_ops(struct hk_device *dev,
          }
 
          void *dst = dst_base + (size_t)q * op->dst_stride;
-         hk_query_write_cpu_result(dst, &val, 1, avail, op->flags);
+         if (unlikely(victim_never)) {
+            const uint64_t zero = 0;
+            hk_query_write_cpu_result(dst, &zero, 1, false,
+                                      op->flags | VK_QUERY_RESULT_PARTIAL_BIT);
+         } else {
+            hk_query_write_cpu_result(dst, &val, 1, avail, op->flags);
+         }
       }
    }
 
    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+void
+hk_host_qcopy_execute_ops(struct hk_device *dev,
+                          const struct hk_host_qcopy_op *ops,
+                          unsigned op_count, const int32_t *stop_flag)
+{
+   hk_host_qcopy_execute_ops_ex(dev, NULL, ops, op_count, stop_flag);
 }
 
 static inline bool
@@ -3624,12 +3842,11 @@ hk_host_qcopy_select_streams_ex(struct hk_cmd_buffer *const *cmds,
 
    unsigned idx = 0;
    bool any_candidate = false;
-   const bool unshatter = hk_robust_idx_unshatter_enabled();
    for (unsigned i = 0; i < count; ++i) {
       struct hk_cmd_buffer *cmd = cmds[i];
       if (!cmd)
          continue;
-      if (cmd->state.uses_events || (!unshatter && cmd->uses_heap)) {
+      if (cmd->state.uses_events) {
          memset(strip_mask, 0, stream_count * sizeof(*strip_mask));
          if (unlikely(streams != streams_stack))
             free(streams);
@@ -4096,8 +4313,8 @@ hk_host_qcopy_worker_main(void *arg)
             hk_host_ts_alias_execute(job->ts_aliases, job->ts_alias_count);
          }
          if (wait_ok && job->op_count > 0) {
-            hk_host_qcopy_execute_ops(dev, job->ops, job->op_count,
-                                      &w->stop_atomic);
+            hk_host_qcopy_execute_ops_ex(dev, queue, job->ops, job->op_count,
+                                         &w->stop_atomic);
          }
       }
 
@@ -4119,10 +4336,17 @@ hk_host_qcopy_worker_main(void *arg)
          drmSyncobjTimelineSignal(dev->dev.fd, &w->timeline_syncobj, &pt, 1);
       }
 
+      const bool has_signal_barrier = job->op_count > 0 || job->signal_count > 0;
+      const bool has_deferred_signals = job->signal_count > 0;
+
       mtx_lock(&w->lock);
       list_del(&job->link);
       if (host_point > w->completed_point)
          p_atomic_set_u64(&w->completed_point, host_point);
+      if (has_signal_barrier)
+         p_atomic_dec(&w->signal_barrier_inflight);
+      if (has_deferred_signals)
+         p_atomic_dec(&dev->host_qcopy_signal_inflight);
       p_atomic_dec(&w->inflight);
       p_atomic_dec(&dev->host_qcopy_inflight);
       cnd_broadcast(&w->done_cond);
@@ -4378,6 +4602,82 @@ hk_device_wait_host_qcopy_range(struct hk_device *dev, uint32_t pool_handle,
    }
 }
 
+/* Flush all in-flight host ts_alias jobs writing into [start_B, end_B) of
+ * pool_handle whose cumulative FIFO GPU/empty-wait prerequisites have already
+ * signalled, so vkGetQueryPoolResults() without VK_QUERY_RESULT_WAIT_BIT
+ * immediately after vkWaitForFences() never observes stale UNAVAILABLE values
+ * even when a newer in-flight submission also targets the same ring-buffered
+ * query pool. Never blocks on any still-pending GPU submission. */
+void
+hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
+                                      uint32_t pool_handle, uint64_t start_B,
+                                      uint64_t end_B)
+{
+   if (!dev || !dev->host_qcopy_enabled || !dev->ts_alias_pack_enabled ||
+       !pool_handle || likely(p_atomic_read(&dev->host_qcopy_inflight) == 0))
+      return;
+
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      struct hk_host_qcopy_worker *w = &q->host_qcopy;
+      if (!w->lock_init || p_atomic_read(&w->inflight) == 0)
+         continue;
+
+      uint64_t target_point = 0;
+      for (;;) {
+         uint64_t done_gpu = p_atomic_read_u64(&q->drm.signalled_value);
+         if (q->drm.syncobj) {
+            uint64_t queried = 0;
+            if (drmSyncobjQuery(dev->dev.fd, &q->drm.syncobj, &queried, 1) ==
+                0) {
+               hk_queue_note_signalled(q, queried);
+               done_gpu = MAX2(done_gpu, queried);
+            }
+         }
+         uint64_t done_empty = 0;
+         if (q->drm.empty_wait_syncobj) {
+            uint64_t queried = 0;
+            if (drmSyncobjQuery(dev->dev.fd, &q->drm.empty_wait_syncobj,
+                                &queried, 1) == 0)
+               done_empty = queried;
+         }
+
+         target_point = 0;
+         bool wait_unarmed = false;
+         uint64_t max_gpu_so_far = 0;
+         uint64_t max_empty_so_far = 0;
+
+         mtx_lock(&w->lock);
+         list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
+            if (!job->armed) {
+               if (hk_host_ts_alias_ops_overlap_dst_span(
+                      job->ts_aliases, job->ts_alias_count, pool_handle,
+                      start_B, end_B)) {
+                  wait_unarmed = true;
+                  cnd_wait(&w->done_cond, &w->lock);
+               }
+               break;
+            }
+            max_gpu_so_far = MAX2(max_gpu_so_far, job->wait_point);
+            max_empty_so_far = MAX2(max_empty_so_far, job->empty_wait_point);
+            if (max_gpu_so_far > done_gpu || max_empty_so_far > done_empty)
+               break;
+            if (hk_host_ts_alias_ops_overlap_dst_span(
+                   job->ts_aliases, job->ts_alias_count, pool_handle, start_B,
+                   end_B))
+               target_point = MAX2(target_point, job->host_point);
+         }
+         mtx_unlock(&w->lock);
+
+         if (!wait_unarmed)
+            break;
+      }
+
+      if (target_point > 0)
+         hk_host_qcopy_worker_wait_point(dev, q, target_point);
+   }
+}
+
 void
 hk_device_wait_host_qcopy_dst_bo(struct hk_device *dev,
                                  const struct agx_bo *bo)
@@ -4476,7 +4776,7 @@ hk_host_qcopy_wait_pending_inputs(struct hk_device *dev,
                                   const struct vk_queue_submit *submit)
 {
    if (!dev || !dev->host_qcopy_enabled || !submit || !submit->wait_count ||
-       likely(p_atomic_read(&dev->host_qcopy_inflight) == 0))
+       likely(p_atomic_read(&dev->host_qcopy_signal_inflight) == 0))
       return VK_SUCCESS;
 
    uint32_t handles_stack[16];
@@ -4535,7 +4835,7 @@ hk_host_qcopy_wait_pending_inputs(struct hk_device *dev,
                result = VK_ERROR_DEVICE_LOST;
                break;
             }
-            if (p_atomic_read(&dev->host_qcopy_inflight) == 0)
+            if (p_atomic_read(&dev->host_qcopy_signal_inflight) == 0)
                break;
             continue;
          }
@@ -4734,6 +5034,10 @@ hk_host_qcopy_enqueue_unarmed(struct hk_device *dev, struct hk_queue *queue,
    list_addtail(&job->link, &w->jobs);
    p_atomic_inc(&w->inflight);
    p_atomic_inc(&dev->host_qcopy_inflight);
+   if (job->op_count > 0 || job->signal_count > 0)
+      p_atomic_inc(&w->signal_barrier_inflight);
+   if (job->signal_count > 0)
+      p_atomic_inc(&dev->host_qcopy_signal_inflight);
    mtx_unlock(&w->lock);
 }
 
@@ -4806,6 +5110,8 @@ hk_host_qcopy_cancel_unarmed(struct hk_device *dev, struct hk_queue *queue,
                              struct hk_host_qcopy_job *job)
 {
    struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   const bool has_signal_barrier = job->op_count > 0 || job->signal_count > 0;
+   const bool has_deferred_signals = job->signal_count > 0;
    mtx_lock(&w->lock);
    assert(!job->armed);
    list_del(&job->link);
@@ -4814,6 +5120,10 @@ hk_host_qcopy_cancel_unarmed(struct hk_device *dev, struct hk_queue *queue,
    hk_host_qcopy_job_destroy_unref(dev, job);
 
    mtx_lock(&w->lock);
+   if (has_signal_barrier)
+      p_atomic_dec(&w->signal_barrier_inflight);
+   if (has_deferred_signals)
+      p_atomic_dec(&dev->host_qcopy_signal_inflight);
    p_atomic_dec(&w->inflight);
    p_atomic_dec(&dev->host_qcopy_inflight);
    cnd_broadcast(&w->done_cond);
@@ -4856,6 +5166,53 @@ hk_host_qcopy_enqueue_direct(struct hk_device *dev, struct hk_queue *queue,
       job->stripped_cs = 1;
    }
    job->alias_gen = alias_gen;
+
+   if (!hk_host_qcopy_job_set_signals(dev, job, signal_count, signals)) {
+      hk_host_qcopy_job_destroy_unref(dev, job);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   hk_host_qcopy_enqueue_unarmed(dev, queue, job);
+   hk_host_qcopy_reset_binary_signals(dev, job);
+   hk_host_qcopy_arm(dev, queue, job, wait_point, empty_wait_point);
+   return VK_SUCCESS;
+}
+
+VkResult
+hk_host_qcopy_enqueue_ts_alias_direct(struct hk_device *dev,
+                                      struct hk_queue *queue,
+                                      uint64_t wait_point,
+                                      uint64_t empty_wait_point,
+                                      const struct hk_host_ts_alias_op *ops,
+                                      unsigned op_count, uint32_t signal_count,
+                                      const struct vk_sync_signal *signals)
+{
+   if (!dev || !queue || !hk_host_qcopy_worker_ensure(dev, queue))
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct hk_host_qcopy_job *job = calloc(1, sizeof(*job));
+   if (!job)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   if (op_count > 0) {
+      if (op_count <= HK_HOST_TS_ALIAS_INLINE_OPS) {
+         job->ts_aliases = job->inline_ts_aliases;
+      } else {
+         job->ts_aliases = malloc((size_t)op_count * sizeof(*job->ts_aliases));
+         if (!job->ts_aliases) {
+            free(job);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+      }
+      for (unsigned i = 0; i < op_count; ++i) {
+         job->ts_aliases[i] = ops[i];
+         if (ops[i].src_bo)
+            agx_bo_reference(ops[i].src_bo);
+         if (ops[i].dst_bo)
+            agx_bo_reference(ops[i].dst_bo);
+      }
+      job->ts_alias_count = op_count;
+   }
 
    if (!hk_host_qcopy_job_set_signals(dev, job, signal_count, signals)) {
       hk_host_qcopy_job_destroy_unref(dev, job);
@@ -5249,6 +5606,21 @@ hk_queue_point_published(struct hk_device *dev, struct hk_queue *queue,
    return ret != -ETIME;
 }
 
+/* The G18 resources a recorded compute stream submits with, or NULL for the
+ * plain command: those its launches merged, or for a stream that holds only
+ * flushes or timestamps those of a command without a launch. */
+static const struct drm_asahi_g18_compute_resources *
+hk_queue_stream_g18_resources(const struct agx_device *dev,
+                              const struct hk_cs *cs)
+{
+   if (cs->g18_compute_resources.version)
+      return &cs->g18_compute_resources;
+
+   return !cs->stats.cmds && hk_queue_g18_describes_no_launch(dev)
+             ? &hk_queue_no_launch_g18_resources
+             : NULL;
+}
+
 #define HK_QUEUE_SUBMIT_PAYLOAD_MAX_RETAIN (64u * 1024u)
 
 static inline void
@@ -5316,7 +5688,8 @@ hk_queue_emit_deferred_heap_reset(
           header.cdm_barrier <= *nr_cdm);
 
    perf_debug(dcmd, "%u: Submitting deferred heap-reset CDM", di);
-   assert(dcs->stats.cmds > 0 || dcs->stats.flushes > 0);
+   assert(hk_cdm_stream_completes(dev->dev.chip, dcs->stats.cmds,
+                                  dcs->stats.flushes, false, false));
    asahi_append_compute_attachments(dev, payload, dcs);
    if (hk_queue_compute_resources(dev)) {
       if (dcs->compute_resources.size > UINT16_MAX) {
@@ -5341,7 +5714,14 @@ hk_queue_emit_deferred_heap_reset(
                                  dcs->compute_resources.size);
    }
    struct drm_asahi_cmd_compute_with_prior cmd = {0};
-   hk_queue_fill_cdm_command(dev, queue, dcs, &cmd.legacy);
+   if (!hk_queue_fill_cdm_command(dev, queue, dcs, &cmd.legacy)) {
+      hk_queue_reset_submit_payload(queue);
+      if (unlikely(anatomy))
+         hk_frame_anatomy_end_submit(anatomy, dev, queue,
+                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      hk_cmd_pending_end(dev, pending, queue, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
    if (unlikely(anatomy))
       hk_frame_anatomy_compute(anatomy, dev, dcs, &cmd.legacy, di,
                                nr_vdm + *nr_cdm, payload->size);
@@ -5352,11 +5732,14 @@ hk_queue_emit_deferred_heap_reset(
    }
    struct drm_asahi_cmd_compute_g18 g18;
    struct drm_asahi_cmd_header g18_header = header;
-   if (hk_drm_compute_command_g18_pack_priors(
+   const struct drm_asahi_g18_compute_resources *g18_resources =
+      hk_queue_stream_g18_resources(&dev->dev, dcs);
+   if (g18_resources &&
+       hk_drm_compute_command_g18_pack_priors(
           dev->dev.params.features, &cmd.legacy,
           queue->sync.exact_prior ? cmd.prior_vdm : 0,
           queue->sync.exact_prior ? cmd.prior_cdm : 0,
-          &dcs->g18_compute_resources, &g18, &g18_header.size)) {
+          g18_resources, &g18, &g18_header.size)) {
       util_dynarray_append(payload, g18_header);
       util_dynarray_append_array(payload, uint8_t, &g18, g18_header.size);
       (*nr_cdm)++;
@@ -5703,6 +6086,9 @@ hk_queue_materialize_ts_aliases(
 
       struct hk_cmd_buffer *mat_cb = &out_cbs[cb_pos++];
       *mat_cb = *src_cb;
+      /* Materialization splices CDM carrier streams and updates sync.req/last
+       * on HK_SYNC_CDM, invalidating the copied precomputed submit_summary. */
+      mat_cb->submit_flags = 0;
       list_inithead(&mat_cb->control_streams);
       out_cmds[c] = &mat_cb->vk;
 
@@ -5870,6 +6256,7 @@ hk_queue_materialize_ts_aliases(
                                            cb_streams),
                .last = hk_ts_mat_remap_cs(src_r[r].last, old_map, new_map,
                                           cb_streams),
+               .tile_bloom = src_r[r].tile_bloom,
             };
          }
          mat_cb->sync_pass_records.data = dst_r;
@@ -6031,7 +6418,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                               unsigned extra_bo_count, bool has_packed_bos,
                               const struct hk_submit_rt_stacks *rt_stacks,
                               struct hk_queue_done_cache *done_cache,
-                              bool allow_gpu_waits, bool *untouched)
+                              bool allow_gpu_waits, bool *untouched,
+                              bool *packed_atomic_retry,
+                              uint8_t *heap_slots_locked)
 {
    struct hk_queue_done_cache local_cache = {0};
    if (!done_cache)
@@ -6040,6 +6429,10 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    bool flush_sstt = false;
    const bool bound = submit->buffer_bind_count || submit->image_bind_count ||
                       submit->image_opaque_bind_count;
+
+   hk_sync_write_stamp_redirects(
+      (struct hk_cmd_buffer *const *)original->command_buffers,
+      original->command_buffer_count, true);
 
    /* TODO: Support asynchronous sparse queue? */
    if (bound) {
@@ -6053,7 +6446,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    }
 
    if (dev->host_qcopy_enabled && submit->wait_count > 0 &&
-       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+       unlikely(p_atomic_read(&dev->host_qcopy_signal_inflight) > 0)) {
       VkResult wait_res = hk_host_qcopy_wait_pending_inputs(dev, submit);
       if (wait_res != VK_SUCCESS) {
          *untouched = !bound;
@@ -6076,6 +6469,10 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    uint16_t host_flush_kinds = 0;
    struct hk_cs *uts_cs = NULL;
    unsigned render_rq = 0;
+   bool need_vs_scratch = false;
+   bool need_fs_scratch = false;
+   bool need_cs_scratch = false;
+   uint8_t heap_slots = 0;
    size_t est_payload_bytes = 1024;
    const bool check_render_rq =
       hk_queue_legacy_render_rq(dev);
@@ -6092,57 +6489,96 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          (struct hk_cmd_buffer *)submit->command_buffers[i];
       const bool check_uts = i == 0 && cmdbuf->sync.has_unordered_start_ts;
 
-      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
-         recorded_sq_count[hk_sync_sq(cs)]++;
-         if (unlikely(hk_cs_end_alias_count(cs) > 0))
+      if (likely((cmdbuf->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) &&
+                 !check_uts)) {
+         const struct hk_cmd_submit_summary *s = &cmdbuf->submit_summary;
+         recorded_sq_count[HK_SYNC_VDM] += s->sq_count[HK_SYNC_VDM];
+         recorded_sq_count[HK_SYNC_CDM] += s->sq_count[HK_SYNC_CDM];
+         est_payload_bytes += s->est_payload_bytes;
+         heap_slots |= s->heap_slots;
+         if (unlikely(s->has_ts_alias))
             has_ts_alias_candidates = true;
-         if (unlikely(check_uts) && !uts_cs && cs->unordered_start_ts &&
-             cs->timestamp.start.handle)
-            uts_cs = cs;
-         if (cs->type == HK_CS_VDM) {
-            if (unlikely(check_render_rq)) {
-               if (cs->gen1_native_vertex_rq)
-                  render_rq |= HK_RENDER_RQ_VERTEX;
-               if (cs->gen1_native_fragment_rq)
-                  render_rq |= HK_RENDER_RQ_FRAGMENT;
-            }
-            est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                 (has_g18_render_res
-                                     ? sizeof(struct drm_asahi_cmd_render_g18)
-                                     : sizeof(struct drm_asahi_cmd_render_staged));
-            if (fragment_attachments) {
+         if (dev->host_qcopy_enabled && unlikely(s->has_host_qcopy))
+            has_host_qcopy_candidates = true;
+         if (dev->host_qreset_enabled && unlikely(s->has_host_qreset))
+            has_host_qreset_candidates = true;
+         if (unlikely(check_render_rq)) {
+            if (s->has_vertex_rq)
+               render_rq |= HK_RENDER_RQ_VERTEX;
+            if (s->has_fragment_rq)
+               render_rq |= HK_RENDER_RQ_FRAGMENT;
+         }
+         if (unlikely(s->has_vs_scratch))
+            need_vs_scratch = true;
+         if (unlikely(s->has_fs_scratch))
+            need_fs_scratch = true;
+         if (unlikely(s->has_cs_scratch))
+            need_cs_scratch = true;
+      } else {
+         list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+            recorded_sq_count[hk_sync_sq(cs)]++;
+            heap_slots |= hk_sync_heap_slots(&cs->sync);
+            if (unlikely(hk_cs_end_alias_count(cs) > 0))
+               has_ts_alias_candidates = true;
+            if (unlikely(check_uts) && !uts_cs && cs->unordered_start_ts &&
+                cs->timestamp.start.handle)
+               uts_cs = cs;
+            if (cs->type == HK_CS_VDM) {
+               if (unlikely(check_render_rq)) {
+                  if (cs->gen1_native_vertex_rq)
+                     render_rq |= HK_RENDER_RQ_VERTEX;
+                  if (cs->gen1_native_fragment_rq)
+                     render_rq |= HK_RENDER_RQ_FRAGMENT;
+               }
+               if (unlikely(cs->scratch.vs.main || cs->scratch.vs.preamble))
+                  need_vs_scratch = true;
+               if (unlikely(cs->scratch.fs.main || cs->scratch.fs.preamble))
+                  need_fs_scratch = true;
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
-                  MIN2(cs->fragment_attachments.count,
-                       dev->dev.params.max_attachments) *
-                     sizeof(struct drm_asahi_attachment);
-            }
-            if (has_render_res) {
-               est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                    sizeof(struct drm_asahi_render_program_v2) *
-                                       (1 + cs->gen1_native_vertex_rq +
-                                        cs->gen1_native_fragment_rq) +
-                                    cs->render_resources.size;
-            }
-         } else {
-            if (dev->host_qcopy_enabled && unlikely(cs->host_qcopies.size != 0))
-               has_host_qcopy_candidates = true;
-            if (dev->host_qreset_enabled && unlikely(cs->ts_qresets.size != 0))
-               has_host_qreset_candidates = true;
-            est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                 (has_g18_compute_res
-                                     ? sizeof(struct drm_asahi_cmd_compute_g18)
-                                     : sizeof(struct drm_asahi_cmd_compute_with_prior));
-            if (native_attachments) {
+                  (has_g18_render_res
+                      ? sizeof(struct drm_asahi_cmd_render_g18)
+                      : sizeof(struct drm_asahi_cmd_render_staged));
+               if (fragment_attachments) {
+                  est_payload_bytes +=
+                     sizeof(struct drm_asahi_cmd_header) +
+                     MIN2(cs->fragment_attachments.count,
+                          dev->dev.params.max_attachments) *
+                        sizeof(struct drm_asahi_attachment);
+               }
+               if (has_render_res) {
+                  est_payload_bytes +=
+                     sizeof(struct drm_asahi_cmd_header) +
+                     sizeof(struct drm_asahi_render_program_v2) *
+                        (1 + cs->gen1_native_vertex_rq +
+                         cs->gen1_native_fragment_rq) +
+                     cs->render_resources.size;
+               }
+            } else {
+               if (dev->host_qcopy_enabled &&
+                   unlikely(cs->host_qcopies.size != 0))
+                  has_host_qcopy_candidates = true;
+               if (dev->host_qreset_enabled &&
+                   unlikely(cs->ts_qresets.size != 0))
+                  has_host_qreset_candidates = true;
+               if (unlikely(cs->scratch.cs.main || cs->scratch.cs.preamble))
+                  need_cs_scratch = true;
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
-                  MIN2(cs->compute_attachments.count,
-                       dev->dev.params.max_attachments) *
-                     sizeof(struct drm_asahi_attachment);
-            }
-            if (has_compute_res) {
-               est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                    cs->compute_resources.size;
+                  (has_g18_compute_res
+                      ? sizeof(struct drm_asahi_cmd_compute_g18)
+                      : sizeof(struct drm_asahi_cmd_compute_with_prior));
+               if (native_attachments) {
+                  est_payload_bytes +=
+                     sizeof(struct drm_asahi_cmd_header) +
+                     MIN2(cs->compute_attachments.count,
+                          dev->dev.params.max_attachments) *
+                        sizeof(struct drm_asahi_attachment);
+               }
+               if (has_compute_res) {
+                  est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
+                                       cs->compute_resources.size;
+               }
             }
          }
       }
@@ -6168,6 +6604,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       *untouched = !bound;
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
+   /* One backing queue runs all the heap's users: hk_sync orders them. */
+   if (dev->heap_slot_reuse_enabled)
+      heap_slots = 0;
 
    uint32_t sq_count[HK_SYNC_NUM_SQ] = {
       [HK_SYNC_VDM] = recorded_sq_count[HK_SYNC_VDM],
@@ -6870,8 +7309,17 @@ check_ts_aliases:
          }
       }
    } else if (host_ts_alias_count > 0) {
-      host_job = hk_host_qcopy_job_alloc_empty(dev, submit->signal_count,
-                                               submit->signals);
+      /* Pure ts_alias jobs only write VkQueryPool BOs (never application
+       * VkBuffers), and all query readers/resetters/conflicts synchronize on
+       * host_qcopy_inflight. Keep submit->signals on the kernel submit unless
+       * an earlier job on this queue requires FIFO signal deferral. */
+      const bool take_signals =
+         submit->signal_count > 0 &&
+         unlikely(p_atomic_read(&queue->host_qcopy.signal_barrier_inflight) >
+                  0);
+      host_job = hk_host_qcopy_job_alloc_empty(
+         dev, take_signals ? submit->signal_count : 0,
+         take_signals ? submit->signals : NULL);
       if (!host_job ||
           !hk_host_qcopy_job_set_ts_aliases(
              host_job, (struct hk_cmd_buffer *const *)submit->command_buffers,
@@ -6886,7 +7334,8 @@ check_ts_aliases:
    }
 
    if (!host_job && dev->host_qcopy_enabled && submit->signal_count > 0 &&
-       unlikely(p_atomic_read(&queue->host_qcopy.inflight) > 0)) {
+       unlikely(p_atomic_read(&queue->host_qcopy.signal_barrier_inflight) >
+                0)) {
       if (!hk_host_qcopy_worker_ensure(dev, queue)) {
          free(strip_mask_heap);
          *untouched = !bound;
@@ -6902,7 +7351,7 @@ check_ts_aliases:
       hk_host_qcopy_enqueue_unarmed(dev, queue, host_job);
    }
 
-   const bool host_owns_signals = host_job != NULL && submit->signal_count > 0;
+   const bool host_owns_signals = host_job != NULL && host_job->signal_count > 0;
    const unsigned post_strip_command_count = command_count - stripped_total;
 
    /* Resolved sync fields, one entry per stream occurrence: a
@@ -6919,18 +7368,10 @@ check_ts_aliases:
       recorded_sq_count[HK_SYNC_CDM] > stripped_total
          ? recorded_sq_count[HK_SYNC_CDM] - stripped_total
          : 0;
-   const bool empty_cdm_coalesce = dev->empty_cdm_coalesce_enabled;
-   const uint64_t min_absorb_cdm = dev->lead_ts_detach_enabled ? 1u : 2u;
    bool can_absorb_bare_cdm =
-      queue->sync.exact_prior && !queue->sync.serialize && !dev->dev.is_virtio &&
-      !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) &&
-      (empty_cdm_coalesce
-          ? (remaining_streams >= 2 && remaining_cdm >= min_absorb_cdm &&
-             post_strip_command_count <= max_commands_per_submit(dev))
-          : (!stripped_total &&
-             recorded_sq_count[HK_SYNC_CDM] >= min_absorb_cdm &&
-             resolved_count >= 2 &&
-             command_count <= max_commands_per_submit(dev)));
+      queue->sync.exact_prior && !queue->sync.serialize &&
+      !dev->dev.is_virtio && remaining_streams >= 2 && remaining_cdm >= 1 &&
+      post_strip_command_count <= max_commands_per_submit(dev);
    if (can_absorb_bare_cdm &&
        (!util_dynarray_resize(&queue->absorb_mask, bool, resolved_count) ||
         !util_dynarray_resize(&queue->absorb_ts, struct hk_sync_absorbed_ts,
@@ -6977,7 +7418,7 @@ check_ts_aliases:
    const bool cumulative_signals = hk_queue_uses_cumulative_signals(&dev->dev);
    const bool chunk_timelines = cumulative_signals &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS) &&
-      agx_chip_agx3bc_path(dev->dev.chip) &&
+      agx_chip_is_admitted(dev->dev.chip) &&
       post_strip_command_count > max_commands_per_submit(dev);
    const bool kernel_cumulative = hk_queue_kernel_cumulative_supported(
       &dev->dev, cumulative_signals, chunk_timelines,
@@ -6987,17 +7428,34 @@ check_ts_aliases:
          ? 0
          : submit->signal_count;
 
+   unsigned other_non_emulated_queues = 0;
+   {
+      const struct hk_queue *as = dev->host_as.queue;
+      if (as && as != queue && !vk_queue_is_emulated(&as->vk))
+         other_non_emulated_queues++;
+      vk_foreach_queue(iter, &dev->vk) {
+         if (vk_queue_is_emulated(iter))
+            continue;
+         const struct hk_queue *other = container_of(iter, struct hk_queue, vk);
+         if (other != queue && other != as)
+            other_non_emulated_queues++;
+      }
+   }
+
    /* Reserve +5 slots: optional own-timeline wait, optional empty-wait
     * timeline wait, queue timeline signal, optional in-place pending
     * binary completion signal, and optional async-submit status binary
-    * syncobj (single-ioctl and split-submission paths). Use a stack buffer
-    * for the common <= 32-sync case to avoid VLA/alloca overhead and stack
-    * risk, and allocate any heap fallback before queue replacement or
-    * synchronization state changes so host OOM stays retryable. */
+    * syncobj (single-ioctl and split-submission paths), plus up to one
+    * timeline wait per other non-emulated queue, which the geometry heap
+    * slots and packed atomics share (hk_drm_insert_timeline_wait()).
+    * Use a stack buffer for the common <= 32-sync case to avoid VLA/alloca
+    * overhead and stack risk, and allocate any heap fallback before queue
+    * replacement or synchronization state changes so host OOM stays retryable. */
    const size_t async_sync_slot =
       (dev->dev.params.features & DRM_ASAHI_FEATURE_ASYNC_SUBMIT) ? 1u : 0u;
    const size_t sync_cap =
-      (size_t)submit->wait_count + kernel_signal_count + 4 + async_sync_slot;
+      (size_t)submit->wait_count + kernel_signal_count + 4 + async_sync_slot +
+      other_non_emulated_queues;
    struct drm_asahi_sync syncs_stack[32];
    struct drm_asahi_sync *syncs_heap = NULL;
    struct drm_asahi_sync *syncs = syncs_stack;
@@ -7013,6 +7471,24 @@ check_ts_aliases:
          return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
       syncs = syncs_heap;
+   }
+
+   /* Re-materialize any idle-trimmed AGX2 spill scratch BOs before queue
+    * replacement, pending pinning, timeline increments, or sync mutations so
+    * OOM stays clean and retryable (and AGX_DBG_SYNC never waits on an
+    * unsubmitted timeline point). */
+   if (unlikely(need_vs_scratch || need_fs_scratch || need_cs_scratch)) {
+      if (!hk_device_ensure_scratch_stages(dev, need_vs_scratch,
+                                           need_fs_scratch,
+                                           need_cs_scratch)) {
+         hk_queue_reset_submit_payload(queue);
+         if (host_job)
+            hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+         free(strip_mask_heap);
+         free(syncs_heap);
+         *untouched = !bound;
+         return vk_error(queue, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
    }
 
    /* Driver-owned buffers used by packed submissions have no application handle to
@@ -7119,15 +7595,31 @@ check_ts_aliases:
       };
    }
 
+   /* Other queues' work in this submission's geometry heap slots. These are
+    * input syncs like the application's: they go in before the first command
+    * chains the others (chain_first) and before the vertex halves are
+    * ordered (wait_blocks_vtx). */
+   bool heap_slots_wait = false;
+   bool heap_slots_external = false;
+   if (unlikely(heap_slots)) {
+      hk_heap_slots_lock(dev, heap_slots);
+      *heap_slots_locked = heap_slots;
+      heap_slots_wait = hk_heap_slots_wait(dev, queue, heap_slots, syncs,
+                                           &wait_count, &heap_slots_external);
+   }
+
    /* Check whether all waits of this submission are host-signalled or pure
     * device-internal GPU waits BEFORE hk_gpu_waits_take() consumes binary
     * wait records. Skip the external-wait query when this submission carries
-    * no signals, since external_wait_in_flight only governs signal purity. */
+    * no signals and uses no heap slots, since external_wait_in_flight only
+    * governs the purity of what others wait for. */
    const bool external_wait_in_flight =
-      submit->signal_count > 0 && hk_queue_has_pending_external_wait(dev, queue);
+      (submit->signal_count > 0 || heap_slots) &&
+      hk_queue_has_pending_external_wait(dev, queue);
    const bool waits_gpu_internal =
-      hk_queue_waits_known_internal(queue, submit) ||
-      hk_submit_waits_host_or_gpu_internal(dev, submit);
+      !heap_slots_external &&
+      (hk_queue_waits_known_internal(queue, submit) ||
+       hk_submit_waits_host_or_gpu_internal(dev, submit));
    const bool pure_gpu_internal =
       !external_wait_in_flight && waits_gpu_internal && !any_uses_events && !bound;
 
@@ -7137,7 +7629,7 @@ check_ts_aliases:
     * changing external_wait_point or pure_gpu_internal semantics. */
    uint64_t ext_wait_new_point = 0;
    const bool ext_wait_tracked =
-      !waits_gpu_internal &&
+      !waits_gpu_internal && !heap_slots_external &&
       hk_queue_track_external_waits(dev, queue, submit, &ext_wait_new_point);
 
    bool wait_skip_stack[64];
@@ -7155,7 +7647,7 @@ check_ts_aliases:
                                                submit->wait_count, wait_skip);
    }
 
-   bool wait_blocks_vtx = own_wait >= 0;
+   bool wait_blocks_vtx = own_wait >= 0 || heap_slots_wait;
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       const VkPipelineStageFlags2 wait_stages = submit->waits[i].stage_mask;
       const bool stages_block_vtx =
@@ -7295,8 +7787,9 @@ check_ts_aliases:
       };
       if (queue->sync.exact_prior)
          header.size = sizeof(cmd);
-      util_dynarray_append(payload, header);
-      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
+      hk_queue_append_flush_command(dev->dev.params.features,
+                                    hk_queue_g18_describes_no_launch(&dev->dev),
+                                    header, &cmd, payload);
       nr_cdm++;
    }
 
@@ -7349,12 +7842,10 @@ check_ts_aliases:
    unsigned absorbed_cdm = 0;
    unsigned emitted_command_count = post_strip_command_count;
    bool tail_raised = false;
-   if (may_refuse)
+   if (may_refuse || packed_atomic_retry)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
    struct hk_sync_cdm_pre_state pre_cdm;
-   const bool capture_pre_cdm =
-      resolve && can_absorb_bare_cdm && dev->lead_ts_detach_enabled;
-   if (capture_pre_cdm)
+   if (resolve && can_absorb_bare_cdm)
       hk_sync_capture_cdm_pre_state(&queue->sync, &pre_cdm);
    memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
    struct hk_cmd_buffer *const *cmds =
@@ -7383,20 +7874,20 @@ check_ts_aliases:
    }
    if (sync_ok && resolve && can_absorb_bare_cdm) {
       const struct hk_sync_absorb_opts absorb_opts = {
-         .allow_vdm_absorb = dev->lead_ts_detach_enabled,
+         .allow_vdm_absorb = true,
          .render_ts_copies =
-            empty_cdm_coalesce &&
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES) != 0,
          .compute_ts_copies =
-            empty_cdm_coalesce &&
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES) != 0,
-         .allow_aliased_carriers =
-            empty_cdm_coalesce && host_ts_alias_count > 0 && host_job != NULL,
-         .skip_mask =
-            (empty_cdm_coalesce && stripped_total) ? combined_strip_mask : NULL,
-         .pre_cdm = capture_pre_cdm ? &pre_cdm : NULL,
+         .allow_aliased_carriers = host_ts_alias_count > 0 && host_job != NULL,
+         .multi_channel_cdm =
+            (dev->dev.params.features &
+             DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) != 0,
+         .redirect_stamps = true,
+         .skip_mask = stripped_total ? combined_strip_mask : NULL,
+         .pre_cdm = &pre_cdm,
       };
       absorbed_cdm = hk_sync_absorb_bare_stamp_carriers_ex(
          &queue->sync, cmds, submit->command_buffer_count, prepend_cdm, uts_cs,
@@ -7404,13 +7895,14 @@ check_ts_aliases:
          queue->sync_resolved.data, resolved_count, absorbed_mask, absorbed_ts,
          &absorb_opts);
       if (absorbed_cdm) {
+         hk_sync_write_stamp_redirects(
+            (struct hk_cmd_buffer *const *)original->command_buffers,
+            original->command_buffer_count, false);
          emitted_command_count -= absorbed_cdm;
          if (unlikely(anatomy)) {
             hk_frame_anatomy_set_command_count(anatomy, emitted_command_count);
-            if (empty_cdm_coalesce) {
-               hk_frame_anatomy_note(dev, "empty_cdm_coalesce absorbed=%u",
-                                     absorbed_cdm);
-            }
+            hk_frame_anatomy_note(dev, "empty_cdm_coalesce absorbed=%u",
+                                  absorbed_cdm);
          }
       }
    }
@@ -7592,6 +8084,11 @@ check_ts_aliases:
          if (stripped_total && combined_strip_mask[cur_stream_idx])
             continue;
          if (absorbed_cdm && absorbed_mask[cur_stream_idx]) {
+            /* Pending until this submission retires, whichever command's
+             * timestamp slot or query copy publishes it. */
+            hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
+                                     cs->timestamp.end.handle,
+                                     cs->timestamp.end.offset_B);
             const unsigned n_al = hk_cs_end_alias_count(cs);
             for (unsigned a = 0; a < n_al; ++a) {
                const struct agx_timestamp_req *al = hk_cs_end_alias_get(cs, a);
@@ -7601,7 +8098,9 @@ check_ts_aliases:
             continue;
          }
 
-         const bool deferrable = hk_sync_cs_is_deferrable_heap_reset(queue, cs);
+         const bool deferrable =
+            unlikely(cs->sync.heap_reset_only) &&
+            hk_sync_cs_is_deferrable_heap_reset(queue, cs);
          if (!deferrable && hk_sync_heap_slots(&cs->sync)) {
             u_foreach_bit(hs, hk_sync_heap_slots(&cs->sync)) {
                if (deferred[hs].cs) {
@@ -7741,8 +8240,11 @@ check_ts_aliases:
                   cs->stats.query_reset_queries, cs->stats.query_reset_flushes);
             }
 
-            assert(cs->stats.cmds > 0 || cs->stats.flushes > 0 ||
-                   cs->timestamp.end.handle || cs->timestamp.start.handle);
+            assert(hk_cdm_stream_completes(
+               dev->dev.chip, cs->stats.cmds, cs->stats.flushes,
+               cs->timestamp.end.handle || cs->timestamp.start.handle,
+               queue->ts_carrier_bo &&
+                  cs->addr == queue->ts_carrier_bo->va->addr));
 
             asahi_append_compute_attachments(dev, payload, cs);
             if (hk_queue_compute_resources(dev)) {
@@ -7773,7 +8275,19 @@ check_ts_aliases:
                                          cs->compute_resources.size);
             }
             struct drm_asahi_cmd_compute_with_prior cmd = {0};
-            hk_queue_fill_cdm_command(dev, queue, cs, &cmd.legacy);
+            if (!hk_queue_fill_cdm_command(dev, queue, cs, &cmd.legacy)) {
+               hk_queue_reset_submit_payload(queue);
+               if (unlikely(anatomy))
+                  hk_frame_anatomy_end_submit(anatomy, dev, queue,
+                                              VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               hk_cmd_pending_end(dev, pending, queue,
+                                  VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               if (host_job)
+                  hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+               free(strip_mask_heap);
+               free(syncs_heap);
+               return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            }
             if (unlikely(cs->rt_stack_replay)) {
                assert(rt_stacks && rt_replay_idx < rt_stacks->count);
                cmd.legacy.cdm_ctrl_stream_base =
@@ -7838,11 +8352,16 @@ check_ts_aliases:
             }
             struct drm_asahi_cmd_compute_g18 g18;
             struct drm_asahi_cmd_header g18_header = header;
-            if (hk_drm_compute_command_g18_pack_priors(
+            const struct drm_asahi_g18_compute_resources *g18_resources =
+               hk_queue_stream_g18_resources(&dev->dev, cs);
+            if (g18_resources &&
+                hk_drm_compute_command_g18_pack_priors(
                    dev->dev.params.features, &cmd.legacy,
                    queue->sync.exact_prior ? cmd.prior_vdm : 0,
                    queue->sync.exact_prior ? cmd.prior_cdm : 0,
-                   &cs->g18_compute_resources, &g18, &g18_header.size)) {
+                   g18_resources, &g18, &g18_header.size)) {
+               if (cs->m5_native_rq && dev->m5_rt.enabled)
+                  hk_m5_rt_fill_compute(dev, &g18.base, cs->m5_rq_apple);
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES
                 * accept the 264-byte payload carrying the versioned resource
                 * suffix, preserving exact prior ordinals when
@@ -7920,7 +8439,41 @@ check_ts_aliases:
                                          cs->render_resources.size);
             }
             struct drm_asahi_cmd_render_with_prior cmd;
-            asahi_fill_vdm_command(dev, cs, &cmd.legacy);
+            const char *cover_miss = NULL;
+            struct hk_cover_detail detail;
+            struct hk_cover_order order = {.queue = queue};
+            if (unlikely(anatomy && dev->cover_notes)) {
+               detail.text[0] = 0;
+               order.detail = &detail;
+            }
+            if (unlikely(queue->cover_pending && cs->cover_draw.bg.usc &&
+                         cs->cmd == cmdbuf && !cs->stream_owner)) {
+               /* Segments can trim or renumber command buffers. Compare
+                * original indices, using the first occurrence on replay. */
+               const struct vk_queue_submit *orig = queue->cover_submit;
+               for (unsigned j = 0; j < orig->command_buffer_count; ++j) {
+                  if (orig->command_buffers[j] == &cmdbuf->vk) {
+                     order.pending = queue->cover_pending;
+                     order.cmd_index = j;
+                     break;
+                  }
+               }
+            }
+            const struct hk_bg_eot *bg = hk_cover_background_ordered(
+               cs, queue->cover_inputs_ready, order, &cover_miss);
+            if (!asahi_fill_vdm_command(dev, cs, bg, &cmd.legacy)) {
+               hk_queue_reset_submit_payload(queue);
+               if (unlikely(anatomy))
+                  hk_frame_anatomy_end_submit(anatomy, dev, queue,
+                                              VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               hk_cmd_pending_end(dev, pending, queue,
+                                  VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               if (host_job)
+                  hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+               free(strip_mask_heap);
+               free(syncs_heap);
+               return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            }
             cmd.prior_vdm = 0;
             cmd.prior_cdm = 0;
             if (ts_carrier && cs == uts_cs) {
@@ -7935,6 +8488,11 @@ check_ts_aliases:
                   (dev->dev.params.features &
                    DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES) != 0);
             }
+
+            const bool g18_render_scratch =
+               agx_chip_is_agx3d(dev->dev.chip) &&
+               (cs->g18_render_resources.vertex_scratch_bytes != 0u ||
+                cs->g18_render_resources.fragment_scratch_bytes != 0u);
 
             /* Prefer DRM_ASAHI_RENDER_FRAGMENT_BARRIERS over staged render
              * prefixes whenever the vertex half needs no render prefix and the
@@ -7954,20 +8512,22 @@ check_ts_aliases:
                (sync->barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
                 sync->prior[HK_SYNC_VDM] != 0);
 
-            /* M5: the vertex half's own render and compute prefixes, when
-             * they are narrower than the whole render's, so its tiling can
-             * overlap the fragment work of the renders only its fragment
-             * half depends on. Supersedes the single-subqueue forms below. */
+            /* HAL300 (M5 and G18G without G18_RESOURCES scratch payload): the
+             * vertex half's own render and compute prefixes, when they are
+             * narrower than the whole render's, so its tiling can overlap the
+             * fragment/compute work only its fragment half depends on.
+             * Supersedes the single-subqueue forms below. */
             const bool m5_staged_v2 =
-               agx_chip_g17_m5(dev->dev.chip) && !queue->sync.serialize &&
-               queue->sync.exact_prior && !m5_frag_barriers_only &&
+               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               !queue->sync.serialize && queue->sync.exact_prior &&
+               !m5_frag_barriers_only &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
                sync->ta_split;
             const bool stage_prefixes =
                !m5_staged_v2 && !m5_frag_barriers_only &&
-               agx_chip_g17_m5(dev->dev.chip) && !queue->sync.serialize &&
-               queue->sync.exact_prior &&
+               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES) &&
                sync->ta_split;
@@ -8027,9 +8587,10 @@ check_ts_aliases:
              * kicks already covers what it names. Otherwise, when the vertex
              * half still depends on an earlier render than the fragment half,
              * send the narrower tiling prefix via a staged render instead of
-             * stalling tiling on the whole prefix. A staged render takes
-             * neither FRAGMENT_BARRIERS nor part in ta_cover. */
-            if (agx_chip_native_agx3(dev->dev.chip) && !g17p_staged &&
+             * stalling tiling on the whole prefix. A staged render never takes
+             * FRAGMENT_BARRIERS, and its tiling kick still waits on `vertex`,
+             * raising ta_cover through `vertex` for later tiling kicks. */
+            if (agx_chip_native_agx3(dev->dev.chip) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
@@ -8040,19 +8601,25 @@ check_ts_aliases:
                const uint64_t vertex = hk_drm_render_prefix(
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
-               uint64_t next_cover = queue->sync.ta_cover;
-               if (hk_drm_g17p_tiling_ordered(
-                      base, nr_vdm, whole, vertex,
-                      cmd.legacy.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
-                      &next_cover)) {
-                  cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
-                  queue->sync.ta_cover = next_cover;
-               } else if ((dev->dev.params.features &
-                           DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-                          sync->ta_split && vertex < whole) {
-                  g17p_staged = true;
+               if (g17p_staged) {
+                  hk_drm_g17p_tiling_cover_staged(vertex, &queue->sync.ta_cover);
                } else {
-                  queue->sync.ta_cover = next_cover;
+                  uint64_t next_cover = queue->sync.ta_cover;
+                  if (hk_drm_g17p_tiling_ordered(
+                         base, nr_vdm, whole, vertex,
+                         cmd.legacy.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
+                         &next_cover)) {
+                     cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+                     queue->sync.ta_cover = next_cover;
+                  } else if ((dev->dev.params.features &
+                              DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
+                             sync->ta_split && vertex < whole) {
+                     g17p_staged = true;
+                     hk_drm_g17p_tiling_cover_staged(vertex,
+                                                     &queue->sync.ta_cover);
+                  } else {
+                     queue->sync.ta_cover = next_cover;
+                  }
                }
             }
             if (g17p_staged) {
@@ -8068,7 +8635,8 @@ check_ts_aliases:
                           sizeof(struct drm_asahi_cmd_render_with_prior) + 16);
             const bool stage_cdm =
                !stage_prefixes && !m5_staged_v2 &&
-               agx_chip_g17_m5(dev->dev.chip) && queue->sync.exact_prior &&
+               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS) &&
                sync->ta_split &&
@@ -8079,7 +8647,8 @@ check_ts_aliases:
                cmd.legacy.flags |= DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
             if (unlikely(anatomy))
                hk_frame_anatomy_render(anatomy, dev, cs, sync, &cmd.legacy, i,
-                                       nr_vdm + nr_cdm, payload->size);
+                                       nr_vdm + nr_cdm, payload->size, bg, cover_miss,
+                                       order.detail);
             header.size = hk_drm_render_command_size(
                agx_chip_agx3_path(dev->dev.chip),
                queue->sync.exact_prior);
@@ -8090,10 +8659,6 @@ check_ts_aliases:
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_with_ray_query) == 448);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_staged) == 480);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_g18) == 528);
-            const bool g18_render_scratch =
-               agx_chip_is_agx3d(dev->dev.chip) &&
-               (cs->g18_render_resources.vertex_scratch_bytes != 0u ||
-                cs->g18_render_resources.fragment_scratch_bytes != 0u);
             if (g18_render_scratch) {
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH
                 * accept the 528-byte payload carrying the versioned resource
@@ -8107,7 +8672,7 @@ check_ts_aliases:
                g18_res.fragment_registers_16 =
                   MAX2(g18_res.fragment_registers_16, 1u);
                const struct hk_bg_eot tile_progs[4] = {
-                  cs->cr.bg.main,
+                  *bg,
                   cs->cr.eot.main,
                   cs->cr.bg.partial,
                   cs->cr.eot.partial,
@@ -8275,8 +8840,9 @@ check_ts_aliases:
          hk_frame_anatomy_note(dev, "host flush kinds=0x%x barrier=%u,%u",
                                host_flush_kinds, header.vdm_barrier,
                                header.cdm_barrier);
-      util_dynarray_append(payload, header);
-      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
+      hk_queue_append_flush_command(dev->dev.params.features,
+                                    hk_queue_g18_describes_no_launch(&dev->dev),
+                                    header, &cmd, payload);
       nr_cdm++;
    }
 
@@ -8296,6 +8862,152 @@ check_ts_aliases:
       hk_drm_wait_own_timeline(syncs, &wait_count, kernel_signal_count + 1,
                                &own_wait, queue->drm.syncobj,
                                queue->sib.last_point);
+   }
+
+   /* On devices with multiple non-emulated queues where concurrent kernel
+    * queues cannot run beside packed global atomics, serialize this submit
+    * against any active packed-atomic chain on another queue (or against any
+    * in-flight other queue when this submit itself carries packed atomics)
+    * using GPU timeline syncobj waits. */
+   const bool multi_queue_atomic_guard =
+      other_non_emulated_queues > 0 && dev->pack_atomics_lock_init &&
+      !dev->dev.is_virtio &&
+      !(agx_chip_native_agx3(dev->dev.chip) &&
+        agx_chip_submission_model(dev->dev.chip) ==
+           AGX_SUBMISSION_MODEL_CLASSIC &&
+        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL));
+   bool pack_atomics_wrlock = false;
+   if (multi_queue_atomic_guard) {
+      if (packed_atomics) {
+         u_rwlock_wrlock(&dev->pack_atomics_lock);
+         pack_atomics_wrlock = true;
+         bool retry_unpacked = false;
+         struct hk_queue *as = dev->host_as.queue;
+         for (int pass = 0; pass < 2 && !retry_unpacked; ++pass) {
+            if (pass == 0) {
+               struct hk_queue *other = as;
+               if (!other || other == queue || vk_queue_is_emulated(&other->vk))
+                  continue;
+               const uint64_t pt = other->drm.submitted_timeline_value;
+               if (p_atomic_read(&other->drm.id) != UINT32_MAX &&
+                   other->drm.syncobj &&
+                   pt > p_atomic_read(&other->drm.signalled_value)) {
+                  uint64_t done = 0;
+                  if (!hk_queue_query_progress(dev, other, pt, NULL, &done) ||
+                      done < pt) {
+                     if (other->drm.has_pending_ext_wait &&
+                         submit->signal_count > 0 && !bound && !replaced &&
+                         packed_atomic_retry) {
+                        retry_unpacked = true;
+                     } else {
+                        hk_drm_insert_timeline_wait(syncs, &wait_count,
+                                                    kernel_signal_count + 1,
+                                                    other->drm.syncobj, pt);
+                     }
+                  }
+               }
+            } else {
+               vk_foreach_queue(iter, &dev->vk) {
+                  if (vk_queue_is_emulated(iter))
+                     continue;
+                  struct hk_queue *other =
+                     container_of(iter, struct hk_queue, vk);
+                  if (other == queue || other == as)
+                     continue;
+                  const uint64_t pt = other->drm.submitted_timeline_value;
+                  if (p_atomic_read(&other->drm.id) != UINT32_MAX &&
+                      other->drm.syncobj &&
+                      pt > p_atomic_read(&other->drm.signalled_value)) {
+                     uint64_t done = 0;
+                     if (!hk_queue_query_progress(dev, other, pt, NULL, &done) ||
+                         done < pt) {
+                        if (other->drm.has_pending_ext_wait &&
+                            submit->signal_count > 0 && !bound && !replaced &&
+                            packed_atomic_retry) {
+                           retry_unpacked = true;
+                           break;
+                        }
+                        hk_drm_insert_timeline_wait(syncs, &wait_count,
+                                                    kernel_signal_count + 1,
+                                                    other->drm.syncobj, pt);
+                     }
+                  }
+               }
+            }
+         }
+         if (retry_unpacked) {
+            u_rwlock_wrunlock(&dev->pack_atomics_lock);
+            hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
+            queue->drm.timeline_value = undo_timeline_value;
+            queue->sib.next = undo_sib_next;
+            for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+               hk_query_forget_submit(
+                  (struct hk_cmd_buffer *)original->command_buffers[i], queue,
+                  first_chunk_point + point_count - 1);
+            }
+            hk_cmd_pending_untried(pending);
+            if (host_job)
+               hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_queue_reset_submit_payload(queue);
+            if (unlikely(anatomy))
+               hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_SUCCESS);
+            free(strip_mask_heap);
+            free(syncs_heap);
+            *packed_atomic_retry = true;
+            *untouched = true;
+            return VK_SUCCESS;
+         }
+      } else {
+         u_rwlock_rdlock(&dev->pack_atomics_lock);
+         if (unlikely(p_atomic_read(&dev->packed_atomics_live))) {
+            u_rwlock_rdunlock(&dev->pack_atomics_lock);
+            u_rwlock_wrlock(&dev->pack_atomics_lock);
+            pack_atomics_wrlock = true;
+         }
+         if (unlikely(pack_atomics_wrlock &&
+                      p_atomic_read(&dev->packed_atomics_live))) {
+            bool any_live = queue->drm.packed_atomic_point != 0;
+         struct hk_queue *as = dev->host_as.queue;
+         if (as && as != queue && !vk_queue_is_emulated(&as->vk) &&
+             as->drm.packed_atomic_point) {
+            const uint64_t pt = as->drm.packed_atomic_point;
+            uint64_t done = 0;
+            if (hk_queue_query_progress(dev, as, pt, NULL, &done) &&
+                done >= pt) {
+               as->drm.packed_atomic_point = 0;
+            } else {
+               any_live = true;
+               if (as->drm.syncobj) {
+                  hk_drm_insert_timeline_wait(syncs, &wait_count,
+                                              kernel_signal_count + 1,
+                                              as->drm.syncobj, pt);
+               }
+            }
+         }
+         vk_foreach_queue(iter, &dev->vk) {
+            if (vk_queue_is_emulated(iter))
+               continue;
+            struct hk_queue *other = container_of(iter, struct hk_queue, vk);
+            if (other == queue || other == as || !other->drm.packed_atomic_point)
+               continue;
+            const uint64_t pt = other->drm.packed_atomic_point;
+            uint64_t done = 0;
+            if (hk_queue_query_progress(dev, other, pt, NULL, &done) &&
+                done >= pt) {
+               other->drm.packed_atomic_point = 0;
+            } else {
+               any_live = true;
+               if (other->drm.syncobj) {
+                  hk_drm_insert_timeline_wait(syncs, &wait_count,
+                                              kernel_signal_count + 1,
+                                              other->drm.syncobj, pt);
+               }
+            }
+         }
+            if (!any_live)
+               p_atomic_set(&dev->packed_atomics_live, 0);
+         }
+      }
    }
 
    struct drm_asahi_submit submit_ioctl = {
@@ -8418,6 +9130,27 @@ check_ts_aliases:
                                    pending, target_async,
                                    may_refuse ? &refused : NULL);
    }
+   if (multi_queue_atomic_guard) {
+      if (result == VK_SUCCESS) {
+         p_atomic_set(&queue->drm.submitted_timeline_value,
+                      queue->drm.timeline_value);
+         p_atomic_set(&queue->drm.has_pending_ext_wait, !waits_gpu_internal);
+         if (packed_atomics) {
+            queue->drm.packed_atomic_point = queue->drm.timeline_value;
+            p_atomic_set(&dev->packed_atomics_live, 1);
+         }
+      }
+      if (pack_atomics_wrlock)
+         u_rwlock_wrunlock(&dev->pack_atomics_lock);
+      else
+         u_rwlock_rdunlock(&dev->pack_atomics_lock);
+   }
+   if (unlikely(heap_slots)) {
+      if (result == VK_SUCCESS)
+         hk_heap_slots_set_user(dev, queue, heap_slots, !pure_gpu_internal);
+      hk_heap_slots_unlock(dev, heap_slots);
+      *heap_slots_locked = 0;
+   }
    if (refused) {
       if (hk_queue_point_published(dev, queue, first_chunk_point)) {
          /* An older kernel fenced the outputs with its error. */
@@ -8525,29 +9258,57 @@ check_ts_aliases:
    return result;
 }
 
+/* queue_submit_recordings_inner(), releasing the geometry heap slots it still
+ * holds when it returns before the kernel has the submission. */
+static VkResult
+queue_submit_recordings_heap(struct hk_device *dev, struct hk_queue *queue,
+                             struct vk_queue_submit *submit,
+                             const struct vk_queue_submit *original,
+                             struct agx_bo *const *extra_bos,
+                             unsigned extra_bo_count, bool has_packed_bos,
+                             const struct hk_submit_rt_stacks *rt_stacks,
+                             struct hk_queue_done_cache *done_cache,
+                             bool allow_gpu_waits, bool *untouched,
+                             bool *packed_atomic_retry)
+{
+   uint8_t heap_slots_locked = 0;
+   VkResult result = queue_submit_recordings_inner(
+      dev, queue, submit, original, extra_bos, extra_bo_count, has_packed_bos,
+      rt_stacks, done_cache, allow_gpu_waits, untouched, packed_atomic_retry,
+      &heap_slots_locked);
+   hk_heap_slots_unlock(dev, heap_slots_locked);
+   return result;
+}
+
 static VkResult
 queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                         struct vk_queue_submit *submit,
                         const struct vk_queue_submit *original,
+                        uint32_t submit_flags,
                         struct agx_bo *const *extra_bos,
                         unsigned extra_bo_count,
                         struct hk_queue_done_cache *done_cache,
-                        bool allow_gpu_waits, bool *untouched)
+                        bool allow_gpu_waits, bool *untouched,
+                        bool *packed_atomic_retry)
 {
    bool any_rt_replay = false;
-   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
-      const struct hk_cmd_buffer *cmd =
-         (const struct hk_cmd_buffer *)submit->command_buffers[i];
-      if (unlikely(cmd->has_rt_stack_replay)) {
-         any_rt_replay = true;
-         break;
+   if (!(submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) ||
+       unlikely(submit_flags & HK_CMD_SUBMIT_HAS_RT_REPLAY)) {
+      for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+         const struct hk_cmd_buffer *cmd =
+            (const struct hk_cmd_buffer *)submit->command_buffers[i];
+         if (unlikely(cmd->has_rt_stack_replay)) {
+            any_rt_replay = true;
+            break;
+         }
       }
    }
 
    if (likely(!any_rt_replay)) {
-      return queue_submit_recordings_inner(
+      return queue_submit_recordings_heap(
          dev, queue, submit, original, extra_bos, extra_bo_count,
-         extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched);
+         extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched,
+         packed_atomic_retry);
    }
 
    struct hk_submit_rt_stacks rt_stacks;
@@ -8558,9 +9319,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
 
    if (!rt_stacks.count) {
-      return queue_submit_recordings_inner(
+      return queue_submit_recordings_heap(
          dev, queue, submit, original, extra_bos, extra_bo_count,
-         extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched);
+         extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched,
+         packed_atomic_retry);
    }
 
    const unsigned merged_count = extra_bo_count + ARRAY_SIZE(rt_stacks.bos);
@@ -8580,9 +9342,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       memcpy(merged, extra_bos, (size_t)extra_bo_count * sizeof(*merged));
    memcpy(merged + extra_bo_count, rt_stacks.bos, sizeof(rt_stacks.bos));
 
-   VkResult result = queue_submit_recordings_inner(
+   VkResult result = queue_submit_recordings_heap(
       dev, queue, submit, original, merged, merged_count, extra_bo_count != 0,
-      &rt_stacks, done_cache, allow_gpu_waits, untouched);
+      &rt_stacks, done_cache, allow_gpu_waits, untouched, packed_atomic_retry);
    hk_submit_rt_stacks_fini(dev, &rt_stacks);
    free(merged_heap);
    return result;
@@ -8614,13 +9376,21 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
  *   through a second address needs (hk_cdm_alias_scope()); while such
  *   memory may exist, it keeps or gets the scope. The packet's end gets the
  *   whole flush, upgraded in place where the last member's lacked the scope.
- * - HAL200 streams whose caches are qualified (!hk_cdm_caches_pending(),
- *   G16 and G17P) end with their last launch's ordering barrier or a strong
- *   flush, and the end of the command publishes their writes. At a boundary
+ * - HAL200 streams (G16 and G17P) end with their last launch's ordering
+ *   barrier or a strong flush, and the end of the command publishes their
+ *   writes. At a boundary
  *   the record becomes the strong flush, adding memory scope on G17P while
  *   aliased mappings exist (hk_cdm_alias_scope()). The last member's tail
  *   stays as recorded unless alias scope became active after recording on a
  *   part with a memory-scoped flush, in which case it is upgraded in place.
+ *
+ * On a device where memory could get a second address later
+ * (host_alias.dynamic), the recordings hold patch sites that are written when
+ * that happens, also after the submission. A packet's bytes are out of reach
+ * by then, so its copies of the sites and its boundaries get the memory scope
+ * as the packet is built (hk_pack_scope_alias_sites(), hk_pack_runs()). A
+ * packet may therefore be submitted again from the cache, or start after an
+ * alias appeared, whichever the scope was when it was built.
  *
  * Work in a packet waits for whatever any member waited for, and work after
  * it waits for the whole packet. On the compute subqueue that adds no
@@ -8661,79 +9431,70 @@ hk_pack_attachment_limit(const struct hk_device *dev)
 /* Streams with global atomics are packed only where no other kernel queue
  * of the device can run beside the packet. On AGX3/HAL300 (G17P, M5, and
  * G18G), two kernel queues running packed atomic chains on the same memory
- * can lose updates, so packed atomics are enabled by default (disable with
- * HK_PACK_ATOMICS=0) whenever the single-kernel-queue invariant holds: no
- * sibling kernel queue is in flight (hk_sibling_in_flight()), sibling routing
- * stays off until any packed atomic submission completes
- * (packed_atomic_point), no other non-emulated VkQueue or host-AS queue exists
- * on the device, and no compute-kick queue has been activated (while dormant,
+ * can lose updates, so packed atomics are enabled whenever no sibling kernel
+ * queue is in flight (hk_sibling_in_flight()), sibling routing stays off until
+ * any packed atomic submission completes (packed_atomic_point), no other
+ * non-emulated VkQueue or host-AS queue currently has in-flight work on a
+ * kernel queue, and no compute-kick queue has been activated (while dormant,
  * kick activation is deferred by hk_compute_kick_pack_atomics_{begin,end}()).
- * Because kernel queues are admitted lazily on first submission, checking only
- * whether another Vulkan queue already has a kernel queue ID leaves a race
- * where a second queue admits and submits concurrently before an in-flight
- * packed atomic chain finishes (and waiting for packed_atomic_point at
- * admission would deadlock valid wait-before-signal timeline semaphore
- * submits). The G16 kernel puts every compute command of a VM on its one
- * firmware compute queue and never runs one beside another VM's: several
- * commands of one VM may be in flight there, but the firmware runs them one
- * after another, never beside a packet. G16G packs them unless
- * HK_PACK_ATOMICS=0. That is a property of the G16 kernel, the only one for
- * G16G, which no uAPI feature reports yet; the chip stands for it until one
- * does (hk_pack_atomics_choice()). */
-DEBUG_GET_ONCE_OPTION(brl_pack_atomics_opt, "BRL_PACK_ATOMICS", NULL)
-/* LEGACY-ASAHI(2027-02-28): keep legacy env var fallbacks. */
-DEBUG_GET_ONCE_OPTION(hk_pack_atomics_opt, "HK_PACK_ATOMICS", NULL)
-DEBUG_GET_ONCE_OPTION(aurora_m5_pack_atomics_opt, "AURORA_M5_PACK_ATOMICS", NULL)
-DEBUG_GET_ONCE_OPTION(m5_pack_atomics_opt, "ASAHI_M5_PACK_ATOMICS", NULL)
-
-static util_once_flag hk_pack_atomics_opt_once = UTIL_ONCE_FLAG_INIT;
-static const char *hk_pack_atomics_opt_cached;
-
-static void
-hk_pack_atomics_opt_init(void)
-{
-   const char *opt = debug_get_option_brl_pack_atomics_opt();
-   if (!opt)
-      opt = debug_get_option_hk_pack_atomics_opt();
-   if (!opt)
-      opt = debug_get_option_aurora_m5_pack_atomics_opt();
-   if (!opt)
-      opt = debug_get_option_m5_pack_atomics_opt();
-   hk_pack_atomics_opt_cached = opt;
-}
-
+ * When another non-emulated VkQueue exists on the device, packed atomics are
+ * also gated on this submission having no pending or unsignalled external
+ * waits, and queue_submit_recordings_inner() serializes any subsequent submit
+ * on another queue behind the packed atomic timeline point via GPU syncobj
+ * waits (deadlock-free because the packed-atomic submit cannot depend on a
+ * future submit from the other queue). The G16 kernel puts every compute
+ * command of a VM on its one firmware compute queue and never runs one beside
+ * another VM's: several commands of one VM may be in flight there, but the
+ * firmware runs them one after another, never beside a packet, unless
+ * DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL is advertised. */
 static bool
 hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
-                               struct hk_queue_done_cache *done_cache)
+                               struct hk_queue_done_cache *done_cache,
+                               const struct vk_queue_submit *submit)
 {
-   util_call_once(&hk_pack_atomics_opt_once, hk_pack_atomics_opt_init);
-   const char *opt = hk_pack_atomics_opt_cached;
+   struct hk_queue *as = dev->host_as.queue;
+   const bool classic_single_fw =
+      agx_chip_native_agx3(dev->dev.chip) &&
+      agx_chip_submission_model(dev->dev.chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
+      !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
+   if (classic_single_fw) {
+      if (as && as != queue && !vk_queue_is_emulated(&as->vk) &&
+          hk_other_queue_in_flight(dev, as))
+         return false;
+      return true;
+   }
 
-   const struct hk_queue *as = dev->host_as.queue;
-   if (as && as != queue && !vk_queue_is_emulated(&as->vk))
-      return false;
-
-   if (agx_chip_native_agx3(dev->dev.chip) &&
-       agx_chip_submission_model(dev->dev.chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
-       !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL))
-      return hk_pack_atomics_choice(true, opt, queue->sib.count);
-
-   /* Check the chip default / option and cheap in-memory queue/kick guards
-    * before querying the syncobj for sibling activity so multi-queue or
-    * disabled callers never pay a drmSyncobjQuery ioctl. */
-   const bool default_on =
-      agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip);
-   if (!hk_pack_atomics_choice(default_on, opt, 1))
+   /* Check chip support and cheap in-memory kick guards before querying
+    * syncobjs for sibling or other-queue activity. */
+   if (!agx_chip_agx3_path(dev->dev.chip) && !agx_chip_is_agx2(dev->dev.chip))
       return false;
    if (queue->kick.watched &&
        (!dev->compute_kick || p_atomic_read(&dev->compute_kick_queues)))
       return false;
 
+   bool has_other_queue = false;
+   if (as && as != queue && !vk_queue_is_emulated(&as->vk)) {
+      has_other_queue = true;
+      if (hk_other_queue_in_flight(dev, as))
+         return false;
+   }
+
    vk_foreach_queue(iter, &dev->vk) {
       if (vk_queue_is_emulated(iter))
          continue;
-      const struct hk_queue *other = container_of(iter, struct hk_queue, vk);
-      if (other != queue)
+      struct hk_queue *other = container_of(iter, struct hk_queue, vk);
+      if (other == queue || other == as)
+         continue;
+      has_other_queue = true;
+      if (hk_other_queue_in_flight(dev, other))
+         return false;
+   }
+
+   if (has_other_queue && submit) {
+      if (hk_queue_has_pending_external_wait(dev, queue))
+         return false;
+      if (submit->wait_count > 0 &&
+          !hk_submit_waits_host_or_gpu_internal(dev, submit))
          return false;
    }
 
@@ -8746,7 +9507,7 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
 bool
 hk_pack_atomics_allowed(struct hk_device *dev, struct hk_queue *queue)
 {
-   return hk_pack_atomics_allowed_cached(dev, queue, NULL);
+   return hk_pack_atomics_allowed_cached(dev, queue, NULL, NULL);
 }
 
 /* A submission-owned replacement for a run of command buffers. The
@@ -8926,7 +9687,7 @@ hk_queue_pack_ensure_packets(struct hk_queue *queue, unsigned count)
    if (count <= queue->pack.packets_cap)
       return true;
 
-   unsigned new_cap = queue->pack.packets_cap ? queue->pack.packets_cap * 2 : 8;
+   unsigned new_cap = queue->pack.packets_cap ? queue->pack.packets_cap * 2 : HK_QUEUE_PACK_PACKETS_MAX_RETAIN;
    if (new_cap < count)
       new_cap = count;
 
@@ -10874,7 +11635,9 @@ hk_pack_shader_overlap_safe(const struct hk_shader *s)
 static bool
 hk_cdm_downgrade_strong_to_weak(struct hk_device *dev, struct hk_cs *cs)
 {
-   if (!hk_cdm_flush_recorded(dev))
+   /* G18G (AGX3D) hangs the CDM when launches are chained by a flag-free
+    * (flags=0) weak barrier, so keep strong flags=5 barriers in place. */
+   if (!hk_cdm_flush_recorded(dev) || agx_chip_is_agx3d(dev->dev.chip))
       return false;
    const struct agx3_cdm_barrier_info weak_info = {
       .chip = dev->dev.chip,
@@ -11293,7 +12056,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    const bool visible_completion =
       hk_pack_boundary(dev) == HK_PACK_BOUNDARY_VISIBLE_COMPLETION;
    const bool atomics = allow_atomics &&
-      hk_pack_atomics_allowed_cached(dev, queue, done_cache);
+      hk_pack_atomics_allowed_cached(dev, queue, done_cache, submit);
    const bool non_m5_hal300 =
       !agx_chip_g17_m5(dev->dev.chip) &&
       agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -13400,7 +14163,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
 
             if (!fused) {
-               if (!hk_pack_stream_copy_eligible(item, hk_cdm_alias_scope(dev))) {
+               if (!hk_pack_stream_copy_eligible(item)) {
                   hk_packed_runs_free(dev, out);
                   memset(out, 0, sizeof(*out));
                   return false;
@@ -13422,11 +14185,13 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   return false;
                }
                const size_t unique = cs->compute_resources.size;
+               void *copy = cs->current;
                if (!hk_cs_merge_cdm_until(cs, item, emit_end)) {
                   hk_packed_runs_free(dev, out);
                   memset(out, 0, sizeof(*out));
                   return false;
                }
+               hk_pack_scope_alias_sites(cs, copy, item, emit_end);
                hk_pack_dedup_resources(&cs->compute_resources, unique);
             }
 
@@ -13449,8 +14214,27 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             const bool eff_last = next_idx == UINT32_MAX;
 
+            /* A resource created or bound after this submission may give memory
+             * a second address before the packet runs, and nothing patches the
+             * packet then (hk_pack_scope_alias_sites()). So the record between
+             * two members, and the packet's last one, take the memory scope
+             * that patching the recordings would have given them.
+             *
+             * Two members with complete footprints are the exception and keep
+             * the decision below. Each is one dispatch that reaches memory only
+             * through storage buffer descriptors without binding flags, written
+             * before it was recorded, of buffers that have no address of their
+             * own and whose memory is neither shareable nor imported
+             * (hk_buffer::storage_backing_handle). Both therefore use the
+             * memory's own address, whatever comes later. The boundary to
+             * the first member that may use another address flushes with memory
+             * scope for all of them. Query resets write only the driver's
+             * memory and pack only with each other. */
+            const bool late_alias =
+               dev->host_alias.dynamic && !members[idx].query_reset;
+
             if (eff_last) {
-               if (visible_completion) {
+               if (visible_completion || late_alias) {
                   hk_cdm_visibility_flush(dev, cs, true);
                } else if (hk_cdm_memory_scope_form(dev) &&
                           hk_cdm_alias_scope(dev) &&
@@ -13471,10 +14255,11 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                const bool mandatory_strong =
                   bridged_barrier ||
                   (!visible_completion && cs->current == cs->memory_flush_end) ||
-                  (!cur_fp.known && cs->current == cs->strong_flush_end);
+                  (!cur_fp.known &&
+                   (late_alias || cs->current == cs->strong_flush_end));
                if (mandatory_strong) {
                   hk_pack_hazard_record(&hazard, &cur_fp, true);
-                  if (visible_completion &&
+                  if (visible_completion && !late_alias &&
                       cs->current == cs->memory_flush_end &&
                       cs->current == cs->strong_flush_end) {
                      uint8_t *word =
@@ -13484,7 +14269,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                  ~AGX3_CDM_BARRIER_FLUSH_MEMORY);
                      cs->memory_flush_end = NULL;
                   }
-                  hk_cdm_visibility_flush(dev, cs, false);
+                  hk_cdm_visibility_flush(dev, cs, late_alias);
                } else {
                   hk_pack_hazard_record(&hazard, &cur_fp, false);
 
@@ -13560,7 +14345,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   } else if (action == HK_PACK_BOUNDARY_KEEP_WEAK) {
                      flushes_elided++;
                   } else {
-                     if (visible_completion &&
+                     const bool memory = late_alias && !next_fp.known;
+                     if (visible_completion && !memory &&
                          cs->current == cs->memory_flush_end &&
                          cs->current == cs->strong_flush_end) {
                         uint8_t *word =
@@ -13570,7 +14356,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                     ~AGX3_CDM_BARRIER_FLUSH_MEMORY);
                         cs->memory_flush_end = NULL;
                      }
-                     hk_cdm_visibility_flush(dev, cs, false);
+                     hk_cdm_visibility_flush(dev, cs, memory);
                   }
                }
             }
@@ -13646,10 +14432,12 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 struct hk_render_packet {
    struct hk_cmd_buffer cmd;
    struct hk_cs cs;
-   struct hk_cs lead_stamp_cs;
-   struct hk_cs pre_cs[HK_RENDER_PACK_MAX_PRE];
-   struct hk_cs post_cs[HK_HEAP_SLOTS];
-   struct hk_cs stamp_cs[HK_RENDER_PACK_MAX_STAMPS];
+   /* Auxiliary streams carved from queue->rpack.aux_cs for the active submit;
+    * NULL when the run carries none. */
+   struct hk_cs *lead_stamp_cs;
+   struct hk_cs *pre_cs;
+   struct hk_cs *post_cs;
+   struct hk_cs *stamp_cs;
    unsigned pre_count;
    unsigned post_count;
 };
@@ -13657,6 +14445,8 @@ struct hk_render_packet {
 struct hk_render_pack_run {
    unsigned first, count, real_count;
    unsigned overflow_stamps;
+   uint8_t pre_cap;
+   uint8_t post_cap;
    bool ends_pass;
    bool detach_lead_ts;
    bool first_multi;
@@ -13664,13 +14454,95 @@ struct hk_render_pack_run {
    /* First member already donated its head edge to the immediately preceding
     * run (chained multi-stream CB). */
    bool first_after_head;
-   /* The members whose scissor and depth-bias arrays serve every member's
-    * draws (hk_render_pack_array_prefix()). */
+   /* The members whose scissor and depth-bias arrays serve the prefix at
+    * offset 0 (hk_render_pack_array_prefix()), plus merged-table byte counts
+    * when later Classic/HAL200 members concatenate differing tables. */
    const struct hk_cs *scissor, *zbias;
+   size_t scissor_bytes, zbias_bytes;
+   bool merge_scissor, merge_zbias;
 };
 
-void
-hk_queue_rpack_free_packets(struct hk_queue *queue)
+struct hk_rpack_table_rebase {
+   struct hk_cs *cs;
+   uint16_t scissor_off;
+   uint16_t dbias_off;
+};
+
+static bool
+hk_render_pack_table_plan_member(const struct hk_device *dev,
+                                 const struct hk_cmd_buffer *cmd,
+                                 const struct hk_cs *bs, bool is_scissor,
+                                 const struct hk_cs **base_cs_io,
+                                 bool *merge_io, size_t *bytes_io)
+{
+   const struct util_dynarray *arr =
+      is_scissor ? &bs->scissor : &bs->depth_bias;
+   const struct util_dynarray *base_arr =
+      is_scissor ? &(*base_cs_io)->scissor : &(*base_cs_io)->depth_bias;
+   const size_t elem_size =
+      is_scissor ? AGX_SCISSOR_LENGTH : AGX_DEPTH_BIAS_LENGTH;
+
+   if (arr->size == 0)
+      return true;
+
+   if (!*merge_io) {
+      const struct util_dynarray *longer = NULL;
+      if (hk_render_pack_array_prefix(base_arr, arr, &longer)) {
+         if (longer == arr) {
+            *base_cs_io = bs;
+            *bytes_io = arr->size;
+         }
+         return true;
+      }
+   } else if (arr->size <= base_arr->size && base_arr->data && arr->data &&
+              !memcmp(base_arr->data, arr->data, arr->size)) {
+      return true;
+   }
+
+   /* Concatenating differing tables requires rebasing this member's
+    * DEPTH_BIAS_SCISSOR words at submit time and uploading a merged BO. */
+   if (!dev->dev.ops.bo_alloc ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
+       bs->dbias_scissor_sites_oom ||
+       (bs->stats.cmds > 0 && bs->dbias_scissor_sites.size == 0) ||
+       !arr->data || (base_arr->size && !base_arr->data) ||
+       (arr->size % elem_size) != 0 || (*bytes_io % elem_size) != 0)
+      return false;
+
+   const size_t new_bytes = *bytes_io + arr->size;
+   if (new_bytes < *bytes_io || new_bytes / elem_size > UINT16_MAX)
+      return false;
+
+   *merge_io = true;
+   *bytes_io = new_bytes;
+   return true;
+}
+
+static bool
+hk_render_pack_patch_dbias_scissor_sites(struct hk_cs *cs, uint16_t sc_off,
+                                         uint16_t db_off, bool cached)
+{
+   if (cs->rpack_scissor_off == sc_off && cs->rpack_dbias_off == db_off)
+      return false;
+
+   util_dynarray_foreach(&cs->dbias_scissor_sites,
+                         struct hk_dbias_scissor_site, site) {
+      assert((uint32_t)site->scissor + sc_off <= UINT16_MAX);
+      assert((uint32_t)site->depth_bias + db_off <= UINT16_MAX);
+      const uint32_t packed =
+         (uint32_t)(uint16_t)(site->scissor + sc_off) |
+         ((uint32_t)(uint16_t)(site->depth_bias + db_off) << 16);
+      memcpy(site->word, &packed, sizeof(packed));
+      if (cached)
+         util_flush_range_no_fence(site->word, sizeof(packed));
+   }
+   cs->rpack_scissor_off = sc_off;
+   cs->rpack_dbias_off = db_off;
+   return true;
+}
+
+static void
+hk_queue_rpack_free_packet_array(struct hk_queue *queue)
 {
    for (unsigned i = 0; i < queue->rpack.packets_cap; ++i) {
       util_dynarray_fini(&queue->rpack.packets[i].cs.render_resources);
@@ -13680,12 +14552,23 @@ hk_queue_rpack_free_packets(struct hk_queue *queue)
    free(queue->rpack.packets);
    queue->rpack.packets = NULL;
    queue->rpack.packets_cap = 0;
+}
 
+static void
+hk_queue_rpack_free_slice_array(struct hk_queue *queue)
+{
    for (unsigned i = 0; i < queue->rpack.slices_cap; ++i)
       util_dynarray_fini(&queue->rpack.slices[i].sync_pass_records);
    free(queue->rpack.slices);
    queue->rpack.slices = NULL;
    queue->rpack.slices_cap = 0;
+}
+
+void
+hk_queue_rpack_free_packets(struct hk_queue *queue)
+{
+   hk_queue_rpack_free_packet_array(queue);
+   hk_queue_rpack_free_slice_array(queue);
 }
 
 static bool
@@ -13734,7 +14617,7 @@ hk_queue_rpack_ensure_packets(struct hk_queue *queue, unsigned count)
    if (!packets)
       return false;
 
-   hk_queue_rpack_free_packets(queue);
+   hk_queue_rpack_free_packet_array(queue);
    queue->rpack.packets = packets;
    queue->rpack.packets_cap = cap;
    return true;
@@ -13800,21 +14683,18 @@ hk_render_pack_note_boundary(struct hk_device *dev,
 bool
 hk_render_pack_overflow_stamps_ok(const struct hk_device *dev)
 {
-   return agx_chip_agx3bc_path(dev->dev.chip) &&
-          hk_ts_carrier_supported(dev->dev.chip) &&
+   return hk_queue_ts_carrier_allowed(&dev->dev) &&
           !dev->dev.is_virtio &&
           (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS);
 }
 
 static bool
-hk_render_pack_force_overflow_lead(const struct hk_device *dev,
-                                   const struct hk_queue *queue,
+hk_render_pack_force_overflow_lead(const struct hk_queue *queue,
                                    const struct hk_cs *cs,
                                    bool overflow_stamps_ok)
 {
-   return dev->lead_ts_detach_enabled && overflow_stamps_ok &&
-          !queue->sync.serialize && queue->sync.exact_prior &&
-          cs->sync.lead_ts_defer &&
+   return overflow_stamps_ok && !queue->sync.serialize &&
+          queue->sync.exact_prior && cs->sync.lead_ts_defer &&
           cs->stats.cmds >= HK_SYNC_LEAD_TS_DETACH_DRAWS;
 }
 
@@ -13896,6 +14776,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       agx_bo_unreference(&dev->dev, queue->rpack.pre_bo);
       queue->rpack.pre_bo = NULL;
    }
+   if (queue->rpack.table_bo) {
+      agx_bo_unreference(&dev->dev, queue->rpack.table_bo);
+      queue->rpack.table_bo = NULL;
+   }
    struct hk_cmd_buffer *const *cmds =
       (struct hk_cmd_buffer *const *)submit->command_buffers;
    const bool enabled = n >= 2 && !submit->buffer_bind_count &&
@@ -13905,7 +14789,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
    bool linked = false;
    for (unsigned i = 0; i < n && !linked; ++i)
-      linked = cmds[i]->render_pack.linked != 0;
+      linked = cmds[i]->render_pack.linked != 0 ||
+               cmds[i]->render_pack.has_rebased_tables;
    if (!enabled && !linked)
       return false;
 
@@ -13946,6 +14831,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          .first_after_head = prev_head_consumed,
          .scissor = first,
          .zbias = first,
+         .scissor_bytes = first ? first->scissor.size : 0,
+         .zbias_bytes = first ? first->depth_bias.size : 0,
       };
       unsigned prev = i;
       enum u_tristate dbias = first ? first->cr.dbias_is_int : U_TRISTATE_UNSET;
@@ -14113,12 +15000,19 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             why = "pre-graphics count";
          if (!why && bs_post && run_post >= HK_HEAP_SLOTS)
             why = "post-graphics count";
-         const struct util_dynarray *scissor = NULL, *zbias = NULL;
+         const struct hk_cs *tmp_scissor = run.scissor;
+         const struct hk_cs *tmp_zbias = run.zbias;
+         bool tmp_merge_scissor = run.merge_scissor;
+         bool tmp_merge_zbias = run.merge_zbias;
+         size_t tmp_scissor_bytes = run.scissor_bytes;
+         size_t tmp_zbias_bytes = run.zbias_bytes;
          if (!why && !hk_render_pack_inline_scissor_dbias(dev->dev.chip) &&
-             (!hk_render_pack_array_prefix(&run.scissor->scissor,
-                                           &bs->scissor, &scissor) ||
-              !hk_render_pack_array_prefix(&run.zbias->depth_bias,
-                                           &bs->depth_bias, &zbias)))
+             (!hk_render_pack_table_plan_member(
+                 dev, cmds[b], bs, true, &tmp_scissor, &tmp_merge_scissor,
+                 &tmp_scissor_bytes) ||
+              !hk_render_pack_table_plan_member(
+                 dev, cmds[b], bs, false, &tmp_zbias, &tmp_merge_zbias,
+                 &tmp_zbias_bytes)))
             why = "scissor or depth bias array";
          if (!why && bs->cr.dbias_is_int != U_TRISTATE_UNSET &&
              dbias != U_TRISTATE_UNSET && bs->cr.dbias_is_int != dbias)
@@ -14152,7 +15046,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             if (bs->timestamp.vtx_end.handle) {
                const bool force_overflow_lead =
-                  hk_render_pack_force_overflow_lead(dev, queue, bs,
+                  hk_render_pack_force_overflow_lead(queue, bs,
                                                      overflow_stamps_ok);
                if (force_overflow_lead) {
                   extra_stamps++;
@@ -14197,10 +15091,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          memcpy(run_post_tail_req, tmp_post_tail_req,
                 sizeof(run_post_tail_req));
          targets[prev] = target;
-         if (scissor == &bs->scissor)
-            run.scissor = bs;
-         if (zbias == &bs->depth_bias)
-            run.zbias = bs;
+         run.scissor = tmp_scissor;
+         run.zbias = tmp_zbias;
+         run.merge_scissor = tmp_merge_scissor;
+         run.merge_zbias = tmp_merge_zbias;
+         run.scissor_bytes = tmp_scissor_bytes;
+         run.zbias_bytes = tmp_zbias_bytes;
          if (dbias == U_TRISTATE_UNSET)
             dbias = bs->cr.dbias_is_int;
          if (bs->sync.heap_slot)
@@ -14248,12 +15144,13 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
       if (run.real_count >= 2) {
          run.detach_lead_ts =
-            dev->lead_ts_detach_enabled && overflow_stamps_ok &&
-            !queue->sync.serialize && queue->sync.exact_prior &&
-            !run.first_multi && first->sync.lead_ts_defer &&
-            first->timestamp.vtx_end.handle && !first->oq_stamp[1].handle &&
-            !first->timestamp.start.handle &&
+            overflow_stamps_ok && !queue->sync.serialize &&
+            queue->sync.exact_prior && !run.first_multi &&
+            first->sync.lead_ts_defer && first->timestamp.vtx_end.handle &&
+            !first->oq_stamp[1].handle && !first->timestamp.start.handle &&
             total_draws >= HK_SYNC_LEAD_TS_DETACH_DRAWS;
+         run.pre_cap = (uint8_t)run_pre;
+         run.post_cap = (uint8_t)run_post;
          runs[run_count++] = run;
          if (run.last_multi) {
             i = run.first + run.count - 1;
@@ -14270,7 +15167,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
    /* Count exact output commands, slices, and copied control streams upfront so
     * scratch buffers never reallocate while building slices and packets. */
-   unsigned total_commands = 0, total_slices = 0, total_slice_cs = 0;
+   unsigned total_commands = 0, total_slices = 0, total_slice_cs = 0, total_aux_cs = 0;
    if (run_count) {
       unsigned pos = 0;
       bool pending_suffix = false;
@@ -14320,6 +15217,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             total_slice_cs += hk_render_pack_count_range(p_first, p_last);
             total_commands++;
          }
+         total_aux_cs += (unsigned)run->pre_cap + (unsigned)run->post_cap +
+                         run->overflow_stamps + (run->detach_lead_ts ? 1u : 0u);
          total_commands++;
          if (run->last_multi) {
             pos = run->first + run->count - 1;
@@ -14352,6 +15251,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
     * command buffer as recorded. */
    struct vk_command_buffer **commands = NULL;
    struct hk_cs *slice_cs_buf = NULL;
+   struct hk_cs *aux_cs_buf = NULL;
    if (run_count) {
       bool need_ts_carrier = false;
       for (unsigned r = 0; r < run_count; ++r) {
@@ -14370,13 +15270,48 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          slice_cs_buf = hk_queue_pack_scratch(&queue->rpack.slice_cs,
                                               total_slice_cs,
                                               sizeof(*slice_cs_buf));
+      if (total_aux_cs)
+         aux_cs_buf = hk_queue_pack_scratch(&queue->rpack.aux_cs, total_aux_cs,
+                                            sizeof(*aux_cs_buf));
       if (!commands || !hk_queue_rpack_ensure_packets(queue, run_count) ||
           (total_slices && !hk_queue_rpack_ensure_slices(queue, total_slices)) ||
-          (total_slice_cs && !slice_cs_buf))
+          (total_slice_cs && !slice_cs_buf) ||
+          (total_aux_cs && !aux_cs_buf))
          run_count = 0;
    }
 
-   unsigned out = 0, slice_idx = 0, slice_cs_off = 0, pos = 0;
+   struct agx_bo *table_bo = NULL;
+   uint8_t *table_map = NULL;
+   size_t table_total_bytes = 0;
+   size_t table_bo_off = 0;
+   const bool table_cached = hk_g17p_cached_cmd_memory(&dev->dev);
+   util_dynarray_clear(&queue->rpack.table_rebases);
+   if (run_count) {
+      for (unsigned r = 0; r < run_count; ++r) {
+         if (runs[r].merge_scissor)
+            table_total_bytes += ALIGN_POT(runs[r].scissor_bytes, 64u);
+         if (runs[r].merge_zbias)
+            table_total_bytes += ALIGN_POT(runs[r].zbias_bytes, 64u);
+      }
+      if (table_total_bytes > 0) {
+         const enum agx_bo_flags table_flags =
+            (agx_chip_native_agx3(dev->dev.chip) ? AGX_BO_LOW_VA : 0) |
+            (table_cached ? AGX_BO_WRITEBACK : 0);
+         table_bo = agx_bo_create(&dev->dev, ALIGN_POT(table_total_bytes, 4096u),
+                                  0, table_flags, "Render pack scissor/dbias");
+
+         table_map = table_bo ? agx_bo_map(table_bo) : NULL;
+         if (!table_bo || !table_map || !table_bo->va) {
+            if (table_bo) {
+               agx_bo_unreference(&dev->dev, table_bo);
+               table_bo = NULL;
+            }
+            run_count = 0;
+         }
+      }
+   }
+
+   unsigned out = 0, slice_idx = 0, slice_cs_off = 0, aux_cs_off = 0, pos = 0;
    bool pending_suffix = false;
    for (unsigned r = 0; r < run_count; ++r) {
       const struct hk_render_pack_run *run = &runs[r];
@@ -14450,6 +15385,14 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
       struct hk_render_packet *p = &queue->rpack.packets[r];
       p->cmd.vk.base.device = &dev->vk;
+      p->pre_cs = run->pre_cap ? aux_cs_buf + aux_cs_off : NULL;
+      aux_cs_off += run->pre_cap;
+      p->post_cs = run->post_cap ? aux_cs_buf + aux_cs_off : NULL;
+      aux_cs_off += run->post_cap;
+      p->stamp_cs = run->overflow_stamps ? aux_cs_buf + aux_cs_off : NULL;
+      aux_cs_off += run->overflow_stamps;
+      p->lead_stamp_cs = run->detach_lead_ts ? aux_cs_buf + aux_cs_off : NULL;
+      aux_cs_off += run->detach_lead_ts ? 1u : 0u;
       hk_render_pack_init(&p->cmd, &p->cs, cmds + run->first, run->count);
       uint16_t preceding = 0;
       unsigned added = 0;
@@ -14461,6 +15404,27 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       uint16_t lead_prior[HK_SYNC_NUM_SQ] = {0};
       bool detached_lead = false;
       bool ok = true;
+      uint8_t *run_sc_dst = NULL, *run_db_dst = NULL;
+      uint64_t run_sc_gpu = 0, run_db_gpu = 0;
+      size_t run_sc_cur = 0, run_db_cur = 0;
+      if (run->merge_scissor) {
+         assert(table_bo && table_map);
+         run_sc_dst = table_map + table_bo_off;
+         run_sc_gpu = table_bo->va->addr + table_bo_off;
+         table_bo_off += ALIGN_POT(run->scissor_bytes, 64u);
+         run_sc_cur = run->scissor->scissor.size;
+         if (run_sc_cur)
+            memcpy(run_sc_dst, run->scissor->scissor.data, run_sc_cur);
+      }
+      if (run->merge_zbias) {
+         assert(table_bo && table_map);
+         run_db_dst = table_map + table_bo_off;
+         run_db_gpu = table_bo->va->addr + table_bo_off;
+         table_bo_off += ALIGN_POT(run->zbias_bytes, 64u);
+         run_db_cur = run->zbias->depth_bias.size;
+         if (run_db_cur)
+            memcpy(run_db_dst, run->zbias->depth_bias.data, run_db_cur);
+      }
       for (unsigned m = 0; ok && m < run->count; ++m) {
          const struct hk_cmd_buffer *source = cmds[run->first + m];
          if (hk_render_pack_is_empty_bridge(source)) {
@@ -14525,9 +15489,52 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          }
          if (!item)
             item = list_first_entry(&source->control_streams, struct hk_cs, node);
+         if (run->merge_scissor || run->merge_zbias) {
+            uint16_t sc_off = 0, db_off = 0;
+            if (run->merge_scissor && item->scissor.size > 0) {
+               const struct util_dynarray *base = &run->scissor->scissor;
+               const bool is_prefix =
+                  item->scissor.size <= base->size &&
+                  !memcmp(base->data, item->scissor.data, item->scissor.size);
+               if (!is_prefix) {
+                  sc_off = (uint16_t)(run_sc_cur / AGX_SCISSOR_LENGTH);
+                  memcpy(run_sc_dst + run_sc_cur, item->scissor.data,
+                         item->scissor.size);
+                  run_sc_cur += item->scissor.size;
+               }
+            }
+            if (run->merge_zbias && item->depth_bias.size > 0) {
+               const struct util_dynarray *base = &run->zbias->depth_bias;
+               const bool is_prefix =
+                  item->depth_bias.size <= base->size &&
+                  !memcmp(base->data, item->depth_bias.data,
+                          item->depth_bias.size);
+               if (!is_prefix) {
+                  db_off = (uint16_t)(run_db_cur / AGX_DEPTH_BIAS_LENGTH);
+                  memcpy(run_db_dst + run_db_cur, item->depth_bias.data,
+                         item->depth_bias.size);
+                  run_db_cur += item->depth_bias.size;
+               }
+            }
+            if (sc_off || db_off) {
+               if (!util_dynarray_ensure_cap(
+                      &queue->rpack.table_rebases,
+                      queue->rpack.table_rebases.size +
+                         sizeof(struct hk_rpack_table_rebase))) {
+                  ok = false;
+                  break;
+               }
+               struct hk_rpack_table_rebase rb = {
+                  .cs = (struct hk_cs *)item,
+                  .scissor_off = sc_off,
+                  .dbias_off = db_off,
+               };
+               util_dynarray_append(&queue->rpack.table_rebases, rb);
+            }
+         }
          struct hk_cs *packed_pre = NULL, *packed_post = NULL;
          if (pre) {
-            assert(n_pre < HK_RENDER_PACK_MAX_PRE);
+            assert(n_pre < run->pre_cap);
             struct hk_cs *dst = packed_pre = &p->pre_cs[n_pre++];
             *dst = *pre;
             list_inithead(&dst->node);
@@ -14574,7 +15581,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.seq = n_pre;
          }
          if (post) {
-            assert(n_post < HK_HEAP_SLOTS);
+            assert(n_post < run->post_cap);
             struct hk_cs *dst = packed_post = &p->post_cs[n_post++];
             *dst = *post;
             list_inithead(&dst->node);
@@ -14622,12 +15629,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             drop_lead_ts = true;
          } else if (item->timestamp.vtx_end.handle) {
             force_overflow_lead =
-               added > 0 && hk_render_pack_force_overflow_lead(
-                               dev, queue, item,
-                               hk_render_pack_overflow_stamps_ok(dev));
+               added > 0 &&
+               hk_render_pack_force_overflow_lead(
+                  queue, item, hk_render_pack_overflow_stamps_ok(dev));
             if ((force_overflow_lead || pre_vtx_end.handle || detached_lead ||
                  pre_end.handle || n_stamps) &&
-                dev->lead_ts_detach_enabled && item->sync.lead_ts_defer)
+                item->sync.lead_ts_defer)
                drop_lead_ts = true;
          }
          ok = hk_render_pack_add_ex(&p->cmd, &p->cs, source, item, added == 0,
@@ -14700,8 +15707,14 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       assert(n_stamps == run->overflow_stamps);
       if (run->ends_pass)
          p->cs.g17p_pass_ends = true;
-      p->cs.uploaded_scissor = run->scissor->uploaded_scissor;
-      p->cs.uploaded_zbias = run->zbias->uploaded_zbias;
+      if (run->merge_scissor)
+         assert(run_sc_cur == run->scissor_bytes);
+      if (run->merge_zbias)
+         assert(run_db_cur == run->zbias_bytes);
+      p->cs.uploaded_scissor =
+         run->merge_scissor ? run_sc_gpu : run->scissor->uploaded_scissor;
+      p->cs.uploaded_zbias =
+         run->merge_zbias ? run_db_gpu : run->zbias->uploaded_zbias;
       p->pre_count = n_pre;
       p->post_count = n_post;
       hk_render_pack_finish(&p->cmd, &p->cs);
@@ -14720,7 +15733,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             assert(detached_lead && lead_req.handle);
             const size_t carrier_len = hk_ts_carrier_stream_len(dev->dev.chip);
             void *carrier_cpu = agx_bo_map(queue->ts_carrier_bo);
-            struct hk_cs *lcs = &p->lead_stamp_cs;
+            struct hk_cs *lcs = p->lead_stamp_cs;
             memset(lcs, 0, sizeof(*lcs));
             lcs->type = HK_CS_CDM;
             lcs->cmd = &p->cmd;
@@ -14747,7 +15760,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             p->cs.sync.dep_ta[HK_SYNC_CDM].cut = &p->pre_cs[n_pre - 1];
          }
          if (run->detach_lead_ts)
-            p->cs.sync.dep[HK_SYNC_CDM].cut = &p->lead_stamp_cs;
+            p->cs.sync.dep[HK_SYNC_CDM].cut = p->lead_stamp_cs;
          list_addtail(&p->cs.node, &p->cmd.control_streams);
          for (unsigned j = 0; j < n_post; ++j) {
             p->post_cs[j].sync.seq = ++seq;
@@ -14782,8 +15795,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   scs->sync.dep[HK_SYNC_CDM].cut = &p->stamp_cs[j - 1];
                   scs->sync.dep_ta[HK_SYNC_CDM].cut = &p->stamp_cs[j - 1];
                } else if (run->detach_lead_ts) {
-                  scs->sync.dep[HK_SYNC_CDM].cut = &p->lead_stamp_cs;
-                  scs->sync.dep_ta[HK_SYNC_CDM].cut = &p->lead_stamp_cs;
+                  scs->sync.dep[HK_SYNC_CDM].cut = p->lead_stamp_cs;
+                  scs->sync.dep_ta[HK_SYNC_CDM].cut = p->lead_stamp_cs;
                }
                list_addtail(&scs->node, &p->cmd.control_streams);
                u_foreach_bit(k, scs->sync.kind)
@@ -14796,8 +15809,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                if (p->cmd.sync.req[k][HK_SYNC_VDM].cut == &p->cs &&
                    (!p->cmd.sync.req[k][HK_SYNC_CDM].cut ||
                     p->cmd.sync.req[k][HK_SYNC_CDM].cut->sync.seq <
-                       p->lead_stamp_cs.sync.seq)) {
-                  p->cmd.sync.req[k][HK_SYNC_CDM].cut = &p->lead_stamp_cs;
+                       p->lead_stamp_cs->sync.seq)) {
+                  p->cmd.sync.req[k][HK_SYNC_CDM].cut = p->lead_stamp_cs;
                }
             }
          }
@@ -14843,12 +15856,13 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          assert(out == total_commands);
          assert(slice_idx == total_slices);
          assert(slice_cs_off == total_slice_cs);
+         assert(aux_cs_off == total_aux_cs);
 
          /* Coalesce contiguous hoisted robust-index pre_cs CDM streams across
           * packed render packets into one shared BO so multiple member CBs pay
           * one CDM kick and one trailing visibility flush instead of one per
           * member CB. */
-         if (hk_robust_idx_batch_enabled() && dev->dev.ops.bo_alloc) {
+         if (dev->dev.ops.bo_alloc) {
             uint8_t pre_term[HK_PACK_CDM_TERMINATE_MAX];
             const size_t pre_term_sz =
                hk_pack_cdm_terminate(dev->dev.chip, pre_term);
@@ -14911,11 +15925,25 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       }
    }
 
-   /* The tails, for this submission. */
+   if (!run_count) {
+      if (table_bo) {
+         agx_bo_unreference(&dev->dev, table_bo);
+         table_bo = NULL;
+      }
+      util_dynarray_clear(&queue->rpack.table_rebases);
+   } else if (table_bo) {
+      assert(table_bo_off == table_total_bytes);
+      if (table_cached)
+         util_flush_range_no_fence(table_map, table_total_bytes);
+      queue->rpack.table_bo = table_bo;
+   }
+
+   /* The tails and rebased scissor/depth-bias selector words, for this
+    * submission. */
    if (!run_count && targets)
       memset(targets, 0, n * sizeof(*targets));
    const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
-   bool written = false;
+   bool written = table_bo != NULL && table_cached;
    for (unsigned i = 0; i < n; ++i) {
       struct hk_render_pack_edges *e = &cmds[i]->render_pack;
       const uint64_t target = targets ? targets[i] : 0;
@@ -14930,6 +15958,36 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                          : AGX_VDM_STREAM_TERMINATE_LENGTH)
                : AGX_VDM_STREAM_LINK_CORE_LENGTH);
       written = true;
+   }
+
+   const unsigned n_rebases = util_dynarray_num_elements(
+      &queue->rpack.table_rebases, struct hk_rpack_table_rebase);
+   const struct hk_rpack_table_rebase *rebases =
+      util_dynarray_begin(&queue->rpack.table_rebases);
+   for (unsigned j = 0; j < n_rebases; ++j)
+      rebases[j].cs->cmd->render_pack.has_rebased_tables = true;
+   for (unsigned i = 0; i < n; ++i) {
+      if (!cmds[i]->render_pack.has_rebased_tables)
+         continue;
+      bool any_rebased = false;
+      list_for_each_entry(struct hk_cs, cs, &cmds[i]->control_streams, node) {
+         if (cs->type != HK_CS_VDM)
+            continue;
+         uint16_t sc_off = 0, db_off = 0;
+         for (unsigned j = 0; j < n_rebases; ++j) {
+            if (rebases[j].cs == cs) {
+               sc_off = rebases[j].scissor_off;
+               db_off = rebases[j].dbias_off;
+               break;
+            }
+         }
+         if (hk_render_pack_patch_dbias_scissor_sites(cs, sc_off, db_off,
+                                                      cached))
+            written = true;
+         if (cs->rpack_scissor_off || cs->rpack_dbias_off)
+            any_rebased = true;
+      }
+      cmds[i]->render_pack.has_rebased_tables = any_rebased;
    }
    if (written) {
       __sync_synchronize();
@@ -14983,12 +16041,11 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
                          const struct vk_queue_submit *submit,
                          struct vk_queue_submit *effective)
 {
-   if (!dev || !queue || !submit || !effective || !submit->command_buffer_count ||
-       !dev->lead_ts_detach_enabled || submit->buffer_bind_count ||
+   if (!dev || !queue || !submit || !effective ||
+       !submit->command_buffer_count || submit->buffer_bind_count ||
        submit->image_bind_count || submit->image_opaque_bind_count ||
-       queue->sync.serialize || !queue->sync.exact_prior || dev->dev.is_virtio ||
-       !agx_chip_agx3bc_path(dev->dev.chip) ||
-       !hk_ts_carrier_supported(dev->dev.chip) ||
+       queue->sync.serialize || !queue->sync.exact_prior ||
+       dev->dev.is_virtio || !hk_queue_ts_carrier_allowed(&dev->dev) ||
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS))
       return false;
 
@@ -14996,6 +16053,10 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
    if (queue->rpack.pre_bo) {
       agx_bo_unreference(&dev->dev, queue->rpack.pre_bo);
       queue->rpack.pre_bo = NULL;
+   }
+   if (queue->rpack.table_bo) {
+      agx_bo_unreference(&dev->dev, queue->rpack.table_bo);
+      queue->rpack.table_bo = NULL;
    }
    struct hk_cmd_buffer *const *cmds =
       (struct hk_cmd_buffer *const *)submit->command_buffers;
@@ -15053,16 +16114,17 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
    return true;
 }
 
-#define HK_PACK_CACHE_ENTRIES      8u
-#define HK_PACK_CACHE_MAX_CMDS     1024u
-#define HK_PACK_CACHE_MAX_BO_BYTES (2u * 1024u * 1024u)
+#define HK_PACK_CACHE_ENTRIES            8u
+#define HK_PACK_CACHE_MAX_CMDS           1024u
+#define HK_PACK_CACHE_MAX_BO_BYTES       (2u * 1024u * 1024u)
+#define HK_PACK_CACHE_MAX_TOTAL_BO_BYTES (4u * 1024u * 1024u)
 
 struct hk_pack_cache_entry {
    bool valid;
    uint64_t hash;
    uint64_t lru_tick;
    uint32_t n;
-   uint16_t render_kinds;
+   uint32_t render_state;
    bool atomics;
    bool has_atomics;
    bool alias_scope;
@@ -15073,6 +16135,7 @@ struct hk_pack_cache_entry {
    struct agx_bo *bo;
    struct agx_bo *ioto_bo;
    struct agx_bo *root_bo;
+   uint64_t bo_bytes;
    struct agx_bo **extra_bos;
    unsigned extra_bo_count;
    unsigned packet_count;
@@ -15083,18 +16146,28 @@ struct hk_pack_cache_entry {
 
 struct hk_pack_cache {
    uint64_t tick;
+   uint64_t total_bo_bytes;
    struct hk_pack_cache_entry entries[HK_PACK_CACHE_ENTRIES];
    struct vk_command_buffer **scratch_cmds;
    unsigned scratch_cap;
 };
 
+/* What the planner takes from the queue (hk_pack_describe_submit()). */
+static uint32_t
+hk_pack_cache_render_state(const struct hk_sync_queue *sync)
+{
+   static_assert(HK_SYNC_NUM_KINDS <= 16, "two kind masks in one word");
+   return hk_sync_queue_kinds(sync, HK_SYNC_VDM) |
+          (uint32_t)hk_sync_queue_carried(sync, HK_SYNC_VDM) << 16;
+}
+
 static uint64_t
-hk_pack_cache_hash(uint32_t n, uint16_t render_kinds, bool atomics,
+hk_pack_cache_hash(uint32_t n, uint32_t render_state, bool atomics,
                    bool alias_scope, bool sparse_used, bool frame_anatomy,
                    struct vk_command_buffer *const *cmds, uint64_t *gens_out)
 {
    uint64_t h = 0xcbf29ce484222325ull;
-   const uint64_t meta = ((uint64_t)n << 24) | ((uint64_t)render_kinds << 8) |
+   const uint64_t meta = ((uint64_t)n << 40) | ((uint64_t)render_state << 8) |
                          ((uint64_t)sparse_used << 3) |
                          ((uint64_t)atomics << 2) |
                          ((uint64_t)alias_scope << 1) |
@@ -15113,10 +16186,15 @@ hk_pack_cache_hash(uint32_t n, uint16_t render_kinds, bool atomics,
 }
 
 static void
-hk_pack_cache_entry_fini(struct hk_device *dev, struct hk_pack_cache_entry *e)
+hk_pack_cache_entry_fini(struct hk_device *dev, struct hk_pack_cache *cache,
+                         struct hk_pack_cache_entry *e)
 {
    if (!e->valid)
       return;
+   if (cache) {
+      assert(cache->total_bo_bytes >= e->bo_bytes);
+      cache->total_bo_bytes -= e->bo_bytes;
+   }
    for (unsigned i = 0; i < e->packet_count; ++i) {
       util_dynarray_fini(&e->packets[i].cs.compute_resources);
       util_dynarray_fini(&e->packets[i].cs.query_access_ranges);
@@ -15145,7 +16223,7 @@ hk_pack_cache_fini(struct hk_device *dev, struct hk_queue *queue)
    if (!queue->pack_cache)
       return;
    for (unsigned i = 0; i < HK_PACK_CACHE_ENTRIES; ++i)
-      hk_pack_cache_entry_fini(dev, &queue->pack_cache->entries[i]);
+      hk_pack_cache_entry_fini(dev, queue->pack_cache, &queue->pack_cache->entries[i]);
    free(queue->pack_cache->scratch_cmds);
    free(queue->pack_cache);
    queue->pack_cache = NULL;
@@ -15153,7 +16231,7 @@ hk_pack_cache_fini(struct hk_device *dev, struct hk_queue *queue)
 
 static struct hk_pack_cache_entry *
 hk_pack_cache_lookup(struct hk_queue *queue, uint64_t hash, uint32_t n,
-                     uint16_t render_kinds, bool atomics, bool alias_scope,
+                     uint32_t render_state, bool atomics, bool alias_scope,
                      bool sparse_used, bool frame_anatomy,
                      struct vk_command_buffer *const *cmds,
                      const uint64_t *gens)
@@ -15164,7 +16242,7 @@ hk_pack_cache_lookup(struct hk_queue *queue, uint64_t hash, uint32_t n,
    for (unsigned i = 0; i < HK_PACK_CACHE_ENTRIES; ++i) {
       struct hk_pack_cache_entry *e = &cache->entries[i];
       if (!e->valid || e->hash != hash || e->n != n ||
-          e->render_kinds != render_kinds || e->atomics != atomics ||
+          e->render_state != render_state || e->atomics != atomics ||
           e->alias_scope != alias_scope || e->sparse_used != sparse_used ||
           e->frame_anatomy != frame_anatomy)
          continue;
@@ -15193,7 +16271,7 @@ hk_pack_clone_dynarray(struct util_dynarray *dst,
 
 static struct hk_pack_cache_entry *
 hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
-                    uint64_t hash, uint32_t n, uint16_t render_kinds,
+                    uint64_t hash, uint32_t n, uint32_t render_state,
                     bool atomics, bool alias_scope, bool sparse_used,
                     bool frame_anatomy, struct vk_command_buffer *const *cmds,
                     const uint64_t *gens, struct hk_packed_runs *runs)
@@ -15275,6 +16353,28 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
       }
    }
 
+   const uint64_t entry_bo_bytes =
+      (runs->bo ? runs->bo->size : 0) +
+      (runs->ioto_bo ? runs->ioto_bo->size : 0) +
+      (runs->root_bo ? runs->root_bo->size : 0);
+
+   /* Enforce the aggregate BO byte budget across all entries by evicting
+    * oldest LRU entries until the new entry fits. */
+   while (cache->total_bo_bytes + entry_bo_bytes >
+          HK_PACK_CACHE_MAX_TOTAL_BO_BYTES) {
+      int oldest = -1;
+      for (unsigned i = 0; i < HK_PACK_CACHE_ENTRIES; ++i) {
+         if (!cache->entries[i].valid)
+            continue;
+         if (oldest < 0 ||
+             cache->entries[i].lru_tick < cache->entries[oldest].lru_tick)
+            oldest = (int)i;
+      }
+      if (oldest < 0)
+         break;
+      hk_pack_cache_entry_fini(dev, cache, &cache->entries[oldest]);
+   }
+
    unsigned victim = 0;
    for (unsigned i = 0; i < HK_PACK_CACHE_ENTRIES; ++i) {
       if (!cache->entries[i].valid) {
@@ -15285,13 +16385,15 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
          victim = i;
    }
    struct hk_pack_cache_entry *e = &cache->entries[victim];
-   hk_pack_cache_entry_fini(dev, e);
+   hk_pack_cache_entry_fini(dev, cache, e);
 
    e->valid = true;
+   e->bo_bytes = entry_bo_bytes;
+   cache->total_bo_bytes += entry_bo_bytes;
    e->hash = hash;
    e->lru_tick = ++cache->tick;
    e->n = n;
-   e->render_kinds = render_kinds;
+   e->render_state = render_state;
    e->atomics = atomics;
    e->has_atomics = runs->has_atomics;
    e->alias_scope = alias_scope;
@@ -15345,7 +16447,8 @@ static VkResult
 queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
                             struct vk_queue_submit *submit,
                             struct vk_queue_submit *original,
-                            struct agx_bo *rpack_pre_bo,
+                            struct agx_bo *const *rpack_bos,
+                            unsigned rpack_bo_count,
                             bool allow_gpu_waits, bool allow_atomics,
                             bool *packed_atomics, bool *untouched)
 {
@@ -15359,9 +16462,9 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       u_rwlock_rdlock(&dev->host_alias.patch_lock);
 
    const uint32_t n = submit->command_buffer_count;
-   const uint16_t render_kinds = hk_sync_queue_kinds(&queue->sync, HK_SYNC_VDM);
+   const uint32_t render_state = hk_pack_cache_render_state(&queue->sync);
    const bool atomics = allow_atomics &&
-      hk_pack_atomics_allowed_cached(dev, queue, &done_cache);
+      hk_pack_atomics_allowed_cached(dev, queue, &done_cache, submit);
    const bool alias_scope = hk_cdm_alias_scope(dev);
    const bool sparse_used = p_atomic_read(&dev->sparse_used) != 0;
    const bool frame_anatomy = dev->frame_anatomy != NULL;
@@ -15372,11 +16475,11 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    if (submit == original && !submit->is_protected &&
        n <= HK_PACK_CACHE_MAX_CMDS) {
       cache_hash =
-         hk_pack_cache_hash(n, render_kinds, atomics, alias_scope, sparse_used,
+         hk_pack_cache_hash(n, render_state, atomics, alias_scope, sparse_used,
                             frame_anatomy, submit->command_buffers, stack_gens);
       if (cache_hash) {
          cached_entry = hk_pack_cache_lookup(
-            queue, cache_hash, n, render_kinds, atomics, alias_scope,
+            queue, cache_hash, n, render_state, atomics, alias_scope,
             sparse_used, frame_anatomy, submit->command_buffers, stack_gens);
       }
    }
@@ -15390,9 +16493,11 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
           runs.packet_count > 0 &&
           runs.bo_total <= HK_PACK_CACHE_MAX_BO_BYTES &&
           runs.ioto_total <= HK_PACK_CACHE_MAX_BO_BYTES &&
-          runs.root_total <= HK_PACK_CACHE_MAX_BO_BYTES) {
+          runs.root_total <= HK_PACK_CACHE_MAX_BO_BYTES &&
+          (uint64_t)runs.bo_total + runs.ioto_total + runs.root_total <=
+             HK_PACK_CACHE_MAX_TOTAL_BO_BYTES) {
          cached_entry = hk_pack_cache_store(
-            dev, queue, cache_hash, n, render_kinds, atomics, alias_scope,
+            dev, queue, cache_hash, n, render_state, atomics, alias_scope,
             sparse_used, frame_anatomy, submit->command_buffers, stack_gens,
             &runs);
          if (cached_entry)
@@ -15412,21 +16517,27 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
          struct vk_queue_submit effective = *submit;
          effective.command_buffer_count = cached_entry->command_count;
          effective.command_buffers = cmds;
-         return queue_submit_recordings(dev, queue, &effective, original,
-                                        cached_entry->extra_bos,
-                                        cached_entry->extra_bo_count, &done_cache,
-                                        allow_gpu_waits, untouched);
+         bool packed_atomic_retry = false;
+         VkResult res = queue_submit_recordings(
+            dev, queue, &effective, original, 0, cached_entry->extra_bos,
+            cached_entry->extra_bo_count, &done_cache, allow_gpu_waits,
+            untouched, cached_entry->has_atomics ? &packed_atomic_retry : NULL);
+         if (!packed_atomic_retry)
+            return res;
+         *packed_atomics = false;
       }
-      /* Fallback on scratch OOM: submit unpacked original recordings. */
-      return queue_submit_recordings(dev, queue, submit, original, NULL, 0,
-                                     &done_cache, allow_gpu_waits, untouched);
+      /* Fallback on scratch OOM or concurrent external-wait race: submit
+       * unpacked original recordings. */
+      return queue_submit_recordings(dev, queue, submit, original, 0, rpack_bos,
+                                     rpack_bo_count, &done_cache,
+                                     allow_gpu_waits, untouched, NULL);
    }
 
    const uint64_t prev_pt = queue->drm.timeline_value;
    if (!have_runs) {
       VkResult result = queue_submit_recordings(
-         dev, queue, submit, original, rpack_pre_bo ? &rpack_pre_bo : NULL,
-         rpack_pre_bo ? 1 : 0, &done_cache, allow_gpu_waits, untouched);
+         dev, queue, submit, original, 0, rpack_bos, rpack_bo_count, &done_cache,
+         allow_gpu_waits, untouched, NULL);
       if (result == VK_SUCCESS && runs.loop_count >= 2 && runs.cb_hash != 0 &&
           queue->drm.timeline_value > prev_pt)
          hk_pack_obs_arm(queue, runs.cb_hash, submit->command_buffer_count,
@@ -15434,23 +16545,31 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       return result;
    }
 
-   if (rpack_pre_bo && !hk_pack_add_bo(runs.extra_bos, rpack_pre_bo)) {
-      hk_packed_runs_free(dev, &runs);
-      return queue_submit_recordings(dev, queue, submit, original,
-                                     &rpack_pre_bo, 1, &done_cache,
-                                     allow_gpu_waits, untouched);
+   for (unsigned i = 0; i < rpack_bo_count; ++i) {
+      if (!hk_pack_add_bo(runs.extra_bos, rpack_bos[i])) {
+         hk_packed_runs_free(dev, &runs);
+         return queue_submit_recordings(dev, queue, submit, original, 0,
+                                        rpack_bos, rpack_bo_count, &done_cache,
+                                        allow_gpu_waits, untouched, NULL);
+      }
    }
 
    struct vk_queue_submit effective = *submit;
    effective.command_buffer_count = runs.command_count;
    effective.command_buffers = runs.commands;
    *packed_atomics = runs.has_atomics;
-   VkResult result = queue_submit_recordings(dev, queue, &effective, original,
-                                             util_dynarray_begin(runs.extra_bos),
-                                             util_dynarray_num_elements(
-                                                runs.extra_bos, struct agx_bo *),
-                                             &done_cache, allow_gpu_waits,
-                                             untouched);
+   bool packed_atomic_retry = false;
+   VkResult result = queue_submit_recordings(
+      dev, queue, &effective, original, 0, util_dynarray_begin(runs.extra_bos),
+      util_dynarray_num_elements(runs.extra_bos, struct agx_bo *), &done_cache,
+      allow_gpu_waits, untouched, runs.has_atomics ? &packed_atomic_retry : NULL);
+   if (packed_atomic_retry) {
+      *packed_atomics = false;
+      hk_packed_runs_free(dev, &runs);
+      return queue_submit_recordings(dev, queue, submit, original, 0, rpack_bos,
+                                     rpack_bo_count, &done_cache,
+                                     allow_gpu_waits, untouched, NULL);
+   }
    if (result == VK_SUCCESS && runs.loop_count >= 2 && runs.cb_hash != 0 &&
        queue->drm.timeline_value > prev_pt)
       hk_pack_obs_arm(queue, runs.cb_hash, submit->command_buffer_count,
@@ -15458,6 +16577,46 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
                       queue->drm.timeline_value);
    hk_packed_runs_free(dev, &runs);
    return result;
+}
+
+/* Release high-watermark submit/packing scratch buffers that spiked above
+ * steady-state caps so one large submit does not pin multi-megabyte host
+ * arrays on the queue until device teardown. */
+void
+hk_queue_trim_scratch(struct hk_queue *queue)
+{
+   if (unlikely(queue->rpack.packets_cap > HK_QUEUE_RPACK_PACKETS_MAX_RETAIN))
+      hk_queue_rpack_free_packet_array(queue);
+   if (unlikely(queue->rpack.slices_cap > HK_QUEUE_RPACK_SLICES_MAX_RETAIN))
+      hk_queue_rpack_free_slice_array(queue);
+   if (unlikely(queue->rpack.slice_cs.capacity > HK_QUEUE_CS_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->rpack.slice_cs);
+   if (unlikely(queue->rpack.aux_cs.capacity > HK_QUEUE_CS_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->rpack.aux_cs);
+   if (unlikely(queue->rpack.table_rebases.capacity >
+                HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->rpack.table_rebases);
+   if (unlikely(queue->pack.packets_cap > HK_QUEUE_PACK_PACKETS_MAX_RETAIN))
+      hk_queue_pack_free_packets(queue);
+   if (unlikely(queue->ts_mat.cbs.capacity >
+                HK_QUEUE_TS_MAT_CBS_MAX_RETAIN * sizeof(struct hk_cmd_buffer)))
+      util_dynarray_fini(&queue->ts_mat.cbs);
+   if (unlikely(queue->ts_mat.cs_buf.capacity > HK_QUEUE_CS_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->ts_mat.cs_buf);
+   if (unlikely(queue->lead_ts_detach.wrappers_cap >
+                HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN))
+      hk_queue_lead_ts_detach_free(queue);
+   else if (unlikely(queue->lead_ts_detach.cs_buf.capacity >
+                     HK_QUEUE_CS_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->lead_ts_detach.cs_buf);
+   if (unlikely(queue->sync_resolved.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->sync_resolved);
+   if (unlikely(queue->absorb_mask.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->absorb_mask);
+   if (unlikely(queue->absorb_ts.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->absorb_ts);
+   if (unlikely(queue->qcopy_remap.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->qcopy_remap);
 }
 
 static VkResult
@@ -15476,13 +16635,28 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
     * buffers an earlier submission packed (hk_render_pack_runs()). */
    struct vk_queue_submit rendered;
    struct vk_queue_submit *original = submit;
-   const bool did_rpack =
+   const bool may_rpack =
       (submit_flags & HK_CMD_SUBMIT_HAS_VDM) &&
-      hk_render_pack_runs(dev, queue, submit, &rendered);
+      (submit->command_buffer_count >= 2 ||
+       (submit->command_buffer_count == 1 &&
+        (((const struct hk_cmd_buffer *)submit->command_buffers[0])
+            ->render_pack.linked != 0 ||
+         ((const struct hk_cmd_buffer *)submit->command_buffers[0])
+            ->render_pack.has_rebased_tables)));
+   const bool did_rpack =
+      may_rpack && hk_render_pack_runs(dev, queue, submit, &rendered);
    if (did_rpack)
       submit = &rendered;
-   struct agx_bo *rpack_pre_bo = queue->rpack.pre_bo;
-   queue->rpack.pre_bo = NULL;
+   struct agx_bo *rpack_bos[2];
+   unsigned rpack_bo_count = 0;
+   if (queue->rpack.pre_bo) {
+      rpack_bos[rpack_bo_count++] = queue->rpack.pre_bo;
+      queue->rpack.pre_bo = NULL;
+   }
+   if (queue->rpack.table_bo) {
+      rpack_bos[rpack_bo_count++] = queue->rpack.table_bo;
+      queue->rpack.table_bo = NULL;
+   }
 
    /* Detach deferred graphics-scoped leading timestamps on remaining unpacked
     * heavy renders without mutating recorded command buffers. */
@@ -15503,9 +16677,13 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
        submit->buffer_bind_count || submit->image_bind_count ||
        submit->image_opaque_bind_count || !hk_pack_runs_enabled(dev)) {
       VkResult result = queue_submit_recordings(
-         dev, queue, submit, original, rpack_pre_bo ? &rpack_pre_bo : NULL,
-         rpack_pre_bo ? 1 : 0, NULL, allow_gpu_waits, untouched);
-      agx_bo_unreference(&dev->dev, rpack_pre_bo);
+         dev, queue, submit, original,
+         did_rpack || did_detach ? 0 : submit_flags,
+         rpack_bo_count ? rpack_bos : NULL, rpack_bo_count, NULL,
+         allow_gpu_waits, untouched, NULL);
+      for (unsigned i = 0; i < rpack_bo_count; ++i)
+         agx_bo_unreference(&dev->dev, rpack_bos[i]);
+      hk_queue_trim_scratch(queue);
       return result;
    }
 
@@ -15516,15 +16694,18 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
    const uint64_t before = queue->drm.timeline_value;
    bool packed_atomics = false;
    VkResult result = queue_submit_packed_segment(
-      dev, queue, submit, original, rpack_pre_bo, allow_gpu_waits,
+      dev, queue, submit, original, rpack_bo_count ? rpack_bos : NULL,
+      rpack_bo_count, allow_gpu_waits,
       has_cdm_atomics && (!queue->kick.watched || guard),
       &packed_atomics, untouched);
-   agx_bo_unreference(&dev->dev, rpack_pre_bo);
+   for (unsigned i = 0; i < rpack_bo_count; ++i)
+      agx_bo_unreference(&dev->dev, rpack_bos[i]);
    if (guard) {
       const uint64_t after = queue->drm.timeline_value;
       hk_compute_kick_pack_atomics_end(
          dev, queue, packed_atomics && after > before ? after : 0);
    }
+   hk_queue_trim_scratch(queue);
    return result;
 }
 
@@ -15534,7 +16715,8 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
 static bool
 hk_cmd_is_barrierless_empty(const struct hk_cmd_buffer *cmd)
 {
-   if (!hk_pack_is_empty_bridge(cmd))
+   if (!hk_pack_is_empty_bridge(cmd) || cmd->sync.att_barrier_vdm ||
+       cmd->sync.cdm_ro_img_barrier_count)
       return false;
 
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
@@ -15951,14 +17133,18 @@ hk_submit_has_external_wait(struct hk_device *dev,
           !hk_submit_waits_host_or_gpu_internal(dev, submit);
 }
 
-bool
-hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
-                                 const struct vk_queue_submit *submit,
-                                 bool *submit_has_host_wait_out,
-                                 bool *submit_has_external_wait_out)
+static bool
+hk_submit_forces_full_lazy_twins_flags(struct hk_device *dev,
+                                       struct hk_queue *queue,
+                                       const struct vk_queue_submit *submit,
+                                       uint32_t submit_flags,
+                                       bool *submit_has_host_wait_out,
+                                       bool *submit_has_external_wait_out)
 {
    bool submit_has_host_wait = false;
-   if (submit) {
+   if (submit &&
+       (!(submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) ||
+        unlikely(submit_flags & HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT))) {
       for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
          const struct hk_cmd_buffer *cmd =
             (const struct hk_cmd_buffer *)submit->command_buffers[i];
@@ -15974,9 +17160,32 @@ hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
       *submit_has_host_wait_out = submit_has_host_wait;
    if (submit_has_external_wait_out)
       *submit_has_external_wait_out = submit_has_external_wait;
-   return submit_has_host_wait || submit_has_external_wait ||
-          hk_queue_has_pending_host_wait(dev, queue) ||
-          hk_device_has_pending_external_wait(dev, queue);
+   if (submit_has_host_wait || submit_has_external_wait)
+      return true;
+   if (queue && (hk_single_queue_has_pending_host_wait(dev, queue) ||
+                 hk_single_queue_has_pending_external_wait_atomic(dev, queue)))
+      return true;
+   if (dev->vk.queues.next) {
+      list_for_each_entry(struct vk_queue, vk_q, &dev->vk.queues, link) {
+         struct hk_queue *other = container_of(vk_q, struct hk_queue, vk);
+         if (other != queue &&
+             (hk_single_queue_has_pending_host_wait(dev, other) ||
+              hk_single_queue_has_pending_external_wait_atomic(dev, other)))
+            return true;
+      }
+   }
+   return false;
+}
+
+bool
+hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
+                                 const struct vk_queue_submit *submit,
+                                 bool *submit_has_host_wait_out,
+                                 bool *submit_has_external_wait_out)
+{
+   return hk_submit_forces_full_lazy_twins_flags(
+      dev, queue, submit, 0, submit_has_host_wait_out,
+      submit_has_external_wait_out);
 }
 
 /* Single-pass entry scan over submit->command_buffers[]: detects any failed
@@ -16048,7 +17257,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       if (p_atomic_read(&dev->alias_live))
          hk_submit_patch_alias_sites(dev, submit->command_buffers,
                                      submit->command_buffer_count);
-      else if (unlikely(p_atomic_read(&dev->had_linear_shader_image)))
+      else if (unlikely(p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0))
          hk_submit_patch_linear_image_sites(dev, submit->command_buffers,
                                             submit->command_buffer_count);
    }
@@ -16073,14 +17282,16 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * it. */
    bool submit_has_host_wait = false;
    bool submit_has_external_wait = false;
-   const bool force_full_lazy_twins = hk_submit_forces_full_lazy_twins(
-      dev, queue, submit, &submit_has_host_wait, &submit_has_external_wait);
+   const bool force_full_lazy_twins = hk_submit_forces_full_lazy_twins_flags(
+      dev, queue, submit, submit_flags, &submit_has_host_wait,
+      &submit_has_external_wait);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||
                 p_atomic_read(&pdev->minmax_emulation) ||
                 p_atomic_read(&pdev->min_lod_emulation_mask) ||
-                p_atomic_read(&pdev->lod_bias_emulation))) {
+                p_atomic_read(&pdev->lod_bias_emulation) ||
+                p_atomic_read(&pdev->long_texel_buffer))) {
       VkResult twin_res = hk_submit_patch_lazy_twin_sites(
          dev, submit->command_buffers, submit->command_buffer_count,
          force_full_lazy_twins);
@@ -16117,8 +17328,25 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       (effective_submit == submit) && !submit_has_external_wait;
    queue->waits_known_internal_waits = submit->waits;
    queue->waits_known_internal_wait_count = submit->wait_count;
+   /* The same host-event and semaphore checks that protect lazy twins
+    * exclude late host writes to draw inputs. Keep the original LOAD if
+    * this submission (including any segment) could wait for such a write.
+    * Never patch the recording: simultaneous submissions share it. */
+   queue->cover_inputs_ready = !force_full_lazy_twins && effective_submit == submit;
+   struct hk_cover_shadow *pending_copies = NULL;
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
+      for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
+         hk_cover_prepare_copies((struct hk_cmd_buffer *)submit->command_buffers[i],
+                                 i, queue->cover_inputs_ready, &pending_copies, queue);
+   }
+   queue->cover_submit = submit;
+   queue->cover_pending = pending_copies;
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
+   queue->cover_pending = NULL;
+   queue->cover_submit = NULL;
+   hk_cover_finish_copies(pending_copies, result == VK_SUCCESS);
+   queue->cover_inputs_ready = false;
    queue->waits_known_internal_active = false;
    queue->waits_known_internal_waits = NULL;
    queue->waits_known_internal_wait_count = 0;
@@ -16179,6 +17407,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 void
 hk_device_wait_submitted(struct hk_device *dev, uint64_t timeout_ns)
 {
+   if (!dev->vk.queues.next)
+      return;
+
    const uint64_t deadline = os_time_get_absolute_timeout(timeout_ns);
    const int64_t abs_timeout = (int64_t)MIN2(deadline, (uint64_t)INT64_MAX);
    bool warned = false;
@@ -16213,7 +17444,7 @@ hk_device_wait_submitted(struct hk_device *dev, uint64_t timeout_ns)
 void
 hk_device_quiesce_lost_submissions(struct hk_device *dev)
 {
-   if (!vk_device_is_lost_no_report(&dev->vk))
+   if (!vk_device_is_lost_no_report(&dev->vk) || !dev->vk.queues.next)
       return;
 
    /* GPU storage remains pinned separately. This protects host object data
@@ -16227,6 +17458,125 @@ hk_device_quiesce_lost_submissions(struct hk_device *dev)
    }
 }
 
+void
+hk_device_quiesce_sync_submissions(struct hk_device *dev,
+                                   const struct vk_sync *permanent,
+                                   const struct vk_sync *temporary)
+{
+   if (!dev->vk.queues.next)
+      return;
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_sync(queue, permanent, temporary))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
+void
+hk_device_quiesce_cmd_pool_submissions(struct hk_device *dev,
+                                       const struct vk_command_pool *pool)
+{
+   if (!dev->vk.queues.next)
+      return;
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_cmd_pool(queue, pool))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
+void
+hk_device_quiesce_cmd_buffer_submissions(struct hk_device *dev,
+                                         const struct vk_command_buffer *cmd)
+{
+   if (!dev->vk.queues.next)
+      return;
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_cmd_buffer(queue, cmd))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
+void
+hk_device_quiesce_buffer_submissions(struct hk_device *dev, VkBuffer buffer)
+{
+   if (!dev->vk.queues.next)
+      return;
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_sparse_buffer(queue, buffer))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
+void
+hk_device_quiesce_image_submissions(struct hk_device *dev, VkImage image)
+{
+   if (!dev->vk.queues.next)
+      return;
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_sparse_image(queue, image))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
+void
+hk_device_quiesce_memory_submissions(struct hk_device *dev,
+                                     VkDeviceMemory memory)
+{
+   if (!dev->vk.queues.next)
+      return;
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_sparse_memory(queue, memory))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
 /* A pending host submission also retains raw semaphore/fence sync pointers.
  * Join or cancel that host work before freeing the sync implementation. */
 VKAPI_ATTR void VKAPI_CALL
@@ -16235,8 +17585,8 @@ hk_DestroySemaphore(VkDevice _device, VkSemaphore semaphore,
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    if (semaphore != VK_NULL_HANDLE) {
-      hk_device_quiesce_lost_submissions(dev);
       VK_FROM_HANDLE(vk_semaphore, sem, semaphore);
+      hk_device_quiesce_sync_submissions(dev, &sem->permanent, sem->temporary);
       hk_gpu_waits_forget_destroyed(dev, &sem->permanent, sem->temporary);
    }
    vk_common_DestroySemaphore(_device, semaphore, pAllocator);
@@ -16248,8 +17598,8 @@ hk_DestroyFence(VkDevice _device, VkFence fence,
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    if (fence != VK_NULL_HANDLE) {
-      hk_device_quiesce_lost_submissions(dev);
       VK_FROM_HANDLE(vk_fence, vkf, fence);
+      hk_device_quiesce_sync_submissions(dev, &vkf->permanent, vkf->temporary);
       hk_gpu_waits_forget_destroyed(dev, &vkf->permanent, vkf->temporary);
    }
    vk_common_DestroyFence(_device, fence, pAllocator);
@@ -16383,7 +17733,7 @@ hk_queue_resolve_drm_priority(enum agx_chip chip,
     * relative priorities stay a hint, as the spec allows. An explicit global
     * class takes precedence. No scheduling work is needed during submission.
     */
-   if (agx_chip_agx3bc_path(chip) && !priority_info &&
+   if (agx_chip_is_admitted(chip) && !priority_info &&
        pCreateInfo->pQueuePriorities &&
        pCreateInfo->pQueuePriorities[index_in_family] < 0.5f)
       drm_priority = DRM_ASAHI_PRIORITY_LOW;
@@ -16440,14 +17790,17 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.direct_single_footprints = true;
    queue->sync.load_hazard_frag = dev->load_hazard_frag;
    queue->sync.serialize =
+      !dev->dev.aurora_v2 &&
       agx_chip_command_stream_generation(dev->dev.chip) ==
-      AGX_CS_GENERATION_AGX2;
-   /* A serialized queue orders every command after both engines' complete
-    * prefixes, earlier submissions included. The legacy header encodes that
-    * exactly (a zero barrier names every earlier command), so exact prior
-    * ordinals carry no information there. They only make the kernel resolve
-    * a historical dependency per engine for every command, which costs
-    * single-submission latency on G13 and G14. Keep upstream's payload. */
+         AGX_CS_GENERATION_AGX2;
+   /* A legacy serialized queue orders every command after both engines'
+    * complete prefixes, earlier submissions included. The legacy header
+    * encodes that exactly (a zero barrier names every earlier command), so
+    * exact prior ordinals carry no information there. They only make the
+    * kernel resolve a historical dependency per engine for every command,
+    * which costs single-submission latency on legacy drm/asahi G13 and G14.
+    * On drm/aurora (aurora_v2), AGX2 runs non-serialized with exact prior
+    * ordinals and sibling compute queues. */
    queue->sync.stage_overlap =
       queue->sync.serialize &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS);
@@ -16636,6 +17989,8 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    agx_bo_unreference(&dev->dev, queue->host_flush_bo);
    agx_bo_unreference(&dev->dev, queue->rpack.pre_bo);
    queue->rpack.pre_bo = NULL;
+   agx_bo_unreference(&dev->dev, queue->rpack.table_bo);
+   queue->rpack.table_bo = NULL;
    hk_pack_cache_fini(dev, queue);
    util_dynarray_fini(&queue->sync_resolved);
    util_dynarray_fini(&queue->qcopy_remap);
@@ -16649,6 +18004,8 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    util_dynarray_fini(&queue->rpack.runs);
    util_dynarray_fini(&queue->rpack.targets);
    util_dynarray_fini(&queue->rpack.slice_cs);
+   util_dynarray_fini(&queue->rpack.aux_cs);
+   util_dynarray_fini(&queue->rpack.table_rebases);
    util_dynarray_fini(&queue->ts_mat.commands);
    util_dynarray_fini(&queue->ts_mat.cbs);
    util_dynarray_fini(&queue->ts_mat.cs_buf);

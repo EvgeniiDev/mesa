@@ -127,11 +127,7 @@ struct hk_m5_rt_hw_config {
    uint32_t levels;
    uint32_t user_B;
    uint32_t driver_B;
-   /* Opt-out toggles for A/B testing (HK_M5_RT_FORCE_CALLBACK, HK_M5_RT_FIRST_HIT,
-    * HK_M5_RT_DEMAND_CANDS). */
-   bool force_callback;
-   bool disable_first_hit;
-   bool disable_demand_cands;
+   bool split_scs;
 };
 
 /* VK_KHR_ray_query on the native M5 acceleration-structure format
@@ -141,10 +137,6 @@ bool hk_nir_lower_m5_ray_queries(struct nir_shader *shader,
 bool hk_nir_lower_m5_ray_queries_ex(struct nir_shader *shader,
                                     const struct hk_m5_rt_hw_config *hw,
                                     bool short_stack);
-
-/* Opt-out toggle for small read-only-dynamic RT array bcsel expansion
- * (HK_M5_RT_SMALL_ARRAY_BCSEL, default true). */
-bool hk_m5_rt_small_array_bcsel_enabled(void);
 
 /* Lower small read-only-dynamic function_temp arrays (<= 4 elements, <= 64 B,
  * zero dynamic stores, no escaping deref uses) into direct loads combined via
@@ -157,5 +149,12 @@ bool hk_nir_lower_small_readonly_temp_arrays(struct nir_shader *shader,
  * dynamic, unaligned, or sub-word scratch access to function_temp SSA vars
  * (hk_nir_rt_scratch.c). */
 bool hk_nir_promote_disjoint_scratch(struct nir_shader *shader);
+
+/*
+ * The same, but bytes [keep_start, keep_end) stay in scratch even if every
+ * access to them has a constant offset, and the frame ends with them if nothing
+ * above them is left. */
+bool hk_nir_promote_scratch_except(struct nir_shader *shader,
+                                   uint32_t keep_start, uint32_t keep_end);
 
 #endif /* HK_NIR_RAY_TRACING_H */

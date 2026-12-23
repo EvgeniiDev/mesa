@@ -85,6 +85,30 @@ struct agx_unlinked_uvs_layout {
 };
 static_assert(sizeof(struct agx_unlinked_uvs_layout) == 96, "packed");
 
+/* The slots of gl_ClipDistance and gl_CullDistance. The latter follow the
+ * former in the CLIP_DIST slots, unless agx_nir_separate_cull_distances() moved
+ * them to the CULL_DIST slots.
+ */
+#define AGX_DISTANCE_SLOTS                                                     \
+   (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 | VARYING_BIT_CULL_DIST0 | \
+    VARYING_BIT_CULL_DIST1)
+
+/* A flat input is one in neither interpolation mask of the shader info, and so
+ * is one that the fragment shader does not read. The linker removes the outputs
+ * for the latter, except the distances, which the clipper needs. Count those as
+ * smooth in the info of the fragment shader or the stage before it, so that
+ * only the distances read flat are in neither mask.
+ */
+void agx_nir_link_unread_distances(struct nir_shader *s,
+                                   uint64_t fs_inputs_read);
+
+/* Give the stage before a fragment shader the qualifiers with which that reads
+ * the distances. nir_opt_varyings() did so for the slots that they had before
+ * agx_nir_separate_cull_distances().
+ */
+void agx_nir_link_distances(struct nir_shader *producer,
+                            const struct nir_shader *fs);
+
 unsigned agx_nir_user_words(struct nir_shader *s);
 
 /* Supply the API's default Layer for drivers transporting it as a varying. */
@@ -120,6 +144,10 @@ struct agx_varyings_vs {
    unsigned user_32, user_16;
 };
 
+/* The vertex and the fragment side must pass the same flat_mask and linear_mask
+ * for the slots in layout->written. For the distances that takes
+ * agx_nir_link_unread_distances() on both.
+ */
 void agx_assign_uvs(struct agx_varyings_vs *varyings,
                     const struct agx_unlinked_uvs_layout *layout,
                     uint64_t flat_mask, uint64_t linear_mask);

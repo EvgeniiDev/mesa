@@ -108,7 +108,6 @@ static const struct debug_named_value agx_debug_options[] = {
    {"resource",  AGX_DBG_RESOURCE, "Log resource operations"},
    {"batch",     AGX_DBG_BATCH,    "Log batches"},
    {"nowc",      AGX_DBG_NOWC,     "Disable write-combining"},
-   {"synctvb",   AGX_DBG_SYNCTVB,  "Synchronous TVB growth"},
    {"smalltile", AGX_DBG_SMALLTILE,"Force 16x16 tiles"},
    {"feedback",  AGX_DBG_FEEDBACK, "Debug feedback loops"},
    {"nomsaa",    AGX_DBG_NOMSAA,   "Force disable MSAA"},
@@ -413,6 +412,17 @@ bool
 agx_compute_ray_query(const struct agx_device *dev)
 {
    return !dev->aurora_v2 || agx_aurora_v2_compute_ray_query(dev);
+}
+
+/* Whether HAL400 (G18) compute commands may carry Gen2 ray-query SCS storage
+ * alongside G18_COMPUTE_RESOURCES. Kernels before the HAL400 compute ray-query
+ * support advertise COMPUTE_RAY_QUERY and G18_COMPUTE_RESOURCES but refuse the
+ * combined packet with EINVAL; require the dedicated capability bit so G18
+ * keeps falling back to software traversal on older kernels. */
+bool
+agx_g18_compute_ray_query(const struct agx_device *dev)
+{
+   return agx_aurora_v2_g18_compute_ray_query(dev);
 }
 
 static int
@@ -1820,7 +1830,13 @@ agx_open_device(void *memctx, struct agx_device *dev)
       }
       vm_create.kernel_start = layout.driver_start;
       vm_create.kernel_end = layout.driver_end;
-      raw_user_start = layout.data_start;
+      /* Keep main_heap and its sparse RO shadow in [data_start, data_end),
+       * while exposing [driver_end, data_start) (160 GiB at the default
+       * 32 GiB driver reservation) to extra_heap for ordinary non-sparse BOs.
+       * Every address in [driver_end, data_start) stays inside the M5 compact
+       * VDM aperture and below 1 << 39, and clears sparse_ro_offset outside
+       * main_heap. */
+      raw_user_start = layout.driver_end;
       user_start = layout.data_start;
    }
    const uint64_t user_limit =
@@ -1843,6 +1859,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
    util_sparse_array_init(&dev->bo_map, sizeof(struct agx_bo), 512);
    simple_mtx_init(&dev->bo_map_lock, mtx_plain);
    simple_mtx_init(&dev->bo_mmap_lock, mtx_plain);
+
+   uint64_t total_ram_B = 0;
+   if (os_get_total_physical_memory(&total_ram_B))
+      dev->total_ram_B = total_ram_B;
 
    simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
    list_inithead(&dev->bo_cache.lru);
@@ -1974,23 +1994,23 @@ agx_open_device(void *memctx, struct agx_device *dev)
          dev->libagx_programs = libagx_g13x;
       else
          dev->libagx_programs = libagx_g13g;
-   } else if (dev->chip == AGX_CHIP_G17P) {
-      dev->libagx_programs = libagx_g17p;
    } else if (agx_chip_is_agx3d(dev->chip)) {
       /* Compiled as G17G and re-encoded as agx3d (asahi_clc), launched
        * through the M5 compute profile (agx_launch_precomp). */
       dev->libagx_programs = libagx_g18g;
-   } else if (dev->chip == AGX_CHIP_G15G) {
-      /* Its own build: G15G needs the scheduling stalls G15S does not. */
-      dev->libagx_programs = libagx_g15g;
-   } else if (dev->chip == AGX_CHIP_G15S || dev->chip == AGX_CHIP_G15C) {
-      /* G15C executes the same AGX3B encoding as G15S with no extra
-       * scheduling rules, so it runs the G15S build of the programs. */
-      dev->libagx_programs = libagx_g15s;
-   } else if (dev->chip == AGX_CHIP_G16G) {
-      dev->libagx_programs = libagx_g16g;
    } else if (agx_chip_g17_m5(dev->chip)) {
       dev->libagx_programs = libagx_g17g;
+   } else if (agx_chip_native_g15(dev->chip)) {
+      /* Scheduling-stalls parts need the stalled build; the rest share the
+       * unstalled G15 AGX3B build. */
+      dev->libagx_programs = agx_chip_needs_scheduling_stalls(dev->chip)
+                                ? libagx_g15g
+                                : libagx_g15s;
+   } else if (agx_chip_native_hal200(dev->chip)) {
+      dev->libagx_programs =
+         agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_DUAL
+            ? libagx_g17p
+            : libagx_g16g;
    } else {
       dev->libagx_programs = NULL;
    }

@@ -16,6 +16,7 @@
 #include "vk_format.h"
 #include "vk_image.h"
 #include "util/list.h"
+#include "util/rb_tree.h"
 
 /* Because small images can end up with an array_stride_B that is less than
  * the sparse block size (in bytes), we have to set SINGLE_MIPTAIL_BIT when
@@ -41,7 +42,14 @@
 #define HK_MIP_TAIL_START_OFFSET 0x6d74000000000000UL
 
 struct hk_device_memory;
+struct hk_image;
 struct hk_physical_device;
+
+struct hk_linear_alias_image_node {
+   struct list_head link;
+   struct hk_image *image;
+   uint8_t slot;
+};
 
 static VkFormatFeatureFlags2
 hk_get_image_plane_format_features(struct hk_physical_device *pdev,
@@ -51,11 +59,14 @@ VkFormatFeatureFlags2
 hk_get_image_format_features(struct hk_physical_device *pdevice,
                              VkFormat format, VkImageTiling tiling);
 
-/* An AX03 plane (hk_ax03.c): the compressed payload and metadata in the
- * memory binding, decoded into the plane's linear layout at addr. */
+/* An Apple Interchange plane (hk_ax03.c) for 10-bit AX03 (P010/P030,
+ * R16/R16G16, 1280/640 B slots) or 8-bit AX12 (NV12, R8/R8G8, 1024/512 B
+ * slots): the compressed payload and metadata in the memory binding, decoded
+ * into the plane's linear layout at addr. */
 struct hk_ax03_plane {
    bool enabled;
    bool uv;
+   bool is_8bit;
    uint32_t cols, rows, meta_cols, meta_rows;
    uint32_t out_w, out_h;
    /* Payload region, then the metadata region right after it. */
@@ -127,6 +138,23 @@ struct hk_image {
     */
    bool swapchain_memory;
 
+   /* True when the application requested COLOR_ATTACHMENT or
+    * DEPTH_STENCIL_ATTACHMENT usage (before TRANSFER_DST adds COLOR_ATTACHMENT
+    * internally for meta operations). */
+   bool app_attachment;
+
+   /* True if this image is a linear shader image (VK_IMAGE_TILING_LINEAR or
+    * linear DRM modifier with SAMPLED or STORAGE usage). */
+   bool is_linear_shader_image;
+   /* True if this linear shader image conservatively holds +1 on
+    * dev->live_linear_image_buffer_aliases (sparse, external, or untracked
+    * memory). */
+   bool linear_alias_untracked;
+   /* Per-plane (disjoint) or slot-0 (non-disjoint) private memory bindings for
+    * linear-image/buffer alias tracking, guarded by hk_device::linear_alias_lock. */
+   struct hk_device_memory *linear_alias_mems[3];
+   struct hk_linear_alias_image_node linear_alias_nodes[3];
+
    /* An AX03 import (hk_ax03.c): the planes' addresses point into this
     * driver-owned shadow, which a queue family acquire decodes into. */
    bool ax03;
@@ -149,6 +177,7 @@ struct hk_image {
    /* Atomic count of real decompresses on this image; once >= threshold,
     * g17p_storage_demoted latches to 1 so future writes use uncompressed EOT /
     * fills and leave tile_uncompressed metadata intact. */
+   uint64_t g17p_storage_render_sweeps;
    uint32_t g17p_storage_decompress_count;
    uint32_t g17p_storage_demoted;
    /* Atomic bitmask of mip levels (0..31) whose metadata across all array
@@ -161,11 +190,11 @@ struct hk_image {
    bool alias_fd;
 
    /* Live non-disjoint image VA interval tracking on va_bind_mem->image_va_binds
-    * for exact ALIAS_BIT att_bloom (hk_sync.c). List linkage and va_bind_mem are
+    * for exact ALIAS_BIT att_bloom (hk_sync.c). Tree linkage and va_bind_mem are
     * protected by hk_device::image_va_binds_lock; has_va_alias is monotonic
     * atomic (0 -> 1 on any overlapping or untracked image bind on the same
     * VkDeviceMemory). */
-   struct list_head va_bind_link;
+   struct uinterval_node va_bind_node;
    uint64_t va_bind_lo;
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
@@ -443,7 +472,7 @@ bool hk_can_compress_format(const struct agx_device *dev, VkFormat format);
 /* DRM_FORMAT_MOD_APPLE_INTERCHANGE: single-level, single-layer,
  * single-sample 2D colour images of the 32-bit 8-bit and 10-bit RGB/RGBA
  * formats the display coprocessor scans out, gated by
- * AGX_CAP_GEN9_INTERCHANGE. pNext may be NULL (format queries). */
+ * agx_chip_gen9_interchange(). pNext may be NULL (format queries). */
 bool hk_interchange_format(const struct agx_device *dev, VkFormat format);
 
 /* Bytes of the memory binding a plane covers: its layout, or for an AX03

@@ -162,7 +162,7 @@ zero_constant(nir_scalar s)
  * its second operand. Integer min/max of the bits orders the two zeros as
  * IEEE 754-2019 does (-0 < +0) and returns either operand of any other tie,
  * as they are identical. That needs feq to compare denormals exactly when
- * the shader preserves them (AGX_CAP_SIGNED_ZERO_MINMAX_SELECT): a compare
+ * the shader preserves them (AGX3B and AGX3C do): a compare
  * that flushed its inputs would tie two different denormals of one sign and
  * imin/imax would pick by bit pattern. Where denormals may be flushed, such
  * a pick differs from the exact result only by a denormal. NaNs never
@@ -173,12 +173,35 @@ zero_constant(nir_scalar s)
 static bool
 lower_signed_zero(nir_builder *b, nir_alu_instr *alu, void *data)
 {
-   if ((alu->op != nir_op_fmin && alu->op != nir_op_fmax) ||
-       alu->def.bit_size != 32 || alu->def.num_components != 1 ||
-       !nir_alu_instr_is_signed_zero_preserve(alu))
+   if (!nir_alu_instr_is_signed_zero_preserve(alu) ||
+       alu->def.num_components != 1)
       return false;
 
    const bool *ftz_only = data;
+
+   /* Deferring signed-zero fmin/fmax lowering past preprocess lets
+    * nir_opt_algebraic fold fmin(fmax(x, 0.0), 1.0) into fsat(x) while
+    * preserving nir_fp_preserve_signed_zero. On AGX hardware, 32-bit .sat
+    * (standalone fadd.sat(x, -0.0) as well as folded fmul.sat/ffma.sat/fadd.sat)
+    * clamps -0.0, <0, and NaN to +0.0 and >1 to 1.0, so 32-bit fsat can stay
+    * on the plain backend form and fold into producers. Keep 16-bit fsat
+    * lowered to fmin(fmax(x, 0.0), 1.0). */
+   if (alu->op == nir_op_fsat) {
+      if (alu->def.bit_size == 32)
+         return false;
+      b->cursor = nir_before_instr(&alu->instr);
+      b->fp_math_ctrl = alu->fp_math_ctrl;
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *z = nir_imm_floatN_t(b, 0.0, alu->def.bit_size);
+      nir_def *one = nir_imm_floatN_t(b, 1.0, alu->def.bit_size);
+      nir_def *res = nir_fmin(b, nir_fmax(b, x, z), one);
+      nir_def_replace(&alu->def, res);
+      return true;
+   }
+
+   if ((alu->op != nir_op_fmin && alu->op != nir_op_fmax) ||
+       alu->def.bit_size != 32)
+      return false;
    const bool is_max = alu->op == nir_op_fmax;
    nir_scalar src0 = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
    nir_scalar src1 = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1);

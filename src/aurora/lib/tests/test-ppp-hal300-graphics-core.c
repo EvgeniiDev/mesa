@@ -411,9 +411,9 @@ main(void)
    f.fragment_varying_components = 3;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
 
-   /* G18G carries AGX_CAP_VARYING_OUTPUT_128 (max 125 user words, 139 UVS
-    * words) when the fragment stage consumes no varyings (e.g. transform
-    * feedback or rasterizer discard). */
+   /* G18G takes 125 user words (agx_chip_max_uvs_user_words()) and 139 UVS
+    * words (agx_chip_max_uvs_words()) when the fragment stage consumes no
+    * varyings (e.g. transform feedback or rasterizer discard). */
    {
       struct agx_ppp_hal300_graphics_fields tf = {
          .fragment_program = UINT64_C(0x10000170700),
@@ -665,52 +665,32 @@ main(void)
       CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &g_out));
    }
 
-   /* A fragment that reads barycentric coordinates: the M5 record asks the
-    * clipper for them (OUTPUT_SELECT bit 22) and changes nothing else. The
-    * bit and the flag go together, and G18G refuses the bit. The two words
-    * follow W and Z in the coefficient setup and are no UVS words. */
+   /* HAL300 (G17G/G18G) general varyings accept OUTPUT_SELECT bit 22 (clipped
+    * barycentrics), while refusing unknown bits such as bit 23. */
    {
-      static const enum agx_chip m5[] = {AGX_CHIP_G17G, AGX_CHIP_G17S};
-      for (unsigned c = 0; c < sizeof(m5) / sizeof(m5[0]); ++c) {
-         for (unsigned mesh = 0; mesh < 2; ++mesh) {
-            struct agx_ppp_hal300_graphics_fields b = {
-               .fragment_program = UINT64_C(0x10000170700),
-               .varying_table = UINT64_C(0x100000004c0),
-               .general_varyings = true,
-               .cf_binding_count = 2,
-               .cf_register_count = 3,
-               .vertex_varying_components = 6,
-               .varying_counts_32 = 6,
-               .uvs_words = 10,
-               .output_select = 0x10000,
-               .mesh_primitive_words = mesh ? 4 : 0,
-               .mesh_primitive_address = mesh != 0,
-            };
-            struct agx_ppp_hal300_graphics_core plain, bary;
-            CHECK(agx_ppp_hal300_graphics_core_pack(m5[c], &b, &plain));
+      struct agx_ppp_hal300_graphics_fields g = {
+         .fragment_program = UINT64_C(0x10000170700),
+         .general_varyings = true,
+         .output_select = 0x00410000u,
+         .uvs_words = 8,
+         .vertex_varying_components = 4,
+         .fragment_varying_components = 4,
+         .varying_counts_32 = 4,
+         .cf_binding_count = 2,
+         .cf_register_count = 4,
+         .varying_table = UINT64_C(0x10000000480),
+      };
+      struct agx_ppp_hal300_graphics_core g_out;
+      CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &g_out));
+      CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17G, &g, &g_out));
+      const uint8_t *r3 = g_out.bytes + g_out.offsets[3];
+      const uint32_t osel = r3[4] | ((uint32_t)r3[5] << 8) |
+                            ((uint32_t)r3[6] << 16) | ((uint32_t)r3[7] << 24);
+      CHECK(osel == 0x00410000u);
 
-            b.output_select |= 0x400000;
-            CHECK(!agx_ppp_hal300_graphics_core_pack(m5[c], &b, &bary));
-            b.fragment_reads_barycentrics = true;
-            CHECK(agx_ppp_hal300_graphics_core_pack(m5[c], &b, &bary));
-            const unsigned osel = plain.offsets[3] + 4;
-            for (unsigned i = 0; i < sizeof(bary.bytes); ++i)
-               CHECK(bary.bytes[i] ==
-                     (plain.bytes[i] | (i == osel + 2 ? 0x40 : 0)));
-            CHECK(bary.bytes[osel + 2] == 0x41);
-            CHECK(bary.bytes[plain.offsets[3] + 16] == 10);
-
-            const struct agx_ppp_hal300_graphics_core saved = bary;
-            CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &b,
-                                                     &bary));
-            b.output_select &= ~UINT32_C(0x400000);
-            CHECK(!agx_ppp_hal300_graphics_core_pack(m5[c], &b, &bary));
-            b.output_select = 0;
-            b.general_varyings = false;
-            CHECK(!agx_ppp_hal300_graphics_core_pack(m5[c], &b, &bary));
-            CHECK(core_equal(&bary, &saved));
-         }
-      }
+      g.output_select = 0x00810000u;
+      CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &g_out));
+      CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17G, &g, &g_out));
    }
 
    puts("M5 native PPP graphics records: PASS");

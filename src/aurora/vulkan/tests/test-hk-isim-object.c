@@ -33,10 +33,18 @@ main(void)
             ISIM_OBJECT_NO_KERNEL_STORAGE);
    }
 
+   /* Gen1: as a kernel, whatever the kernel driver has. */
+   static const enum agx_chip gen1[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G, AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(gen1); ++i) {
+      CHECK(isim_object_payload_max(gen1[i], all) == ISIM_OBJECT_PAYLOAD_MAX);
+      CHECK(isim_object_payload_max(gen1[i], 0) == ISIM_OBJECT_PAYLOAD_MAX);
+   }
+
    /* No other chip, also not one whose kernel has the storage. */
    static const enum agx_chip none[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G13G, AGX_CHIP_G14G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(none); ++i) {
       CHECK(isim_object_payload_max(none[i], all) == ISIM_OBJECT_UNSUPPORTED);

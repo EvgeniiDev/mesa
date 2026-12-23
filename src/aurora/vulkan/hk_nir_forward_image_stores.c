@@ -29,7 +29,7 @@ struct tracked_image {
    bool is_r64;
    bool indexed;
    bool has_lod;
-   bool loaded, stored, unsupported;
+   bool loaded, stored, mutated, unsupported;
 
    nir_variable *valid, *coord, *index, *sample, *lod, *value;
 };
@@ -239,6 +239,16 @@ gather_access(struct forward_state *state, nir_intrinsic_instr *intr)
 
    const bool load = intr->intrinsic == nir_intrinsic_image_deref_load;
    const bool store = intr->intrinsic == nir_intrinsic_image_deref_store;
+   if (image->data.bindless) {
+      if (!load)
+         state->overflow = true;
+      t->unsupported = true;
+      return;
+   }
+
+   if (!load)
+      t->mutated = true;
+
    if (!load && !store) {
       /* Atomics read and write the image memory directly. */
       t->unsupported = true;
@@ -247,9 +257,11 @@ gather_access(struct forward_state *state, nir_intrinsic_instr *intr)
 
    /* Volatile, coherent, or atomic image reads must reach memory, not a
     * remembered store. Atomic image stores also bypass the PBE path. */
-   if ((load && (nir_intrinsic_access(intr) &
+   const enum gl_access_qualifier access =
+      nir_intrinsic_access(intr) | image->data.access;
+   if ((load && (access &
                  (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))) ||
-       (store && (nir_intrinsic_access(intr) & ACCESS_ATOMIC)))
+       (store && (access & ACCESS_ATOMIC)))
       t->unsupported = true;
 
    const enum pipe_format format = nir_intrinsic_format(intr);
@@ -376,9 +388,15 @@ record_store(nir_builder *b, const struct tracked_image *t,
               t->format);
 
    /* A robust store outside the view writes nothing, so it leaves the
-    * previous record in place. */
+    * previous record in place. In fragment shaders, helper and demoted
+    * invocations also drop image stores while subsequent image loads still
+    * read memory (e.g. for quad derivatives). */
    nir_def *write = robust_images ? in_bounds(b, t, intr, coord)
                                   : nir_imm_true(b);
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_def *active = nir_inot(b, nir_is_helper_invocation(b, 1));
+      write = robust_images ? nir_iand(b, write, active) : active;
+   }
 
    nir_store_var(b, t->valid, nir_ior(b, write, nir_load_var(b, t->valid)),
                  0x1);
@@ -482,6 +500,24 @@ forward_impl(nir_function_impl *impl, bool robust_images)
 
    if (state.overflow)
       return false;
+
+   /* Distinct variables can alias the same (descriptor_set, binding) (e.g.
+    * reinterpreted views or merged RT stages with different image formats).
+    * Any write, atomic, block store, or address-taking op through a sibling
+    * variable invalidates forwarding for variables sharing that binding. */
+   for (unsigned i = 0; i < state.count; ++i) {
+      const nir_variable *a = state.images[i].image;
+      for (unsigned j = 0; j < state.count; ++j) {
+         if (i == j || !state.images[j].mutated)
+            continue;
+         const nir_variable *b = state.images[j].image;
+         if (a->data.descriptor_set == b->data.descriptor_set &&
+             a->data.binding == b->data.binding) {
+            state.images[i].unsupported = true;
+            break;
+         }
+      }
+   }
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
    bool any = false;

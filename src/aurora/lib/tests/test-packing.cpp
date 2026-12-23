@@ -105,6 +105,9 @@ TEST(M5MeshLimits, MatchesNativePackets)
       {6, 2, 4, 0x504, 0x1, 0x9},
       {6, 2, 5, 0x605, 0x1, 0xb},
       {192, 64, 4, 0x504, 0x3003f, 0xc1},
+      /* No packet: the same fields with their most, and one past 256. */
+      {256, 257, 4, 0x504, 0x100100, 0x101},
+      {256, 512, 4, 0x504, 0x1f01ff, 0x101},
    };
    for (const auto &c : cases) {
       agx_vdm_mesh_state_info info = {};
@@ -191,7 +194,7 @@ TEST(Gen1Mesh, G16GPacksG17PRecords)
 TEST(M5MeshLimits, RejectsInvalidLimitsWithoutMutation)
 {
    for (const auto &c : {std::array<uint32_t, 3>{0, 1, 4}, {1, 0, 4},
-                        {257, 1, 4}, {1, 257, 4}, {1, 1, 3}, {1, 1, 256}}) {
+                        {257, 1, 4}, {1, 513, 4}, {1, 1, 3}, {1, 1, 256}}) {
       agx_vdm_mesh_state_info info;
       memset(&info, 0x5a, sizeof(info));
       const auto before = info;
@@ -355,28 +358,60 @@ TEST(Packing, LinkVaryingsBarycentric)
    }
 }
 
-/* Where the clipper carries the weights: a linked fragment keeps its two
- * slots there and OUTPUT_SELECT bit 22 asks for them. */
-TEST(Packing, OutputSelectBarycentrics)
+/* The clipper's words lie after W and, where it is read, Z. */
+TEST(Packing, LinkVaryingsBarycentricSlots)
 {
-   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G13G));
-   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G15G));
-   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G16G));
-   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G17P));
-   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G17G));
-   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G17S));
-   EXPECT_FALSE(agx_chip_output_select_barycentrics(AGX_CHIP_G18G));
+   struct agx_varyings_vs vs = {};
+   vs.slots[VARYING_SLOT_VAR0] = 4;
 
-   struct AGX_OUTPUT_SELECT cfg = {};
-   cfg.varyings = true;
-   cfg.barycentric_coordinates = true;
-   struct agx_output_select_packed osel = {};
-   AGX_OUTPUT_SELECT_pack((uint32_t *)&osel, &cfg);
-   EXPECT_EQ(osel.opaque[0], 0x410000u);
+   for (unsigned reads = 0; reads < 4; ++reads) {
+      const bool bary = reads & 1, z = reads & 2;
+      struct agx_varyings_fs fs = {};
+      fs.nr_cf = 8;
+      fs.nr_bindings = 4;
+      fs.reads_z = z;
+      fs.reads_barycentrics = bary;
+      fs.bindings[0] = {
+         .cf_base = 0, .slot = VARYING_SLOT_POS, .offset = 3, .count = 1,
+         .smooth = true,
+      };
+      fs.bindings[1] = {
+         .cf_base = 1, .slot = VARYING_SLOT_POS, .offset = (uint8_t)(z ? 2 : 3),
+         .count = 1, .smooth = true,
+      };
+      fs.bindings[2] = {
+         .cf_base = 2, .slot = AGX_BARYCENTRIC_PERSP_SLOT, .offset = 0,
+         .count = 2, .smooth = true, .perspective = true, .barycentric = 1,
+      };
+      fs.bindings[3] = {
+         .cf_base = 4, .slot = VARYING_SLOT_VAR0, .offset = 0, .count = 4,
+         .smooth = true, .perspective = true,
+      };
+
+      uint8_t buf[AGX_CF_BINDING_HEADER_LENGTH + 4 * AGX_CF_BINDING_LENGTH] = {};
+      bool gen_prim_id = true;
+      agx_link_varyings_vs_fs(buf, &vs, 4, &fs, 0, 0, &gen_prim_id);
+
+      const unsigned first = 1 + z;
+      agx_unpack(stderr, buf, CF_BINDING_HEADER, header);
+      EXPECT_EQ(header.number_of_32_bit_slots, first + (bary ? 2 : 0) + 4);
+
+      const uint8_t *p = buf + AGX_CF_BINDING_HEADER_LENGTH;
+      if (z) {
+         agx_unpack(stderr, p + 1 * AGX_CF_BINDING_LENGTH, CF_BINDING, bz);
+         EXPECT_EQ(bz.source, AGX_COEFFICIENT_SOURCE_FRAGCOORD_Z);
+         EXPECT_EQ(bz.base_slot, 1u);
+      }
+      agx_unpack(stderr, p + 2 * AGX_CF_BINDING_LENGTH, CF_BINDING, bp);
+      EXPECT_EQ(bp.source, AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD);
+      EXPECT_EQ(bp.base_slot, bary ? first : 0);
+      agx_unpack(stderr, p + 3 * AGX_CF_BINDING_LENGTH, CF_BINDING, bv);
+      EXPECT_EQ(bv.source, AGX_COEFFICIENT_SOURCE_VARYING);
+      EXPECT_EQ(bv.base_slot, first + (bary ? 2 : 0));
+   }
 }
 
-/* Without agx_chip_clipped_barycentrics(): the rasterizer's barycentric
- * planes and explicit-vertex flat bindings. */
+/* The rasterizer's barycentric planes and explicit-vertex flat bindings. */
 TEST(Packing, LinkVaryingsBarycentricAndExplicitVertex)
 {
    struct agx_varyings_vs vs = {};
@@ -408,10 +443,10 @@ TEST(Packing, LinkVaryingsBarycentricAndExplicitVertex)
    const enum agx_shade_model expected_flat[3][3] = {
       /* provoking = 0: logical 0,1,2 -> hw 0,1,2 */
       {AGX_SHADE_MODEL_FLAT_VERTEX_0, AGX_SHADE_MODEL_FLAT_VERTEX_1, AGX_SHADE_MODEL_FLAT_VERTEX_2},
-      /* provoking = 1: logical 0,1,2 -> hw 1,2,0 */
+      /* provoking = 1 (first-provoking triangle fan): logical 0,1,2 -> hw 1,2,0 */
       {AGX_SHADE_MODEL_FLAT_VERTEX_1, AGX_SHADE_MODEL_FLAT_VERTEX_2, AGX_SHADE_MODEL_FLAT_VERTEX_0},
-      /* provoking = 2: logical 0,1,2 -> hw 2,0,1 */
-      {AGX_SHADE_MODEL_FLAT_VERTEX_2, AGX_SHADE_MODEL_FLAT_VERTEX_0, AGX_SHADE_MODEL_FLAT_VERTEX_1},
+      /* provoking = 2 (last-provoking): logical 0,1,2 -> hw 0,1,2 */
+      {AGX_SHADE_MODEL_FLAT_VERTEX_0, AGX_SHADE_MODEL_FLAT_VERTEX_1, AGX_SHADE_MODEL_FLAT_VERTEX_2},
    };
 
    for (unsigned prov = 0; prov < 3; ++prov) {

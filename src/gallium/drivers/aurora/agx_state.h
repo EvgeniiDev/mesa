@@ -396,6 +396,7 @@ struct agx_fast_link_key {
 struct agx_uncompiled_shader {
    struct pipe_shader_state base;
    mesa_shader_stage type;
+   uint64_t id;
    /* An application shader: API NIR that is not marked internal. Only these
     * report compiler statistics through the GL debug callback (see
     * agx_compile_variant). */
@@ -580,6 +581,7 @@ enum agx_stage_dirty {
 
 struct agx_stage {
    struct agx_uncompiled_shader *shader;
+   uint64_t shader_id;
    uint32_t dirty;
 
    struct pipe_constant_buffer cb[PIPE_MAX_CONSTANT_BUFFERS];
@@ -630,6 +632,11 @@ struct agx_cdm_dispatch {
    uint32_t start, end;
    /* G18G: the command carries DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE. */
    bool texture_state;
+   /* Disjoint precompiled launch that may overlap an immediately preceding
+    * open overlap launch in the same M5 submission. */
+   bool overlap;
+   /* Closes the current overlap group so the next launch waits on it. */
+   bool overlap_end;
    struct drm_asahi_g18_compute_resources resources;
    /* CPU metadata for resolving empty indirect work after its dependencies
     * retire; never serialized into a GPU command. */
@@ -668,6 +675,8 @@ struct agx_barrier_state {
 
 struct agx_batch {
    struct agx_context *ctx;
+   /* Screen-wide unique sequence assigned on batch init (never 0). */
+   uint64_t seq;
    struct pipe_framebuffer_state key;
    uint64_t seqnum;
    uint64_t submit_seq;
@@ -743,12 +752,24 @@ struct agx_batch {
 
    /* PIPE_CLEAR_* bitmask */
    uint32_t clear, draw, load, resolve, feedback;
+   /* Colour load bits elided by a tile-aligned scissored first draw, together
+    * with the scissor pixel box covering all 32x32 REGION_CLIP tiles. Any
+    * subsequent draw escaping elided_tile_box or any clear enabling
+    * PROCESS_EMPTY_TILES restores batch->load |= elided_load_mask. */
+   uint32_t elided_load_mask;
+   struct pipe_scissor_state elided_tile_box;
+   /* RT0 is not loaded because the first draw replaces every pixel of it */
+   bool rt0_covered;
    bool initialized;
 
    /* Only a loader-provided resolve may seed the multisample tile reload. */
    bool g17p_resolve_reload;
    bool g17p_resolve_preserve;
    bool g17p_resolve_blit_attached;
+
+   /* AGX2: the final end-of-tile program resolves RT0 into key.resolve and
+    * does not store the samples (agx_late_resolve_invalidate). */
+   bool agx2_late_resolve;
 
    /* M5: every colour attachment of this multi-attachment batch stays in the
     * tilebuffer, moved by the multi-target tile programs
@@ -1186,6 +1207,7 @@ struct agx_context {
       struct agx_linked_shader *gs_copy;
    } linked;
    uint32_t dirty;
+   uint64_t last_screen_desc_gen;
 
    /* ASAHI_MESA_DEBUG=perf, accumulated until PIPE_FLUSH_END_OF_FRAME. */
    struct {
@@ -1415,6 +1437,10 @@ struct agx_context {
 
    struct blitter_context *blitter;
    struct asahi_blitter compute_blitter;
+
+   /* A multisample resolve the application asked for that has not run yet, see
+    * agx_defer_resolve(). Owns its resources; src.resource is NULL if none. */
+   struct pipe_blit_info late_resolve;
 
    /* Map of GEM handle to (batch index + 1) that (conservatively) writes that
     * BO, or 0 if no writer.
@@ -1732,6 +1758,9 @@ struct agx_screen {
 
    /* Atomic: a context with unknown completion keeps the device alive. */
    bool submit_quarantined;
+
+   /* Atomic: monotonic screen-wide identifier for uncompiled shader CSOs. */
+   uint64_t next_shader_id;
    struct agx_bo *rodata;
 
    /* Empty handles occupy the front and returned handles the back. */
@@ -1744,8 +1773,12 @@ struct agx_screen {
    /* Shared timeline syncobj and value to serialize flushes across contexts */
    uint32_t flush_syncobj;
    uint64_t flush_cur_seqid;
+   uint64_t batch_seq;
    uint64_t flush_wait_seqid;
    uint64_t flush_pub_gen;
+   /* Monotonic generation bumped on every resource BO/layout swap so peer
+    * share-group contexts re-upload descriptors and VBOs. */
+   uint64_t desc_generation;
    /* Lock to protect (flush_wait_seqid, flush_pub_gen) updates and reads */
    simple_mtx_t flush_seqid_lock;
 
@@ -1830,6 +1863,30 @@ struct agx_resource {
     * agx_sampler_view.
     */
    uint64_t desc_generation;
+
+   /* Per-batch sequence number (batch->seq) of the most recent full-surface
+    * in-place decompression of this Gen9 shared compressed resource. Cleared
+    * whenever a compressed write targets this resource in the same batch.
+    */
+   uint64_t last_shared_decompress_seq;
+
+   /* Import-only AVD Apple Interchange (AX12/AX03) video plane state.
+    * rsrc->bo holds the linear shadow texture seen by descriptors; src_bo
+    * holds the imported compressed dma-buf decoded on GPU before sampling. */
+   struct agx_interchange_video {
+      struct agx_bo *src_bo;
+      uint64_t src_offset_B;
+      uint64_t data_size_B;
+      uint64_t meta_size_B;
+      uint32_t cols, rows;
+      uint32_t meta_cols, meta_rows;
+      uint32_t out_w, out_h;
+      uint32_t pitch_B;
+      uint64_t last_decode_seq;
+      bool enabled;
+      bool is_ax12;
+      bool uv;
+   } interchange;
 };
 
 
@@ -1842,7 +1899,27 @@ agx_resource(struct pipe_resource *pctx)
 static inline void
 agx_resource_bump_desc_generation(struct agx_resource *rsrc)
 {
+   p_atomic_set(&rsrc->last_shared_decompress_seq, 0);
    p_atomic_inc(&rsrc->desc_generation);
+   struct pipe_screen *pscreen = rsrc->base.b.screen;
+   if (pscreen && p_atomic_read(&pscreen->num_contexts) > 1)
+      p_atomic_inc(&agx_screen(pscreen)->desc_generation);
+}
+
+static inline void
+agx_sync_screen_desc_gen(struct agx_context *ctx)
+{
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   const uint64_t gen = p_atomic_read(&screen->desc_generation);
+   if (likely(ctx->last_screen_desc_gen == gen))
+      return;
+
+   ctx->last_screen_desc_gen = gen;
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+      ctx->stage[s].dirty |=
+         AGX_STAGE_DIRTY_IMAGE | AGX_STAGE_DIRTY_CONST | AGX_STAGE_DIRTY_SSBO;
+   }
+   ctx->dirty |= AGX_DIRTY_VERTEX | AGX_DIRTY_VS | AGX_DIRTY_FS;
 }
 
 /* Under u_threaded_context, PIPE_MAP_THREAD_SAFE unmaps update
@@ -1907,6 +1984,24 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
 {
    return agx_resource_is_shared(rsrc) && rsrc->layout.compressed &&
           rsrc->layout.tiling == AIL_TILING_INTERCHANGE;
+}
+
+/* Whether the resource is a Gen9 shared/shareable GPU-tiled compressed colour
+ * image. Its backing BO cannot be reallocated in agx_decompress() (which would
+ * detach it from peer/display dma-buf holders); instead, writable shader-image
+ * bindings, incompatible-class views, feedback loops, and spilled render
+ * targets decompress it in place via libagx_agx3_decompress. Strictly gated to
+ * AGX_DESCRIPTOR_GENERATION_9 so AGX2 (G13/G14) and Gen10 stay unchanged.
+ */
+static inline bool
+agx_resource_is_gen9_shared_compressed(const struct agx_resource *rsrc)
+{
+   return agx_resource_is_shared(rsrc) && rsrc->layout.compressed &&
+          rsrc->layout.tiling == AIL_TILING_GPU &&
+          !util_format_is_depth_or_stencil(rsrc->layout.format) &&
+          agx_chip_descriptor_generation(
+             agx_device(rsrc->base.b.screen)->chip) ==
+             AGX_DESCRIPTOR_GENERATION_9;
 }
 
 static inline bool
@@ -2315,6 +2410,20 @@ void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
 void agx_blit_render(struct pipe_context *pipe,
                      const struct pipe_blit_info *info);
 
+void agx_run_late_resolve(struct agx_context *ctx);
+
+void agx_late_resolve_invalidate(struct agx_context *ctx,
+                                 struct pipe_resource *resource);
+
+/* Run the deferred resolve, if any. Every pipe_context entry point that can
+ * touch a texture, start or end a batch, or order work calls this first. */
+static inline void
+agx_finish_late_resolve(struct agx_context *ctx)
+{
+   if (unlikely(ctx->late_resolve.src.resource))
+      agx_run_late_resolve(ctx);
+}
+
 bool agx_g18_msaa4_storage(const struct agx_device *dev,
                            const struct agx_resource *rsrc,
                            enum pipe_format format);
@@ -2506,3 +2615,6 @@ agx_texture_buffer_size_el(enum pipe_format format, uint32_t size)
 
 void agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
                             const char *reason);
+void agx_decode_video_interchange(struct agx_batch *batch,
+                                  struct agx_resource *rsrc,
+                                  enum agx_barrier barrier);

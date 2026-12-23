@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_test_spill.h"
 
 /*
  * Phis whose incoming value is spilled on one edge.
@@ -93,12 +94,11 @@ class SpillPhiSources : public testing::Test {
       return phi;
    }
 
-   /* 16 halves: 24 less the 8 kept for memory swaps. els holds x and eight
-    * 32-bit values, two halves over. */
+   /* els holds x and eight 32-bit values, two halves over. */
    void spill()
    {
       agx_compute_liveness(b->shader);
-      agx_spill(b->shader, 24, false);
+      agx_test_spill(b->shader, 16);
    }
 
    agx_instr *phi_in(agx_block *block)
@@ -167,6 +167,37 @@ TEST_F(SpillPhiSources, SpilledPhiKeepsImmediateSource)
    EXPECT_EQ(phi->src[0].type, AGX_INDEX_IMMEDIATE);
    EXPECT_EQ(phi->src[0].value, 9u);
    EXPECT_EQ(memory_writes(entry), 0u);
+}
+
+/* An edge that gives the phi no value writes nothing, whether the phi is
+ * spilled or stays in registers.
+ */
+TEST_F(SpillPhiSources, SpilledPhiKeepsUndefSource)
+{
+   agx_instr *phi = build(agx_undef(AGX_SIZE_32), false);
+   spill();
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_TRUE(phi->dest[0].memory);
+   EXPECT_EQ(phi->src[0].type, AGX_INDEX_UNDEF);
+   EXPECT_TRUE(phi->src[1].memory);
+   EXPECT_EQ(memory_writes(entry), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
+}
+
+TEST_F(SpillPhiSources, PhiInRegistersKeepsUndefSource)
+{
+   agx_instr *phi = build(agx_undef(AGX_SIZE_32), true);
+   spill();
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_FALSE(phi->dest[0].memory);
+   EXPECT_EQ(phi->src[0].type, AGX_INDEX_UNDEF);
+   EXPECT_FALSE(phi->src[1].memory);
+   EXPECT_EQ(fills(then), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
 }
 
 /* A uniform the program writes is read where the phi's value is defined, at
@@ -446,7 +477,7 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsAcrossNestedBranches)
    agx_unit_test(sb, y);
 
    agx_compute_liveness(sh);
-   agx_spill(sh, 24, false);
+   agx_test_spill(sh, 16);
 
    EXPECT_EQ(memory_writes(b_entry), 1u);
    EXPECT_EQ(memory_writes(b_othen), 0u);
@@ -496,7 +527,7 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsToUniqueLoopPreheader)
    agx_unit_test(sb, y);
 
    agx_compute_liveness(sh);
-   agx_spill(sh, 24, false);
+   agx_test_spill(sh, 16);
    agx_compute_liveness(sh);
 
    EXPECT_LE(agx_calc_register_demand(sh, false), 24u);
@@ -810,4 +841,55 @@ TEST_F(SpillPhiSources, PhiWithEvictedRematSourceStaysInRegisters)
    EXPECT_EQ(memory_writes(then), 0u);
    EXPECT_EQ(memory_writes(els), 0u);
    EXPECT_EQ(fills(tail), 0u);
+}
+
+/* Block-entry ELSE_* headers switch the hardware execution mask and must stay
+ * ahead of any spill/reload instructions emitted by min_algorithm() (for
+ * example when a remat-only pass with allow_remat_only_repeat enters an else
+ * block with nW > k and a fallback spill survives spill DCE). */
+TEST_F(SpillPhiSources, RematOnlyPreservesBlockEntryElseHeader)
+{
+   b->shader->occupancy_remat_cap = 24;
+
+   /* In remat-only mode k_remat = 22 halves. Twelve 32-bit non-remat values
+    * (24h) plus a repeatable ALU rep = fadd(live[0], c) using a remat constant
+    * leaves nW = 26h > 22h at els entry. Evicting rep at els entry emits a
+    * fallback spill store; reloading rep for merge's phi has room = 0 (< 2h
+    * needed to materialize c), so the reload falls back to memory and the
+    * spill store survives agx_spill_dce(). It must follow else_fcmp. */
+   b->cursor = agx_after_block(entry);
+   agx_index live[12];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      live[i] = leaf(1 + i);
+   agx_index c = agx_mov_imm(b, 32, 0x3f800000u);
+   agx_index rep = agx_fadd(b, live[0], c);
+   agx_unit_test(b, rep);
+
+   b->cursor = agx_after_block(then);
+   agx_unit_test(b, rep);
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      agx_unit_test(b, live[i]);
+
+   b->cursor = agx_after_block(els);
+   agx_else_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, merge);
+   for (unsigned k = 0; k < 2; ++k)
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         agx_unit_test(b, live[i]);
+
+   b->cursor = agx_after_block(merge);
+   agx_index p = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi = agx_phi_to(b, p, 2);
+   phi->src[0] = u(30);
+   phi->src[1] = rep;
+   agx_unit_test(b, p);
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      agx_unit_test(b, live[i]);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 24, true);
+
+   agx_instr *first = agx_first_instr(els);
+   ASSERT_NE(first, nullptr);
+   EXPECT_EQ(first->op, AGX_OPCODE_ELSE_FCMP);
+   agx_validate(b->shader, "remat_only else_fcmp header");
 }

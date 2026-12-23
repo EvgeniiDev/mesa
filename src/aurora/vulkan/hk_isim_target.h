@@ -18,10 +18,12 @@ static inline const char *
 isim_target(enum agx_chip chip)
 {
    switch (chip) {
+   case AGX_CHIP_G15G: return "g15g";
    case AGX_CHIP_G15S:
    case AGX_CHIP_G15C: return "g15s";
    case AGX_CHIP_G16G: return "g16g";
    case AGX_CHIP_G17P: return "g17p";
+   case AGX_CHIP_G17G: return "g17g";
    case AGX_CHIP_G17S:
    case AGX_CHIP_G17C: return "g17s";
    default: return NULL;

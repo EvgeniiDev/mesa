@@ -247,7 +247,7 @@ isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
  * program outside the native protocol, and for any on a device that forms
  * none of its own: G15 whose kernel does not report the 27.2 firmware's
  * launch, as isim_create_compute() refuses there too. Shared by the vertex and
- * fragment stages and the mesh stage (isim_mesh_stage()). */
+ * fragment stages and the mesh and object stages (hk_isim_mesh.h). */
 static bool
 isim_stage_preamble(const struct hk_device *dev, const struct isim_recipe *r,
                     const struct isim_stage *p, bool fs,
@@ -279,7 +279,18 @@ isim_stage_preamble(const struct hk_device *dev, const struct isim_recipe *r,
    i->agx3_preamble_staging_halfs = p->pre_staging;
    i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = live;
    i->preamble_scratch_size = MAX2(p->pre_scratch, i->agx3_preamble_inputs.storage_bytes);
-   return hk_g17p_native_cprog_qualified(i);
+   /* Apple's compiler spills behind the inputs, as ours does: the frame's size
+    * is all that the launch needs to know, within the bounds of the stage
+    * (agx3_cprog_static_spill_info_valid()). */
+   if (i->preamble_scratch_size > i->agx3_preamble_inputs.storage_bytes)
+      i->agx3_preamble_static_spill_version = agx3_cprog_static_spill_version(i->stage);
+   if (!hk_g17p_native_cprog_qualified(i)) {
+      mesa_loge("isim: shader refused: its constant program's frame of %u bytes, %u of them inputs",
+                (unsigned)i->preamble_scratch_size,
+                (unsigned)i->agx3_preamble_inputs.storage_bytes);
+      return false;
+   }
+   return true;
 }
 
 /* mesh_link: the row's link blob is a mesh pipeline's (isim_mesh_link()),
@@ -341,7 +352,7 @@ isim_compiled_stage_linked(struct hk_device *dev, struct hk_shader *s,
    vk_shader_init_cache_obj(&dev->vk, &obj->vk, digest, sizeof(blake3_hash));
    s->info.isim_monolithic = true;
    s->info.isim_recipe = id;
-   s->info.isim_owns_class_1 = fs && r->release == 0x2f0;
+   s->info.isim_owns_class_1 = fs && isim_keeps_class_1(r->release);
    s->info.isim_owns_pixel = fs && (r->flags & ISIM_RECIPE_OWNS_PIXEL);
    s->info.stage = stage;
    s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
@@ -382,6 +393,8 @@ isim_compiled_stage_linked(struct hk_device *dev, struct hk_shader *s,
                                                              : FRAG_DEPTH_LAYOUT_UNCHANGED;
       for (unsigned j = 0; j < p->ptr_count; j++)
          s->info.isim_depth_range |= p->pointers[j] == ISIM_LOAD_DEPTH_RANGE;
+      for (unsigned j = 0; j < r->functions.ptr_count; j++)
+         s->info.isim_depth_range |= r->functions.bindings[j] == ISIM_LOAD_DEPTH_RANGE;
       /* Loader partitions come from Apple's release mask; the written
        * attachments (classes) may differ (read-only [[color(n)]],
        * raster_order_group). */
@@ -413,6 +426,10 @@ isim_compiled_stage_linked(struct hk_device *dev, struct hk_shader *s,
          s->info.fs.writes_memory = late_stores;
          s->info.writes_external_memory = true;
       }
+      /* A fragment that writes textures (record IMAGES): its draws take an
+       * image a pass or a resolve left compressed out of that form first, as
+       * for a compiled shader with storage images. */
+      s->info.writes_images = r->images != 0;
       i->early_fragment_tests = !i->writes_sample_mask && !late_stores;
       i->needs_quad_derivatives = i->disable_tri_merging = p->textures != 0;
       i->g17p_sampled_fragment =
@@ -420,6 +437,10 @@ isim_compiled_stage_linked(struct hk_device *dev, struct hk_shader *s,
    } else {
       /* The layer is 0 unless Metal's vertex program writes it. */
       s->info.default_layer_zero = !(s->b.info.outputs & VARYING_BIT_LAYER);
+      /* As a compiled vertex shader that stores: its draws write memory
+       * (barriers, render packing), and it runs without rasterization too
+       * (hk_native_vertex_template_enabled()). */
+      s->info.writes_external_memory = !!(r->flags & ISIM_RECIPE_VERTEX_WRITES_MEMORY);
       for (unsigned j = 0; j < p->ptr_count; j++)
          i->uses_base_param |= p->pointers[j] == 45;
       for (unsigned j = 0; j < p->load_count; j++)
@@ -526,7 +547,8 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * past 1 (L<n>) this driver decodes and honours. The runtime frames this
  * string after every native compile request, so a worker answers only in a form
  * this driver takes, or refuses by name.
- * Add a tag here in the commit that teaches isim_decode_recipe to honour it.
+ * Add a tag here in the commit that teaches isim_decode_recipe to honour it,
+ * and to the names in tests/test-hk-isim-accept.c.
  * IH: fragment texture and information heaps indexed by bound textures.
  * TQ: DISPATCH v2 with a four-vertex triangle strip. TQ3: on AGX3C as well.
  * MCP: a gen1 mesh stage with a constant program (isim_mesh_stage()).
@@ -535,13 +557,35 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * passes.
  * TR: a tile function that only reads tile memory, or writes the private
  * imageblock word.
+ * TMS: DISPATCH v1 with 2, 4 or 8 samples a pixel.
+ * TLA: DISPATCH flag 4, an instance of the draw for each layer of the pass.
  * IB: record 15 of any size up to 64 bytes, fragments that only read it or use
  * raster order groups, and helpers that see its attachments as colours.
  * OT1: object threadgroups of one and two threads (isim_object_stage()).
- * BC: the barycentric codes of a version 2 linkage blob. */
+ * BC: the barycentric codes of a version 2 linkage blob.
+ * VW: ISIM_RECIPE_VERTEX_WRITES_MEMORY.
+ * OE: ISIM_RECIPE_EARLY_TESTS with ISIM_RECIPE_OWNS_PIXEL.
+ * IMT: record 32 of version 2, writes to arrays, cubes and 3D textures.
+ * OBS: an object function as a kernel on gen1 (hk_isim_object_kernel.h).
+ * OGS: ISIM_LOAD_MESH_GRID in M5's object stage, with its two offsets.
+ * MZ: a mesh stage whose fragment stage writes no colour, or without one
+ * (isim_import_mesh()).
+ * MPS: a mesh stage that writes a point size, and the point coordinate behind
+ * it (isim_mesh_link()).
+ * MCD: a mesh stage that writes clip distances.
+ * MLV: a mesh stage whose vertices carry a layer/viewport word.
+ * MP512: a mesh stage of up to 512 primitives a threadgroup, not 256.
+ * MC5: M5 mesh and object stages with a constant program.
+ * PC1: a fragment that keeps pixel classes 0 and 1 and orders several colour
+ * partitions, or another than the first (isim_keeps_class_1()).
+ * FTZ: the viewport depth ranges in the pointer table of record FUNCTIONS.
+ * CSP: a constant program that spills (isim_stage_preamble()).
+ * CO: Z behind other bindings in a version 2 linkage blob. */
 #define ISIM_RECIPE_ACCEPT                                                     \
    "ISR1 ISR2 01 03 10 11 12 13 14 15 20 21 30 31 32 38 39 L2 "                \
-   "FZ FW FD RC UL LD VA PO SW TA MCP TQ IH TC TR IB IBC OT1 TQ3 BC"
+   "FZ FW FD RC UL LD VA PO SW TA MCP TQ IH TC TR IB IBC OT1 "                 \
+   "TQ3 BC VW OE IMT OBS OGS MZ MPS MCD MLV MP512 MC5 PC1 FTZ "                \
+   "CSP TMS TLA CO"
 static const char isim_recipe_accept_text[] =
    "isim-accept " ISIM_RECIPE_ACCEPT " " ISIM_COMPUTE_ACCEPT;
 

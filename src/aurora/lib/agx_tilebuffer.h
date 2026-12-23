@@ -91,13 +91,15 @@ struct agx_tilebuffer_layout {
    struct agx_usc_shared_packed usc;
 };
 
-/* Whether the caller asked for the 16x16 tile of one small single-sampled
- * layout, which the allocator picks only for samples too large for more: its
- * raster-sample budget is that tile. Metal lets a pass name its tile size. */
+/* Whether the caller asked for the 16x16 tile of a single-sampled layout,
+ * which the allocator picks only for samples too large for more: its
+ * raster-sample budget is that tile. Metal lets a pass name its tile size, or
+ * reserve so many bytes a pixel that only this tile holds them. A sample of
+ * any size that fits a larger tile fits this one. */
 static inline bool
 agx_tilebuffer_asks_16x16(const struct agx_tilebuffer_layout *layout)
 {
-   return layout->nr_samples == 1 && layout->sample_size_B == 8 &&
+   return layout->nr_samples == 1 && layout->sample_size_B &&
           !layout->layered && layout->tile_size == 16 * 16 &&
           layout->max_samples_per_tile == 16 * 16;
 }
@@ -260,6 +262,11 @@ bool agx_nir_apply_api_mask_to_force_early(struct nir_shader *shader,
 
 bool agx_nir_lower_monolithic_msaa(struct nir_shader *shader,
                                    uint8_t nr_samples);
+/* For a fragment that needs its samples apart only to put a colour it does not
+ * write back in the tile: its coverage update and depth/stencil write stay at
+ * pixel rate, ahead of the sample loop. */
+bool agx_nir_lower_monolithic_msaa_preserve(struct nir_shader *shader,
+                                            uint8_t nr_samples);
 bool agx_nir_lower_monolithic_msaa_m5(struct nir_shader *shader,
                                       uint8_t nr_samples);
 bool agx_nir_lower_m5_zs_sample_loop(struct nir_shader *shader,
@@ -389,6 +396,7 @@ bool agx_nir_unroll_g17p_samples_groups(struct nir_shader *shader,
                                         enum agx_isa_encoding encoding);
 
 bool agx_nir_hoist_g17p_zs_writes(struct nir_shader *shader);
+bool agx_nir_hoist_m5_zs_writes(struct nir_shader *shader);
 
 bool agx_nir_lower_sample_intrinsics(struct nir_shader *shader,
                                      bool ignore_sample_mask_without_msaa);

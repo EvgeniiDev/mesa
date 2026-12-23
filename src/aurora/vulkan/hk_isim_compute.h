@@ -10,6 +10,8 @@
  * allocation. Each pipeline variant fixes its threadgroup size and the
  * lengths of its dynamic threadgroup arguments.
  */
+#pragma once
+
 #ifndef HK_ISIM_COMPUTE_DECODE_ONLY /* tests/test-hk-isim-linked-rt.c */
 #include "hk_acceleration_structure.h"
 #endif
@@ -662,6 +664,55 @@ isim_register_compute(struct isim_compute *c)
    return id;
 }
 
+/* What a launch of c's program takes, for threadgroups of local threads with
+ * shared bytes of threadgroup memory. */
+static void
+isim_compute_info(const struct isim_compute *c, const uint32_t local[3], uint32_t shared,
+                  struct agx_shader_info *info)
+{
+   *info = (struct agx_shader_info){
+      .stage = MESA_SHADER_COMPUTE, .workgroup_size = {local[0], local[1], local[2]},
+      .binary_size = c->size, .main_offset = c->entry, .main_size = c->size - c->entry,
+      .nr_gprs = c->gprs, .scratch_size = c->scratch,
+      .agx3_staging_known = true, .agx3_staging_halfs = c->staging,
+      .push_count = c->uniforms, .local_size = shared,
+      .imageblock_stride = c->imageblock,
+      .uses_matrix16 = !!(c->flags & ISIM_CS_FLAG_MATRIX),
+      .uses_ray_traversal = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
+      .ray_traversal_depth_nonzero = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
+   };
+}
+
+/* c's constant program, if it has one, in s->b.info. */
+static VkResult
+isim_compute_preamble(struct hk_device *dev, const struct isim_compute *c, struct hk_shader *s)
+{
+   if (!c->pre_size)
+      return VK_SUCCESS;
+   struct agx_shader_info *i = &s->b.info;
+   bool any = false;
+   for (unsigned w = 0; w < ISIM_CS_LIVE_WORDS; w++)
+      any |= c->live[w] != 0;
+   i->has_preamble = true;
+   i->preamble_size = c->pre_size;
+   i->nr_preamble_gprs = c->pre_gprs;
+   i->agx3_preamble_staging_known = true;
+   i->agx3_preamble_staging_halfs = c->pre_staging;
+   i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = any;
+   if (!agx3_cprog_inputs_init(c->live, &i->agx3_preamble_inputs))
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   i->preamble_scratch_size =
+      MAX2(c->pre_scratch, i->agx3_preamble_inputs.storage_bytes);
+   if (!hk_agx3_compute_cprog_supported(dev->dev.chip, agx_dev_native_compute_preamble(&dev->dev),
+                                        MESA_SHADER_COMPUTE, &s->info, i, 1u << 16)) {
+      mesa_loge("isim: kernel refused: the native compute program does not take its "
+                "preamble (%u bytes, %u registers)", (unsigned)c->pre_size,
+                (unsigned)c->pre_gprs);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   return VK_SUCCESS;
+}
+
 /* base: where the callees run. 0 uploads them with this pipeline and
  * returns their address; a variant passes its first pipeline's base, which
  * must outlive it, so every variant calls the same code a table names. */
@@ -804,7 +855,7 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
       if (c->rt_driver_bytes == ISIM_CS_RT_M5_QUERY_BYTES &&
           (!dev->m5_rt.apple_query_pool ||
            !hk_m5_rt_layout_ends(hk_m5_rt_apple_query_layout(&dev->m5_rt), NULL, NULL, NULL))) {
-         mesa_loge("isim: g17s intersection_query requires the 244-byte RIA3 candidate queue");
+         mesa_loge("isim: M5 intersection_query requires the 244-byte RIA3 candidate queue");
          goto unsupported;
       }
       if (!agx_compute_ray_query(&dev->dev) || !dev->m5_rt.enabled || !dev->m5_rt.apple_pool ||
@@ -888,46 +939,12 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
       .isim_imageblock_tile = {imageblock_tile[0], imageblock_tile[1]},
    };
    s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
-   s->b.info = (struct agx_shader_info){
-      .stage = stage, .workgroup_size = {local[0], local[1], local[2]},
-      .binary_size = size, .main_offset = c->entry, .main_size = size - c->entry,
-      .nr_gprs = c->gprs, .scratch_size = c->scratch,
-      .agx3_staging_known = true, .agx3_staging_halfs = c->staging,
-      .push_count = c->uniforms, .local_size = shared,
-      .imageblock_stride = c->imageblock,
-      .uses_matrix16 = !!(c->flags & ISIM_CS_FLAG_MATRIX),
-      .uses_ray_traversal = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
-      .ray_traversal_depth_nonzero = !!(c->flags & ISIM_CS_FLAG_RAY_TRACING),
-   };
+   isim_compute_info(c, local, shared, &s->b.info);
    result = hk_init_link_ht(s, stage);
+   if (result == VK_SUCCESS)
+      result = isim_compute_preamble(dev, c, s);
    if (result != VK_SUCCESS)
       goto fail;
-   if (c->pre_size) {
-      struct agx_shader_info *i = &s->b.info;
-      bool any = false;
-      for (unsigned w = 0; w < ISIM_CS_LIVE_WORDS; w++)
-         any |= c->live[w] != 0;
-      i->has_preamble = true;
-      i->preamble_size = c->pre_size;
-      i->nr_preamble_gprs = c->pre_gprs;
-      i->agx3_preamble_staging_known = true;
-      i->agx3_preamble_staging_halfs = c->pre_staging;
-      i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = any;
-      if (!agx3_cprog_inputs_init(c->live, &i->agx3_preamble_inputs)) {
-         result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-         goto fail;
-      }
-      i->preamble_scratch_size =
-         MAX2(c->pre_scratch, i->agx3_preamble_inputs.storage_bytes);
-      if (!hk_agx3_compute_cprog_supported(chip, agx_dev_native_compute_preamble(&dev->dev),
-                                           stage, &s->info, i, 1u << 16)) {
-         mesa_loge("isim: kernel refused: the native compute program does not take its "
-                   "preamble (%u bytes, %u registers)", (unsigned)c->pre_size,
-                   (unsigned)c->pre_gprs);
-         result = VK_ERROR_FEATURE_NOT_PRESENT;
-         goto fail;
-      }
-   }
    s->b.binary = owned;
    owned = NULL;
    s->code_ptr = s->b.binary;

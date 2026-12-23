@@ -96,6 +96,9 @@ struct hk_cmd_buffer {
    struct hk_device *dev;
    struct {
       struct hk_graphics_state gfx;
+      struct {
+         bool pending;
+      } fs2cs;
    } state;
 };
 
@@ -175,6 +178,14 @@ mesa_loge(const char *fmt, ...)
    vsnprintf(last_log, sizeof(last_log), fmt, ap);
    va_end(ap);
    ++n_logs;
+}
+
+static void
+hk_fs2cs_flush_pending(struct hk_cmd_buffer *cmd)
+{
+   if (cmd->state.fs2cs.pending)
+      note("flush ");
+   cmd->state.fs2cs.pending = false;
 }
 
 #define hk_cmd_note_alias_fd_buffer(cmd, buf)                                  \
@@ -468,6 +479,23 @@ test_malformed_streams_are_refused_by_name(void)
 }
 
 static void
+test_a_draw_put_off_goes_out_first(void)
+{
+   /* Before the stream's first vertex buffer replaces the one it reads. */
+   struct hk_cmd_buffer cmd = fresh_cmd(&native_fs);
+   cmd.state.fs2cs.pending = true;
+   CHECK(run(&cmd, shadow_pass, shadow_pass_words) == VK_SUCCESS);
+   CHECK(!strcmp(trace, "flush vb0 push0+16 index0 drawi36 draw6 "));
+
+   /* A stream that applies nothing leaves it alone. */
+   cmd = fresh_cmd(&native_fs);
+   cmd.state.fs2cs.pending = true;
+   CHECK(run(&cmd, NULL, 0) == VK_SUCCESS);
+   CHECK(run(&cmd, NULL, 4) == VK_ERROR_UNKNOWN);
+   CHECK(cmd.state.fs2cs.pending && trace[0] == 0);
+}
+
+static void
 test_a_refused_draw_says_so(void)
 {
    struct hk_cmd_buffer cmd = fresh_cmd(&null_fs);
@@ -506,6 +534,7 @@ main(void)
    test_non_native_shaders_are_refused_by_name();
    test_unimplemented_ops_are_refused_by_name();
    test_malformed_streams_are_refused_by_name();
+   test_a_draw_put_off_goes_out_first();
    test_a_refused_draw_says_so();
    test_the_error_persists();
    printf("hk_isim_stream: all tests passed\n");

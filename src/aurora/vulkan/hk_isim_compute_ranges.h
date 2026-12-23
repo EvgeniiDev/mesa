@@ -10,7 +10,9 @@
  * the stage-in region, the region as two uvec4 (origin, size, each with a
  * zero w, or an indirect region's address: hk_isim_compute_abi.h), then the
  * bind stride of each buffer a dynamic-stride layout fetches from. Everything
- * else comes from the recipe and the dispatch.
+ * else comes from the recipe and the dispatch. An object function's kernel
+ * (isim_compute.object) has nothing pushed: its buffers are the mesh draw's
+ * vertex bindings, and its grid is the task record's (hk_draw_mesh_sw_task()).
  */
 #include "hk_isim_compute_abi.h"
 #include "hk_isim_image.h"
@@ -154,6 +156,23 @@ hk_m5_rq_apple_words(struct hk_cmd_buffer *cmd,
       return false;                                                            \
    } while (0)
 
+/* The buffers of an object function's kernel, and the bytes behind each. */
+static bool
+isim_object_kernel_buffers(const struct hk_graphics_state *gfx, const struct isim_compute *c,
+                           uint64_t address[31], uint64_t avail[31])
+{
+   const uint64_t record = gfx->descriptors.root.mesh_task_flag;
+   for (unsigned i = 0; i < c->nbuf; i++) {
+      const bool own = c->binding[i] == ISIM_OBJECT_RECORD;
+      if (!own && c->binding[i] >= ARRAY_SIZE(gfx->vb))
+         return false;
+      /* An unbound buffer has address and size zero. */
+      address[i] = own ? record : gfx->vb[c->binding[i]].addr;
+      avail[i] = own ? sizeof(struct libagx_task_record) : gfx->vb[c->binding[i]].range;
+   }
+   return record != 0;
+}
+
 bool
 hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
                        struct agx3_ioto_uniform_range *ranges, size_t *count)
@@ -165,20 +184,25 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    const enum agx_chip chip = dev->dev.chip;
    const enum agx_descriptor_generation gen = agx_chip_descriptor_generation(chip);
    const struct isim_compute *c = isim_compute_for(s->info.isim_compute);
-   struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (!c || !agx_descriptor_generation_is_agx3(gen) ||
        agx_chip_sampler_heap_element_size(chip) != sizeof(struct agx_native_sampler_descriptor))
       ISIM_CS_REFUSE("no recipe, or a chip without AGX3 descriptors");
-   const uint64_t need = c->words == 32 ? UINT64_MAX : BITFIELD64_MASK(2 * c->words);
+   /* An object function's kernel belongs to a draw. */
+   struct hk_descriptor_state *desc = c->object ? &cmd->state.gfx.descriptors
+                                                : &cmd->state.cs.descriptors;
+   const unsigned words = c->object ? 0 : c->words;
+   const uint64_t need = words == 32 ? UINT64_MAX : BITFIELD64_MASK(2 * words);
    if ((desc->push_written_dwords & need) != need)
-      ISIM_CS_REFUSE("the runtime pushed fewer than the recipe's %u words", c->words);
+      ISIM_CS_REFUSE("the runtime pushed fewer than the recipe's %u words", words);
    uint64_t push[ISIM_CS_MAX_WORDS];
-   memcpy(push, desc->root.push, 8 * c->words);
+   memcpy(push, desc->root.push, 8 * words);
 
    /* Invert pipeline::address_word. BufferBounds is (bind offset, length). */
    uint64_t address[31], avail[31] = {0};
    unsigned w = 0;
-   for (unsigned i = 0; i < c->nbuf; i++) {
+   if (c->object && !isim_object_kernel_buffers(&cmd->state.gfx, c, address, avail))
+      ISIM_CS_REFUSE("an object function's kernel outside a mesh draw");
+   for (unsigned i = 0; i < c->nbuf && !c->object; i++) {
       address[i] = push[w++] + (UINT64_C(1) << 31);
       if (address[i] >= (UINT64_C(1) << 48))
          ISIM_CS_REFUSE("buffer %u's address is past 48 bits", c->buffers[i].slot);
@@ -188,7 +212,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
     * buffer's address less the bind offset, the slot word that offset in
     * entries. Apple's kernels read the entry at table + 256 * index. */
    uint64_t tensor_table = 0, tensor_index[31] = {0};
-   for (unsigned i = 0; i < c->nbuf; i++) {
+   for (unsigned i = 0; i < c->nbuf && !c->object; i++) {
       if (c->buffers[i].access & ISIM_CS_ACCESS_BOUNDS) {
          const uint32_t lo = push[w], len = push[w] >> 32;
          avail[i] = lo <= len ? len - lo : 0;
@@ -209,6 +233,8 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
 
    uint64_t tables[3] = {0}; /* textures, images, samplers */
    const struct hk_descriptor_set *set = desc->sets[1];
+   if (c->object && (desc->buffer_active | desc->push_active) & BITFIELD_BIT(1))
+      set = NULL; /* the heaps are of a set that is bound as one */
    if ((c->ntex || c->nsmp) &&
        (!set || !set->layout || !set->mapped_ptr ||
         set->layout->descriptor_generation != gen ||
@@ -288,7 +314,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
       if (c->buffers[i].access & ISIM_CS_ACCESS_STRIDE)
          stride[i] = (uint32_t)push[w++];
    }
-   assert(w == c->words);
+   assert(w == words);
 
    /* threads per grid = A * B: (grid, 1) for dispatchThreads and
     * (threadgroups, threads per threadgroup) otherwise. An indirect
@@ -309,7 +335,12 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    if (grid[0]) {
       static const uint32_t one[4] = {1, 1, 1, 0};
       const uint32_t shape[4] = {local[0], local[1], local[2], 0};
-      if (cmd->state.cs.isim_threads_valid) {
+      if (c->object) {
+         /* What the draw launches, also where the GPU decides that. */
+         grid[0] = cmd->state.gfx.descriptors.root.mesh_task_flag +
+                   offsetof(struct libagx_task_record, dispatch);
+         grid[1] = hk_pool_upload(cmd, shape, sizeof(shape), 16);
+      } else if (cmd->state.cs.isim_threads_valid) {
          const uint32_t *t = cmd->state.cs.isim_threads;
          const uint32_t threads[4] = {t[0], t[1], t[2], 0};
          grid[0] = hk_pool_upload(cmd, threads, sizeof(threads), 16);
@@ -420,7 +451,7 @@ hk_isim_compute_ranges(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
              * states (constexpr, then implicit: its constexpr words) as
              * heap indices 0..n-1 and binds no samplers. */
             value = c->nsmp ? 0
-                            : isim_heap_samplers(cmd, desc->sets[1], c->constexprs,
+                            : isim_heap_samplers(cmd, set, c->constexprs,
                                                  c->nword);
             if (!value)
                ISIM_CS_REFUSE("the kernel reads the Metal sampler heap, which set 1 has "

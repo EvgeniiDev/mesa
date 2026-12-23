@@ -60,9 +60,6 @@ struct agx_ppp_hal300_graphics_fields {
    bool fragment_reads_depth;
    /* 1/W uses the existing position coefficient, with no user UVS word. */
    bool fragment_reads_reciprocal_w;
-   /* The clipper carries the barycentric words (OUTPUT_SELECT bit 22). M5
-    * with general varyings only. */
-   bool fragment_reads_barycentrics;
    bool front_face_ccw;
    bool point_size_output;
    bool layer_output;

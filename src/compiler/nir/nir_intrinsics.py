@@ -2608,7 +2608,7 @@ intrinsic("load_active_subgroup_invocation_agx", dest_comp=1, flags=[CAN_ELIMINA
 intrinsic("load_active_subgroup_count_agx", dest_comp=1, flags=[CAN_ELIMINATE])
 
 # Like ballot() but only within a quad.
-intrinsic("quad_ballot_agx", src_comp=[1], dest_comp=1, flags=[CAN_ELIMINATE])
+intrinsic("quad_ballot_agx", src_comp=[1], dest_comp=1, flags=QUADGROUP_FLAGS)
 
 # With [0, 1] clipping, no transform is needed on the output z' = z. But with [-1,
 # 1] clipping, we need to transform z' = (z + w) / 2. We express both cases as a
@@ -2619,6 +2619,10 @@ system_value("clip_z_coeff", 1)
 # True if drawing triangle fans with first vertex provoking, false otherwise.
 # This affects flatshading, which is defined weirdly for fans with first.
 system_value("is_first_fan_agx", 1, bit_sizes=[1])
+
+# True if drawing point primitives on HAL300 explicit-vertex PerVertexKHR
+# paths, where FLAT_VERTEX_1 places the vertex value in coefficient A.
+system_value("is_point_agx", 1, bit_sizes=[1])
 
 # Root descriptor address
 system_value("root_agx", 1, bit_sizes=[64])
@@ -2944,6 +2948,11 @@ intrinsic("bindless_image_agx", [1], dest_comp=1, bit_sizes=[32],
 # source) to allow optimal pushing heuristics.
 intrinsic("bindless_sampler_agx", [1, 1], dest_comp=1, bit_sizes=[16],
           indices=[DESC_SET], flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# HK variant selection before AGX compilation. The three inputs are the
+# native heap index, signed clamp-to-zero field, and alternate white index.
+intrinsic("hk_border_sampler_agx", [1, 1, 1], dest_comp=1, bit_sizes=[16],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # Intel-specific query for loading from the isl_image_param struct passed
 # into the shader as a uniform.  The variable is a deref to the image

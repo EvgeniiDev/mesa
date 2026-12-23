@@ -1702,9 +1702,13 @@ agx_block_runs_once(nir_function_impl *impl, nir_block *block)
  * recognizes the interleaved form and holds depth and colour classes together
  * until the final colour store; it never reacquires depth per sample while
  * holding colour classes.
+ *
+ * Only the AGX3B packer implements the interleaved form. On M5, finish every
+ * sample's depth word before the first colour access
+ * (agx_nir_hoist_m5_zs_writes).
  */
-bool
-agx_nir_hoist_g17p_zs_writes(nir_shader *shader)
+static bool
+hoist_zs_writes(nir_shader *shader, bool interleave_depth)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    nir_intrinsic_instr *kills[8];
@@ -1765,7 +1769,7 @@ agx_nir_hoist_g17p_zs_writes(nir_shader *shader)
     * sample order, including zero-colour epilogs. Kills still coalesce below.
     * The packer retains one shared
     * depth/colour transaction, so this does not reacquire class 1 per sample. */
-   bool per_sample_depth = count == 2 || count == 4;
+   bool per_sample_depth = interleave_depth && (count == 2 || count == 4);
    unsigned targets = 0;
    for (unsigned w = 0; w < count; ++w) {
       const unsigned target = possible_sample_targets(writes[w]->src[0].ssa);
@@ -1829,6 +1833,18 @@ agx_nir_hoist_g17p_zs_writes(nir_shader *shader)
    _mesa_set_destroy(state.moved, NULL);
 
    return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+bool
+agx_nir_hoist_g17p_zs_writes(nir_shader *shader)
+{
+   return hoist_zs_writes(shader, true);
+}
+
+bool
+agx_nir_hoist_m5_zs_writes(nir_shader *shader)
+{
+   return hoist_zs_writes(shader, false);
 }
 
 /*
@@ -2054,7 +2070,8 @@ m5_pixel_rate_prefix(nir_shader *shader, nir_cursor *end)
  * epilogs must be used, which have separate lowerings.
  */
 static bool
-lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples, bool m5)
+lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples, bool m5,
+                      bool pixel_rate_prefix)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
    assert(nr_samples == 1 || nr_samples == 2 || nr_samples == 4 || nr_samples == 8);
@@ -2073,12 +2090,14 @@ lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples, bool m5)
       };
       nir_lower_single_sampled(shader, &lss_opts);
    } else if (shader->info.fs.uses_sample_shading) {
-      /* M5 keeps a pixel-rate coverage update and depth/stencil write ahead
-       * of the sample loop: set them aside while the rest becomes
-       * per-sample, then put them back in front of the loop. */
+      /* With pixel_rate_prefix, a pixel-rate coverage update and
+       * depth/stencil write stay ahead of the sample loop: set them aside
+       * while the rest becomes per-sample, then put them back in front of the
+       * loop. */
       nir_function_impl *impl = nir_shader_get_entrypoint(shader);
       nir_cursor prefix_end;
-      const bool split = m5 && m5_pixel_rate_prefix(shader, &prefix_end);
+      const bool split =
+         pixel_rate_prefix && m5_pixel_rate_prefix(shader, &prefix_end);
       nir_cf_list prefix;
       if (split)
          nir_cf_extract(&prefix, nir_before_impl(impl), prefix_end);
@@ -2127,11 +2146,17 @@ agx_nir_lower_monolithic_msaa_agx2(nir_shader *shader, uint8_t nr_samples)
 bool
 agx_nir_lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples)
 {
-   return lower_monolithic_msaa(shader, nr_samples, false);
+   return lower_monolithic_msaa(shader, nr_samples, false, false);
+}
+
+bool
+agx_nir_lower_monolithic_msaa_preserve(nir_shader *shader, uint8_t nr_samples)
+{
+   return lower_monolithic_msaa(shader, nr_samples, false, true);
 }
 
 bool
 agx_nir_lower_monolithic_msaa_m5(nir_shader *shader, uint8_t nr_samples)
 {
-   return lower_monolithic_msaa(shader, nr_samples, true);
+   return lower_monolithic_msaa(shader, nr_samples, true, true);
 }

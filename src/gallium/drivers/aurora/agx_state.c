@@ -24,6 +24,7 @@
 #include "aurora/lib/agx3_code_container_core.h"
 #include "aurora/lib/agx3b_grid_helper_core.h"
 #include "aurora/lib/agx_chip.h"
+#include "aurora/lib/agx3b_compression.h"
 #include "aurora/lib/agx3b_draw_state_upload.h"
 #include "aurora/lib/agx_helpers.h"
 #include "aurora/lib/agx3c_va.h"
@@ -261,7 +262,8 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
 
          if (image->shader_access & PIPE_IMAGE_ACCESS_WRITE)
             assert(rsrc->layout.writeable_image ||
-                   agx_resource_is_shared_interchange(rsrc));
+                   agx_resource_is_shared_interchange(rsrc) ||
+                   agx_resource_is_gen9_shared_compressed(rsrc));
       }
    }
 
@@ -344,24 +346,16 @@ agx_set_shader_buffers(struct pipe_context *pctx, mesa_shader_stage shader,
    ctx->stage[shader].ssbo_writable_mask |= (writable_bitmask & count_mask) << start;
 }
 
-static bool
-agx_front_face_ccw(const struct agx_context *ctx)
-{
-   bool ccw = ctx->rast->base.front_ccw;
-   if (ctx->in_tess && !ctx->gs)
-      ccw ^= !ctx->stage[MESA_SHADER_TESS_EVAL].shader->tess.ccw;
-   return ccw;
-}
-
 static void
 agx_set_blend_color(struct pipe_context *pctx,
                     const struct pipe_blend_color *state)
 {
    struct agx_context *ctx = agx_context(pctx);
 
-   if (state)
-      memcpy(&ctx->blend_color, state, sizeof(*state));
+   if (!state || !memcmp(&ctx->blend_color, state, sizeof(*state)))
+      return;
 
+   memcpy(&ctx->blend_color, state, sizeof(*state));
    ctx->dirty |= AGX_DIRTY_BLEND_COLOR;
 }
 
@@ -437,6 +431,8 @@ static void
 agx_bind_blend_state(struct pipe_context *pctx, void *cso)
 {
    struct agx_context *ctx = agx_context(pctx);
+   if (ctx->blend == cso)
+      return;
    ctx->blend = cso;
    ctx->dirty |= AGX_DIRTY_BLEND;
 }
@@ -549,6 +545,8 @@ static void
 agx_bind_zsa_state(struct pipe_context *pctx, void *cso)
 {
    struct agx_context *ctx = agx_context(pctx);
+   if (ctx->zs == cso)
+      return;
    ctx->zs = cso;
    ctx->dirty |= AGX_DIRTY_ZS;
 }
@@ -611,6 +609,9 @@ agx_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_rasterizer *so = cso;
+
+   if (ctx->rast == so)
+      return;
 
    bool base_cso_changed = (cso == NULL) || (ctx->rast == NULL);
 
@@ -807,9 +808,35 @@ agx_create_sampler_state(struct pipe_context *pctx,
 }
 
 static void
-agx_delete_sampler_state(struct pipe_context *ctx, void *state)
+agx_delete_sampler_state(struct pipe_context *pctx, void *state)
 {
+   struct agx_context *ctx = agx_context(pctx);
    struct agx_sampler_state *so = state;
+
+   for (unsigned s = 0; s < ARRAY_SIZE(ctx->stage); ++s) {
+      bool cleared = false;
+      u_foreach_bit(i, ctx->stage[s].valid_samplers) {
+         if (ctx->stage[s].samplers[i] == so) {
+            ctx->stage[s].samplers[i] = NULL;
+            ctx->stage[s].valid_samplers &= ~BITFIELD_BIT(i);
+            cleared = true;
+         }
+      }
+      if (cleared) {
+         ctx->stage[s].sampler_count =
+            util_last_bit(ctx->stage[s].valid_samplers);
+         ctx->stage[s].custom_borders = false;
+         u_foreach_bit(i, ctx->stage[s].valid_samplers) {
+            if (ctx->stage[s].samplers[i]->uses_custom_border)
+               ctx->stage[s].custom_borders = true;
+         }
+         ctx->stage[s].dirty |= AGX_STAGE_DIRTY_SAMPLER;
+         if (s == MESA_SHADER_VERTEX)
+            ctx->dirty |= AGX_DIRTY_VS_PROG;
+         else if (s == MESA_SHADER_FRAGMENT)
+            ctx->dirty |= AGX_DIRTY_FS_PROG;
+      }
+   }
    FREE(so);
 }
 
@@ -829,6 +856,17 @@ agx_bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader,
       return;
 
    count = MIN2(count, max_samplers - start);
+
+   bool changed = false;
+   for (unsigned i = 0; i < count; i++) {
+      struct agx_sampler_state *next = states ? states[i] : NULL;
+      if (ctx->stage[shader].samplers[start + i] != next) {
+         changed = true;
+         break;
+      }
+   }
+   if (!changed)
+      return;
 
    ctx->stage[shader].dirty |= AGX_STAGE_DIRTY_SAMPLER;
    if (shader == MESA_SHADER_VERTEX)
@@ -1114,11 +1152,12 @@ agx_rgb32_buffer_fallback_channel(enum agx_channel channel)
 }
 
 static bool
-agx_pack_texture(enum agx_descriptor_generation descriptor_generation,
-                 struct agx_gallium_texture_descriptor *out,
-                 struct agx_resource *rsrc,
-                 enum pipe_format format /* override */,
-                 const struct pipe_sampler_view *state)
+agx_pack_texture_internal(enum agx_descriptor_generation descriptor_generation,
+                          struct agx_gallium_texture_descriptor *out,
+                          struct agx_resource *rsrc,
+                          enum pipe_format format /* override */,
+                          const struct pipe_sampler_view *state,
+                          bool no_compress)
 {
    const struct util_format_description *desc = util_format_description(format);
 
@@ -1190,11 +1229,11 @@ agx_pack_texture(enum agx_descriptor_generation descriptor_generation,
       cfg.unk_mipmapped = rsrc->mipmapped;
       cfg.srgb_2_channel = cfg.srgb && util_format_colormask(desc) == 0x3;
 
-      if (rsrc->layout.compressed &&
-          !ail_is_view_compatible(&rsrc->layout, format))
+      const bool compressed = rsrc->layout.compressed && !no_compress;
+      if (compressed && !ail_is_view_compatible(&rsrc->layout, format))
          return false;
 
-      cfg.compressed = rsrc->layout.compressed;
+      cfg.compressed = compressed;
       cfg.extended = cfg.compressed;
 
       cfg.address = agx_map_texture_gpu(rsrc, first_layer);
@@ -1202,7 +1241,7 @@ agx_pack_texture(enum agx_descriptor_generation descriptor_generation,
       if (state->target == PIPE_BUFFER)
          cfg.address += state->u.buf.offset;
 
-      if (rsrc->layout.compressed) {
+      if (compressed) {
          cfg.acceleration_buffer =
             agx_map_gpu(rsrc) + rsrc->layout.metadata_offset_B +
             (first_layer * rsrc->layout.compression_layer_stride_B);
@@ -1219,7 +1258,7 @@ agx_pack_texture(enum agx_descriptor_generation descriptor_generation,
          /* The recovered descriptor has one uncompressed six-face range.
           * Compression metadata or a different range would alias the same
           * secondary word, so reject those shapes instead of guessing. */
-         if (rsrc->layout.compressed || faces != 6)
+         if (compressed || faces != 6)
             return false;
       }
 
@@ -1269,7 +1308,7 @@ agx_pack_texture(enum agx_descriptor_generation descriptor_generation,
        * using the same word for metadata instead. */
       const bool gen9_range =
          agx_chip_native_agx3(agx_device(rsrc->base.b.screen)->chip) &&
-         !rsrc->layout.compressed &&
+         !compressed &&
          rsrc->layout.tiling != AIL_TILING_LINEAR &&
          (state->target == PIPE_TEXTURE_2D_ARRAY ||
           state->target == PIPE_TEXTURE_3D ||
@@ -1347,6 +1386,17 @@ agx_pack_texture(enum agx_descriptor_generation descriptor_generation,
       fprintf(stderr, "\n");
    }
    return packed;
+}
+
+static bool
+agx_pack_texture(enum agx_descriptor_generation descriptor_generation,
+                 struct agx_gallium_texture_descriptor *out,
+                 struct agx_resource *rsrc,
+                 enum pipe_format format /* override */,
+                 const struct pipe_sampler_view *state)
+{
+   return agx_pack_texture_internal(descriptor_generation, out, rsrc, format,
+                                    state, false);
 }
 
 static struct pipe_sampler_view *
@@ -1518,6 +1568,10 @@ agx_set_scissor_states(struct pipe_context *pctx, unsigned start_slot,
 
    STATIC_ASSERT(sizeof(ctx->scissor[0]) == sizeof(*scissor));
 
+   if (!memcmp(&ctx->scissor[start_slot], scissor,
+               sizeof(*scissor) * num_scissors))
+      return;
+
    memcpy(&ctx->scissor[start_slot], scissor, sizeof(*scissor) * num_scissors);
    ctx->dirty |= AGX_DIRTY_SCISSOR_ZBIAS;
 }
@@ -1527,6 +1581,8 @@ agx_set_stencil_ref(struct pipe_context *pctx,
                     const struct pipe_stencil_ref state)
 {
    struct agx_context *ctx = agx_context(pctx);
+   if (!memcmp(&ctx->stencil_ref, &state, sizeof(state)))
+      return;
    ctx->stencil_ref = state;
    ctx->dirty |= AGX_DIRTY_STENCIL_REF;
 }
@@ -1547,8 +1603,17 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
 
    STATIC_ASSERT(sizeof(ctx->viewport[0]) == sizeof(*vp));
 
+   if (!memcmp(&ctx->viewport[start_slot], vp, sizeof(*vp) * num_viewports))
+      return;
+
    memcpy(&ctx->viewport[start_slot], vp, sizeof(*vp) * num_viewports);
    ctx->dirty |= AGX_DIRTY_VIEWPORT;
+}
+
+static float
+agx_snap_viewport_coord(float v)
+{
+   return floorf(v * 256.0f + 0.5f) / 256.0f;
 }
 
 static unsigned
@@ -1570,16 +1635,21 @@ agx_get_scissor_extents(const struct pipe_viewport_state *vp,
    float trans_x = vp->translate[0], trans_y = vp->translate[1];
    float abs_scale_x = fabsf(vp->scale[0]), abs_scale_y = fabsf(vp->scale[1]);
 
-   /* Calculate the extent of the viewport. Note if a particular dimension of
-    * the viewport is an odd number of pixels, both the translate and the scale
-    * will have a fractional part of 0.5, so adding and subtracting them yields
-    * an integer. Therefore we don't need to round explicitly. Clamp in float
-    * before converting to unsigned so NaN, Inf, or out-of-range coordinates
-    * cannot trigger float-to-int UB. */
-   *minx = agx_clamp_viewport_coord(trans_x - abs_scale_x, fb->width);
-   *miny = agx_clamp_viewport_coord(trans_y - abs_scale_y, fb->height);
-   *maxx = agx_clamp_viewport_coord(trans_x + abs_scale_x, fb->width);
-   *maxy = agx_clamp_viewport_coord(trans_y + abs_scale_y, fb->height);
+   /* Calculate the pixel extent of the viewport, matching the hardware's 1/256
+    * subpixel rounding (halves up). Round the upper edge up so fractional
+    * viewports (e.g. glViewportIndexedf) do not clip off the last covered row
+    * or column (pixel centers when > 0.5, MSAA samples or 1x points/lines when
+    * > 0; like floor on the lower edge, oversized primitives can reach that
+    * boundary pixel). Clamp in float before converting to unsigned so NaN, Inf,
+    * or out-of-range coordinates cannot trigger float-to-int UB. */
+   *minx = agx_clamp_viewport_coord(
+      agx_snap_viewport_coord(trans_x - abs_scale_x), fb->width);
+   *miny = agx_clamp_viewport_coord(
+      agx_snap_viewport_coord(trans_y - abs_scale_y), fb->height);
+   *maxx = agx_clamp_viewport_coord(
+      ceilf(agx_snap_viewport_coord(trans_x + abs_scale_x)), fb->width);
+   *maxy = agx_clamp_viewport_coord(
+      ceilf(agx_snap_viewport_coord(trans_y + abs_scale_y)), fb->height);
 
    if (ss) {
       *maxx = MIN2(ss->maxx, *maxx);
@@ -1890,13 +1960,16 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
       return;
 
    struct agx_context *ctx = agx_context(pctx);
+   agx_finish_late_resolve(ctx);
 
-   /* On chips without in-place decompression (AGX3), reallocate any
-    * compressed render target that this framebuffer's tilebuffer layout will
-    * spill before binding `state` into `ctx->framebuffer`. Running
-    * agx_decompress() here avoids re-entering with the spilling framebuffer
-    * when the blitter restores `ctx->framebuffer`, and guarantees no batch
-    * reaches AGX2-only agx_decompress_inplace().
+   /* On AGX3, pre-decompress private compressed render targets that this
+    * framebuffer's tilebuffer layout will spill before binding `state` into
+    * `ctx->framebuffer`. Reallocating private targets uncompressed here avoids
+    * re-entering with the spilling framebuffer when the blitter restores
+    * `ctx->framebuffer` and avoids an extra per-batch CDM decompress pass.
+    * Shared Gen9 GPU_TILED_COMPRESSED spilled targets instead decompress in
+    * place via libagx_agx3_decompress in agx_batch_init_state() without
+    * swapping rsrc->bo, while Gen10 and Interchange remain fail-closed.
     */
    const struct agx_device *dev = agx_device(pctx->screen);
    if (!agx_gallium_shared_compression_supported(
@@ -2669,6 +2742,8 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
    const bool packed = agx_chip_is_agx3d(dev->chip)
       ? agx_gallium_pack_g18_native_pbe(out, &cfg)
       : agx_gallium_pack_native_pbe(descriptor_generation, out, &cfg);
+   if (packed && cfg.compressed && batch->seq && block_access)
+      p_atomic_set(&tex->last_shared_decompress_seq, 0);
    if (!packed && agx_chip_is_agx3d(dev->chip) &&
        (dev->debug & AGX_DBG_FAULTTRACE)) {
       fprintf(stderr,
@@ -2753,8 +2828,13 @@ agx_level_renderable(struct agx_context *ctx, struct pipe_resource *prsc,
       .u.tex.level = level,
    };
 
+   struct agx_resource *rsrc = agx_resource(prsc);
+   const bool no_compress =
+      agx_resource_is_gen9_shared_compressed(rsrc) &&
+      !ail_is_view_compatible(&rsrc->layout, view.format);
+
    return agx_batch_upload_pbe(&scratch, &pbe, &view, true, true, false,
-                               false);
+                               no_compress);
 }
 
 /* Likewise constant buffers, textures, and samplers are handled in a common
@@ -2819,8 +2899,27 @@ agx_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
 }
 
 static void
-agx_delete_state(struct pipe_context *ctx, void *state)
+agx_delete_state(struct pipe_context *pctx, void *state)
 {
+   struct agx_context *ctx = agx_context(pctx);
+
+   if (ctx->blend == state) {
+      ctx->blend = NULL;
+      ctx->dirty |= AGX_DIRTY_BLEND;
+   }
+   if (ctx->zs == state) {
+      ctx->zs = NULL;
+      ctx->dirty |= AGX_DIRTY_ZS;
+   }
+   if (ctx->rast == state) {
+      ctx->rast = NULL;
+      ctx->dirty |= AGX_DIRTY_RS | AGX_DIRTY_SCISSOR_ZBIAS |
+                    AGX_DIRTY_SPRITE_COORD_MODE;
+   }
+   if (ctx->attributes == state) {
+      ctx->attributes = NULL;
+      ctx->dirty |= AGX_DIRTY_VERTEX;
+   }
    FREE(state);
 }
 
@@ -3260,6 +3359,8 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
 
    struct agx_shader_key key = {
       .dev = agx_gather_device_key(dev),
+      .graphics_kernel = nir->info.stage == MESA_SHADER_COMPUTE &&
+                         stage != MESA_SHADER_COMPUTE,
       .has_scratch = !secondary,
       /* Static TPS addresses on M5 CDM are 15-bit halfword offsets (64 KiB),
        * admitted when the kernel sizes primary scratch from
@@ -3303,8 +3404,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       /* G17P fragment Layer is a flat coefficient, as in Honeykrisp. The
        * compute grid-Z register is not a fragment Layer system value. */
       NIR_PASS(_, nir, agx_nir_lower_interpolation,
-               agx_chip_uses_indexed_sampler_path(dev->chip),
-               agx_chip_clipped_barycentrics(dev->chip));
+               agx_chip_uses_indexed_sampler_path(dev->chip));
    }
 
    /* Coverage updates (gl_SampleMask writes, discards) are compiled for the
@@ -3729,10 +3829,15 @@ agx_nir_fold_zero_lod_bias(nir_shader *nir, uint32_t zero_lod_bias)
  * group them as flat even under GL_SMOOTH) -- forget the stale link-time
  * qualifiers so agx_nir_lower_uvs uses draw-time uvs_index uniforms instead
  * of baking mismatched UVS offsets into the producer.
+ *
+ * Clip and cull distances are absent from it too when the fragment shader does
+ * not read them, and it never has them flat (inputs_flat_shaded).
  */
 static void
 agx_forget_shade_model_qualifiers(nir_shader *nir)
 {
+   agx_nir_link_unread_distances(nir, 0);
+
    const uint64_t front_color_slots = VARYING_BIT_COL0 | VARYING_BIT_COL1;
    const uint64_t back_color_slots = VARYING_BIT_BFC0 | VARYING_BIT_BFC1;
 
@@ -5794,6 +5899,11 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
                   nir_var_shader_in | nir_var_shader_out,
                   ~(so->info.inputs_flat_shaded | texcoord), false);
       }
+
+      /* A vertex stage linked with this shader does not know whether it reads
+       * a distance flat or not at all, and GLSL has no flat ones. Both sides
+       * count them as smooth (agx_forget_shade_model_qualifiers()). */
+      so->info.inputs_flat_shaded &= ~AGX_DISTANCE_SLOTS;
    } else if (nir->info.stage == MESA_SHADER_VERTEX ||
               nir->info.stage == MESA_SHADER_TESS_EVAL) {
       so->info.has_edgeflags = nir->info.outputs_written & VARYING_BIT_EDGE;
@@ -6086,6 +6196,7 @@ agx_create_shader_state(struct pipe_context *pctx,
    if (!so)
       return NULL;
 
+   so->id = p_atomic_inc_return(&screen->next_shader_id);
    util_queue_fence_init(&so->ready);
    so->base = *cso;
 
@@ -6218,6 +6329,7 @@ agx_create_compute_state(struct pipe_context *pctx,
    if (!so)
       return NULL;
 
+   so->id = p_atomic_inc_return(&screen->next_shader_id);
    util_queue_fence_init(&so->ready);
    so->type = MESA_SHADER_COMPUTE;
    so->variants = _mesa_hash_table_create(so, asahi_cs_shader_key_hash,
@@ -6765,8 +6877,7 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    const unsigned samples = agx_prepare_meta_nir(
       dev, eb.shader, build_g17p_fs_epilog, ekey, false, ekey->nr_samples);
    NIR_PASS(_, eb.shader, agx_nir_lower_interpolation,
-            agx_chip_uses_indexed_sampler_path(dev->chip),
-            agx_chip_clipped_barycentrics(dev->chip));
+            agx_chip_uses_indexed_sampler_path(dev->chip));
 
    if (!agx_inline_blend_epilog_admitted(eb.shader) ||
        !agx_nir_inline_fs_epilog(nir, eb.shader))
@@ -7746,6 +7857,12 @@ agx_bind_shader_state(struct pipe_context *pctx, void *cso,
                       mesa_shader_stage stage)
 {
    struct agx_context *ctx = agx_context(pctx);
+   struct agx_uncompiled_shader *old = ctx->stage[stage].shader;
+   struct agx_uncompiled_shader *next = cso;
+   const uint64_t next_id = next ? next->id : 0;
+
+   if (old == next && ctx->stage[stage].shader_id == next_id)
+      return;
 
    if (stage == MESA_SHADER_VERTEX)
       ctx->dirty |= AGX_DIRTY_VS_PROG;
@@ -7754,8 +7871,6 @@ agx_bind_shader_state(struct pipe_context *pctx, void *cso,
    else
       ctx->stage[stage].dirty = ~0;
 
-   struct agx_uncompiled_shader *old = ctx->stage[stage].shader;
-   struct agx_uncompiled_shader *next = cso;
    if (stage == MESA_SHADER_FRAGMENT) {
       const bool old_ready =
          !old || util_queue_fence_is_signalled(&old->ready);
@@ -7778,6 +7893,7 @@ agx_bind_shader_state(struct pipe_context *pctx, void *cso,
       ctx->stages_compiling |= BITFIELD_BIT(stage);
 
    ctx->stage[stage].shader = cso;
+   ctx->stage[stage].shader_id = next_id;
 }
 
 static void
@@ -7893,9 +8009,25 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
 static void
 agx_delete_shader_state(struct pipe_context *ctx, void *cso)
 {
+   struct agx_context *agx = agx_context(ctx);
    struct agx_device *dev = agx_device(ctx->screen);
-   agx_xfb_cpu_delete_vs(agx_context(ctx), cso);
-   agx_swtnl_delete_shader(agx_context(ctx), cso);
+
+   for (unsigned s = 0; s < ARRAY_SIZE(agx->stage); ++s) {
+      if (agx->stage[s].shader == cso) {
+         agx->stage[s].shader = NULL;
+         agx->stage[s].shader_id = 0;
+         if (s == MESA_SHADER_VERTEX)
+            agx->dirty |= AGX_DIRTY_VS_PROG;
+         else if (s == MESA_SHADER_FRAGMENT) {
+            agx->dirty |= AGX_DIRTY_FS_PROG;
+            agx->stage[s].dirty |= AGX_STAGE_DIRTY_SAMPLER;
+         } else {
+            agx->stage[s].dirty = ~0;
+         }
+      }
+   }
+   agx_xfb_cpu_delete_vs(agx, cso);
+   agx_swtnl_delete_shader(agx, cso);
    agx_delete_uncompiled_shader(dev, cso);
 }
 
@@ -8185,8 +8317,11 @@ agx_upload_spilled_rt_descriptors(void *out, struct agx_batch *batch,
       struct pipe_sampler_view sampler_view = sampler_view_for_surface(surf);
       sampler_view.target = PIPE_TEXTURE_2D_ARRAY;
 
-      if (!agx_pack_texture(generation, texture, rsrc, surf->format,
-                            &sampler_view))
+      const bool no_compress =
+         agx_resource_is_gen9_shared_compressed(rsrc) &&
+         !!(batch->feedback & (PIPE_CLEAR_COLOR0 << rt));
+      if (!agx_pack_texture_internal(generation, texture, rsrc, surf->format,
+                                     &sampler_view, no_compress))
          {
             agx_native_descriptor_reject_batch(batch, "spilled-RT texture");
             return;
@@ -8221,7 +8356,8 @@ agx_upload_spilled_rt_descriptors(void *out, struct agx_batch *batch,
 /* The native PBE has no software atomic address fields. Describe the actual
  * uncompressed view allocation separately, after resource legalization. */
 static bool
-agx_image_address_metadata(uint32_t out[10], const struct pipe_image_view *view)
+agx_image_address_metadata(uint32_t out[10], const struct pipe_image_view *view,
+                           bool no_compress)
 {
    struct agx_resource *rsrc = agx_resource(view->resource);
    const struct ail_layout *layout = &rsrc->layout;
@@ -8250,7 +8386,7 @@ agx_image_address_metadata(uint32_t out[10], const struct pipe_image_view *view)
       }
    }
 
-   if (layout->compressed || layout->sample_count_sa != samples ||
+   if ((layout->compressed && !no_compress) || layout->sample_count_sa != samples ||
        (samples != 1 &&
         ((samples != 2 && samples != 4) || buffer || level != 0 ||
          layout->levels != 1 || layout->tiling != AIL_TILING_GPU)) ||
@@ -8374,6 +8510,130 @@ agx_upload_g17p_spilled_rt_table(struct agx_batch *batch, const void *pairs,
    return address ? agx_pool_upload_aligned(&batch->pool, &address, 8, 8) : 0;
 }
 
+void
+agx_decode_video_interchange(struct agx_batch *batch, struct agx_resource *rsrc,
+                             enum agx_barrier barrier)
+{
+   struct agx_interchange_video *iv = &rsrc->interchange;
+   if (!iv->enabled)
+      return;
+
+   if (p_atomic_read(&iv->last_decode_seq) == batch->seq)
+      return;
+
+   struct agx_device *dev = agx_device(batch->ctx->base.screen);
+   if (!batch->cdm.bo)
+      batch->cdm = agx_encoder_allocate(batch, dev);
+
+   const uint32_t slot_B = agx_video_interchange_slot_B(iv->is_ax12, iv->uv);
+   const uint32_t tiles = iv->cols * iv->rows;
+   const uint32_t data_words = (uint32_t)((uint64_t)tiles * slot_B / 4);
+   const uint32_t meta_words = (uint32_t)(iv->meta_size_B / 4);
+   const uint64_t data = iv->src_bo->va->addr + iv->src_offset_B;
+   const uint64_t meta = data + iv->data_size_B;
+   const uint32_t stride_B = ail_get_linear_stride_B(&rsrc->layout, 0);
+
+   /* Adding src_bo (AGX_BO_SHARED) makes agx_batch_submit() import AVD's
+    * dma-buf implicit fence as an in_sync so the GPU waits asynchronously. */
+   agx_batch_add_bo(batch, iv->src_bo);
+   agx_batch_writes(batch, rsrc, 0);
+
+   if (iv->is_ax12) {
+      if (iv->uv) {
+         libagx_ax12_decode_uv(batch, agx_1d(tiles * 8), barrier, data,
+                               meta, rsrc->bo->va->addr, data_words, meta_words,
+                               stride_B, iv->cols, iv->rows, iv->meta_cols,
+                               iv->meta_rows, iv->out_w, iv->out_h);
+      } else {
+         libagx_ax12_decode_y(batch, agx_1d(tiles * 32), barrier, data,
+                              meta, rsrc->bo->va->addr, data_words, meta_words,
+                              stride_B, iv->cols, iv->rows, iv->meta_cols,
+                              iv->meta_rows, iv->out_w, iv->out_h);
+      }
+   } else {
+      if (iv->uv) {
+         libagx_ax03_decode_uv(batch, agx_1d(tiles * 8), barrier, data,
+                               meta, rsrc->bo->va->addr, data_words, meta_words,
+                               stride_B, iv->cols, iv->rows, iv->meta_cols,
+                               iv->meta_rows, iv->out_w, iv->out_h);
+      } else {
+         libagx_ax03_decode_y(batch, agx_1d(tiles * 32), barrier, data,
+                              meta, rsrc->bo->va->addr, data_words, meta_words,
+                              stride_B, iv->cols, iv->rows, iv->meta_cols,
+                              iv->meta_rows, iv->out_w, iv->out_h);
+      }
+   }
+
+   p_atomic_set(&iv->last_decode_seq, batch->seq);
+}
+
+static void
+agx_decompress_gen9_shared_view(struct agx_batch *batch,
+                                struct agx_resource *rsrc,
+                                unsigned first_level, unsigned last_level,
+                                unsigned first_layer, unsigned last_layer,
+                                const char *reason)
+{
+   assert(agx_resource_is_gen9_shared_compressed(rsrc));
+
+   /* If this resource is also a color attachment of a render batch, keep its
+    * end-of-tile store uncompressed for attachments covered by the decompressed
+    * level/layer range so tiles stay consistent with the view. */
+   if (!agx_batch_is_compute(batch)) {
+      for (unsigned rt = 0; rt < batch->key.nr_cbufs; ++rt) {
+         const struct pipe_surface *cb = &batch->key.cbufs[rt];
+         if (cb->texture == &rsrc->base.b && cb->level >= first_level &&
+             cb->level <= last_level && cb->first_layer >= first_layer &&
+             cb->last_layer <= last_layer)
+            batch->feedback |= PIPE_CLEAR_COLOR0 << rt;
+      }
+   }
+
+   if (batch->seq &&
+       p_atomic_read(&rsrc->last_shared_decompress_seq) == batch->seq)
+      return;
+
+   const unsigned max_level = MIN2(last_level, rsrc->base.b.last_level);
+   bool full_surface = true;
+   for (unsigned l = 0; l <= rsrc->base.b.last_level; ++l) {
+      if (!ail_is_level_logically_compressed(&rsrc->layout, l))
+         continue;
+      if (l < first_level || l > max_level || first_layer != 0 ||
+          last_layer < util_max_layer(&rsrc->base.b, l)) {
+         full_surface = false;
+         break;
+      }
+   }
+
+   bool decompressed_any = false;
+   for (unsigned l = first_level; l <= max_level; ++l) {
+      if (!ail_is_level_logically_compressed(&rsrc->layout, l))
+         continue;
+
+      const unsigned max_layer =
+         MIN2(last_layer, util_max_layer(&rsrc->base.b, l));
+      if (first_layer > max_layer)
+         continue;
+
+      struct pipe_surface surf = {
+         .texture = &rsrc->base.b,
+         .format = rsrc->layout.format,
+         .level = l,
+         .first_layer = first_layer,
+         .last_layer = max_layer,
+      };
+      /* In-place decompression writes body and metadata tiles, so serialize
+       * against prior writers/readers and use RW/WRITE dma-buf sync. */
+      agx_batch_writes(batch, rsrc, l);
+      agx_decompress_inplace(batch, &surf, reason);
+      decompressed_any = true;
+   }
+
+   if (full_surface && batch->seq && !batch->native_rejected &&
+       (!decompressed_any || batch->cdm.bo))
+      p_atomic_set(&rsrc->last_shared_decompress_seq, batch->seq);
+}
+
 static void
 agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
                     mesa_shader_stage stage)
@@ -8433,6 +8693,39 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
    if (!descriptor_size)
       agx_native_descriptor_unsupported(dev, "texture heap geometry");
 
+   struct agx_resource *to_decode[PIPE_MAX_SAMPLERS];
+   unsigned nr_decode = 0;
+
+   for (unsigned i = 0; i < MIN2(nr_textures, nr_active_textures); ++i) {
+      struct agx_sampler_view *tex = ctx->stage[stage].textures[i];
+      if (!tex || !tex->rsrc->interchange.enabled)
+         continue;
+      if (p_atomic_read(&tex->rsrc->interchange.last_decode_seq) == batch->seq)
+         continue;
+      bool seen = false;
+      for (unsigned k = 0; k < nr_decode; ++k) {
+         if (to_decode[k] == tex->rsrc) {
+            seen = true;
+            break;
+         }
+      }
+      if (seen)
+         continue;
+      if (nr_decode < ARRAY_SIZE(to_decode))
+         to_decode[nr_decode++] = tex->rsrc;
+      else
+         agx_decode_video_interchange(batch, tex->rsrc, AGX_BARRIER_ALL);
+   }
+
+   for (unsigned k = 0; k < nr_decode; ++k) {
+      const enum agx_barrier barrier =
+         nr_decode == 1
+            ? AGX_BARRIER_ALL
+            : (k + 1 < nr_decode ? AGX_BARRIER_OVERLAP
+                                 : (AGX_BARRIER_ALL | AGX_BARRIER_OVERLAP));
+      agx_decode_video_interchange(batch, to_decode[k], barrier);
+   }
+
    struct agx_ptr T_tex = agx_pool_alloc_aligned(
       &batch->pool, descriptor_size * nr_tex_descriptors, 64);
 
@@ -8469,6 +8762,22 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          return;
       }
 
+      /* A Gen9 shared compressed texture viewed through an incompatible format
+       * class cannot swap its backing BO; decompress the accessed range in
+       * place via libagx_agx3_decompress so an uncompressed descriptor reads
+       * exact twiddled pixels while keeping metadata uncompressed for peers. */
+      const bool tex_no_compress =
+         tex->base.target != PIPE_BUFFER &&
+         agx_resource_is_gen9_shared_compressed(rsrc) &&
+         !ail_is_view_compatible(&rsrc->layout, tex->format);
+      if (tex_no_compress) {
+         agx_decompress_gen9_shared_view(
+            batch, rsrc, tex->base.u.tex.first_level,
+            tex->base.u.tex.last_level, tex->base.u.tex.first_layer,
+            tex->base.u.tex.last_layer,
+            "Incompatible shared compressed sampler view");
+      }
+
       /* Repack only when the view has not been packed for this descriptor
        * generation yet or the resource's backing storage/layout generation
        * advanced since the cached pack.
@@ -8476,8 +8785,9 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       const uint64_t rsrc_gen = p_atomic_read(&rsrc->desc_generation);
       if (tex->desc_packed_gen != descriptor_generation ||
           tex->desc_generation != rsrc_gen) {
-         if (!agx_pack_texture(descriptor_generation, &tex->desc, rsrc,
-                               tex->format, &tex->base)) {
+         if (!agx_pack_texture_internal(descriptor_generation, &tex->desc, rsrc,
+                                        tex->format, &tex->base,
+                                        tex_no_compress)) {
             tex->desc_packed_gen = AGX_DESCRIPTOR_GENERATION_UNKNOWN;
             agx_native_descriptor_reject_batch(batch, "sampled texture");
             return;
@@ -8486,8 +8796,9 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          tex->desc_generation = rsrc_gen;
       } else if (unlikely(dev->debug & AGX_DBG_VERIFY)) {
          struct agx_gallium_texture_descriptor fresh;
-         if (!agx_pack_texture(descriptor_generation, &fresh, rsrc,
-                               tex->format, &tex->base) ||
+         if (!agx_pack_texture_internal(descriptor_generation, &fresh, rsrc,
+                                        tex->format, &tex->base,
+                                        tex_no_compress) ||
              memcmp(&fresh, &tex->desc, descriptor_size) != 0) {
             mesa_loge("aurora: cached texture descriptor differs from fresh "
                       "pack (gen=%" PRIu64 ", rsrc=%p)",
@@ -8582,9 +8893,24 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          batch->stage_uniforms[stage].image_buffer_size[i] =
             agx_texture_buffer_size_el(view->format, view->u.buf.size);
 
+      bool internal = (view->access & PIPE_IMAGE_ACCESS_DRIVER_INTERNAL);
+      struct agx_resource *img_rsrc = agx_resource(view->resource);
+      const bool img_no_compress =
+         !internal && view->resource->target != PIPE_BUFFER &&
+         agx_resource_is_gen9_shared_compressed(img_rsrc) &&
+         ((view->shader_access & PIPE_IMAGE_ACCESS_WRITE) ||
+          !ail_is_view_compatible(&img_rsrc->layout, view->format));
+
+      if (img_no_compress) {
+         agx_decompress_gen9_shared_view(
+            batch, img_rsrc, view->u.tex.level, view->u.tex.level,
+            view->u.tex.first_layer, view->u.tex.last_layer,
+            "Shared compressed shader image");
+      }
+
       if (cs->so->info.image_address_mask & BITFIELD64_BIT(i)) {
          uint32_t metadata[10];
-         if (!agx_image_address_metadata(metadata, view) ||
+         if (!agx_image_address_metadata(metadata, view, img_no_compress) ||
              (view->resource->nr_samples > 1 && !agx_chip_is_agx3d(dev->chip))) {
             agx_native_descriptor_reject_batch(batch, "G18G raw image layout");
             return;
@@ -8622,15 +8948,13 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
        * transform done in the compiler. Also, force 2D arrays for internal
        * blitter images, this helps reduce shader variants.
        */
-      bool internal = (view->access & PIPE_IMAGE_ACCESS_DRIVER_INTERNAL);
-
       if (target_is_cube(sampler_view.target) ||
           (sampler_view.target == PIPE_TEXTURE_3D && internal))
          sampler_view.target = PIPE_TEXTURE_2D_ARRAY;
 
-      if (!agx_pack_texture(descriptor_generation, texture,
-                            agx_resource(view->resource), view->format,
-                            &sampler_view))
+      if (!agx_pack_texture_internal(descriptor_generation, texture, img_rsrc,
+                                     view->format, &sampler_view,
+                                     img_no_compress))
          {
             agx_native_descriptor_reject_batch(batch, "storage texture");
             return;
@@ -8657,7 +8981,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
        * compressed Interchange PBE. */
       if (!internal && (view->shader_access & PIPE_IMAGE_ACCESS_WRITE) &&
           view->resource->target != PIPE_BUFFER &&
-          agx_resource_is_shared_interchange(agx_resource(view->resource))) {
+          agx_resource_is_shared_interchange(img_rsrc)) {
          agx_native_descriptor_reject_batch(
             batch, "writable interchange storage image");
          return;
@@ -8671,14 +8995,27 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          (cs->g17p_storage_write && i == 0) ||
          (agx_chip_is_agx3d(dev->chip) && !cs->so->info.reads_image_sideband);
       if (!agx_batch_upload_pbe_internal(batch, pbe, view, false, false, false,
-                                         false, native_storage_write, NULL))
+                                         img_no_compress, native_storage_write,
+                                         NULL))
          {
             agx_native_descriptor_reject_batch(batch, "storage PBE");
             return;
          }
 
+      /* A compressed write through a storage PBE (e.g. driver-internal
+       * compressed buffer-to-image upload or block mipmap in the same compute
+       * batch) may re-compress tiles, so subsequent uncompressed views in the
+       * same batch must decompress again. */
+      if (!img_no_compress && view->resource->target != PIPE_BUFFER &&
+          agx_resource_is_gen9_shared_compressed(img_rsrc) &&
+          (needs_pbe || (view->shader_access & PIPE_IMAGE_ACCESS_WRITE) ||
+           (internal && (view->access & PIPE_IMAGE_ACCESS_WRITE)))) {
+         p_atomic_set(&img_rsrc->last_shared_decompress_seq, 0);
+      }
+
       if (tail)
-         agx_g17p_fill_storage_tail(tail, descriptor_size, view, image, false);
+         agx_g17p_fill_storage_tail(tail, descriptor_size, view, image,
+                                    img_no_compress);
    }
 
    if (stage == MESA_SHADER_FRAGMENT &&
@@ -9218,7 +9555,9 @@ agx_upload_stage_table(struct agx_batch *batch,
 static inline void
 agx_update_descriptors(struct agx_batch *batch, struct agx_compiled_shader *cs)
 {
-   if (cs && batch->ctx->stage[cs->stage].dirty)
+   if (!cs)
+      return;
+   if (batch->ctx->stage[cs->stage].dirty)
       agx_upload_descriptors(batch, cs);
 }
 
@@ -11881,7 +12220,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
     * flush everywhere, as the precompiled meta kernels' AGX_BARRIER_ALL and
     * every Borealis launch do. */
    const uint8_t barrier_flags =
-      agx_chip_cdm_wide_visibility(dev->chip) ||
+      agx_chip_native_g15(dev->chip) ||
             batch->ctx->compute_blitter.active
          ? 0x5
          : 0;
@@ -12616,6 +12955,20 @@ agx_launch_precomp_m5(struct agx_batch *batch, struct agx_grid grid,
  * a tessellated draw feeds. Indirect patch draws are read back on the CPU,
  * so the indirect tessellation setup is never needed. */
 static bool
+agx_m5_precomp_video_decode(enum libagx_program program)
+{
+   switch (program) {
+   case LIBAGX_AX03_DECODE_Y:
+   case LIBAGX_AX03_DECODE_UV:
+   case LIBAGX_AX12_DECODE_Y:
+   case LIBAGX_AX12_DECODE_UV:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
 {
    switch (program) {
@@ -12642,6 +12995,7 @@ agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
  * its own command (agx_batch_submit()), as on the API compute path. */
 static void
 agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
+                          enum agx_barrier barrier,
                           const struct agx_precompiled_shader *cs,
                           const void *args, size_t arg_size)
 {
@@ -12765,6 +13119,15 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
                                 grid)) {
       agx_native_descriptor_reject_batch(batch, "compute dispatch allocation");
       return;
+   }
+
+   if (barrier & AGX_BARRIER_OVERLAP) {
+      struct agx_cdm_dispatch *dispatch = util_dynarray_element(
+         &batch->cdm_dispatch, struct agx_cdm_dispatch,
+         util_dynarray_num_elements(&batch->cdm_dispatch,
+                                    struct agx_cdm_dispatch) - 1);
+      dispatch->overlap = true;
+      dispatch->overlap_end = (barrier & AGX_BARRIER_ALL) != 0;
    }
 
    /* The spill frame and threadgroup memory, as hk_m5_compute_resources()
@@ -12966,13 +13329,15 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
       return;
    }
 
-   /* M5 launches the tessellation and geometry kernels (as hk does) and
-    * refuses the batch for every other one, instead of dereferencing a
-    * missing program on the AGX2 path below. */
+   /* M5 launches AVD video decode kernels (independent of GPU tessellation)
+    * and the tessellation/geometry kernels (as hk does), refusing the batch
+    * for every other one instead of dereferencing a missing program on the
+    * AGX2 path below. */
    if (agx_chip_g17_m5(dev->chip)) {
-      if (cs && agx_m5_gpu_tess(batch->ctx) &&
-          agx_m5_precomp_admitted(program, batch->ctx->in_tess))
-         agx_launch_precomp_g17_m5(batch, grid, cs, args, arg_size);
+      if (cs && (agx_m5_precomp_video_decode(program) ||
+                 (agx_m5_gpu_tess(batch->ctx) &&
+                  agx_m5_precomp_admitted(program, batch->ctx->in_tess))))
+         agx_launch_precomp_g17_m5(batch, grid, barrier, cs, args, arg_size);
       else
          agx_native_descriptor_reject_batch(batch, "precompiled compute program");
       return;
@@ -13597,14 +13962,17 @@ agx_g17p_build_mixed_bg_eot(struct agx_batch *batch,
             agx_pool_alloc_aligned(&batch->pool, texture_size, 64);
          memset(textures.cpu, 0, texture_size);
          for (unsigned i = 0; i < reloads; ++i) {
+            struct agx_resource *rsrc = agx_resource(surfs[i]->texture);
             struct pipe_sampler_view sampler_view =
                sampler_view_for_surface(surfs[i]);
-            if (!agx_pack_texture(
+            const bool no_compress =
+               agx_resource_is_gen9_shared_compressed(rsrc) &&
+               !!(batch->feedback & (PIPE_CLEAR_COLOR0 << rts[i]));
+            if (!agx_pack_texture_internal(
                    descriptor_generation,
                    agx_texture_descriptor_at(textures.cpu, descriptor_size,
                                              2 * i),
-                   agx_resource(surfs[i]->texture), surfs[i]->format,
-                   &sampler_view))
+                   rsrc, surfs[i]->format, &sampler_view, no_compress))
                return agx_reject_g17g_tile(batch, "mixed MRT texture");
          }
 
@@ -13613,11 +13981,18 @@ agx_g17p_build_mixed_bg_eot(struct agx_batch *batch,
          if (sampler_size != AGX_GALLIUM_SAMPLER_AGX3_SIZE)
             agx_rejected_unless_oom(batch, "mixed MRT sampler geometry",
                                     (struct asahi_bg_eot){0});
-         struct agx_ptr sampler =
-            agx_pool_alloc_aligned(&batch->pool, sampler_size, 64);
+         /* Staged multisample texel fetches select sampler one. Ordinary
+          * reloads use zero; both entries have the native txf state. */
+         const unsigned sampler_count = samples > 1 ? 2 : 1;
+         struct agx_ptr sampler = agx_pool_alloc_aligned(
+            &batch->pool, sampler_count * sampler_size, 64);
          if (!agx_gallium_pack_g17p_txf_sampler(dev->chip, sampler.cpu))
             agx_rejected_unless_oom(batch, "mixed MRT sampler",
                                     (struct asahi_bg_eot){0});
+
+         if (sampler_count > 1)
+            memcpy((uint8_t *)sampler.cpu + sampler_size, sampler.cpu,
+                   sampler_size);
 
          const uint64_t pointers[2] = {textures.gpu, sampler.gpu};
          const uint64_t table = agx_pool_upload_aligned(
@@ -14086,9 +14461,17 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
 
    for (unsigned rt = 0; rt < batch->key.nr_cbufs; ++rt) {
       const struct pipe_surface *surf = &batch->key.cbufs[rt];
+      /* A Gen9 shared compressed attachment with batch->feedback set has
+       * already been decompressed in place by agx_batch_init_state() (or
+       * agx_legalize_feedback_loop_surf()) and uses uncompressed no_compress
+       * reload/store descriptors below; keep rejecting all other incompatible
+       * compressed attachments. */
       if (surf->texture &&
           !ail_is_view_compatible(&agx_resource(surf->texture)->layout,
-                                  surf->format))
+                                  surf->format) &&
+          !(agx_resource_is_gen9_shared_compressed(
+               agx_resource(surf->texture)) &&
+            (batch->feedback & (PIPE_CLEAR_COLOR0 << rt))))
          return agx_reject_g17g_tile(batch,
                                      "incompatible compressed render target");
    }
@@ -14134,10 +14517,16 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
          batch->tilebuffer_layout.nr_samples > 1 &&
          (partial_render || !batch->key.resolve ||
           (agx_chip_native_agx3(dev->chip) && batch->g17p_resolve_preserve)),
+      /* A partial render always does both: a tile without geometry after it
+       * may never run the final program, which would then not write that
+       * tile of the resolve target. */
       .store_and_resolve =
-         agx_chip_native_agx3(dev->chip) && store && !partial_render &&
+         agx_chip_native_agx3(dev->chip) && store &&
          batch->tilebuffer_layout.nr_samples > 1 && batch->key.resolve &&
-         batch->g17p_resolve_preserve,
+         (partial_render || batch->g17p_resolve_preserve),
+      .resolve_mask = batch->agx2_late_resolve && store && !partial_render
+                         ? BITFIELD_BIT(0)
+                         : 0,
    };
 
    bool needs_textures_for_spilled_rts =
@@ -14154,8 +14543,27 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
           batch->tilebuffer_layout.spilled[rt]) {
          key.op[rt] = AGX_BG_EOT_NONE;
       } else if (store) {
-         /* TODO: Suppress stores to discarded render targets */
-         key.op[rt] = AGX_EOT_STORE;
+         /* Suppress final EOT DRAM stores to discarded/invalidated colour
+          * attachments (not in batch->resolve), while keeping partial_render
+          * stores intact for attachments modified in this batch (drawn or
+          * cleared) so mid-frame tile spills and fbfetch preserve live
+          * tilebuffer contents. Untouched or colour-masked MRT attachments
+          * were never modified in the tilebuffer, so neither final nor partial
+          * EOT needs to store them (avoiding a duplicate EOT build). Keep
+          * direct MSAA resolves storing so the resolve destination is still
+          * written when the MSAA source is invalidated, and keep HAL300 on its
+          * captured-ABI store contract.
+          */
+         const uint32_t rt_bit = PIPE_CLEAR_COLOR0 << rt;
+         const bool modified = (batch->draw | batch->clear) & rt_bit;
+         if (agx_chip_hal300_path(dev->chip) || (batch->resolve & rt_bit) ||
+             (partial_render && modified) ||
+             (rt == 0 && batch->key.resolve &&
+              ((batch->load | batch->clear | batch->draw) & PIPE_CLEAR_COLOR0))) {
+            key.op[rt] = AGX_EOT_STORE;
+         } else {
+            key.op[rt] = AGX_BG_EOT_NONE;
+         }
       } else if (batch->tilebuffer_layout.spilled[rt] && partial_render) {
          /* Partial render programs exist only to store/load the tilebuffer to
           * main memory. When render targets are already spilled to main memory,
@@ -14558,12 +14966,16 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
                                           (struct asahi_bg_eot){0});
                struct pipe_sampler_view sampler_view =
                   sampler_view_for_surface(attachment);
+               struct agx_resource *rsrc = agx_resource(attachment->texture);
                struct agx_gallium_texture_descriptor *texture =
                   agx_texture_descriptor_at(textures.cpu, descriptor_size,
                                             rt * 2);
-               if (!agx_pack_texture(descriptor_generation, texture,
-                                     agx_resource(attachment->texture),
-                                     attachment->format, &sampler_view))
+               const bool no_compress =
+                  agx_resource_is_gen9_shared_compressed(rsrc) &&
+                  !!(batch->feedback & (PIPE_CLEAR_COLOR0 << rt));
+               if (!agx_pack_texture_internal(descriptor_generation, texture,
+                                              rsrc, attachment->format,
+                                              &sampler_view, no_compress))
                   return agx_reject_g17g_tile(batch, "background texture");
             }
 
@@ -14640,8 +15052,12 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
          struct agx_resource *rsrc = agx_resource(surf->texture);
          struct pipe_sampler_view sampler_view = sampler_view_for_surface(surf);
 
-         if (!agx_pack_texture(descriptor_generation, texture.cpu, rsrc,
-                               surf->format, &sampler_view))
+         const bool no_compress =
+            agx_resource_is_gen9_shared_compressed(rsrc) &&
+            !!(batch->feedback & (PIPE_CLEAR_COLOR0 << rt));
+         if (!agx_pack_texture_internal(descriptor_generation, texture.cpu,
+                                        rsrc, surf->format, &sampler_view,
+                                        no_compress))
             return agx_reject_g17g_tile(batch, "background texture");
 
          agx_usc_pack(&b, TEXTURE, cfg) {
@@ -14657,8 +15073,11 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
          agx_usc_uniform(&b, 4 + (8 * rt), 8, batch->uploaded_clear_color[rt]);
          uniforms = MAX2(uniforms, 4 + (8 * rt) + 8);
       } else if (key.op[rt] == AGX_EOT_STORE) {
-         struct pipe_image_view view =
-            image_view_for_surface(&batch->key.cbufs[rt]);
+         struct pipe_surface surf = batch->key.cbufs[rt];
+         if (key.resolve_mask & BITFIELD_BIT(rt))
+            surf.texture = batch->key.resolve;
+
+         struct pipe_image_view view = image_view_for_surface(&surf);
          struct agx_ptr pbe =
             agx_pool_alloc_aligned(&batch->pool, descriptor_size, 256);
 
@@ -15283,9 +15702,24 @@ agx_batch_init_state(struct agx_batch *batch)
          struct agx_resource *rsrc = agx_resource(batch->key.cbufs[i].texture);
          unsigned level = batch->key.cbufs[i].level;
 
-         if (!ail_is_view_compatible(&rsrc->layout, batch->key.cbufs[i].format))
-            agx_native_descriptor_reject_batch(
-               batch, "incompatible compressed render target");
+         if (!ail_is_view_compatible(&rsrc->layout, batch->key.cbufs[i].format)) {
+            if (agx_resource_is_gen9_shared_compressed(rsrc)) {
+               if (ail_is_level_logically_compressed(&rsrc->layout, level) &&
+                   !(batch->feedback & (PIPE_CLEAR_COLOR0 << i)) &&
+                   !(agx_tilebuffer_spills(&batch->tilebuffer_layout) &&
+                     batch->tilebuffer_layout.spilled[i])) {
+                  struct pipe_surface decomp_surf = batch->key.cbufs[i];
+                  decomp_surf.format = rsrc->layout.format;
+                  agx_decompress_inplace(
+                     batch, &decomp_surf,
+                     "Incompatible compressed render target");
+               }
+               batch->feedback |= PIPE_CLEAR_COLOR0 << i;
+            } else {
+               agx_native_descriptor_reject_batch(
+                  batch, "incompatible compressed render target");
+            }
+         }
 
          if (!(absorbed_clears & (PIPE_CLEAR_COLOR0 << i)) &&
              agx_resource_valid(rsrc, level))
@@ -15733,6 +16167,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
    }
 
    batch->varyings = 0;
+   bool general_varyings = position_only;
    if (cf->nr_bindings) {
       const size_t size = AGX_CF_BINDING_HEADER_LENGTH +
                           cf->nr_bindings * AGX_CF_BINDING_LENGTH;
@@ -15749,16 +16184,29 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       const unsigned interpolation_shift =
          color->perspective ? 0 : color->smooth ? 16 : 8;
       const uint32_t counts = batch->linked_varyings.counts_32.opaque[0];
-      /* Flat beside one interpolated mode: smooth or linear, matching the
-       * reference binding, together covering every exported component. */
-      const bool counts_ok = mixed_cf
-         ? !(counts >> 24) &&
-           (mixed_interp ||
-            (((counts >> 8) & 0xff) &&
-             ((counts >> (color->perspective ? 16 : 0)) & 0xff) == 0)) &&
-           (counts & 0xff) + ((counts >> 8) & 0xff) +
-                 ((counts >> 16) & 0xff) == vs->uvs.user_size
-         : counts == (vs->uvs.user_size << interpolation_shift);
+      const bool single_mode_counts =
+         counts == (vs->uvs.user_size << interpolation_shift);
+      const bool counts_32_sum_ok =
+         !(counts >> 24) &&
+         (counts & 0xff) + ((counts >> 8) & 0xff) + ((counts >> 16) & 0xff) ==
+            vs->uvs.user_size;
+      /* The native field model counts interpolation through either the single
+       * mode below or, for layouts mixing modes (including when VS exports
+       * unused varyings of another mode after FS dead-code elimination, e.g.
+       * Alacritty's background pass), the linker's varying counts. G17G's
+       * linear counts live at bits 16..23 and its position-only reads carry no
+       * varying components, so those shapes name their counts explicitly rather
+       * than falling into the single-mode shift. The single-mode shape also
+       * stops at eight varying components and three coefficient bindings
+       * (agx_ppp_hal300_graphics_core_pack); a colour layout past either limit
+       * takes the linker's counts instead. */
+      if (color_varying &&
+          (mixed_cf || (!color->perspective && color->smooth) ||
+           vs->uvs.user_size > 8 || cf->nr_bindings > 3 ||
+           !single_mode_counts))
+         general_varyings = true;
+      const bool counts_ok =
+         general_varyings ? counts_32_sum_ok : single_mode_counts;
       if (batch->generate_primitive_id ||
           batch->linked_varyings.counts_16.opaque[0] != 0 || !counts_ok) {
          /* Every other refusal in this profile is named; this one used to
@@ -15830,19 +16278,6 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       query_index = agx_get_oq_index(batch, ctx->occlusion_query);
    }
 
-   /* The native field model counts interpolation through either the single
-    * mode below or, for layouts mixing modes, the linker's varying counts.
-    * G17G's linear counts live at bits 16..23 and its position-only reads
-    * carry no varying components, so those shapes name their counts
-    * explicitly rather than falling into the single-mode shift. The
-    * single-mode shape also stops at eight varying components and three
-    * coefficient bindings (agx_ppp_hal300_graphics_core_pack); a colour
-    * layout past either limit takes the linker's counts instead. */
-   const bool general_varyings =
-      position_only ||
-      (color_varying &&
-       (mixed_cf || (!color->perspective && color->smooth) ||
-        vs->uvs.user_size > 8 || cf->nr_bindings > 3));
    const uint32_t counts_32 = batch->linked_varyings.counts_32.opaque[0];
 
    const struct agx_ppp_hal300_graphics_fields graphics_fields = {
@@ -15873,7 +16308,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          ((cf && cf->reads_z) ? 0x200000 : 0) |
          ((UINT32_C(1) << clip_dist_words) - 1),
       .cull_mode = rast->base.cull_face,
-      .front_face_ccw = agx_front_face_ccw(ctx), .point_size_output = psiz,
+      .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       /* The same provoking vertex as the VDM selector above. Honeykrisp
        * programs both on M5 (46478b5cfdc: with the PPP selector left at 0,
        * clipped last-vertex triangles took their flat inputs from vertex 0),
@@ -15889,8 +16324,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .vertex_varying_components = vs->uvs.user_size,
       .fragment_varying_components =
          !color_varying ? 0
-         : mixed_cf ? (counts_32 & 0xff) + ((counts_32 >> 16) & 0xff)
-                    : vs->uvs.user_size,
+         : general_varyings ? (counts_32 & 0xff) + ((counts_32 >> 16) & 0xff)
+                            : vs->uvs.user_size,
       .interpolation = !color_varying || color->perspective
                           ? AGX_PPP_HAL300_SMOOTH
                           : color->smooth ? AGX_PPP_HAL300_LINEAR
@@ -16072,7 +16507,7 @@ agx_g17p_draw_state(struct agx_batch *batch,
    state->line_width = rast->line_width;
    state->polygon_mode = rast->polygon_mode;
    state->cull_mode = rast->base.cull_face;
-   state->front_face_ccw = agx_front_face_ccw(ctx);
+   state->front_face_ccw = rast->base.front_ccw;
    state->provoking = rast->base.flatshade_first ? 0 : 2;
    state->depth_clip = rast->base.depth_clip_near;
    state->rasterizer_discard = rast->base.rasterizer_discard;
@@ -17111,7 +17546,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .cull_mode = rast->base.cull_face,
-      .front_face_ccw = agx_front_face_ccw(ctx), .point_size_output = psiz,
+      .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,
       .line_width_valid = agx_chip_is_agx3d(dev->chip) &&
                           batch->reduced_prim == MESA_PRIM_LINES,
@@ -17466,7 +17901,6 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       .output_select = varyings_dirty,
       .varying_counts_32 = varyings_dirty,
       .varying_counts_16 = varyings_dirty,
-      /* Also dirty with tess but agx_draw_patches dirties RS for that */
       .cull = IS_DIRTY(RS),
       .cull_2 = varyings_dirty,
       .fragment_shader =
@@ -17565,7 +17999,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
 
    if (dirty.cull) {
       agx_ppp_push_merged(&ppp, CULL, cfg, ctx->rast->cull) {
-         cfg.front_face_ccw = agx_front_face_ccw(ctx);
+         cfg.front_face_ccw = ctx->rast->base.front_ccw;
       }
    }
 
@@ -18917,7 +19351,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    libagx_tessellate(batch, tess_grid, AGX_BARRIER_ALL, mode,
                      POLY_TESS_MODE_WITH_COUNTS, state);
 
-   /* Face culling state needs to be specialized for tess */
+   /* The front face used to depend on tessellation. It no longer does, but it
+    * is not known whether other state still relies on this. */
    ctx->dirty |= AGX_DIRTY_RS;
 
    /* M5 skips a draw with rasterization discarded (agx_draw_vbo()): the
@@ -19359,8 +19794,12 @@ agx_g17g_mrt_spills_encodable(struct agx_context *ctx)
       struct pipe_sampler_view sampler_view = sampler_view_for_surface(surf);
       sampler_view.target = PIPE_TEXTURE_2D_ARRAY;
 
-      if (!agx_pack_texture(generation, &texture, agx_resource(surf->texture),
-                            surf->format, &sampler_view) ||
+      struct agx_resource *rsrc = agx_resource(surf->texture);
+      const bool no_compress =
+         agx_resource_is_gen9_shared_compressed(rsrc) &&
+         !ail_is_view_compatible(&rsrc->layout, surf->format);
+      if (!agx_pack_texture_internal(generation, &texture, rsrc, surf->format,
+                                     &sampler_view, no_compress) ||
           !agx_batch_upload_pbe_internal(&scratch, &pbe, &view, false, false,
                                          true, true, false, NULL))
          return false;
@@ -21936,11 +22375,35 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
        vp->translate[1] + abs_sy < (float)batch->key.height)
       return;
 
+   bool subrect = false;
+   struct pipe_scissor_state sub_box = {0};
    if (rs->scissor) {
-      const struct pipe_scissor_state *ss = &ctx->scissor[0];
-      if (ss->minx > 0 || ss->miny > 0 || ss->maxx < batch->key.width ||
-          ss->maxy < batch->key.height)
-         return;
+      unsigned minx, miny, maxx, maxy;
+      agx_get_scissor_extents(vp, &ctx->scissor[0], &batch->key, &minx, &miny,
+                              &maxx, &maxy);
+      if (minx > 0 || miny > 0 || maxx < batch->key.width ||
+          maxy < batch->key.height) {
+         /* Sub-rect scissor reload elision is safe when the clipped box aligns
+          * to 32x32 hardware REGION_CLIP tiles (which also covers all four
+          * 16x16 utiles per tile) and the batch does not process empty tiles.
+          * Subsequent draws escaping sub_box or later clears restore
+          * batch->load via batch->elided_load_mask.
+          */
+         if (minx >= maxx || miny >= maxy || maxx > 16384 || maxy > 16384 ||
+             (minx % 32) != 0 || (miny % 32) != 0 ||
+             ((maxx % 32) != 0 && maxx != batch->key.width) ||
+             ((maxy % 32) != 0 && maxy != batch->key.height) ||
+             batch->clear != 0 || batch->key.resolve)
+            return;
+
+         subrect = true;
+         sub_box = (struct pipe_scissor_state){
+            .minx = minx,
+            .miny = miny,
+            .maxx = maxx,
+            .maxy = maxy,
+         };
+      }
    }
 
    const unsigned nr_samples = util_framebuffer_get_num_samples(&batch->key);
@@ -22016,7 +22479,7 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
 
    if (rs->cull_face != PIPE_FACE_NONE) {
       const bool flip_xy = (vp->scale[0] * vp->scale[1]) < 0.0f;
-      const bool front_ccw = agx_front_face_ccw(ctx);
+      const bool front_ccw = rs->front_ccw;
       for (unsigned bit = 0; bit < 2; ++bit) {
          if (!(winding_mask & BITFIELD_BIT(bit)))
             continue;
@@ -22030,9 +22493,42 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
       }
    }
 
+   const uint32_t cleared = batch->load & elide;
    batch->load &= ~elide;
+   if (subrect) {
+      batch->elided_load_mask = cleared;
+      batch->elided_tile_box = sub_box;
+   } else if (cleared & PIPE_CLEAR_COLOR0) {
+      batch->rt0_covered = true;
+   }
    if (elide & PIPE_CLEAR_COLOR0)
       batch->g17p_resolve_reload = false;
+}
+
+static void
+agx_check_elided_tile_box(struct agx_context *ctx, struct agx_batch *batch)
+{
+   if (likely(!batch->elided_load_mask))
+      return;
+
+   const struct agx_uncompiled_shader *vs =
+      ctx->stage[MESA_SHADER_VERTEX].shader;
+   if (!ctx->rast || !ctx->rast->base.scissor || ctx->gs || ctx->in_tess ||
+       (vs && vs->info.writes_viewport)) {
+      batch->load |= batch->elided_load_mask;
+      batch->elided_load_mask = 0;
+      return;
+   }
+
+   unsigned minx, miny, maxx, maxy;
+   agx_get_scissor_extents(&ctx->viewport[0], &ctx->scissor[0], &batch->key,
+                           &minx, &miny, &maxx, &maxy);
+   const struct pipe_scissor_state *box = &batch->elided_tile_box;
+   if (minx >= maxx || miny >= maxy || minx < box->minx || miny < box->miny ||
+       maxx > box->maxx || maxy > box->maxy) {
+      batch->load |= batch->elided_load_mask;
+      batch->elided_load_mask = 0;
+   }
 }
 
 /* Native AGX3 direct draws that change nothing but vertex constant buffers
@@ -22255,6 +22751,7 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
     * batch of many replays keeps the first draw's count and is submitted with
     * DRM_ASAHI_RENDER_FEW_PRIMITIVES. */
    agx_batch_note_draw_prims(batch, info, draw);
+   agx_check_elided_tile_box(ctx, batch);
    agx_batch_record_barriers(batch);
    batch->draws++;
 
@@ -22274,9 +22771,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
              const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
 {
    struct agx_context *ctx = agx_context(pctx);
+   agx_finish_late_resolve(ctx);
 
    if (unlikely(!agx_render_condition_check(ctx)))
       return;
+
+   agx_sync_screen_desc_gen(ctx);
 
    /* Finish compiling any graphics shader that was bound before its
     * asynchronous compile completed (agx_bind_shader_state()). Every other
@@ -23081,6 +23581,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
    if (first_draw)
       agx_try_elide_color_reload(ctx, batch, info, indirect, draws);
+   else
+      agx_check_elided_tile_box(ctx, batch);
 
    agx_batch_record_barriers(batch);
    batch->draws++;
@@ -23111,6 +23613,7 @@ static void
 agx_texture_barrier(struct pipe_context *pipe, unsigned flags)
 {
    struct agx_context *ctx = agx_context(pipe);
+   agx_finish_late_resolve(ctx);
 
    /* Framebuffer fetch is coherent, so barriers are a no-op. */
    if (flags == PIPE_TEXTURE_BARRIER_FRAMEBUFFER)
@@ -23543,9 +24046,13 @@ static void
 agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 {
    struct agx_context *ctx = agx_context(pipe);
+   agx_finish_late_resolve(ctx);
+
    if (unlikely(!ctx->compute_blitter.active &&
                 !agx_render_condition_check(ctx)))
       return;
+
+   agx_sync_screen_desc_gen(ctx);
 
    /* G17G has no proven indirect-grid compute dispatch (the compute Ioto
     * program refuses grid=1). Read the group counts back -- waiting for
@@ -23737,6 +24244,78 @@ agx_set_global_binding(struct pipe_context *pipe, unsigned first,
 
 void agx_init_state_functions(struct pipe_context *ctx);
 
+static bool
+agx_g17p_decompress_pack_mode(enum agx_channels channels, uint32_t *out)
+{
+   switch (channels) {
+   case AGX_CHANNELS_R8:
+      *out = LIBAGX_AGX3_DECOMPRESS_R8;
+      return true;
+   case AGX_CHANNELS_R8G8:
+      *out = LIBAGX_AGX3_DECOMPRESS_R8G8;
+      return true;
+   case AGX_CHANNELS_R16:
+      *out = LIBAGX_AGX3_DECOMPRESS_R16;
+      return true;
+   case AGX_CHANNELS_R5G6B5:
+      *out = LIBAGX_AGX3_DECOMPRESS_R5G6B5;
+      return true;
+   case AGX_CHANNELS_R8G8B8A8:
+      *out = LIBAGX_AGX3_DECOMPRESS_R8G8B8A8;
+      return true;
+   case AGX_CHANNELS_R10G10B10A2:
+      *out = LIBAGX_AGX3_DECOMPRESS_R10G10B10A2;
+      return true;
+   case AGX_CHANNELS_R16G16:
+      *out = LIBAGX_AGX3_DECOMPRESS_R16G16;
+      return true;
+   case AGX_CHANNELS_R32:
+      *out = LIBAGX_AGX3_DECOMPRESS_R32;
+      return true;
+   case AGX_CHANNELS_R16G16B16A16:
+      *out = LIBAGX_AGX3_DECOMPRESS_R16G16B16A16;
+      return true;
+   case AGX_CHANNELS_R32G32:
+      *out = LIBAGX_AGX3_DECOMPRESS_R32G32;
+      return true;
+   case AGX_CHANNELS_R32G32B32A32:
+      *out = LIBAGX_AGX3_DECOMPRESS_R32G32B32A32;
+      return true;
+   case AGX_CHANNELS_R11G11B10:
+      *out = LIBAGX_AGX3_DECOMPRESS_R11G11B10;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+agx_g17p_decompress_texture_format(enum agx_channels channels,
+                                   struct AGX_TEXTURE *cfg)
+{
+   /* Match Borealis (hk_agx3_decompress_texture_format): swizzling absent
+    * channels faults on compressed 1-/2-channel Gen9 targets, and
+    * libagx_agx3_decompress decodes R5G6B5 as UNORM, R11G11B10 as FLOAT, and
+    * all other channel classes as UINT. */
+   cfg->type =
+      channels == AGX_CHANNELS_R5G6B5     ? AGX_TEXTURE_TYPE_UNORM
+      : channels == AGX_CHANNELS_R11G11B10 ? AGX_TEXTURE_TYPE_FLOAT
+                                           : AGX_TEXTURE_TYPE_UINT;
+   const bool has_g =
+      channels != AGX_CHANNELS_R8 && channels != AGX_CHANNELS_R16 &&
+      channels != AGX_CHANNELS_R32;
+   const bool has_b =
+      has_g && channels != AGX_CHANNELS_R8G8 &&
+      channels != AGX_CHANNELS_R16G16 && channels != AGX_CHANNELS_R32G32;
+   const bool has_a =
+      has_b && channels != AGX_CHANNELS_R5G6B5 &&
+      channels != AGX_CHANNELS_R11G11B10;
+   cfg->swizzle_r = AGX_CHANNEL_R;
+   cfg->swizzle_g = has_g ? AGX_CHANNEL_G : AGX_CHANNEL_0;
+   cfg->swizzle_b = has_b ? AGX_CHANNEL_B : AGX_CHANNEL_0;
+   cfg->swizzle_a = has_a ? AGX_CHANNEL_A : AGX_CHANNEL_1;
+}
+
 void
 agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
                        const char *reason)
@@ -23751,9 +24330,130 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
 
    perf_debug(dev, "Decompressing in-place due to: %s", reason);
 
-   /* libagx_decompress_images is a byte-exact AGX2 24+24 ABI.  A native
-    * AGX3 version needs a 32+32 argument block and matching precompiled shader;
-    * do not dispatch the legacy kernel against a wider descriptor generation.
+   if (descriptor_generation == AGX_DESCRIPTOR_GENERATION_9) {
+      if (layout->tiling != AIL_TILING_GPU ||
+          util_format_is_depth_or_stencil(layout->format) ||
+          (rsrc->base.b.target == PIPE_TEXTURE_3D && layout->levels != 1) ||
+          !ail_is_level_logically_compressed(layout, level) ||
+          surf->first_layer > surf->last_layer ||
+          surf->last_layer >= layout->depth_px ||
+          (layout->sample_count_sa != 1 && layout->sample_count_sa != 2 &&
+           layout->sample_count_sa != 4)) {
+         agx_native_descriptor_reject_batch(batch,
+                                            "decompression descriptor block");
+         return;
+      }
+
+      uint32_t pack_mode;
+      const enum agx_channels channels =
+         ail_pixel_format[layout->format].channels;
+      if (!agx_g17p_decompress_pack_mode(channels, &pack_mode)) {
+         agx_native_descriptor_reject_batch(batch, "decompression format");
+         return;
+      }
+
+      const unsigned layer = surf->first_layer;
+      const uint32_t layer_count = surf->last_layer - surf->first_layer + 1;
+      const bool msaa = layout->sample_count_sa > 1;
+      const bool layered = layer_count > 1;
+      const unsigned samples_log2 = util_logbase2(layout->sample_count_sa);
+      const enum libagx_program prog =
+         LIBAGX_AGX3_DECOMPRESS(samples_log2, layered ? 1 : 0);
+      const uint64_t base = agx_map_gpu(rsrc);
+      const uint16_t width_tl = ail_metadata_width_tl(layout, level);
+      const uint16_t height_tl = ail_metadata_height_tl(layout, level);
+      const unsigned sampler_size =
+         agx_chip_sampler_heap_element_size(dev->chip);
+
+      if (!base || !width_tl || !height_tl ||
+          !ail_metadata_tile(layout).height_el ||
+          sampler_size != AGX_GALLIUM_SAMPLER_AGX3_SIZE ||
+          !agx_precomp_launchable(ctx, prog)) {
+         agx_native_descriptor_reject_batch(batch, "decompression kernel");
+         return;
+      }
+
+      struct AGX_TEXTURE cfg = {
+         AGX_TEXTURE_header,
+         .dimension = msaa
+                         ? (layered ? AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED
+                                    : AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED)
+                         : (layered ? AGX_TEXTURE_DIMENSION_2D_ARRAY
+                                    : AGX_TEXTURE_DIMENSION_2D),
+         .layout = AGX_LAYOUT_GPU,
+         .channels = channels,
+         .address = base + ail_get_layer_offset_B(layout, layer),
+         .width = layout->width_px,
+         .height = layout->height_px,
+         .depth = layered ? layer_count : 1,
+         .first_level = level,
+         .last_level = level,
+         .unk_mipmapped = layout->levels > 1,
+         .compressed = true,
+         .extended = true,
+         .acceleration_buffer =
+            base + layout->metadata_offset_B +
+            ((uint64_t)layer * layout->compression_layer_stride_B),
+         .page_aligned_layers = layout->page_aligned_layers,
+      };
+      agx_g17p_decompress_texture_format(channels, &cfg);
+      if (msaa)
+         cfg.samples = agx_translate_sample_count(layout->sample_count_sa);
+
+      struct agx_gallium_texture_descriptor native_texture;
+      if (!agx_gallium_pack_native_texture(descriptor_generation,
+                                           &native_texture, &cfg)) {
+         agx_native_descriptor_reject_batch(batch, "decompression texture");
+         return;
+      }
+
+      struct agx_ptr tex_desc = agx_pool_alloc_aligned(
+         &batch->pool, sizeof(native_texture.opaque), 64);
+      struct agx_ptr sampler =
+         agx_pool_alloc_aligned(&batch->pool, sampler_size, 64);
+      if (!tex_desc.cpu || !tex_desc.gpu || !sampler.cpu || !sampler.gpu ||
+          !agx_gallium_pack_g17p_txf_sampler(dev->chip, sampler.cpu)) {
+         agx_rejected_unless_oom(batch, "decompression sampler");
+         return;
+      }
+      memcpy(tex_desc.cpu, native_texture.opaque, sizeof(native_texture.opaque));
+
+      if (!batch->cdm.bo)
+         batch->cdm = agx_encoder_allocate(batch, dev);
+      if (!batch->cdm.bo)
+         return;
+
+      agx_batch_add_bo(batch, rsrc->bo);
+
+      const uint64_t metadata =
+         base + layout->metadata_offset_B +
+         layout->level_offsets_compressed_B[level] +
+         ((uint64_t)layer * layout->compression_layer_stride_B);
+      const uint64_t tile_uncompressed =
+         ail_tile_mode_uncompressed(layout->format);
+      const struct ail_tile tile = layout->tilesize_el[level];
+      const uint32_t level_width_px = u_minify(layout->width_px, level);
+      const uint32_t level_height_px = u_minify(layout->height_px, level);
+      struct agx_grid grid = agx_3d(width_tl * 32, height_tl, layer_count);
+
+      libagx_agx3_decompress(
+         batch, grid, AGX_BARRIER_ALL, tex_desc.gpu, sampler.gpu, metadata,
+         base + ail_get_layer_level_B(layout, layer, level), tile_uncompressed,
+         layout->layer_stride_B, layout->compression_layer_stride_B / 8,
+         align(level_width_px, tile.width_el), level_width_px, level_height_px,
+         width_tl, height_tl, tile.width_el, tile.height_el,
+         ail_metadata_tile(layout).height_el, 0, pack_mode, samples_log2,
+         layered ? 1 : 0);
+      if (agx_resource_is_gen9_shared_compressed(rsrc) && batch->seq &&
+          !batch->native_rejected && rsrc->base.b.last_level == 0 &&
+          layer == 0 && surf->last_layer == util_max_layer(&rsrc->base.b, level))
+         p_atomic_set(&rsrc->last_shared_decompress_seq, batch->seq);
+      return;
+   }
+
+   /* libagx_decompress_images is a byte-exact AGX2 24+24 ABI. Other non-AGX2
+    * generations (e.g. Gen10) stay fail-closed until their decompression path
+    * is wired.
     */
    if (!agx_gallium_descriptor_generation_is_agx2(descriptor_generation)) {
       {

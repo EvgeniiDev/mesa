@@ -1530,33 +1530,11 @@ hk_GetPhysicalDeviceSparseImageFormatProperties2(
    }
 }
 
-static util_once_flag hk_3d_rt_compress_once = UTIL_ONCE_FLAG_INIT;
-static bool hk_3d_rt_compress_flag = true;
-
-static void
-hk_3d_rt_compress_init(void)
-{
-   hk_3d_rt_compress_flag =
-      hk_3d_rt_compress_parse_opt(getenv("HK_3D_RT_COMPRESS"));
-}
-
-static bool
-hk_3d_rt_compress_enabled(void)
-{
-   util_call_once(&hk_3d_rt_compress_once, hk_3d_rt_compress_init);
-   return hk_3d_rt_compress_flag;
-}
-
 static bool
 hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                             const VkImageCreateInfo *info,
                             bool float_image_atomics, bool srgb_pair_views)
 {
-   if (info && info->imageType == VK_IMAGE_TYPE_3D &&
-       (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
-       !hk_3d_rt_compress_enabled())
-      return false;
-
    /* An image created in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT must read as
     * zero from its zeroed memory. M5's zeroed compression metadata already
     * decodes as zero (hk_chip_zeroed_compression_reads_zero()); AGX2 and
@@ -1569,7 +1547,6 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
    const bool m5_storage =
       hk_m5_storage_compression_eligible(dev, plane, info, float_image_atomics);
    const bool g17p_storage_rt =
-      hk_g17p_storage_rt_compress_enabled() &&
       hk_g17p_storage_rt_compression_eligible(dev->chip, plane, info);
    const bool g17p_shared =
       hk_g17p_shared_compression_eligible(dev->chip, plane, info);
@@ -1736,6 +1713,10 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
     * transfer compression, which M5 cannot submit alongside plain depth.
     */
    const VkImageUsageFlags stencil_usage = image->vk.stencil_usage;
+   image->app_attachment =
+      ((pCreateInfo->usage | stencil_usage) &
+       (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
 
    image->swapchain_memory =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
@@ -2118,6 +2099,9 @@ static void
 hk_image_finish(struct hk_device *dev, struct hk_image *image,
                 const VkAllocationCallbacks *pAllocator)
 {
+   if (image->is_linear_shader_image)
+      hk_device_memory_note_linear_image_destroy(dev, image);
+
    if (image->g17p_storage_decomp ||
        p_atomic_read(&image->g17p_storage_mem_bind_count) != 0)
       hk_g17p_storage_dev_forget_image(dev, image);
@@ -2216,9 +2200,14 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
        (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
         (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
          image->planes[0].layout.tiling == AIL_TILING_LINEAR))) {
-      if (p_atomic_xchg(&dev->had_linear_shader_image, 1) == 0 &&
-          dev->host_alias.dynamic)
-         hk_device_patch_linear_image_sites(dev);
+      const bool conservative_untracked =
+         (image->vk.create_flags &
+          (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+           VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+           VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) != 0 ||
+         image->vk.external_handle_types != 0;
+      hk_device_memory_note_linear_image_create(dev, image,
+                                                conservative_untracked);
    }
 
    *pImage = hk_image_to_handle(image);
@@ -2236,7 +2225,7 @@ hk_DestroyImage(VkDevice device, VkImage _image,
    if (!image)
       return;
 
-   hk_device_quiesce_lost_submissions(dev);
+   hk_device_quiesce_image_submissions(dev, _image);
 
    hk_image_finish(dev, image, pAllocator);
    vk_free2(&dev->vk.alloc, pAllocator, image);
@@ -2273,10 +2262,7 @@ hk_image_prefers_dedicated(const struct hk_image *image, bool sparse,
        image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return false;
 
-   const VkImageUsageFlags attachment =
-      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-   return (image->vk.usage & attachment) || size_B >= HK_DEDICATED_IMAGE_MIN_B;
+   return image->app_attachment || size_B >= HK_DEDICATED_IMAGE_MIN_B;
 }
 
 static void
@@ -2629,6 +2615,14 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       plane->mem = mem;
       plane->bo_offset_B = bo_offset_B;
       plane->rem = mem_size_B - bo_offset_B;
+      /* An allocator can put staging buffers beside images in the same
+       * slab. Retain every direct plane, including its metadata, for the
+       * lifetime of the allocation. Sparse binds still veto the whole BO. */
+      if (dev->dev.ops.bo_mmap_independent) {
+         hk_cover_note_range(mem, bo_offset_B, plane->layout.size_B,
+                             HK_COVER_WRITE_IMAGE);
+         p_atomic_set(&mem->cover_image_ranges, true);
+      }
       const bool had_qcopy =
          dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
       if (!p_atomic_read(&mem->has_image_binding)) {
@@ -2692,12 +2686,16 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
          if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
             return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                              "image plane %u exceeds bound memory", plane);
+         if (image->is_linear_shader_image)
+            hk_device_memory_note_linear_image_bind(dev, mem, image, plane);
       } else {
          for (unsigned plane = 0; plane < image->plane_count; plane++) {
             if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
                return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                 "image plane %u exceeds bound memory", plane);
          }
+         if (image->is_linear_shader_image)
+            hk_device_memory_note_linear_image_bind(dev, mem, image, 0);
       }
 
       hk_sync_note_image_bind(dev, image, mem);

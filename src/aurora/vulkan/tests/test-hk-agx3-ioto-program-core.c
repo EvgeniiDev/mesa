@@ -2,6 +2,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hk_agx3_ioto_program_core.h"
+#include "hk_agx3b_patch.h"
 #include "aurora/compiler/agx3_compute_program.h"
 
 #include "aurora/lib/agx3b_grid_helper_core.h"
@@ -1685,9 +1686,6 @@ test_fragment_dual_class_external_program(void)
    for (unsigned i = 0; i < ARRAY_SIZE(chips); i++) {
       const enum agx_chip chip = chips[i];
       const bool m5 = agx_chip_g17_m5(chip);
-      const uint8_t classic_release[] = {7, 2, 0x54, 0xf0, 2, 0};
-      const uint8_t m5_release[] = {0x87, 0x17, 0, 4, 0, 0};
-      const uint8_t *release = m5 ? m5_release : classic_release;
       struct hk_agx3_g17p_graphics_program_desc desc = {
          .program_va = UINT64_C(0x10000040000),
          .shader_va = UINT64_C(0x100000003c0),
@@ -1711,29 +1709,39 @@ test_fragment_dual_class_external_program(void)
          code, padded_size, 0, m5 ? 4358 : 4586, UINT64_C(0x10000090000),
          padded_size, &desc.constant_program));
       desc.constant_program.request_prelude = true;
+      /* The loader releases every class but 0, 1 and those of the colour
+       * partitions the fragment orders: 0x2f0 for the first alone, 0x230 for
+       * the first and the third, 0x200 for all three. */
+      static const uint16_t masks[] = {0, 0x2f0, 0x2cc, 0x2c0, 0x23c, 0x230, 0x20c, 0x200};
       struct hk_agx3_g17p_graphics_program program;
-      CHECK(hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
-      struct agx3_g17p_graphics_program_template cached;
-      CHECK(hk_agx3_g17p_graphics_program_template_generate(chip, &desc, &cached));
-      CHECK(cached.program.length == program.length);
-      CHECK(!memcmp(cached.program.bytes, program.bytes, program.length));
-      size_t off = cached.constant_suffix_offset;
-      CHECK(off >= 6 && off + 12 == program.length);
-      CHECK(!memcmp(program.bytes + off - 6, release, 6));
-      struct agx_ioto_preshader_output suffix;
-      CHECK(agx_ioto_constant_program_emit(
-         chip, &desc.constant_program, desc.program_va + off, &suffix));
-      CHECK(suffix.mode == AGX_IOTO_PRESHADER_MODE_EXTERNAL &&
-            suffix.length == 12 && suffix.branch_offset == 2);
-      CHECK(!memcmp(program.bytes + off, suffix.bytes, suffix.length));
-      /* A pass-type change cannot give either class back to the loader. */
-      desc.writes_sample_mask = true;
-      CHECK(hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
-      CHECK(!memcmp(cached.program.bytes, program.bytes, program.length));
-      desc.colour_classes = 2;
-      CHECK(!hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
+      for (unsigned classes = 1; classes < ARRAY_SIZE(masks); classes++) {
+         const uint16_t mask = masks[classes], low = 7 | (mask << 3);
+         const uint8_t classic_release[] = {7, 2, 0x54, mask, mask >> 8, 0};
+         const uint8_t m5_release[] = {low, low >> 8, 0, 4, 0, 0};
+         desc.colour_classes = classes;
+         desc.writes_sample_mask = false;
+         CHECK(hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
+         struct agx3_g17p_graphics_program_template cached;
+         CHECK(hk_agx3_g17p_graphics_program_template_generate(chip, &desc, &cached));
+         CHECK(cached.program.length == program.length);
+         CHECK(!memcmp(cached.program.bytes, program.bytes, program.length));
+         size_t off = cached.constant_suffix_offset;
+         CHECK(off >= 6 && off + 12 == program.length);
+         CHECK(!memcmp(program.bytes + off - 6, m5 ? m5_release : classic_release, 6));
+         struct agx_ioto_preshader_output suffix;
+         CHECK(agx_ioto_constant_program_emit(
+            chip, &desc.constant_program, desc.program_va + off, &suffix));
+         CHECK(suffix.mode == AGX_IOTO_PRESHADER_MODE_EXTERNAL &&
+               suffix.length == 12 && suffix.branch_offset == 2);
+         CHECK(!memcmp(program.bytes + off, suffix.bytes, suffix.length));
+         /* A pass-type change cannot give either class back to the loader. */
+         desc.writes_sample_mask = true;
+         CHECK(hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
+         CHECK(!memcmp(cached.program.bytes, program.bytes, program.length));
+      }
       desc.writes_sample_mask = false;
       desc.colour_classes = 0;
+      CHECK(!hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
       desc.fragment = false;
       CHECK(!hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
    }
@@ -2996,6 +3004,78 @@ test_compute_relocation_transactional_guards(void)
    return 0;
 }
 
+/* The largest vertex layout of the collector: twenty ranges that fill the
+ * uniform file. The launch has no path without a patchable loader, so the
+ * program and its relocations must fit whether the ranges share bases or each
+ * have their own. */
+static int
+test_g17p_twenty_range_vertex_loader(void)
+{
+   /* The ray query block, heap pointers, attribute bases and clamps, draw
+    * parameters, draw ID, root and constants, then six spans in two parts. */
+   static const uint16_t sizes[] = {
+      168, 8, 64, 32, 4, 2, 36, 6, 16, 16, 16, 16,
+      16,  16, 16, 16, 16, 16, 16, 16,
+   };
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P,
+   };
+   struct agx3_ioto_uniform_range ranges[ARRAY_SIZE(sizes)];
+   unsigned halfs = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+      ranges[i] = (struct agx3_ioto_uniform_range){
+         .start_halfs = halfs,
+         .size_halfs = sizes[i],
+         .address = UINT64_C(0x1100000000) + UINT64_C(0x1000000) * i,
+      };
+      halfs += sizes[i];
+   }
+   CHECK(ARRAY_SIZE(sizes) == 20 && halfs == 512);
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned independent = 0; independent < 2; ++independent) {
+         const struct hk_agx3_g17p_graphics_program_desc desc = {
+            .program_va = UINT64_C(0x10001990240),
+            .shader_va = UINT64_C(0x10000000080),
+            .uniform_ranges = ranges,
+            .uniform_range_count = ARRAY_SIZE(ranges),
+            .shader_binary_size = 512,
+            .nr_gprs = 8,
+            .imageblock = AGX_IOTO_G17P_IMAGEBLOCK_8B_1X_32X32,
+            .patchable = independent,
+         };
+         static struct agx3_g17p_graphics_program_template t;
+         CHECK(hk_agx3_g17p_graphics_program_template_generate(chips[c], &desc,
+                                                               &t));
+         struct hk_g17p_patch_plan plan;
+         CHECK(hk_g17p_patch_plan_init(&plan, ranges, ARRAY_SIZE(ranges),
+                                       t.relocations, t.relocation_count,
+                                       t.program.length, independent));
+         CHECK(plan.reloc_count >= ARRAY_SIZE(ranges));
+
+         /* The plan retargets the program to any other addresses. */
+         struct agx3_ioto_uniform_range moved[ARRAY_SIZE(ranges)];
+         memcpy(moved, ranges, sizeof(moved));
+         for (unsigned i = 0; i < ARRAY_SIZE(moved); ++i)
+            moved[i].address += UINT64_C(0x100000040) * (i + 1);
+         struct hk_agx3_g17p_graphics_program_desc moved_desc = desc;
+         moved_desc.uniform_ranges = moved;
+         static struct agx3_g17p_graphics_program_template expected;
+         CHECK(hk_agx3_g17p_graphics_program_template_generate(
+            chips[c], &moved_desc, &expected));
+         const bool fits = hk_g17p_patch_plan_fits(&plan, moved);
+         CHECK(fits || !independent);
+         if (fits) {
+            hk_g17p_patch_plan_apply(&plan, moved, t.program.bytes);
+            CHECK(t.program.length == expected.program.length &&
+                  !memcmp(t.program.bytes, expected.program.bytes,
+                          t.program.length));
+         }
+      }
+   }
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3046,7 +3126,8 @@ main(int argc, char **argv)
        test_compute_imageblock_stride_truncation() ||
        test_compute_imageblock_threadgroup_memory() ||
        test_compute_imageblock_tiles() ||
-       test_compute_relocation_transactional_guards())
+       test_compute_relocation_transactional_guards() ||
+       test_g17p_twenty_range_vertex_loader())
       return 1;
 
    printf("Borealis AGX3 Ioto program core: %u checks passed\n", checks);

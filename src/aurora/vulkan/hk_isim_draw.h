@@ -206,6 +206,12 @@ isim_cmd_stream(VkCommandBuffer commandBuffer, const uint32_t *words,
       why = "no words";
    }
 
+   /* A draw put off before this call reads the state it was recorded with
+    * (hk_fs2cs_try_defer_draw()), and the ops change that state. No draw of
+    * the stream is put off itself: imported shaders carry no NIR for it. */
+   if (result == VK_SUCCESS && count)
+      hk_fs2cs_flush_pending(cmd);
+
    bool native = false;
    while (result == VK_SUCCESS && at < count) {
       const uint32_t header = words[at];

@@ -49,6 +49,7 @@
 typedef enum {
    MESA_SHADER_VERTEX = 0,
    MESA_SHADER_FRAGMENT = 4,
+   MESA_SHADER_TASK = 6,
    MESA_SHADER_MESH = 7,
 } gl_shader_stage;
 
@@ -118,23 +119,31 @@ struct vk_dynamic_graphics_state {
    uint16_t vi_binding_strides[MESA_VK_MAX_VERTEX_BINDINGS];
 };
 
+struct hk_shader {
+   struct {
+      unsigned isim_recipe, isim_compute;
+      gl_shader_stage stage;
+      struct {
+         uint32_t local_size[3];
+      } mesh;
+   } info;
+};
+
+struct hk_api_shader {
+   struct hk_shader variants[1];
+};
+
 struct hk_graphics_state {
+   const struct hk_api_shader *shaders[MESA_SHADER_MESH + 1];
    struct hk_addr_range vb[32];
    uint64_t draw_params;
    struct {
-      uint64_t grid;
+      uint64_t grid, object_params;
    } mesh;
    struct hk_descriptor_state descriptors;
    struct {
       struct agx_tilebuffer_layout tilebuffer;
    } render;
-};
-
-struct hk_shader {
-   struct {
-      unsigned isim_recipe;
-      gl_shader_stage stage;
-   } info;
 };
 
 /* As hk_cmd_buffer.h's struct hk_cmd_buffer::isim. */
@@ -392,11 +401,13 @@ enum {
    R_VS_BLEND,         /* VS: a load-253 blend colour: refused */
    R_WIDE,             /* FS: pointer table {49, 53} in a recipe of 18 resources */
    R_HEAP,             /* FS: pointer table {texture heap, sampler heap}, a heap-index load */
-   R_CALLS,            /* FS: pointer table {call record, pushed buffer 0, vb 0}, a function table */
+   R_CALLS,            /* FS: pointer table {call record, pushed buffer 0, vb 0}, a function table's {vb 0, 0, depth ranges} */
    R_RECORD,           /* FS: pointer table {call record, vb 0} */
    R_STRIDE,           /* VS: a load-249 attribute stride, a load-248 count, record VERTEX of bound strides */
    R_FS_STRIDE,        /* FS: a load-249 attribute stride: refused */
    R_INFO,             /* FS: pointer table {texture heap, information heap} */
+   R_GRID,             /* mesh or object: a load-239 grid */
+   R_THREADS,          /* object: the grid, and the threads of a threadgroup */
    R_COUNT,
 };
 static struct isim_recipe recipes[R_COUNT - 1];
@@ -693,9 +704,10 @@ init_recipes(void)
    r->stages[1].pointers[2] = 0;
    r->functions.count = 1;
    r->functions.ptr_base = 20;
-   r->functions.ptr_count = 2;
+   r->functions.ptr_count = 3;
    r->functions.bindings[0] = 0;
    r->functions.bindings[1] = 255;
+   r->functions.bindings[2] = ISIM_LOAD_DEPTH_RANGE;
 
    r = &recipes[R_RECORD - 1];
    r->buffers = 1;
@@ -730,6 +742,19 @@ init_recipes(void)
       .start = 0, .count = 2, .binding = ISIM_LOAD_ATTRIBUTE_STRIDE,
       .literal = {0},
    };
+
+   r = &recipes[R_GRID - 1];
+   r->stages[0].load_count = 1;
+   r->stages[0].loads[0] = (struct isim_load){
+      .start = 4, .count = 4, .binding = ISIM_LOAD_MESH_GRID};
+
+   r = &recipes[R_THREADS - 1];
+   r->stages[0].load_count = 2;
+   r->stages[0].loads[0] = (struct isim_load){
+      .start = 0, .count = 4, .binding = ISIM_LOAD_MESH_GRID};
+   r->stages[0].loads[1] = (struct isim_load){
+      .start = 4, .count = 4, .binding = ISIM_LOAD_MESH_GRID,
+      .offset = ISIM_MESH_GRID_THREADS};
 
    r = &recipes[R_INFO - 1];
    r->stages[1].uniforms = 16;
@@ -1316,6 +1341,7 @@ test_calls_stage(void)
    uint64_t record = 0;
    for (unsigned it = 0; it < 8; ++it) {
       cmd->state.gfx.vb[0] = (struct hk_addr_range){0x10000 + 0x100 * (it & 1), 64};
+      set_viewports(cmd, 1 + it % 3, (const float[]){0.125f * it, 1, 0.5f, 0.25f, 0, 1});
       const unsigned before = pushed_calls;
       size_t count = 0;
       memset(sources, 0xff, sizeof(sources));
@@ -1329,10 +1355,13 @@ test_calls_stage(void)
       record = pointers[0];
       CHECK(pointers[1] == UINT64_C(0x7000030000));
       CHECK(pointers[2] == cmd->state.gfx.vb[0].addr);
-      CHECK(ranges[1].start_halfs == 20 && ranges[1].size_halfs == 8);
-      uint64_t functions[2];
+      CHECK(ranges[1].start_halfs == 20 && ranges[1].size_halfs == 12);
+      uint64_t functions[3];
       memcpy(functions, gpu_at(ranges[1].address, sizeof(functions)), sizeof(functions));
       CHECK(functions[0] == cmd->state.gfx.vb[0].addr && functions[1] == 0);
+      uint32_t want[1 + 2 * MESA_VK_MAX_VIEWPORTS];
+      const unsigned n = ref_depth_ranges(&cmd->vk.dynamic_graphics_state, want);
+      CHECK(n == 3 + 2 * (it % 3) && !memcmp(gpu_at(functions[2], n * 4), want, n * 4));
    }
    /* The call record alone makes a table UPLOADED: a fresh record per draw. */
    struct hk_shader rs = {.info = {.isim_recipe = R_RECORD,
@@ -1347,9 +1376,14 @@ test_calls_stage(void)
       record = pointers[0];
       CHECK(pointers[1] == cmd->state.gfx.vb[0].addr);
    }
-   /* An unbound function-table buffer is refused. */
-   cmd->state.gfx.vb[0].range = 0;
+   /* Depth ranges without a viewport and an unbound function-table buffer are
+    * refused. */
    size_t count = 0;
+   CHECK(collect(cmd, &fs, ranges, sources, &count));
+   cmd->vk.dynamic_graphics_state.vp.viewport_count = 0;
+   CHECK(!collect(cmd, &fs, ranges, sources, &count));
+   set_viewports(cmd, 1, (const float[]){0, 1});
+   cmd->state.gfx.vb[0].range = 0;
    CHECK(!collect(cmd, &fs, ranges, sources, &count));
    free(cmd);
 }
@@ -1636,6 +1670,70 @@ test_address_layouts(void)
    free(arena);
 }
 
+/* ---- ISIM_LOAD_MESH_GRID ---- */
+
+/* The uniforms hold an address: of the draw's grid in a mesh function without
+ * an object function and in an object function, of the task record's
+ * parameters in a mesh function behind an object function's kernel, and of
+ * the threads of an object function's threadgroups. Every launch collects
+ * them again. */
+static void
+test_mesh_grid(void)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_shader mesh = {.info = {.isim_recipe = R_GRID, .stage = MESA_SHADER_MESH}};
+   struct hk_api_shader object = {{{.info = {.isim_recipe = R_THREADS,
+                                             .stage = MESA_SHADER_TASK,
+                                             .mesh.local_size = {5, 3, 2}}}}};
+   struct hk_shader *task = &object.variants[0];
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   size_t count = 0;
+   /* No draw has published a grid. */
+   CHECK(!collect(cmd, &mesh, ranges, sources, &count));
+   CHECK(!collect(cmd, task, ranges, sources, &count));
+
+   for (unsigned it = 0; it < 4; ++it) {
+      const uint32_t *threads;
+      uint64_t words;
+      gfx->mesh.grid = 0x5000 + 0x100 * it;
+      gfx->mesh.object_params = 0x9000 + 0x100 * it;
+      for (unsigned kernel = 0; kernel < 3; ++kernel) {
+         gfx->shaders[MESA_SHADER_TASK] = kernel ? &object : NULL;
+         task->info.isim_compute = kernel == 2;
+         count = 0;
+         CHECK(collect(cmd, &mesh, ranges, sources, &count));
+         CHECK(count == 1 && sources[0] == HK_G17P_RANGE_SOURCE_UPLOADED);
+         CHECK(ranges[0].start_halfs == 4 && ranges[0].size_halfs == 4);
+         memcpy(&words, gpu_at(ranges[0].address, 8), 8);
+         CHECK(words == (kernel == 2 ? gfx->mesh.object_params : gfx->mesh.grid));
+      }
+      task->info.isim_compute = 0;
+      count = 0;
+      CHECK(collect(cmd, task, ranges, sources, &count));
+      CHECK(count == 2 && ranges[0].start_halfs == 0 && ranges[1].start_halfs == 4);
+      CHECK(sources[0] == HK_G17P_RANGE_SOURCE_UPLOADED &&
+            sources[1] == HK_G17P_RANGE_SOURCE_UPLOADED);
+      memcpy(&words, gpu_at(ranges[0].address, 8), 8);
+      CHECK(words == gfx->mesh.grid);
+      memcpy(&words, gpu_at(ranges[1].address, 8), 8);
+      threads = gpu_at(words, 12);
+      CHECK(threads[0] == 5 && threads[1] == 3 && threads[2] == 2);
+   }
+
+   /* The threads are an object function's alone, and the grid no vertex
+    * function's. */
+   mesh.info.isim_recipe = R_THREADS;
+   count = 0;
+   CHECK(!collect(cmd, &mesh, ranges, sources, &count));
+   mesh.info.isim_recipe = R_GRID;
+   mesh.info.stage = MESA_SHADER_VERTEX;
+   count = 0;
+   CHECK(!collect(cmd, &mesh, ranges, sources, &count));
+   free(cmd);
+}
+
 int
 main(void)
 {
@@ -1650,6 +1748,7 @@ main(void)
    test_attribute_stride();
    test_info_heap();
    test_address_layouts();
+   test_mesh_grid();
    printf("hk_isim_ranges: ok (%u uploads)\n", uploads);
    return 0;
 }

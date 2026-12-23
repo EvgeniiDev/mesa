@@ -10,7 +10,9 @@
  * that table as bound, and still refuses a live input that neither CORE nor
  * the table writes, a stage load that writes into the table, a linked
  * fragment with textures, and an unbound vertex input. A linked fragment
- * keeps its constant samplers as any stage does.
+ * keeps its constant samplers as any stage does. Its table may name the
+ * viewport depth ranges, and no other code past the buffers. Also the load of
+ * a draw's grid (ISIM_LOAD_MESH_GRID).
  *
  * Every recipe is built here field by field; none is compiler output. */
 
@@ -56,6 +58,9 @@ struct recipe {
    unsigned load_start;
    unsigned table_words;
    uint64_t live_high;
+   /* A load of the draw's grid in the first stage: its halves, or none. */
+   unsigned grid_halves, grid_offset;
+   unsigned word8; /* the code of table word 8, or 0 for a zero word */
 };
 
 static const struct recipe linked = {
@@ -89,9 +94,15 @@ put_stage(struct blob *o, bool vertex, const struct recipe *r)
    put(o, vertex ? 0 : r->fs_constants, 1);
    put(o, 0, 1);                                  /* ptr_base */
    put(o, vertex ? 1 : 0, 1);                     /* ptr_count */
-   put(o, vertex ? 0 : 1, 1);                     /* load_count */
+   put(o, vertex ? r->grid_halves != 0 : 1, 1);   /* load_count */
    if (vertex) {
       put(o, 0, 1); /* the vertex buffer */
+      if (r->grid_halves) {
+         put(o, 4, 2);
+         put(o, r->grid_halves, 2);
+         put(o, ISIM_LOAD_MESH_GRID, 1);
+         put(o, r->grid_offset, 4);
+      }
       return;
    }
    for (unsigned i = 0; i < r->fs_constants; i++)
@@ -127,7 +138,7 @@ put_functions(struct blob *o, const struct recipe *r)
    put(o, r->live_high, 8);
    put(o, r->table_words, 1);
    for (unsigned i = 0; i < r->table_words; i++)
-      put(o, i == 7 ? 2 : i == 19 ? 1 : 255, 1);
+      put(o, i == 7 ? 2 : i == 19 ? 1 : i == 8 && r->word8 ? r->word8 : 255, 1);
    put(o, 3, 1); /* three functions */
    put(o, 0x200, 4);
    put(o, 0x240, 4);
@@ -262,9 +273,49 @@ test_a_linked_fragment_still_has_no_textures(void)
    CHECK(decode(&t, &r));
 }
 
+/* The address of the draw's grid, or of the threads of an object function's
+ * threadgroups. */
+static void
+test_a_grid_load_has_two_offsets(void)
+{
+   struct isim_recipe r;
+   struct recipe t = linked;
+   t.grid_halves = 4;
+   t.vs_live = BITFIELD64_BIT(6);
+   CHECK(decode(&t, &r));
+   CHECK(r.stages[0].loads[0].binding == ISIM_LOAD_MESH_GRID && !r.stages[0].loads[0].offset);
+   t.grid_offset = ISIM_MESH_GRID_THREADS;
+   CHECK(decode(&t, &r));
+   CHECK(r.stages[0].loads[0].offset == ISIM_MESH_GRID_THREADS);
+   t.grid_offset = 4;
+   CHECK(!decode(&t, &r));
+   t.grid_offset = 12;
+   CHECK(!decode(&t, &r));
+   t.grid_offset = 0;
+   t.grid_halves = 2;
+   CHECK(!decode(&t, &r));
+}
+
+static void
+test_the_table_may_hold_the_depth_ranges(void)
+{
+   struct isim_recipe r;
+   struct recipe t = linked;
+   t.word8 = ISIM_LOAD_DEPTH_RANGE;
+   CHECK(decode(&t, &r));
+   CHECK(r.functions.bindings[7] == 2 &&
+         r.functions.bindings[8] == ISIM_LOAD_DEPTH_RANGE);
+   /* Dense buffers 0..2 are the others it may name. */
+   for (unsigned code = 1; code < 255; code++) {
+      t.word8 = code;
+      CHECK(decode(&t, &r) == (code < 3 || code == ISIM_LOAD_DEPTH_RANGE));
+   }
+}
+
 int
 main(void)
 {
+   test_a_grid_load_has_two_offsets();
    test_linked_fragment_binds_its_table_inputs();
    test_an_input_no_record_binds_is_refused();
    test_the_table_must_cover_every_unbound_input();
@@ -272,6 +323,7 @@ main(void)
    test_a_load_must_not_write_into_the_table();
    test_functions_bind_no_vertex_input();
    test_a_linked_fragment_still_has_no_textures();
+   test_the_table_may_hold_the_depth_ranges();
    printf("hk_isim_functions: all tests passed\n");
    return 0;
 }

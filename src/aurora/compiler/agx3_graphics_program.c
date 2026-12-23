@@ -207,7 +207,7 @@ graphics_program_write_unpublished(
        (desc->writes_sample_mask && !desc->fragment) ||
        (!desc->fragment && desc->colour_classes) ||
        (desc->owns_pixel_class_1 &&
-        (!desc->fragment || desc->colour_classes != 1)) ||
+        (!desc->fragment || !desc->colour_classes)) ||
        (desc->owns_pixel_classes &&
         (!desc->fragment || desc->owns_pixel_class_1 || !desc->colour_classes)) ||
        (desc->colour_classes &
@@ -1040,6 +1040,17 @@ agx3_g18g_compute_program_generate(
    return desc && !desc->fragment && g18g_graphics_program_generate(
       AGX_CHIP_G17G, desc, AGX_IOTO_G17G_PROGRAM_COMPUTE, true, program,
       NULL);
+}
+
+bool
+agx3_g18g_compute_program_template_generate(
+   const struct agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program)
+{
+   /* Canonical GPU1 record; the G18 caller must re-encode it as agx3d. */
+   return desc && program && !desc->fragment && g18g_graphics_program_generate(
+      AGX_CHIP_G17G, desc, AGX_IOTO_G17G_PROGRAM_COMPUTE, true,
+      &program->program, program);
 }
 
 bool

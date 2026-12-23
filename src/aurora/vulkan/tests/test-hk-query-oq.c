@@ -13,6 +13,7 @@
 #include "hk_query_oq.h"
 #include "hk_queue.h"
 #include "aurora/libagx/query.h"
+#include "vk_common_entrypoints.h"
 
 static unsigned tests, failures;
 static void *test_context;
@@ -69,10 +70,135 @@ hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd, const VkDependencyInfo *dep)
    (void)dep;
 }
 
-/* hk_cmd_buffer_get_cs_general() serves every stream slot; fixtures never
- * open a graphics or pre-graphics stream through it. */
+/* No tiled uploads are queued here. */
+void
+hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
+/* No AGX3C AS builds are queued here. */
+void
+hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
+/* No tessellation batches are queued here. */
 void
 hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+}
+
+bool
+hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   return false;
+}
+
+void *
+hk_cmd_buffer_emit_vdm_terminate(struct hk_cmd_buffer *cmd, void *current)
+{
+   (void)cmd;
+   return current;
+}
+
+void
+hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
+                                  const struct hk_rendering_state *render,
+                                  bool mid_pass_split)
+{
+   (void)cmd;
+   (void)render;
+   (void)mid_pass_split;
+}
+
+uint64_t
+hk_pool_upload(struct hk_cmd_buffer *cmd, const void *data, uint32_t size,
+               uint32_t alignment)
+{
+   (void)cmd;
+   (void)data;
+   (void)size;
+   (void)alignment;
+   return 0x1000;
+}
+
+uint64_t
+hk_pool_usc_upload(struct hk_cmd_buffer *cmd, const void *data, uint32_t size,
+                   uint32_t alignment)
+{
+   (void)cmd;
+   (void)data;
+   (void)size;
+   (void)alignment;
+   return 0x2000;
+}
+
+/* Mirror src/vulkan/runtime/vk_synchronization.c:vk_common_CmdWaitEvents()
+ * so legacy hk_CmdWaitEvents() can be unit-tested without linking
+ * libvulkan_runtime: lower each event wait with src->src stages, then record
+ * the follow-up src->dst stage barrier. */
+VKAPI_ATTR void VKAPI_CALL
+vk_common_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
+                        const VkEvent *pEvents,
+                        VkPipelineStageFlags srcStageMask,
+                        VkPipelineStageFlags dstStageMask,
+                        uint32_t memoryBarrierCount,
+                        const VkMemoryBarrier *pMemoryBarriers,
+                        uint32_t bufferMemoryBarrierCount,
+                        const VkBufferMemoryBarrier *pBufferMemoryBarriers,
+                        uint32_t imageMemoryBarrierCount,
+                        const VkImageMemoryBarrier *pImageMemoryBarriers)
+{
+   (void)memoryBarrierCount;
+   (void)pMemoryBarriers;
+   (void)bufferMemoryBarrierCount;
+   (void)pBufferMemoryBarriers;
+   (void)imageMemoryBarrierCount;
+   (void)pImageMemoryBarriers;
+
+   if (eventCount == 0)
+      return;
+
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VkMemoryBarrier2 stage_barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = srcStageMask,
+      .dstStageMask = srcStageMask,
+   };
+   VkDependencyInfo *deps = calloc(eventCount, sizeof(*deps));
+   if (!deps)
+      abort();
+   for (uint32_t i = 0; i < eventCount; ++i) {
+      deps[i] = (VkDependencyInfo){
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &stage_barrier,
+      };
+   }
+   hk_CmdWaitEvents2(commandBuffer, eventCount, pEvents, deps);
+   free(deps);
+
+   const VkMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = srcStageMask,
+      .dstStageMask = dstStageMask,
+   };
+   const VkDependencyInfo bar_info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &bar,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &bar_info, hk_sync_image_class(cmd));
+}
+
+void
+hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
 {
    (void)cmd;
    abort();
@@ -199,6 +325,15 @@ hk_drm_attachment_set_init(struct hk_drm_attachment_set *set)
 }
 
 void
+hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
+                                  struct hk_robust_index_batch *batch)
+{
+   (void)batch;
+   if (cmd->used_gfx)
+      cmd->state.gfx.render.deferred_color_mask = 0;
+}
+
+void
 hk_flush_deferred_clears_why(struct hk_cmd_buffer *cmd, const char *why)
 {
    (void)why;
@@ -285,6 +420,14 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    (void)cs;
 }
 
+/* Nothing here defers an attachment dependency. */
+void
+hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   assert(!cs || !cs->pending_att_flush);
+}
+
 bool
 hk_cdm_visibility_flush_needed(const struct hk_device *dev,
                                const struct hk_cs *cs, bool memory)
@@ -302,13 +445,14 @@ hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
    (void)cs;
 }
 
+/* Only an event write flushes here, with memory scope: the host polls it. */
 void
 hk_cdm_visibility_flush(struct hk_device *dev, struct hk_cs *cs, bool memory)
 {
    (void)dev;
    (void)cs;
-   (void)memory;
-   abort();
+   if (!memory)
+      abort();
 }
 
 void
@@ -2297,6 +2441,342 @@ test_inline_overflow_extra(void)
    util_dynarray_fini(&render->oq_pending_extra);
 }
 
+/* Calling vkCmdWaitEvents2() inside an active render pass must close the open
+ * VDM stream V1 before emitting any CDM polling stream P1 (G17P) or updating
+ * sync dependencies (all chips) so later draws open a resumed VDM stream V2
+ * ordered after the wait rather than recording into V1 ahead of it. */
+static void
+test_wait_events_in_renderpass(void)
+{
+   test_chip = AGX_CHIP_G17P;
+
+   /* 1. Valid in-pass dependencies on G17P:
+    *    mode 0: COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER
+    *    mode 1: FRAGMENT_SHADER -> VERTEX_SHADER (also orders V2 TA half) */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+
+      /* BeginRendering + Draw 1 into V1. */
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *v1 = calloc(1, sizeof(*v1));
+      if (!v1)
+         abort();
+      v1->type = HK_CS_VDM;
+      list_addtail(&v1->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, v1, &cmd->current_cs.gfx, false);
+      cmd->current_cs.gfx = v1;
+      v1->stats.cmds = 1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xc1000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 0, 0);
+      const VkEvent eh = hk_event_to_handle(&event);
+
+      const VkMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = mode == 0
+                            ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                            : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstStageMask = mode == 0
+                            ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                            : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+      };
+      const VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &bar,
+      };
+      hk_CmdWaitEvents2(hk_cmd_buffer_to_handle(cmd), 1, &eh, &info);
+
+      T("in-pass WaitEvents2 keeps in_pass active and suspends V1",
+        cmd->sync.in_pass && cmd->current_cs.gfx == NULL &&
+           cmd->current_cs.cs == NULL);
+
+      struct hk_cs *p1 = last_cs(cmd);
+      T("in-pass WaitEvents2 emits CDM poll stream P1 after V1",
+        nstreams(cmd) == 2 && p1 != v1 && p1->type == HK_CS_CDM &&
+           p1->sync.seq > v1->sync.seq);
+      T("in-pass WaitEvents2 graphics src orders P1 after V1",
+        p1->sync.dep[HK_SYNC_VDM].cut == v1);
+
+      /* Draw 2: if V1 stayed open, draw 2 would reuse V1 before P1! */
+      struct hk_cs *v2 = cmd->current_cs.gfx;
+      if (!v2) {
+         v2 = calloc(1, sizeof(*v2));
+         if (!v2)
+            abort();
+         v2->type = HK_CS_VDM;
+         list_addtail(&v2->node, &cmd->control_streams);
+         hk_sync_stream_created(cmd, v2, &cmd->current_cs.gfx, false);
+         cmd->current_cs.gfx = v2;
+      }
+      v2->stats.cmds++;
+
+      struct hk_cs *streams[4] = {0};
+      unsigned idx = 0;
+      list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+         if (idx < ARRAY_SIZE(streams))
+            streams[idx++] = it;
+      }
+      T("in-pass WaitEvents2 produces V1 -> P1 -> V2 order",
+        idx == 3 && streams[0] == v1 && streams[1] == p1 && streams[2] == v2 &&
+           v1->sync.seq < p1->sync.seq && p1->sync.seq < v2->sync.seq);
+      T("in-pass WaitEvents2 makes resumed V2 depend on P1 and V1",
+        v2 != v1 && v2->sync.dep[HK_SYNC_CDM].cut == p1 &&
+           v2->sync.dep[HK_SYNC_VDM].cut == v1);
+      if (mode == 1) {
+         T("in-pass WaitEvents2 vertex dst also orders V2 TA half after P1",
+           v2->sync.dep_ta[HK_SYNC_CDM].cut == p1);
+      }
+
+      /* EndRendering closes V2 cleanly. */
+      hk_cmd_buffer_end_graphics_ex(cmd, true);
+      hk_sync_end_rendering(cmd, false);
+
+      struct hk_queue *q = rzalloc_size(test_context, sizeof(*q));
+      q->sync.exact_prior = true;
+      struct hk_cmd_buffer *cbs[] = {cmd};
+      T("in-pass WaitEvents2 V1 -> P1 -> V2 resolves cleanly on exact-prior queue",
+        hk_sync_resolve_submit(q, cbs, 1, false, false, 0, NULL) &&
+           p1->sync.resolved.index != DRM_ASAHI_BARRIER_NONE &&
+           v1->sync.resolved.index != DRM_ASAHI_BARRIER_NONE &&
+           v2->sync.resolved.barrier[HK_SYNC_CDM] == p1->sync.resolved.index &&
+           v2->sync.resolved.barrier[HK_SYNC_VDM] == v1->sync.resolved.index &&
+           (mode == 0 ||
+            v2->sync.resolved.barrier_ta[HK_SYNC_CDM] == p1->sync.resolved.index));
+   }
+
+   /* 2. Non-polling chip (G18G): pre-pass compute C1 -> BeginRendering ->
+    *    Draw 1 (V1, independent of C1) -> in-pass WaitEvents2(COMPUTE ->
+    *    FRAGMENT) -> Draw 2 (V2). Closing V1 is required so V2 picks up the
+    *    CDM dependency on C1 recorded in cmd->sync.req. */
+   {
+      test_chip = AGX_CHIP_G18G;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+
+      struct hk_cs *c1 = add(cmd, true);
+      hk_cmd_buffer_end_compute(cmd);
+
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *v1 = calloc(1, sizeof(*v1));
+      if (!v1)
+         abort();
+      v1->type = HK_CS_VDM;
+      list_addtail(&v1->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, v1, &cmd->current_cs.gfx, false);
+      cmd->current_cs.gfx = v1;
+      v1->stats.cmds = 1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xc2000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 0, 0);
+      const VkEvent eh = hk_event_to_handle(&event);
+
+      const VkMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      };
+      const VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &bar,
+      };
+      hk_CmdWaitEvents2(hk_cmd_buffer_to_handle(cmd), 1, &eh, &info);
+
+      T("non-polling in-pass WaitEvents2 closes V1 without emitting a poll",
+        cmd->sync.in_pass && cmd->current_cs.gfx == NULL &&
+           nstreams(cmd) == 2);
+
+      struct hk_cs *v2 = calloc(1, sizeof(*v2));
+      if (!v2)
+         abort();
+      v2->type = HK_CS_VDM;
+      list_addtail(&v2->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, v2, &cmd->current_cs.gfx, false);
+      cmd->current_cs.gfx = v2;
+      v2->stats.cmds = 1;
+
+      T("non-polling in-pass WaitEvents2 orders resumed V2 after C1 and V1",
+        v2->sync.dep[HK_SYNC_CDM].cut == c1 &&
+           v2->sync.dep[HK_SYNC_VDM].cut == v1);
+
+      hk_cmd_buffer_end_graphics_ex(cmd, true);
+      hk_sync_end_rendering(cmd, false);
+   }
+
+   /* 3. Legacy out-of-pass hk_CmdWaitEvents() with HOST -> FRAGMENT on G17P:
+    *    vk_common_CmdWaitEvents() lowers the event wait to HOST -> HOST
+    *    (dst_kinds == 0) followed by a HOST -> FRAGMENT pipeline barrier
+    *    (src_kinds == 0), so hk_CmdWaitEvents() must propagate dstStageMask
+    *    onto cmd->sync.brl_event_poll so subsequent graphics work waits on P1. */
+   {
+      test_chip = AGX_CHIP_G17P;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xc3000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 0, 0);
+      const VkEvent eh = hk_event_to_handle(&event);
+
+      hk_CmdWaitEvents(hk_cmd_buffer_to_handle(cmd), 1, &eh,
+                       VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, NULL, 0, NULL,
+                       0, NULL);
+
+      struct hk_cs *p1 = last_cs(cmd);
+      T("legacy hk_CmdWaitEvents(HOST->FRAGMENT) emits CDM poll and clears state",
+        nstreams(cmd) == 1 && p1 && p1->type == HK_CS_CDM &&
+           cmd->sync.brl_event_poll == NULL &&
+           !cmd->state.brl_legacy_event_wait);
+
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *v1 = calloc(1, sizeof(*v1));
+      if (!v1)
+         abort();
+      v1->type = HK_CS_VDM;
+      list_addtail(&v1->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, v1, &cmd->current_cs.gfx, false);
+      cmd->current_cs.gfx = v1;
+      v1->stats.cmds = 1;
+
+      T("legacy hk_CmdWaitEvents(HOST->FRAGMENT) orders later render after P1",
+        v1->sync.dep[HK_SYNC_CDM].cut == p1);
+
+      hk_cmd_buffer_end_graphics_ex(cmd, true);
+      hk_sync_end_rendering(cmd, false);
+
+      struct hk_queue *q = rzalloc_size(test_context, sizeof(*q));
+      q->sync.exact_prior = true;
+      struct hk_cmd_buffer *cbs[] = {cmd};
+      T("legacy hk_CmdWaitEvents(HOST->FRAGMENT) resolves cleanly on exact-prior queue",
+        hk_sync_resolve_submit(q, cbs, 1, false, false, 0, NULL) &&
+           p1->sync.resolved.index != DRM_ASAHI_BARRIER_NONE &&
+           v1->sync.resolved.barrier[HK_SYNC_CDM] == p1->sync.resolved.index);
+   }
+}
+
+static void
+test_inline_kept_across_pass_merge_barrier(void)
+{
+   /* A non-stamp pipeline barrier keeps inline OQ availability staged when
+    * pass-merge candidacy still owns the same render stream. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *render = add_inline_render(cmd, 1);
+      cmd->pass_merge.valid = true;
+      cmd->pass_merge.cs = render;
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, false);
+      T("pass-merge barrier keeps inline OQ staged on candidate render",
+        cmd->state.oq_pending_render == render && render->oq_pending_count == 1 &&
+           cs_allocs == 0);
+
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX);
+      T("non-stamp sync_barrier keeps inline OQ staged on candidate render",
+        cmd->state.oq_pending_render == render && render->oq_pending_count == 1 &&
+           cs_allocs == 0);
+
+      /* A barrier naming HK_SYNC_STAMP in src_kinds must still flush it. */
+      hk_sync_barrier(cmd, HK_SYNC_STAMP, HK_SYNC_COMPUTE);
+      T("stamp-source sync_barrier flushes inline OQ even with pass_merge.valid",
+        cmd->state.oq_pending_render == NULL && render->oq_pending_count == 0 &&
+           cs_allocs == 1);
+   }
+
+   /* Without a matching pass-merge candidate, pipeline barrier flushes OQ. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *render = add_inline_render(cmd, 1);
+      cmd->pass_merge.valid = false;
+      cmd->pass_merge.cs = render;
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, false);
+      T("pipeline barrier flushes inline OQ when pass_merge is invalid",
+        cmd->state.oq_pending_render == NULL && render->oq_pending_count == 0 &&
+           cs_allocs == 1);
+   }
+
+   /* Candidate naming a different stream also flushes inline OQ. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *render1 = add_inline_render(cmd, 1);
+      struct hk_cs *render2 = add(cmd, false);
+      cmd->pass_merge.valid = true;
+      cmd->pass_merge.cs = render2;
+
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX);
+      T("barrier flushes inline OQ when pass_merge names a different render",
+        cmd->state.oq_pending_render == NULL && render1->oq_pending_count == 0 &&
+           cs_allocs == 1);
+   }
+}
+
+static void
+test_undo_merge_rendering_restores_sync(void)
+{
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *render = add(cmd, false);
+   render->sync.att_exact = true;
+   render->sync.att_bloom = 0x1234ull;
+   render->sync.usc_inval_elided = true;
+
+   const struct hk_sync_stream saved_sync = render->sync;
+   struct hk_cs *saved_last_non_exact = cmd->sync.last_non_exact_gfx_vdm;
+
+   hk_sync_merge_rendering(cmd, render);
+   T("merge_rendering marks in_pass and clears att_exact",
+     cmd->sync.in_pass && cmd->sync.pass_vdm == render &&
+        !render->sync.att_exact &&
+        cmd->sync.last_non_exact_gfx_vdm == render);
+
+   /* Simulate usc_inval being restored during merge: undo must not re-mark
+    * usc_inval_elided=true after the hardware word was already patched. */
+   render->sync.usc_inval_elided = false;
+   render->sync.att_bloom |= 0x5678ull;
+
+   hk_sync_undo_merge_rendering(cmd, render, &saved_sync, saved_last_non_exact);
+   T("undo_merge_rendering restores sync state and closes in_pass",
+     !cmd->sync.in_pass && cmd->sync.pass_vdm == NULL &&
+        render->sync.att_exact && render->sync.att_bloom == 0x1234ull &&
+        !render->sync.usc_inval_elided &&
+        cmd->sync.last_non_exact_gfx_vdm == saved_last_non_exact &&
+        cmd->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].cut == NULL);
+}
+
 int
 main(void)
 {
@@ -2329,6 +2809,9 @@ main(void)
    test_oq_narrow_sync_and_compute_fold();
    test_event_stream_rotation_tracking();
    test_oq_query_range_and_event_poll_guards();
+   test_wait_events_in_renderpass();
+   test_inline_kept_across_pass_merge_barrier();
+   test_undo_merge_rendering_restores_sync();
    ralloc_free(test_context);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

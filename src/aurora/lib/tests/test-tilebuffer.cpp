@@ -246,10 +246,13 @@ TEST(Tilebuffer, G17PAskedFor16x16)
    EXPECT_EQ(cmd.utile_width_px, 16);
    EXPECT_EQ(cmd.utile_height_px, 16);
 
+   /* One four-byte colour never has a 16-byte sample. */
    struct agx_tilebuffer_layout bad = tib;
    bad.sample_size_B = 16;
-   EXPECT_FALSE(agx_tilebuffer_asks_16x16(&bad));
    EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&bad));
+   bad = tib;
+   bad.sample_size_B = 0;
+   EXPECT_FALSE(agx_tilebuffer_asks_16x16(&bad));
    bad = tib;
    bad.layered = true;
    EXPECT_FALSE(agx_tilebuffer_asks_16x16(&bad));
@@ -257,6 +260,38 @@ TEST(Tilebuffer, G17PAskedFor16x16)
    bad = tib;
    bad.spilled[0] = true;
    EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&bad));
+}
+
+TEST(Tilebuffer, G17PAskedFor16x16OfWideSamples)
+{
+   /* The same for samples of more than eight bytes: whatever a pass may draw
+    * to in the tile the allocator picks, it may draw to in the smaller one. */
+   const struct {
+      const char *name;
+      unsigned count, sample_size_B;
+      enum pipe_format formats[4];
+   } cases[] = {
+      {"rgba32f", 1, 16, {PIPE_FORMAT_R32G32B32A32_FLOAT}},
+      {"rgba32ui", 1, 16, {PIPE_FORMAT_R32G32B32A32_UINT}},
+      {"2 rgba16f", 2, 16,
+       {PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT}},
+      {"4 rgba8", 4, 16,
+       {PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+        PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM}},
+   };
+   for (const auto &c : cases) {
+      struct agx_tilebuffer_layout tib =
+         agx_build_tilebuffer_layout(c.formats, c.count, 1, false);
+      EXPECT_EQ(tib.sample_size_B, c.sample_size_B) << c.name;
+      EXPECT_EQ(tib.tile_size, 32 * 32) << c.name;
+      EXPECT_FALSE(agx_tilebuffer_asks_16x16(&tib)) << c.name;
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&tib)) << c.name;
+
+      tib.max_samples_per_tile = tib.tile_size = 16 * 16;
+      EXPECT_TRUE(agx_tilebuffer_asks_16x16(&tib)) << c.name;
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&tib)) << c.name;
+      EXPECT_LT(agx_tilebuffer_total_size(&tib), 32768u) << c.name;
+   }
 }
 
 TEST(Tilebuffer, G17PDualRenderTargets)
@@ -1367,9 +1402,9 @@ TEST(Interchange, ModifierSupport)
       DRM_FORMAT_MOD_LINEAR,
    };
 
-   /* Explicit sanity checks: AGX2 (M1/M2), unmeasured Gen9 parts (G15P),
-    * and Gen10 (M5/M6) refuse Interchange; G15G, G15S, G15C, G16G, and G17P admit
-    * it via AGX_CAP_GEN9_INTERCHANGE. */
+   /* Explicit sanity checks: AGX2 (M1/M2) and unmeasured Gen9 parts (G15P)
+    * refuse Interchange; G15G, G15S, G15C, G16G, G17P, M5 Gen10
+    * (G17G/G17S/G17C/G17D), and G18G (M6) admit it. */
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G13G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G14G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15P));
@@ -1378,8 +1413,11 @@ TEST(Interchange, ModifierSupport)
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G15C));
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G16G));
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17P));
-   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G17G));
-   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G18G));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17G));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17S));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17C));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17D));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G18G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_UNKNOWN));
 
    /* Explicit negative checks for unsupported display/HDR formats. */
@@ -1818,4 +1856,171 @@ TEST(Tilebuffer, G18GMultisampleRGB565EightByteSlot)
    verify_tilebuffer_invariants(&non_g18, 2);
    EXPECT_EQ(agx_tilebuffer_offset_B(&non_g18, 0), 0u);
    EXPECT_EQ(agx_tilebuffer_offset_B(&non_g18, 1), 6u);
+}
+
+TEST(Tilebuffer, G17PClassifyMrtAllCombinations)
+{
+   EXPECT_EQ(agx_g17p_classify_mrt(NULL), AGX_G17P_MRT_NONE);
+   EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(NULL));
+
+   /* 0 active RTs across sample counts (including nr_samples == 0). */
+   for (uint8_t samples : {0u, 1u, 2u, 4u, 8u}) {
+      struct agx_tilebuffer_layout empty = {
+         .sample_size_B = (uint8_t)(samples > 1 ? 8 : 0),
+         .nr_samples = samples,
+         .tile_size = 32 * 32,
+      };
+      EXPECT_EQ(agx_g17p_classify_mrt(&empty), AGX_G17P_MRT_NONE);
+      if (samples == 0 || samples == 1 || samples == 2 || samples == 4)
+         EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&empty));
+      else
+         EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&empty));
+   }
+
+   /* 1 active RT in slot 0 and every sparse slot 1..7 must classify as NONE,
+    * while preserving rt0_tile_layout_supported() parity across compact and
+    * sparse placements. */
+   for (unsigned slot = 0; slot < AGX_MAX_RENDER_TARGETS; ++slot) {
+      for (uint8_t samples : {1u, 2u, 4u, 8u}) {
+         struct agx_tilebuffer_layout single = {
+            .sample_size_B = 8,
+            .nr_samples = samples,
+            .tile_size = samples == 4 ? (uint16_t)(32 * 16) : (uint16_t)(32 * 32),
+         };
+         single.logical_format[slot] = PIPE_FORMAT_R8G8B8A8_UNORM;
+         single._offset_B[slot] = 0;
+         EXPECT_EQ(agx_g17p_classify_mrt(&single), AGX_G17P_MRT_NONE);
+         EXPECT_EQ(agx_g17p_rt0_tile_layout_supported(&single), samples <= 4);
+
+         /* A spilled empty slot must still be rejected. */
+         single.spilled[(slot + 1) % AGX_MAX_RENDER_TARGETS] = true;
+         EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&single));
+      }
+   }
+
+   /* 2..4 compact and sparse RGBA8 MRT layouts. */
+   for (unsigned n = 2; n <= 4; ++n) {
+      enum pipe_format fmts[AGX_MAX_RENDER_TARGETS] = {};
+      for (unsigned i = 0; i < n; ++i)
+         fmts[i] = (i & 1) ? PIPE_FORMAT_B8G8R8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM;
+      struct agx_tilebuffer_layout tib =
+         agx_build_tilebuffer_layout(fmts, n, 1, false);
+      EXPECT_EQ(agx_g17p_classify_mrt(&tib), AGX_G17P_MRT_RGBA8);
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&tib));
+   }
+
+   /* Sparse {1, 5} RGBA8 pair and layered 2-RT RGBA8 pair. */
+   {
+      struct agx_tilebuffer_layout sparse = {
+         .sample_size_B = 8,
+         .nr_samples = 1,
+         .tile_size = 32 * 32,
+      };
+      sparse.logical_format[1] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      sparse._offset_B[1] = 0;
+      sparse.logical_format[5] = PIPE_FORMAT_B8G8R8X8_UNORM;
+      sparse._offset_B[5] = 4;
+      EXPECT_EQ(agx_g17p_classify_mrt(&sparse), AGX_G17P_MRT_RGBA8);
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&sparse));
+
+      sparse.layered = true;
+      EXPECT_EQ(agx_g17p_classify_mrt(&sparse), AGX_G17P_MRT_MIXED);
+      EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&sparse));
+   }
+
+   /* RGBA32 (2..4) and R32_QUAD (4). */
+   {
+      enum pipe_format rgba32[4] = {
+         PIPE_FORMAT_R32G32B32A32_FLOAT,
+         PIPE_FORMAT_R32G32B32A32_FLOAT,
+         PIPE_FORMAT_R32G32B32A32_FLOAT,
+         PIPE_FORMAT_R32G32B32A32_FLOAT,
+      };
+      for (unsigned n = 2; n <= 4; ++n) {
+         struct agx_tilebuffer_layout tib = {
+            .sample_size_B = (uint8_t)(16 * n),
+            .nr_samples = 1,
+            .tile_size = 16 * 16,
+         };
+         for (unsigned i = 0; i < n; ++i) {
+            tib.logical_format[i] = rgba32[i];
+            tib._offset_B[i] = (uint8_t)(16 * i);
+         }
+         EXPECT_EQ(agx_g17p_classify_mrt(&tib), AGX_G17P_MRT_RGBA32);
+         EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&tib));
+      }
+
+      struct agx_tilebuffer_layout quad = {
+         .sample_size_B = 16,
+         .nr_samples = 1,
+         .tile_size = 32 * 32,
+      };
+      for (unsigned i = 0; i < 4; ++i) {
+         quad.logical_format[i] = PIPE_FORMAT_R32_FLOAT;
+         quad._offset_B[i] = (uint8_t)(4 * i);
+      }
+      EXPECT_EQ(agx_g17p_classify_mrt(&quad), AGX_G17P_MRT_R32_QUAD);
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&quad));
+   }
+
+   /* WBOIT and R11G11B10 pair (including sparse placement). */
+   {
+      struct agx_tilebuffer_layout wboit = {
+         .sample_size_B = 16,
+         .nr_samples = 1,
+         .tile_size = 32 * 32,
+      };
+      wboit.logical_format[2] = PIPE_FORMAT_R16G16B16A16_FLOAT;
+      wboit._offset_B[2] = 0;
+      wboit.logical_format[6] = PIPE_FORMAT_R8_UNORM;
+      wboit._offset_B[6] = 8;
+      EXPECT_EQ(agx_g17p_classify_mrt(&wboit), AGX_G17P_MRT_WBOIT);
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&wboit));
+
+      struct agx_tilebuffer_layout r11 = {
+         .sample_size_B = 8,
+         .nr_samples = 1,
+         .tile_size = 32 * 32,
+      };
+      r11.logical_format[0] = PIPE_FORMAT_R11G11B10_FLOAT;
+      r11._offset_B[0] = 0;
+      r11.logical_format[3] = PIPE_FORMAT_R11G11B10_FLOAT;
+      r11._offset_B[3] = 4;
+      EXPECT_EQ(agx_g17p_classify_mrt(&r11), AGX_G17P_MRT_R11G11B10);
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&r11));
+   }
+
+   /* Mixed MRT (2..8 RTs, 1x and MSAA 2x/4x, sparse, and rejection cases). */
+   {
+      enum pipe_format mixed_fmts[AGX_MAX_RENDER_TARGETS] = {
+         PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R11G11B10_FLOAT,
+         PIPE_FORMAT_R16G16_FLOAT,
+         PIPE_FORMAT_R32_FLOAT,
+         PIPE_FORMAT_R8G8_UNORM,
+         PIPE_FORMAT_R8_UNORM,
+         PIPE_FORMAT_R10G10B10A2_UNORM,
+      };
+      struct agx_tilebuffer_layout tib8 =
+         agx_build_tilebuffer_layout(mixed_fmts, 8, 1, false);
+      EXPECT_EQ(agx_g17p_classify_mrt(&tib8), AGX_G17P_MRT_MIXED);
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&tib8));
+
+      struct agx_tilebuffer_layout ms4 =
+         agx_build_tilebuffer_layout(mixed_fmts, 2, 4, false);
+      EXPECT_EQ(agx_g17p_classify_mrt(&ms4), AGX_G17P_MRT_MIXED);
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&ms4));
+
+      /* Overlapping byte ranges must be rejected by mixed-MRT classification. */
+      struct agx_tilebuffer_layout overlap = tib8;
+      overlap._offset_B[1] = overlap._offset_B[0];
+      EXPECT_EQ(agx_g17p_classify_mrt(&overlap), AGX_G17P_MRT_NONE);
+
+      /* Spilled attachment must be rejected. */
+      struct agx_tilebuffer_layout spilled = tib8;
+      spilled.spilled[4] = true;
+      EXPECT_EQ(agx_g17p_classify_mrt(&spilled), AGX_G17P_MRT_NONE);
+      EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&spilled));
+   }
 }

@@ -25,6 +25,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 
 #include "hk_build_interface.h"
+#include "agx3c_legacy_scale.h"
 #include "../../libagx/agx3c_as_metadata.h"
 
 TYPE(uvec3, 4);
@@ -51,16 +52,6 @@ finite(float x)
    return !isnan(x) && !isinf(x);
 }
 float
-origin_down(float x)
-{
-   uint bits = floatBitsToUint(x);
-   uint upper_bits = bits >> 16;
-   if ((bits & 0x80000000u) != 0 && (bits & 65535u) != 0)
-      ++upper_bits;
-   return uintBitsToFloat(upper_bits << 16);
-}
-
-float
 step(uint exponent)
 {
    return uintBitsToFloat(exponent << 23);
@@ -84,6 +75,13 @@ fit_root(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
        * Compare in world coordinates to avoid a divide in the retry. */
       while (e < 255u && extent > 127.0 * step(e))
          ++e;
+      /* The extent can round down onto that boundary, with the top grid
+       * line below the maximum. The next step always has room for it. */
+      if (e < 255u) {
+         precise float top = base[a] + 127.0 * step(e);
+         if (top < hi[a])
+            ++e;
+      }
       if (e == 255u)
          return false;
       exponent[a] = e;
@@ -145,12 +143,6 @@ store96(uint64_t address, uvec3 value)
    DEREF(REF(uvec3)(address)) = value;
 }
 
-void
-store128(uint64_t address, uvec4 value)
-{
-   DEREF(REF(uvec4)(address)) = value;
-}
-
 uvec3
 quantize_vertex(vec3 value, vec3 base, vec3 inv_step)
 {
@@ -179,7 +171,8 @@ quantize_vertex(vec3 value, vec3 base, vec3 inv_step)
  * exponent. Clears `ok` when the bounds do not fit. */
 uint64_t
 root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
-          vec3 base, uvec3 exponent, vec3 lo, vec3 hi, inout bool ok)
+          uint aabb_kind, vec3 base, uvec3 exponent, vec3 lo, vec3 hi,
+          inout bool ok)
 {
    bool leaf = kind == HK_AGX3_NODE_LEAF, instances = kind == HK_AGX3_NODE_INSTANCES;
    bool aabbs = kind == HK_AGX3_NODE_AABBS;
@@ -187,20 +180,12 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
    uint word = 0u;
    uint high = 0u;
    /* Word0 bits 5..7 select record stride (class 5 = 64B triangle, class 7 =
-    * 128B instance, class 4 = 48B AABB). A triangle leaf adds its QTB block
-    * capacity in bits 1..4, and its records follow the blocks. An AABB leaf
-    * has no blocks: capacity 0, records packed from the child slot.
-    *
-    * AABB leaves leave bit 0 clear. Measured on M5 (G17S) with Metal-compiled
-    * intersection functions: 0x80 returns the right record with 1, 2, 5 and
-    * 100 AABBs when the ray starts in the structure, and with 1 and 5 behind
-    * an instance. 0x81 hits behind an instance, but misses every AABB when
-    * the ray starts in the structure. A nonzero capacity (0x82, or the AABB
-    * count) fails in both places. An October 2026 test with 0x80 saw
-    * record 0 for every lane; it ran a different set of intersection
-    * programs, and which difference mattered is not known. */
+    * 128B instance, class 4 = 48B AABB). AABB leaves leave bit 0
+    * clear: AGX3D (G18G / M6) skips 0x81 leaves, and on M5 (G17S) an
+    * intersection function compiled by Metal misses every AABB of a 0x81
+    * leaf when the ray starts in the structure. */
    if (t == 0)
-      word = (instances ? 0xe1u : aabbs ? 0x80u : 0xa0u) |
+      word = (instances ? 0xe1u : aabbs ? aabb_kind : 0xa0u) |
              (leaf ? capacity << 1 : 0u) | (exponent.x << 8);
    else if (t <= 3)
       word = floatBitsToUint(base[t - 1u]) >> 16;
@@ -224,8 +209,9 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
          word |= (t << 16) | (1u << 20);
       for (uint a = 0; a < 3; ++a) {
          float s = step(exponent[a]);
-         uint qlo = uint(clamp(floor((lo[a] - base[a]) / s), 0.0, 127.0));
-         uint qhi = uint(clamp(ceil((hi[a] - base[a]) / s), 0.0, 127.0));
+         float inv_s = m5_root_inv_step(exponent[a]);
+         uint qlo = uint(clamp(floor((lo[a] - base[a]) * inv_s), 0.0, 127.0));
+         uint qhi = uint(clamp(ceil((hi[a] - base[a]) * inv_s), 0.0, 127.0));
          precise float rlo = base[a] + float(qlo) * s;
          precise float rhi = base[a] + float(qhi) * s;
          while (rlo > lo[a] && qlo > 0u) {
@@ -339,7 +325,9 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
     * 128-byte instance record. */
    store128(record + 96ul, uvec4(custom_and_mask & 0xffffffu, index,
                                  relative.x, relative.y));
-   store128(record + 112ul, uvec4(0u));
+   /* The SBT word again, inline: any-hit and closest-hit dispatch read it for
+    * every candidate and hit, without following the transform offset. */
+   store128(record + 112ul, uvec4(sbt, 0u, 0u, 0u));
    /* The transform, then the instance's SBT word at 48 and the application's
     * reference at LIBAGX_M5_AS_TRANSFORM_REFERENCE_B (56). */
    uint64_t transform_address = output_bvh + transform;
@@ -380,6 +368,7 @@ main()
    args.counts = 0ul;
    args.leaf_bound = 0u;
    args.box_offsets = batch.box_offsets;
+   args.flags = batch.flags;
    uint jobs = DEREF(INDEX(uint32_t, batch.bases, lo + 1)) - first;
    uint id = w - first;
 #else
@@ -535,11 +524,12 @@ main()
    vec3 base, qbase = vec3(0);
    uvec3 exponent, qexp = uvec3(0);
    uint64_t my_root = 0ul;
+   uint aabb_kind = 0x80u;
    if (live && loaded_bad == 0u) {
       bool ok = fit_root(node_lo, node_hi, base, exponent);
       if (ok)
          my_root = root_word(lane, count, kind, type0, DEREF(job).child_slot,
-                             base, exponent, my_lo, my_hi, ok);
+                             aabb_kind, base, exponent, my_lo, my_hi, ok);
       if (leaf && lane < count) {
          /* A QTB block that does not fit fails the node even when its root
           * does not. */

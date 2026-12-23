@@ -13,8 +13,13 @@
  * framebuffer, so the scissor and viewport are the framebuffer rounded up to
  * whole tiles. ISR2 record DISPATCH marks such a pipeline: the worker pairs
  * the tile program with a vertex program that covers the viewport with a
- * triangle (v1) or a strip (v2). The driver draws it with every depth, stencil
- * and culling test off, then restores the application's dynamic state. The
+ * triangle (v1) or a strip (v2). In a multisampled pass, which takes the
+ * triangle alone, the function still runs once for each pixel and names the
+ * samples it reads and writes. In a layered pass it runs in every layer: the
+ * draw has an instance for each, which the vertex program puts there (DISPATCH
+ * flag 4), and the function reads its layer from special register 12, as the
+ * driver's own background programs do. The driver draws it with every depth,
+ * stencil and culling test off, then restores the application's dynamic state. The
  * thread grid must be the pass's tile (one fragment per pixel); a tile
  * function with threadgroup memory or barriers runs as a compute kernel
  * between two passes instead (form TC, hk_isim_render.h).

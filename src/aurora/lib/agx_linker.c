@@ -52,7 +52,10 @@ agx_fs_epilog_apply_device_policy(enum agx_chip chip,
     * unless the program is empty: see agx_fs_epilog_drop_empty_preserve().
     */
    key->preserve_zero_mask = g17p || agx_chip_hal300_path(chip);
-   key->sample_loop_mrt = agx_chip_is_agx3d(chip) && key->nr_samples > 1;
+   /* A tile load returns one value however many samples its mask names, so a
+    * preserving load/store pair for the whole pixel gives every covered sample
+    * the colour of one. Go sample by sample wherever a colour is preserved. */
+   key->sample_loop_mrt = key->preserve_zero_mask && key->nr_samples > 1;
    /* G18G: both AGX3 tile interfaces move packed bytes. The RGB transfer
     * function belongs around blending; alpha remains linear. R11G11B10 is
     * explicitly packed into one raw tile word, with a matching R32_UINT store
@@ -544,6 +547,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    unsigned nr_gprs = 0, scratch_size = 0, agx3_spectpr_scratch_size = 0;
    unsigned staging_halfs = 0;
    unsigned colour_classes = 0;
+   bool interlock = false;
    bool staging_known = true;
    bool reads_tib = false, writes_sample_mask = false,
         disable_tri_merging = false, tag_write_disable = true;
@@ -585,7 +589,15 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
           ~BITFIELD_MASK(AGX3_G17P_MAX_COLOUR_PARTITIONS))
          return false;
       colour_classes |= part->info.agx3_colour_link.colour_classes;
+      interlock |= part->info.agx3_colour_link.interlock;
    }
+
+   /* The state loader releases every class pair the program does not name
+    * before the program starts. An interlock waits for pair 0, which would no
+    * longer hold back later fragments, so name it beside the colour
+    * partitions. Zero (no colour store) already keeps pair 0. */
+   if (interlock && colour_classes)
+      colour_classes |= BITFIELD_BIT(0);
 
    if (colour_fused)
       size = sizeof(fused_colour);
@@ -607,6 +619,21 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
        staging_known && !linked->g17p_compiler_d_valid) {
       linked->g17p_compiler_d_valid = true;
       linked->g17p_compiler_d = staging_halfs * 2;
+   }
+
+   /* Validate fragment coefficient binding counts before allocating an
+    * executable BO so malformed parts fail closed without touching memory. */
+   if (fragment) {
+      const struct agx_varyings_fs *main_vary = &main->info.varyings.fs;
+      const struct agx_varyings_fs *prolog_vary =
+         prolog ? &prolog->info.varyings.fs : NULL;
+      if (main_vary->nr_bindings > ARRAY_SIZE(linked->cf.bindings) ||
+          (prolog_vary &&
+           prolog_vary->nr_bindings >
+              ARRAY_SIZE(linked->cf.bindings) - main_vary->nr_bindings)) {
+         fprintf(stderr, "agx_fast_link: coefficient bindings overflow the list\n");
+         return false;
+      }
    }
 
    const bool container = agx3_uses_code_container(dev);
@@ -664,7 +691,9 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    if (prolog) {
       part_offset[0] = offset;
       size_t sz = prolog->info.main_size;
-      memcpy(linked_map + offset, prolog->binary, sz);
+      const uint8_t *prolog_code =
+         (const uint8_t *)prolog->binary + prolog->info.main_offset;
+      memcpy(linked_map + offset, prolog_code, sz);
       if (agx_chip_native_agx3(dev->chip) && fragment &&
           !agx3_fltnorm_relocate_start(linked_map + offset, sz,
                                        prolog->info.agx3_fltnorm_start, offset))
@@ -832,6 +861,27 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
 
    agx_bo_assert_range(linked->bo, code_offset, alloc_size);
 
+   if (fragment) {
+      /* Merge the CF binding lists from the prolog to handle cull distance
+       * before packing USC_SHADER so loads_varyings reflects the merged list. */
+      memcpy(&linked->cf, &main->info.varyings.fs,
+             sizeof(struct agx_varyings_fs));
+
+      const struct agx_varyings_fs *prolog_vary =
+         prolog ? &prolog->info.varyings.fs : NULL;
+
+      if (prolog_vary && prolog_vary->nr_bindings) {
+         assert(!prolog_vary->reads_z);
+         linked->cf.nr_cf = MAX2(linked->cf.nr_cf, prolog_vary->nr_cf);
+
+         memcpy(linked->cf.bindings + linked->cf.nr_bindings,
+                prolog_vary->bindings,
+                sizeof(struct agx_cf_binding) * prolog_vary->nr_bindings);
+
+         linked->cf.nr_bindings += prolog_vary->nr_bindings;
+      }
+   }
+
    agx_pack(&linked->shader, USC_SHADER, cfg) {
       cfg.code = agx_usc_addr(dev, linked->bo->va->addr + linked->entry_offset);
       cfg.unk_2 = fragment ? 2 : 3;
@@ -890,35 +940,6 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
             cfg.pass_type = AGX_PASS_TYPE_OPAQUE;
       }
 
-      /* Merge the CF binding lists from the prolog to handle cull distance */
-      memcpy(&linked->cf, &main->info.varyings.fs,
-             sizeof(struct agx_varyings_fs));
-
-      struct agx_varyings_fs *prolog_vary =
-         prolog ? &prolog->info.varyings.fs : NULL;
-
-      /* The number of coefficient registers bounds both lists for parts the
-       * compiler built; refuse, in every build, parts that break that. */
-      if (linked->cf.nr_bindings > ARRAY_SIZE(linked->cf.bindings) ||
-          (prolog_vary &&
-           prolog_vary->nr_bindings >
-              ARRAY_SIZE(linked->cf.bindings) - linked->cf.nr_bindings))
-         goto invalid_bindings;
-
-      if (prolog_vary && prolog_vary->nr_bindings) {
-         assert(!prolog_vary->reads_z);
-         linked->cf.nr_cf = MAX2(linked->cf.nr_cf, prolog_vary->nr_cf);
-
-         memcpy(linked->cf.bindings + linked->cf.nr_bindings,
-                prolog_vary->bindings,
-                sizeof(struct agx_cf_binding) * prolog_vary->nr_bindings);
-
-         linked->cf.nr_bindings += prolog_vary->nr_bindings;
-      }
-
-      linked->cf.reads_barycentrics &=
-         agx_chip_output_select_barycentrics(dev->chip);
-
       agx_pack(&linked->osel, OUTPUT_SELECT, cfg) {
          cfg.varyings = linked->cf.nr_bindings > 0;
          cfg.frag_coord_z = linked->cf.reads_z;
@@ -939,12 +960,6 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
 
 invalid_start_marker:
    fprintf(stderr, "agx_fast_link: invalid G17P part-start FLTNORM marker\n");
-   agx_bo_unreference(dev, linked->bo);
-   linked->bo = NULL;
-   return false;
-
-invalid_bindings:
-   fprintf(stderr, "agx_fast_link: coefficient bindings overflow the list\n");
    agx_bo_unreference(dev, linked->bo);
    linked->bo = NULL;
    return false;

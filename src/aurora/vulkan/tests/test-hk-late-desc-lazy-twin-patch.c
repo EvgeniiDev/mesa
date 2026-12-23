@@ -22,6 +22,17 @@
  *  5. Edge cases: alias_host_wait (vkCmdWaitEvents) eager full patch,
  *     hk_cs_merge_cdm_until() CDM patch-site relocation, and
  *     hk_api_shader_destroy() refcount safety (zero UAF).
+ *  6. A patched graphics program loads what the recorded one did, into the
+ *     same uniforms: the ray query block of vertex and fragment shaders with
+ *     Gen1 native ray queries, the texture and sampler heap pointers, and the
+ *     draw parameters. The uniforms of the epilog, the table of spilled render
+ *     targets and the blend constants, follow those of the twin instead, which
+ *     can have more than the recorded shader.
+ *  7. A vertex shader with ray queries that needs all twenty uniform ranges
+ *     of a launch records and patches.
+ *  8. A patched compute launch with Gen1 native ray queries loads the ray query
+ *     block that was uploaded for it, whether it was recorded by a direct or an
+ *     indirect dispatch or as a trace-rays template.
  */
 
 #undef NDEBUG
@@ -30,6 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "aurora/compiler/agx3_compute_program.h"
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx3_compute_program_core.h"
 #include "aurora/lib/agx_device.h"
@@ -41,6 +53,7 @@
 #include "aurora/vulkan/hk_descriptor_set_layout.h"
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_entrypoints.h"
+#include "aurora/vulkan/hk_image_view.h"
 #include "aurora/vulkan/hk_instance.h"
 #include "aurora/vulkan/hk_nir_lower_image_view_min_lod.h"
 #include "aurora/vulkan/hk_physical_device.h"
@@ -131,6 +144,134 @@ __wrap_hk_device_ensure_geometry_heap(struct hk_device *dev)
 {
    (void)dev;
    return VK_SUCCESS;
+}
+
+/* What the last generated vertex [0] and fragment [1] programs load. */
+static struct captured_ranges {
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   size_t count;
+   bool independent;
+} captured[2];
+
+bool __real_hk_agx3_g17p_graphics_program_template_generate(
+   enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program);
+bool __wrap_hk_agx3_g17p_graphics_program_template_generate(
+   enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program);
+
+bool __real_hk_agx3_g17g_basic_graphics_program_generate(
+   enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct hk_agx3_g17p_graphics_program *program);
+bool __wrap_hk_agx3_g17g_basic_graphics_program_generate(
+   enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct hk_agx3_g17p_graphics_program *program);
+bool __real_hk_agx3_g18g_graphics_program_template_generate(
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program);
+bool __wrap_hk_agx3_g18g_graphics_program_template_generate(
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program);
+
+static void
+capture_ranges(const struct hk_agx3_g17p_graphics_program_desc *desc)
+{
+   struct captured_ranges *c = &captured[desc->fragment];
+   CHECK(desc->uniform_range_count <= ARRAY_SIZE(c->ranges));
+   c->count = desc->uniform_range_count;
+   c->independent = desc->patchable;
+   memcpy(c->ranges, desc->uniform_ranges, c->count * sizeof(c->ranges[0]));
+}
+
+bool
+__wrap_hk_agx3_g17p_graphics_program_template_generate(
+   enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program)
+{
+   capture_ranges(desc);
+   return __real_hk_agx3_g17p_graphics_program_template_generate(chip, desc,
+                                                                 program);
+}
+
+/* G18G records its programs with the template and patches in twins' programs
+ * with the basic generator. */
+bool
+__wrap_hk_agx3_g17g_basic_graphics_program_generate(
+   enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct hk_agx3_g17p_graphics_program *program)
+{
+   capture_ranges(desc);
+   return __real_hk_agx3_g17g_basic_graphics_program_generate(chip, desc,
+                                                              program);
+}
+
+bool
+__wrap_hk_agx3_g18g_graphics_program_template_generate(
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program)
+{
+   capture_ranges(desc);
+   return __real_hk_agx3_g18g_graphics_program_template_generate(desc, program);
+}
+
+/* The ray query blocks that compute launches uploaded, and what the compute
+ * programs generated since the last reset load. */
+static struct {
+   struct agx3_ioto_uniform_range blocks[8];
+   unsigned block_count;
+   struct captured_ranges programs[8];
+   unsigned program_count;
+} captured_compute;
+
+static_assert(ARRAY_SIZE(captured_compute.programs[0].ranges) >=
+                 HK_G17P_COMPUTE_MAX_RANGES,
+              "a compute program's ranges fit");
+
+bool __real_agx3_g17p_compute_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_compute_program_desc *desc,
+   struct agx3_g17p_compute_program *program);
+bool __wrap_agx3_g17p_compute_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_compute_program_desc *desc,
+   struct agx3_g17p_compute_program *program);
+bool __real_hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd,
+                                          uint32_t *context,
+                                          unsigned context_words, bool profile,
+                                          bool candidates,
+                                          struct agx3_ioto_uniform_range *range);
+bool __wrap_hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd,
+                                          uint32_t *context,
+                                          unsigned context_words, bool profile,
+                                          bool candidates,
+                                          struct agx3_ioto_uniform_range *range);
+
+bool
+__wrap_agx3_g17p_compute_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_compute_program_desc *desc,
+   struct agx3_g17p_compute_program *program)
+{
+   if (captured_compute.program_count < ARRAY_SIZE(captured_compute.programs)) {
+      struct captured_ranges *c =
+         &captured_compute.programs[captured_compute.program_count++];
+      CHECK(desc->uniform_range_count <= ARRAY_SIZE(c->ranges));
+      c->count = desc->uniform_range_count;
+      c->independent = desc->patchable;
+      memcpy(c->ranges, desc->uniform_ranges, c->count * sizeof(c->ranges[0]));
+   }
+   return __real_agx3_g17p_compute_program_generate(chip, desc, program);
+}
+
+bool
+__wrap_hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd,
+                                     uint32_t *context, unsigned context_words,
+                                     bool profile, bool candidates,
+                                     struct agx3_ioto_uniform_range *range)
+{
+   if (!__real_hk_gen1_upload_rq_uniforms_ex(cmd, context, context_words,
+                                             profile, candidates, range))
+      return false;
+   if (captured_compute.block_count < ARRAY_SIZE(captured_compute.blocks))
+      captured_compute.blocks[captured_compute.block_count++] = *range;
+   return true;
 }
 
 static struct hk_descriptor_set_layout *
@@ -353,6 +494,10 @@ fixture_init(struct patch_fixture *f, enum agx_chip chip)
                                      DRM_ASAHI_FEATURE_RENDER_RESOURCES |
                                      DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
    }
+   if (agx_chip_is_agx3d(chip)) {
+      f->pdev.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES |
+                                     DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
+   }
    if (agx_chip_native_g15(chip))
       f->pdev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    f->pdev.vk.properties.subgroupSize = 32;
@@ -432,6 +577,7 @@ fixture_init(struct patch_fixture *f, enum agx_chip chip)
    util_dynarray_init(&f->cmd.sparse_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_bos, NULL);
+   util_dynarray_init(&f->cmd.lazy_twin_minmax_uab_sets, NULL);
 
    f->ioto_bo = alloc_fake_bo(&f->dev.dev, 64 * 1024, AGX_BO_LOW_VA);
    f->main_bo = alloc_fake_bo(&f->dev.dev, 64 * 1024, AGX_BO_LOW_VA);
@@ -495,6 +641,7 @@ fixture_finish(struct patch_fixture *f)
    hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
    util_dynarray_fini(&f->cmd.lazy_twin_sites);
    util_dynarray_fini(&f->cmd.lazy_twin_bos);
+   util_dynarray_fini(&f->cmd.lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.sparse_sites);
    util_dynarray_fini(&f->cmd.large_bos);
@@ -580,8 +727,43 @@ test_compute_end_to_end(enum agx_chip chip)
       agx_workgroup(cs_s->b.info.workgroup_size[0],
                     cs_s->b.info.workgroup_size[1],
                     cs_s->b.info.workgroup_size[2]);
+   struct agx_ptr g18_ind_tmpl = {0};
    if (agx_chip_g17_m5(chip)) {
       hk_dispatch_m5_native(&f->cmd, &f->cs, cs_s, ind, wg);
+   } else if (agx_chip_is_agx3d(chip)) {
+      /* Standalone fixture has no precompiled libagx_g18_indirect_launch
+       * helper; seed a 48-byte G18G indirect template (matching
+       * hk_g18_emit_indirect_launch()) and register its INDIRECT site. */
+      g18_ind_tmpl = hk_pool_alloc(&f->cmd, 48, 16);
+      CHECK(g18_ind_tmpl.cpu != NULL);
+      memcpy(g18_ind_tmpl.cpu, f->cs.start, 40);
+      uint32_t w0 = 0;
+      memcpy(&w0, g18_ind_tmpl.cpu, sizeof(w0));
+      w0 = util_cpu_to_le32(util_le32_to_cpu(w0) | UINT32_C(0x10000000));
+      memcpy(g18_ind_tmpl.cpu, &w0, sizeof(w0));
+      struct hk_lazy_twin_site ind_site = {
+         .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT,
+         .ref = cs_api->lazy_twin_ref,
+         .cs = &f->cs,
+         .record = g18_ind_tmpl.cpu,
+         .needs_border = cs_api->border_source != NULL,
+         .needs_minmax = cs_api->minmax_source != NULL,
+         .lod_bias_trigger_mask = cs_api->lod_bias_source ? cs_api->lod_bias_trigger_mask : 0,
+         .needs_long_texel = cs_api->long_texel_source != NULL,
+         .min_lod_unemulated_mask =
+            cs_api->min_lod_source
+               ? (cs_api->min_lod_candidate_mask &
+                  ~cs_api->min_lod_emulated_mask)
+               : 0,
+         .root_gpu = f->cmd.state.cs.descriptors.uploaded_root.gpu,
+         .root_cpu = f->cmd.state.cs.descriptors.uploaded_root.cpu,
+         .root_size = f->cmd.state.cs.descriptors.uploaded_root_size,
+         .comp = {
+            .local_size = {wg.x, wg.y, wg.z},
+            .cdm_mode = (uint8_t)ind.mode,
+         },
+      };
+      hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &ind_site);
    } else if (agx_chip_native_agx3(chip)) {
       hk_dispatch_g17p_native(&f->cmd, &f->cs, cs_s, ind, wg);
    } else {
@@ -695,6 +877,14 @@ test_compute_end_to_end(enum agx_chip chip)
    CHECK(resolved && resolved->border_emulating && resolved->min_lod_emulating);
    CHECK(hk_only_variant(resolved)->b.info.stats.instrs == eager_instrs);
 
+   if (agx_chip_is_agx3d(chip)) {
+      CHECK(f->cs.g18_compute_resources.version == 2);
+      CHECK(f->cs.g18_compute_resources.registers_16 >=
+            hk_only_variant(resolved)->only_linked->b.nr_gprs);
+      CHECK((f->cs.g18_compute_resources.flags & ((1u << 0) | (1u << 3))) ==
+            ((1u << 0) | (1u << 3)));
+   }
+
    fprintf(stderr,
            "chip %u CS late-desc lazy twin: fast=%u eager=%u (-%u instrs), "
            "patched 3 CDM sites OK\n",
@@ -801,9 +991,9 @@ test_graphics_vs_fs_patching(enum agx_chip chip)
    struct agx_tilebuffer_layout tib =
       agx_build_tilebuffer_layout(&rt0_fmt, 1, 1, false);
    struct hk_lazy_twin_site fs_site = {
-      .kind = agx_chip_is_agx2(chip)   ? HK_LAZY_TWIN_SITE_LEGACY_PPP_FS
-            : agx_chip_g17_m5(chip)    ? HK_LAZY_TWIN_SITE_HAL300_PPP_FS
-                                       : HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
+      .kind = agx_chip_is_agx2(chip)     ? HK_LAZY_TWIN_SITE_LEGACY_PPP_FS
+            : agx_chip_hal300_path(chip) ? HK_LAZY_TWIN_SITE_HAL300_PPP_FS
+                                         : HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
       .ref = fs_api->lazy_twin_ref,
       .cs = &f->gfx_cs,
       .record = fs_rec,
@@ -863,12 +1053,18 @@ test_graphics_vs_fs_patching(enum agx_chip chip)
    if (agx_chip_is_agx2(chip)) {
       CHECK(memcmp(vs_before, vs_rec, 8) != 0);
       CHECK(memcmp(fs_before, fs_rec, 8) != 0);
-   } else if (agx_chip_g17_m5(chip)) {
+   } else if (agx_chip_hal300_path(chip)) {
       CHECK(memcmp(vs_before, vs_rec, AGX_VDM_STATE_UPDATE_LENGTH) != 0);
       /* HAL300 PPP: bytes 0..11 untouched, bytes 12..23 (staging + pair)
        * patched cleanly. */
       CHECK(memcmp(fs_before, fs_rec, 12) == 0);
       CHECK(memcmp(fs_before + 12, fs_rec + 12, 12) != 0);
+      if (agx_chip_is_agx3d(chip)) {
+         CHECK(f->gfx_cs.g18_render_resources.version == 1u);
+         CHECK((f->gfx_cs.g18_render_resources.flags & 3u) == 3u);
+         CHECK(f->gfx_cs.g18_render_resources.vertex_registers_16 > 0);
+         CHECK(f->gfx_cs.g18_render_resources.fragment_registers_16 > 0);
+      }
    } else {
       CHECK(memcmp(vs_before, vs_rec, AGX_VDM_STATE_UPDATE_LENGTH) != 0);
       CHECK(memcmp(fs_before, fs_rec, 28) != 0);
@@ -1947,7 +2143,7 @@ test_agx3_fs_lazy_twin_site_fresh_root_after_rebind(enum agx_chip chip,
    /* Find the active FS launch slot. */
    struct hk_g17p_launch *fs_launch = NULL;
    for (unsigned s = 0; s < ARRAY_SIZE(gfx->g17p_launch[1]); ++s) {
-      if (gfx->g17p_launch_valid_mask[1] & BITFIELD_BIT(s)) {
+      if (hk_g17p_launch_slot_valid(gfx, 1, s)) {
          fs_launch = &gfx->g17p_launch[1][s];
          break;
       }
@@ -2037,6 +2233,823 @@ test_agx3_fs_lazy_twin_site_fresh_root_after_rebind(enum agx_chip chip,
 
    hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
    hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+/* The output store that the shader ends with. */
+static nir_intrinsic_instr *
+final_store(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_instr *last = nir_block_last_instr(nir_impl_last_block(impl));
+   CHECK(last && last->type == nir_instr_type_intrinsic);
+   nir_intrinsic_instr *store = nir_instr_as_intrinsic(last);
+   CHECK(store->intrinsic == nir_intrinsic_store_deref);
+   return store;
+}
+
+/* Trace a ray and add the hit distance to the shader's output. */
+static nir_shader *
+add_ray_query(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_intrinsic_instr *store = final_store(nir);
+   nir->info.ray_queries = 1;
+
+   nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
+   nir_variable *q = nir_local_variable_create(impl, glsl_uint_type(), "rq");
+   q->data.ray_query = true;
+   nir_def *rq = &nir_build_deref_var(&b, q)->def;
+   nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x100000000ull),
+                     nir_imm_int(&b, 0), nir_imm_int(&b, 0xff),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                     nir_imm_float(&b, 0.001f),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                     nir_imm_float(&b, 100.0f));
+   nir_push_loop(&b);
+   nir_push_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, NULL);
+   nir_def *hit = nir_rq_load(
+      &b, 1, 32, rq, .committed = true,
+      .ray_query_value = nir_ray_query_value_intersection_t);
+   nir_src_rewrite(&store->src[1], nir_fadd(&b, store->src[1].ssa, hit));
+   return nir;
+}
+
+static void
+enable_gen1_ray_queries(struct patch_fixture *f)
+{
+   f->dev.gen1_native_rq = true;
+   f->dev.gen1_rq_instances = true;
+   f->dev.gen1_rq_candidates = true;
+   f->dev.gen1_native_fragment_rq = true;
+   f->dev.gen1_native_graphics_rq = true;
+   f->dev.gen1_rq_state = alloc_fake_bo(&f->dev.dev, 4096, 0);
+   f->dev.gen1_rq_compact_state = alloc_fake_bo(&f->dev.dev, 4096, 0);
+   f->dev.gen1_rq_code = alloc_fake_bo(&f->dev.dev, 4096, 0);
+   f->dev.gen1_rq_ift = alloc_fake_bo(&f->dev.dev, 4096, 0);
+   f->dev.gen1_as_table_pages.va = alloc_fake_bo(&f->dev.dev, 4096, 0)->va;
+}
+
+static const struct agx3_ioto_uniform_range *
+find_range(const struct captured_ranges *c, uint64_t address)
+{
+   for (unsigned i = 0; i < c->count; ++i) {
+      if (c->ranges[i].address == address)
+         return &c->ranges[i];
+   }
+   return NULL;
+}
+
+static void
+check_disjoint_ranges(const struct captured_ranges *c)
+{
+   for (unsigned i = 0; i < c->count; ++i) {
+      const struct agx3_ioto_uniform_range *a = &c->ranges[i];
+      for (unsigned j = 0; j < i; ++j) {
+         const struct agx3_ioto_uniform_range *b = &c->ranges[j];
+         CHECK(a->start_halfs + a->size_halfs <= b->start_halfs ||
+               b->start_halfs + b->size_halfs <= a->start_halfs);
+      }
+   }
+}
+
+/* The twin's program must load `address` into the uniforms that the recorded
+ * program loaded it into, and no range may overwrite another. */
+static void
+check_twin_loads(const struct captured_ranges *recorded,
+                 const struct captured_ranges *twin, const char *name,
+                 uint64_t address)
+{
+   const struct agx3_ioto_uniform_range *r = find_range(recorded, address);
+   const struct agx3_ioto_uniform_range *t = find_range(twin, address);
+   CHECK(r);
+   if (!t) {
+      fprintf(stderr, "FAIL: the twin does not load the %s\n", name);
+      abort();
+   }
+   if (t->start_halfs != r->start_halfs || t->size_halfs != r->size_halfs) {
+      fprintf(stderr,
+              "FAIL: the twin loads the %s into halves %u+%u, not %u+%u\n",
+              name, t->start_halfs, t->size_halfs, r->start_halfs,
+              r->size_halfs);
+      abort();
+   }
+   check_disjoint_ranges(twin);
+}
+
+/* Draw with late-bound descriptors and ray queries in both stages, then need
+ * the emulating twins at submit. */
+static void
+test_agx3_ray_query_twin_uniforms(enum agx_chip chip)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+   enable_gen1_ray_queries(f);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    add_ray_query(build_sampled_2d_vertex_shader()), 1, layouts);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT,
+                    add_ray_query(build_sampled_2d_fragment_shader()), 1,
+                    layouts);
+   CHECK(vs_api->late_desc_lazy_twin && vs_api->border_source);
+   CHECK(fs_api->late_desc_lazy_twin && fs_api->border_source);
+
+   struct hk_shader *hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs = hk_fs_variant(fs_api, 1);
+   CHECK(hw_vs->info.agx3_gen1_fragment_rq);
+   CHECK(fs->info.agx3_gen1_fragment_rq);
+   struct hk_fast_link_key_vs vs_key = {.prolog = {.hw = true}};
+   struct hk_fast_link_key_fs fs_key = make_rgba8_fs_link_key(fs);
+   struct hk_linked_shader *linked_vs =
+      hk_get_fast_linked(&f->dev, hw_vs, &vs_key);
+   struct hk_linked_shader *linked_fs =
+      hk_get_fast_linked(&f->dev, fs, &fs_key);
+   CHECK(linked_vs && linked_fs);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   enum pipe_format rt0_fmt = PIPE_FORMAT_R8G8B8A8_UNORM;
+   gfx->render.tilebuffer = agx_build_tilebuffer_layout(&rt0_fmt, 1, 1, false);
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   gfx->linked[MESA_SHADER_VERTEX] = linked_vs;
+   gfx->linked[MESA_SHADER_FRAGMENT] = linked_fs;
+   gfx->fast_link_vs.key = vs_key;
+   gfx->fast_link_vs.valid = true;
+   gfx->fast_link_fs.key = fs_key;
+   gfx->fast_link_fs.valid = true;
+   gfx->draw_params = UINT64_C(0x73000000);
+   gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
+   gfx->descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&gfx->descriptors);
+   gfx->root =
+      hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(&gfx->descriptors);
+
+   memset(captured, 0, sizeof(captured));
+   CHECK(hk_upload_usc_words(&f->cmd, hw_vs, linked_vs) != 0);
+   CHECK(hk_upload_usc_words(&f->cmd, fs, linked_fs) != 0);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   const struct captured_ranges recorded_vs = captured[0];
+   const struct captured_ranges recorded_fs = captured[1];
+
+   uint8_t vs_rec[AGX_VDM_STATE_UPDATE_LENGTH] = {0};
+   uint8_t fs_rec[32] = {0};
+   const struct hk_g17p_vdm_update_key vdm_key = {
+      .draw_path = AGX_VDM_STATE_UPDATE_DRAW_DIRECT_NONINDEXED,
+      .rasterization_enabled = true,
+      .ordinary = true,
+      .selector_valid = true,
+   };
+   const struct agx_ppp_hal200_fragment_fields fs_fields = {
+      .stage_program = f->dev.dev.shader_base + 0x10000,
+   };
+   hk_cmd_note_vs_lazy_twin_site(&f->cmd, &f->gfx_cs,
+                                 HK_LAZY_TWIN_SITE_AGX3_VDM_VS, vs_rec,
+                                 &vdm_key);
+   hk_cmd_note_fs_lazy_twin_site(&f->cmd, &f->gfx_cs,
+                                 HK_LAZY_TWIN_SITE_HAL200_PPP_FS, fs_rec,
+                                 &fs_fields);
+
+   memset(captured, 0, sizeof(captured));
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   const uint32_t main_offset = f->cmd.uploader.main.offset;
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   /* Submission must not allocate from the command buffer's own pool. */
+   CHECK(f->cmd.uploader.main.offset == main_offset);
+
+   const uint64_t heaps = f->dev.rodata.indexed_heap_pointers;
+   /* Each stage has a block of its own, in halves 0..167. */
+   const struct agx3_ioto_uniform_range *vs_rq = &recorded_vs.ranges[0];
+   const struct agx3_ioto_uniform_range *fs_rq = &recorded_fs.ranges[0];
+   CHECK(vs_rq->start_halfs == 0 && vs_rq->size_halfs == 168);
+   CHECK(fs_rq->start_halfs == 0 && fs_rq->size_halfs == 168);
+   CHECK(vs_rq->address != fs_rq->address);
+   check_twin_loads(&recorded_vs, &captured[0], "vertex ray query block",
+                    vs_rq->address);
+   check_twin_loads(&recorded_fs, &captured[1], "fragment ray query block",
+                    fs_rq->address);
+   check_twin_loads(&recorded_vs, &captured[0], "vertex heap pointers", heaps);
+   check_twin_loads(&recorded_fs, &captured[1], "fragment heap pointers",
+                    heaps);
+   check_twin_loads(&recorded_vs, &captured[0], "draw parameters",
+                    gfx->draw_params);
+   fprintf(stderr, "chip %u graphics ray query uniforms survive the twin patch "
+                   "OK\n", chip);
+
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+/* Stands in for the device's grid helper, which hk_init_g17p_grid_helper()
+ * builds: it writes the launch geometry of an indirect dispatch. */
+static struct hk_api_shader *
+compile_grid_helper(struct hk_device *dev)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "grid helper");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *geometry = nir_load_global(
+      &b, 1, 64,
+      nir_iadd_imm(&b, nir_load_root_agx(&b),
+                   hk_root_descriptor_offset(cs.grid_helper_geometry_addr)),
+      .align_mul = 8);
+   nir_store_global(&b, nir_imm_ivec3(&b, 32, 1, 1), geometry, .align_mul = 4);
+   return compile_stage(dev, MESA_SHADER_COMPUTE, b.shader, 0, NULL);
+}
+
+/* Record every kind of compute launch that can have a lazy twin, from a shader
+ * with late-bound descriptors and a ray query, then need the emulating twin at
+ * submit. The traversal reads its context and the table of acceleration
+ * structures from the ray query block, so each new program must load the block
+ * of the launch it replaces. */
+static void
+test_agx3_compute_ray_query_twin_uniforms(enum agx_chip chip)
+{
+   enum { DIRECT, DIRECT_AGAIN, TRACE_RAYS, INDIRECT, SITES };
+   static const char *const names[SITES] = {
+      [DIRECT] = "direct dispatch",
+      [DIRECT_AGAIN] = "second direct dispatch",
+      [TRACE_RAYS] = "trace-rays template",
+      [INDIRECT] = "indirect dispatch",
+   };
+
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+   enable_gen1_ray_queries(f);
+   f->dev.g17p_grid_helper = compile_grid_helper(&f->dev);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+   struct hk_api_shader *api = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      add_ray_query(build_sampled_2d_compute_shader()), 1, layouts);
+   CHECK(api->late_desc_lazy_twin && api->border_source);
+   struct hk_shader *s = hk_only_variant(api);
+   CHECK(s->b.info.uses_ray_traversal);
+
+   f->cmd.state.cs.shader = api;
+   f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+   f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+
+   memset(&captured_compute, 0, sizeof(captured_compute));
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f->cmd);
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(captured_compute.program_count == 1);
+   const struct captured_ranges recorded = captured_compute.programs[0];
+   hk_CmdDispatchBase(cb, 0, 0, 0, 8, 1, 1);
+
+   uint8_t capture[AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE] = {0};
+   f->cmd.m5_rt_capture = capture;
+   hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+   f->cmd.m5_rt_capture = NULL;
+   CHECK(f->cmd.m5_rt_captured);
+
+   const struct agx_grid indirect = {
+      .mode = AGX_CDM_MODE_INDIRECT_GLOBAL,
+      .ptr = UINT64_C(0x76000000),
+   };
+   hk_dispatch_g17p_native(&f->cmd, &f->cs, s, indirect,
+                           agx_workgroup(s->b.info.workgroup_size[0],
+                                         s->b.info.workgroup_size[1],
+                                         s->b.info.workgroup_size[2]));
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+
+   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == SITES);
+   CHECK(captured_compute.block_count == SITES);
+   const struct agx3_ioto_uniform_range *blocks = captured_compute.blocks;
+   uint64_t recorded_va[SITES];
+   for (unsigned i = 0; i < SITES; ++i) {
+      CHECK(sites[i].kind == (i == INDIRECT
+                                 ? HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT
+                                 : HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT));
+      CHECK(blocks[i].start_halfs == 0 && blocks[i].size_halfs == 168);
+      for (unsigned j = 0; j < i; ++j)
+         CHECK(blocks[i].address != blocks[j].address);
+      recorded_va[i] = decode_agx3_cdm_program_va(sites[i].record);
+   }
+
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   /* Compiling the twin also builds launch templates for it, without a ray
+    * query block. Get that done before capturing what the patch builds. */
+   CHECK(hk_resolve_emulation_twin(&f->dev, api, false) != api);
+   captured_compute.program_count = 0;
+   const uint32_t main_offset = f->cmd.uploader.main.offset;
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   /* Submission must not allocate from the command buffer's own pool. */
+   CHECK(f->cmd.uploader.main.offset == main_offset);
+   CHECK(captured_compute.block_count == SITES);
+   CHECK(captured_compute.program_count == SITES);
+
+   const uint64_t heaps = f->dev.rodata.indexed_heap_pointers;
+   for (unsigned i = 0; i < SITES; ++i) {
+      CHECK(decode_agx3_cdm_program_va(sites[i].record) != recorded_va[i]);
+      const struct captured_ranges *twin = &captured_compute.programs[i];
+      const struct agx3_ioto_uniform_range *block =
+         find_range(twin, blocks[i].address);
+      if (!block || block->start_halfs != blocks[i].start_halfs ||
+          block->size_halfs != blocks[i].size_halfs) {
+         fprintf(stderr,
+                 "FAIL: chip %u: the twin of the %s does not load its ray "
+                 "query block\n",
+                 chip, names[i]);
+         abort();
+      }
+      check_twin_loads(&recorded, twin, "compute heap pointers", heaps);
+   }
+   check_twin_loads(&recorded, &captured_compute.programs[DIRECT],
+                    "compute ray query block", blocks[DIRECT].address);
+   fprintf(stderr, "chip %u compute ray query uniforms survive the twin patch "
+                   "OK\n", chip);
+
+   hk_api_shader_destroy(&f->dev.vk, &api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &f->dev.g17p_grid_helper->vk,
+                         &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+/* Write the shader's colour to `count` render targets. */
+static void
+broadcast_colour(nir_shader *nir, unsigned count)
+{
+   nir_def *colour = final_store(nir)->src[1].ssa;
+   nir_builder b =
+      nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+   for (unsigned rt = 1; rt < count; ++rt) {
+      nir_variable *out =
+         nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "col");
+      out->data.location = FRAG_RESULT_DATA0 + rt;
+      nir_store_var(&b, out, colour, 0xf);
+   }
+}
+
+/* Give the main shader constants in uniforms. M5 refuses an inline program that
+ * puts constants in uniforms the main shader does not have. One that writes
+ * spilled targets would, unless the main shader has constants of its own: then
+ * it uses only those. */
+static nir_shader *
+use_uniform_constants(nir_shader *nir)
+{
+   nir_intrinsic_instr *store = final_store(nir);
+   nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
+   nir_def *colour = store->src[1].ssa;
+   for (unsigned i = 0; i < 4; ++i)
+      colour = nir_fadd_imm(&b, nir_fmul_imm(&b, colour, 0.7f), 0.3f);
+   nir_src_rewrite(&store->src[1], colour);
+   return nir;
+}
+
+/* The tilebuffer layout that a pass with RGBA32F targets gets. */
+static struct agx_tilebuffer_layout
+rgba32f_tilebuffer(enum agx_chip chip, unsigned count, unsigned samples)
+{
+   enum pipe_format formats[HK_MAX_RTS];
+   for (unsigned rt = 0; rt < ARRAY_SIZE(formats); ++rt)
+      formats[rt] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+
+   if (agx_chip_is_agx3d(chip)) {
+      return agx_build_tilebuffer_layout_resident(formats, count, samples,
+                                                  false, 48, 98304, 2048, 0);
+   }
+   if (agx_chip_hal300_path(chip)) {
+      return agx_build_tilebuffer_layout_resident(
+         formats, count, samples, false, AGX_MAX_RENDER_TARGETS * 16, 65536,
+         2048, 0);
+   }
+   return agx_build_tilebuffer_layout_with_limits_resident(
+      formats, count, samples, false, AGX_G17P_MAX_BYTES_PER_SAMPLE,
+      AGX_NATIVE_TILE_BUFFER_BYTES, 2048, 0);
+}
+
+enum epilog_uniforms {
+   /* The blend constants alone. */
+   EPILOG_BLEND_CONSTANTS,
+   /* The table of spilled render targets, and the blend constants. */
+   EPILOG_SPILL_TABLE,
+   /* The table in a program that has its epilog inline, as M5 needs for eight
+    * shaded samples of six targets. It takes halves 8..11, which every fragment
+    * shader leaves free. */
+   EPILOG_INLINE_SPILL_TABLE,
+};
+
+/* The program must load `address`, which only its epilog reads, into uniforms
+ * that its main shader does not have. */
+static void
+check_epilog_uniforms(enum agx_chip chip, const struct hk_shader *fs,
+                      const struct captured_ranges *loads, const char *name,
+                      uint64_t address, unsigned size_halfs)
+{
+   const struct agx_shader_info *info = &fs->b.info;
+   const bool in_gap = fs->info.fs.m5_inline_sample_shading;
+   const struct agx3_ioto_uniform_range *r = find_range(loads, address);
+   CHECK(r && r->size_halfs == size_halfs);
+   /* What the main shader reads is not recorded on M5 and later, so there the
+    * size of its uniforms alone has to do. */
+   CHECK(info->agx3_uniform_halfs_valid || agx_chip_hal300_path(chip));
+   /* Halves 8..11 are free only if the root pointer follows them. */
+   CHECK(!in_gap || fs->info.agx3_root_uniform == AGX_ABI_FUNI_ROOT);
+
+   unsigned read = 0;
+   for (unsigned half = r->start_halfs; half < r->start_halfs + size_halfs;
+        ++half)
+      read += (info->agx3_uniform_halfs[half / 64] >> (half % 64)) & 1;
+
+   if ((in_gap ? r->start_halfs != 8 : r->start_halfs < info->push_count) ||
+       read) {
+      fprintf(stderr,
+              "FAIL: chip %u: the %s in halves %u..%u overlap the uniforms "
+              "0..%u of the main shader, known to read %u of them\n",
+              chip, name, r->start_halfs, r->start_halfs + size_halfs - 1,
+              info->push_count - 1, read);
+      abort();
+   }
+   check_disjoint_ranges(loads);
+}
+
+/* Draw a late-bound texture to RGBA32F targets with an epilog that has uniforms
+ * of its own, then need the emulating twin at submit. */
+static void
+test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
+{
+   const bool inline_samples = mode == EPILOG_INLINE_SPILL_TABLE;
+   const bool spills = mode != EPILOG_BLEND_CONSTANTS;
+   const unsigned rt_count = inline_samples ? 6 : spills ? 8 : 1;
+   /* M5 and later spill eight such targets only if they are multisampled. */
+   const unsigned samples = inline_samples                          ? 8
+                            : spills && agx_chip_hal300_path(chip) ? 4
+                                                                    : 1;
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    build_sampled_2d_vertex_shader(), 1, layouts);
+   nir_shader *fs_nir = build_sampled_2d_fragment_shader();
+   if (inline_samples)
+      use_uniform_constants(fs_nir)->info.fs.uses_sample_shading = true;
+   broadcast_colour(fs_nir, rt_count);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
+   CHECK(fs_api->late_desc_lazy_twin && fs_api->border_source);
+   CHECK(hk_fs_build_sample_variant(&f->dev, fs_api, samples) == VK_SUCCESS);
+   struct hk_shader *fs = hk_fs_variant(fs_api, samples);
+   CHECK(fs->info.fs.m5_inline_sample_shading == inline_samples);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &f->cmd.vk.dynamic_graphics_state;
+   struct hk_image_view *rt = calloc(1, sizeof(*rt));
+   CHECK(rt);
+   rt->planes[0].emrt_pbe_valid = true;
+   rt->planes[0].emrt_read_heap_index = 1;
+   gfx->render.tilebuffer = rgba32f_tilebuffer(chip, rt_count, samples);
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.color_att_count = rt_count;
+   gfx->render.active_color_mask = BITFIELD_MASK(rt_count);
+   gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
+   CHECK(agx_tilebuffer_spills(&gfx->render.tilebuffer) == spills);
+   dyn->ms.rasterization_samples = samples;
+   dyn->ms.sample_mask = BITFIELD_MASK(samples);
+   dyn->cb.attachment_count = rt_count;
+   dyn->cb.color_write_enables = BITFIELD_MASK(rt_count);
+   for (unsigned i = 0; i < ARRAY_SIZE(dyn->cal.color_map); ++i)
+      dyn->cal.color_map[i] = i < rt_count ? i : MESA_VK_ATTACHMENT_UNUSED;
+   for (unsigned i = 0; i < rt_count; ++i) {
+      gfx->render.color_att[i].iview = rt;
+      gfx->render.color_att[i].vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
+      dyn->cb.attachments[i] = (struct vk_color_blend_attachment_state){
+         /* An inline epilog has no blend constants. */
+         .blend_enable = !inline_samples,
+         .src_color_blend_factor = inline_samples
+                                      ? VK_BLEND_FACTOR_ONE
+                                      : VK_BLEND_FACTOR_CONSTANT_COLOR,
+         .src_alpha_blend_factor = inline_samples
+                                      ? VK_BLEND_FACTOR_ONE
+                                      : VK_BLEND_FACTOR_CONSTANT_ALPHA,
+         .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
+         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+         .color_blend_op = VK_BLEND_OP_ADD,
+         .alpha_blend_op = VK_BLEND_OP_ADD,
+         .write_mask = 0xf,
+      };
+   }
+
+   /* Record the fragment program as a draw does. */
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   struct hk_fast_link_key_fs fs_key;
+   CHECK(hk_fill_fast_link_key_fs(&f->cmd, fs,
+                                  &vs_api->variants[HK_VS_VARIANT_HW], &fs_key,
+                                  true));
+   CHECK(fs_key.epilog.native_spills == spills);
+   struct hk_linked_shader *linked_fs =
+      hk_get_fast_linked(&f->dev, fs, &fs_key);
+   CHECK(linked_fs);
+   gfx->linked[MESA_SHADER_FRAGMENT] = linked_fs;
+   gfx->fast_link_fs.key = fs_key;
+   gfx->fast_link_fs.valid = true;
+   gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
+   gfx->descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&gfx->descriptors);
+   gfx->root =
+      hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(&gfx->descriptors);
+
+   memset(captured, 0, sizeof(captured));
+   CHECK(hk_upload_usc_words(&f->cmd, fs, linked_fs) != 0);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   const struct captured_ranges recorded = captured[1];
+
+   uint8_t fs_rec[32] = {0};
+   const struct agx_ppp_hal200_fragment_fields fs_fields = {
+      .stage_program = f->dev.dev.shader_base + 0x10000,
+   };
+   hk_cmd_note_fs_lazy_twin_site(
+      &f->cmd, &f->gfx_cs,
+      agx_chip_hal300_path(chip) ? HK_LAZY_TWIN_SITE_HAL300_PPP_FS
+                                 : HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
+      fs_rec, &fs_fields);
+
+   memset(captured, 0, sizeof(captured));
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+
+   struct hk_api_shader *twin_api = hk_border_twin(&f->dev, fs_api);
+   CHECK(twin_api);
+   const struct hk_shader *twin = hk_fs_variant(twin_api, samples);
+   const uint64_t blend =
+      gfx->root + hk_root_descriptor_offset(draw.blend_constant);
+   const uint64_t table = gfx->g17p_spilled_rt_descs.pointer;
+   const uint64_t first = spills ? table : blend;
+   CHECK(find_range(&recorded, first) && find_range(&captured[1], first));
+   fprintf(stderr,
+           "chip %u, %u targets with %u samples: epilog uniforms from %u, "
+           "main shader 0..%u; twin from %u, main shader 0..%u\n",
+           chip, rt_count, samples, find_range(&recorded, first)->start_halfs,
+           fs->b.info.push_count - 1,
+           find_range(&captured[1], first)->start_halfs,
+           twin->b.info.push_count - 1);
+
+   check_twin_loads(&recorded, &captured[1], "fragment heap pointers",
+                    f->dev.rodata.indexed_heap_pointers);
+   if (spills) {
+      check_epilog_uniforms(chip, fs, &recorded, "spill table", table, 4);
+      check_epilog_uniforms(chip, twin, &captured[1], "spill table", table, 4);
+   }
+   if (!inline_samples) {
+      check_epilog_uniforms(chip, fs, &recorded, "blend constants", blend, 8);
+      check_epilog_uniforms(chip, twin, &captured[1], "blend constants", blend,
+                            8);
+   }
+
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(rt);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+/* A vertex shader that needs every uniform range a launch can have: the ray
+ * query block, an attribute's base and clamp, the first vertex, the draw ID,
+ * a texture, root data at a run time offset, constants that are no immediates,
+ * and all uniform DMA spans, each of a buffer that ends inside it. */
+static nir_shader *
+build_twenty_range_vertex_shader(void)
+{
+   nir_shader *nir = build_sampled_2d_vertex_shader();
+   nir_intrinsic_instr *store = final_store(nir);
+   nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
+
+   nir_variable *attr =
+      nir_variable_create(nir, nir_var_shader_in, glsl_vec4_type(), "attr");
+   attr->data.location = VERT_ATTRIB_GENERIC0;
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *push = nir_load_push_constant(
+      &b, 1, 32, nir_ishl_imm(&b, nir_iand_imm(&b, vid, 15), 2), .base = 0,
+      .range = 64);
+   nir_def *pos = nir_fadd(&b, store->src[1].ssa, nir_load_var(&b, attr));
+   pos = nir_ffma(&b, pos, nir_imm_vec4(&b, 1.2345f, 2.3456f, 3.4567f, 4.5678f),
+                  nir_vec4(&b, nir_u2f32(&b, nir_load_draw_id(&b)), push, push,
+                           push));
+
+   const nir_address_format fmt =
+      hk_ubo_addr_format(vk_robustness_disabled.uniform_buffers);
+   const unsigned comps = nir_address_format_num_components(fmt);
+   const unsigned bits = nir_address_format_bit_size(fmt);
+   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, comps, bits,
+         nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 1, .binding = i,
+            .desc_type = nir_descriptor_type_uniform_buffer),
+         .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_deref_instr *base = nir_build_deref_cast(
+         &b, desc, nir_var_mem_ubo, glsl_vec4_type(), 16);
+      for (unsigned v = 0; v < 3; ++v) {
+         pos = nir_fadd(&b, pos, nir_load_deref(
+            &b, nir_build_deref_ptr_as_array(&b, base, nir_imm_int(&b, v))));
+      }
+   }
+   nir_src_rewrite(&store->src[1], pos);
+   return add_ray_query(nir);
+}
+
+static struct hk_descriptor_set_layout *
+create_dynamic_ubo_layout(struct hk_physical_device *pdev, unsigned count)
+{
+   struct hk_descriptor_set_layout *layout =
+      calloc(1, sizeof(*layout) + count * sizeof(layout->binding[0]));
+   CHECK(layout);
+   vk_object_base_init(NULL, &layout->vk.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+   layout->descriptor_generation = agx_chip_descriptor_generation(pdev->dev.chip);
+   layout->binding_count = count;
+   layout->vk.dynamic_descriptor_count = count;
+   for (unsigned i = 0; i < count; ++i) {
+      layout->binding[i] = (struct hk_descriptor_set_binding_layout){
+         .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+         .array_size = 1,
+         .dynamic_buffer_index = i,
+      };
+   }
+   return layout;
+}
+
+#define SHORT_UBO_ADDRESS UINT64_C(0x76000000)
+
+/* Bind buffers of one vec4 with the given distance between them. */
+static void
+bind_short_ubos(struct patch_fixture *f, uint64_t distance)
+{
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+      gfx->descriptors.root.dynamic_buffers[i] = (struct hk_buffer_address){
+         .base_addr = SHORT_UBO_ADDRESS + i * distance,
+         .size = 16,
+      };
+   }
+   gfx->descriptors.dynamic_buffer_end = AGX3_UNIFORM_DMA_MAX_SPANS;
+   hk_root_mark_dirty(&gfx->descriptors);
+   gfx->root =
+      hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(&gfx->descriptors);
+}
+
+static void
+test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+   enable_gen1_ray_queries(f);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
+   struct hk_descriptor_set_layout *ubo_layout =
+      create_dynamic_ubo_layout(&f->pdev, AGX3_UNIFORM_DMA_MAX_SPANS);
+   struct vk_descriptor_set_layout *layouts[2] = {&late_layout->vk,
+                                                  &ubo_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    build_twenty_range_vertex_shader(), 2, layouts);
+   CHECK(vs_api->late_desc_lazy_twin && vs_api->border_source);
+   struct hk_shader *hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];
+   CHECK(hw_vs->info.agx3_gen1_fragment_rq);
+   CHECK(hw_vs->info.agx3_indexed_sampler_valid);
+   CHECK(hw_vs->b.info.rodata.size_16 != 0);
+   CHECK(hw_vs->b.info.agx3_uniform_dma_count == AGX3_UNIFORM_DMA_MAX_SPANS);
+   /* The budget counts the block and a hoisted preamble as one range. */
+   CHECK(!hw_vs->b.info.agx3_preamble_hoistable);
+
+   struct hk_fast_link_key_vs vs_key = {
+      .prolog = {
+         .attribs[0] = {.format = PIPE_FORMAT_R32G32B32A32_FLOAT, .stride = 16},
+         .hw = true,
+         .uniform_base = AGX_ABI_G17P_TEXTURE_POINTER_HALFS + 168,
+      },
+   };
+   BITSET_COPY(vs_key.prolog.component_mask,
+               hw_vs->info.vs.attrib_components_read);
+   struct hk_linked_shader *linked_vs =
+      hk_get_fast_linked(&f->dev, hw_vs, &vs_key);
+   CHECK(linked_vs);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->linked[MESA_SHADER_VERTEX] = linked_vs;
+   gfx->fast_link_vs.key = vs_key;
+   gfx->fast_link_vs.valid = true;
+   gfx->draw_params = UINT64_C(0x73000000);
+   gfx->draw_id_ptr = UINT64_C(0x74000000);
+   gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
+   gfx->descriptors.uab_sets_mask = BITFIELD_BIT(0);
+   bind_short_ubos(f, 0x400);
+
+   memset(captured, 0, sizeof(captured));
+   if (!hk_upload_usc_words(&f->cmd, hw_vs, linked_vs)) {
+      fprintf(stderr, "FAIL: a vertex program with 20 uniform ranges is "
+                      "refused\n");
+      abort();
+   }
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(captured[0].count == 20);
+   const struct captured_ranges recorded = captured[0];
+   const uint64_t root = gfx->root;
+
+   uint8_t vs_rec[AGX_VDM_STATE_UPDATE_LENGTH] = {0};
+   const struct hk_g17p_vdm_update_key vdm_key = {
+      .draw_path = AGX_VDM_STATE_UPDATE_DRAW_DIRECT_NONINDEXED,
+      .rasterization_enabled = true,
+      .ordinary = true,
+      .selector_valid = true,
+   };
+   hk_cmd_note_vs_lazy_twin_site(&f->cmd, &f->gfx_cs,
+                                 HK_LAZY_TWIN_SITE_AGX3_VDM_VS, vs_rec,
+                                 &vdm_key);
+
+   /* Buffers that keep moving against each other end up with a loader that
+    * has a base for each range. */
+   for (unsigned i = 1; i < 8 && !captured[0].independent; ++i) {
+      bind_short_ubos(f, 0x400 + 0x40 * i);
+      CHECK(hk_upload_usc_words(&f->cmd, hw_vs, linked_vs) != 0);
+      CHECK(captured[0].count == 20);
+   }
+   CHECK(captured[0].independent);
+
+   memset(captured, 0, sizeof(captured));
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   check_twin_loads(&recorded, &captured[0], "ray query block",
+                    recorded.ranges[0].address);
+   check_twin_loads(&recorded, &captured[0], "heap pointers",
+                    f->dev.rodata.indexed_heap_pointers);
+   check_twin_loads(&recorded, &captured[0], "attribute bases",
+                    root + hk_root_descriptor_offset(draw.attrib_base));
+   check_twin_loads(&recorded, &captured[0], "attribute clamps",
+                    root + hk_root_descriptor_offset(draw.attrib_clamps));
+   check_twin_loads(&recorded, &captured[0], "draw parameters",
+                    gfx->draw_params);
+   check_twin_loads(&recorded, &captured[0], "draw ID", gfx->draw_id_ptr);
+   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+      check_twin_loads(&recorded, &captured[0], "uniform buffers",
+                       SHORT_UBO_ADDRESS + i * 0x400);
+   }
+   /* With the zero tails of the buffers. */
+   CHECK(captured[0].count == 20);
+   fprintf(stderr, "chip %u ray query vertex program with 20 uniform ranges "
+                   "OK\n", chip);
+
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   free(ubo_layout);
    free(late_layout);
    fixture_finish(f);
    free(f);
@@ -2288,6 +3301,1049 @@ test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy(void)
    }
 }
 
+static nir_shader *
+build_plain_fullscreen_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "fs2cs plain vs");
+   b.shader->info.internal = false;
+
+   nir_variable *pos =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_variable *uv_out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec2_type(), "uv");
+   uv_out->data.location = VARYING_SLOT_VAR0;
+
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *x = nir_u2f32(&b, nir_ishl_imm(&b, nir_iand_imm(&b, vid, 1), 1));
+   nir_def *y = nir_u2f32(&b, nir_iand_imm(&b, vid, 2));
+   nir_def *p = nir_vec4(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, x, 2.0f), -1.0f),
+                         nir_fadd_imm(&b, nir_fmul_imm(&b, y, 2.0f), -1.0f),
+                         nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+   nir_store_var(&b, pos, p, 0xf);
+   nir_store_var(&b, uv_out, nir_vec2(&b, x, y), 0x3);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static nir_shader *
+build_fs2cs_sampled_and_tbuf_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs2cs late lazy fs");
+   b.shader->info.internal = false;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "fs_sampler");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *tbuf = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, GLSL_TYPE_UINT),
+      "fs_tbuf");
+   tbuf->data.descriptor_set = 0;
+   tbuf->data.binding = 1;
+
+   nir_variable *uv_in =
+      nir_variable_create(b.shader, nir_var_shader_in, glsl_vec2_type(), "uv");
+   uv_in->data.location = VARYING_SLOT_VAR0;
+   uv_in->data.interpolation = INTERP_MODE_SMOOTH;
+
+   nir_variable *out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "col");
+   out->data.location = FRAG_RESULT_DATA0;
+
+   nir_def *uv = nir_load_var(&b, uv_in);
+   nir_deref_instr *tex_deref = nir_build_deref_var(&b, tex);
+   nir_tex_instr *smp = nir_tex_instr_create(b.shader, 3);
+   smp->op = nir_texop_tex;
+   smp->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   smp->coord_components = 2;
+   smp->dest_type = nir_type_float32;
+   smp->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+   smp->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &tex_deref->def);
+   smp->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   nir_def_init(&smp->instr, &smp->def, 4, 32);
+   nir_builder_instr_insert(&b, &smp->instr);
+
+   nir_deref_instr *tbuf_deref = nir_build_deref_var(&b, tbuf);
+   nir_def *idx = nir_f2u32(&b, nir_channel(&b, uv, 0));
+   nir_tex_instr *txf = nir_tex_instr_create(b.shader, 2);
+   txf->op = nir_texop_txf;
+   txf->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   txf->coord_components = 1;
+   txf->dest_type = nir_type_uint32;
+   txf->src[0] =
+      nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tbuf_deref->def);
+   txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, idx);
+   nir_def_init(&txf->instr, &txf->def, 4, 32);
+   nir_builder_instr_insert(&b, &txf->instr);
+
+   nir_def *sum = nir_fadd(&b, &smp->def, nir_u2f32(&b, &txf->def));
+   nir_store_var(&b, out, sum, 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static struct hk_descriptor_set_layout *
+create_late_sampler_and_tbuf_layout(struct hk_physical_device *pdev)
+{
+   struct hk_descriptor_set_layout *layout = calloc(
+      1, sizeof(*layout) + 2 * sizeof(struct hk_descriptor_set_binding_layout));
+   CHECK(layout);
+   vk_object_base_init(NULL, &layout->vk.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+   uint32_t s_stride = 0, s_align = 0, t_stride = 0, t_align = 0;
+   hk_descriptor_stride_align_for_type(
+      pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NULL, &s_stride,
+      &s_align);
+   hk_descriptor_stride_align_for_type(
+      pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, &t_stride, &t_align);
+   CHECK(s_stride > 0 && t_stride > 0);
+   const uint32_t b1_off = ALIGN_POT(s_stride, MAX2(t_align, 1u));
+   const uint32_t total = b1_off + t_stride;
+   layout->vk.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+   layout->descriptor_generation = agx_chip_descriptor_generation(pdev->dev.chip);
+   layout->binding_count = 2;
+   layout->non_variable_descriptor_buffer_size = total;
+   layout->max_buffer_size = total;
+   layout->has_update_after_bind = true;
+
+   layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      .array_size = 1,
+      .offset = 0,
+      .stride = s_stride,
+   };
+   layout->binding[1] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      .flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      .array_size = 1,
+      .offset = b1_off,
+      .stride = t_stride,
+   };
+   return layout;
+}
+
+static void
+test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
+                                              enum hk_fs2cs_block_fmt block_fmt)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+   hk_fs2cs_cache_init(&f->dev);
+
+   struct hk_descriptor_set_layout *late_layout =
+      create_late_sampler_and_tbuf_layout(&f->pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.minmax_emulation, 0);
+   p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+   p_atomic_set(&f->pdev.long_texel_buffer, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+   /* Plain fullscreen VS (no lazy_twin_ref initially) + late-desc lazy-twin FS
+    * with border, min_lod, minmax, and long_texel sources. */
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX, build_plain_fullscreen_vs(), 1,
+                    layouts);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT,
+                    build_fs2cs_sampled_and_tbuf_fs(), 1, layouts);
+   CHECK(!vs_api->late_desc_lazy_twin && vs_api->lazy_twin_ref == NULL);
+   CHECK(fs_api->late_desc_lazy_twin && fs_api->lazy_twin_ref != NULL);
+   CHECK(fs_api->border_source != NULL);
+   CHECK(fs_api->min_lod_source != NULL);
+   CHECK(fs_api->long_texel_source != NULL);
+   CHECK(vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir != NULL);
+   CHECK(fs_api->variants[0].fs2cs_nir != NULL);
+
+   /* hk_fs2cs_get_bound_shaders() MUST admit the late-desc lazy-twin FS! */
+   hk_cmd_bind_graphics_shader(&f->cmd, MESA_SHADER_VERTEX, vs_api);
+   hk_cmd_bind_graphics_shader(&f->cmd, MESA_SHADER_FRAGMENT, fs_api);
+   struct hk_shader *vs_s = NULL, *fs_s = NULL;
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(vs_s == &vs_api->variants[HK_VS_VARIANT_HW] &&
+         fs_s == &fs_api->variants[0]);
+
+   /* Build FS2CS key, compile fast FS2CS compute shader, and emit an M5 CDM
+    * direct dispatch + HK_LAZY_TWIN_SITE_FS2CS. */
+   struct hk_fs2cs_key key = {0};
+   key.vs_id = vs_s->fs2cs_id;
+   key.fs_id = fs_s->fs2cs_id;
+   key.num_verts = 3;
+   key.topology = HK_FS2CS_TOPO_TRI_LIST;
+   key.rt_count = 1;
+   key.pbe_set = 1;
+   key.block_fmt = (uint8_t)block_fmt;
+   key.rts[0].base_type = HK_FS2CS_RT_FLOAT;
+   key.rts[0].clamp_mode =
+      block_fmt == HK_FS2CS_BLOCK_F16_4 ? HK_FS2CS_CLAMP_NONE
+                                        : HK_FS2CS_CLAMP_UNORM;
+   key.rts[0].write_mask = 0xf;
+   key.rts[0].fs_loc = 0;
+
+   struct hk_shader *fs2cs_cs =
+      hk_fs2cs_get_or_compile(&f->dev, vs_s, fs_s, &key, NULL);
+   CHECK(fs2cs_cs != NULL && fs2cs_cs->only_linked != NULL);
+   if (block_fmt != HK_FS2CS_BLOCK_NONE)
+      CHECK(fs2cs_cs->b.info.imageblock_stride ==
+            hk_fs2cs_block_fmt_stride_B(block_fmt));
+
+   struct agx_ptr root_alloc =
+      hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
+   CHECK(root_alloc.cpu && root_alloc.gpu);
+   struct hk_root_descriptor_table root_copy = {0};
+   root_copy.root_desc_addr = root_alloc.gpu;
+   root_copy.sets[0] = UINT64_C(0x75000000);
+   root_copy.sets[1] = UINT64_C(0x76000000);
+   root_copy.draw.geometry_params = UINT64_C(0x77000000);
+   memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
+
+   void *record = NULL;
+   const uint32_t tiles_x = 8, tiles_y = 8;
+   const uint32_t wg_sz = block_fmt != HK_FS2CS_BLOCK_NONE ? 16 : 8;
+   if (agx_chip_hal300_path(chip)) {
+      CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                 root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                 &record));
+   } else {
+      CHECK(hk_fs2cs_dispatch_g17p(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                   root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                   &record));
+   }
+   CHECK(record != NULL);
+
+   struct hk_lazy_twin_ref *vs_ref = hk_api_shader_get_lazy_twin_ref(vs_api);
+   struct hk_lazy_twin_ref *fs_ref = hk_api_shader_get_lazy_twin_ref(fs_api);
+   CHECK(vs_ref != NULL && fs_ref != NULL && vs_ref != fs_ref);
+
+   const uint32_t min_lod_mask =
+      fs_api->min_lod_candidate_mask & ~fs_api->min_lod_emulated_mask;
+   CHECK(min_lod_mask != 0);
+
+   struct hk_lazy_twin_site site = {
+      .kind = HK_LAZY_TWIN_SITE_FS2CS,
+      .cs = &f->cs,
+      .record = record,
+      .needs_border = fs_api->border_source != NULL,
+      .needs_minmax = fs_api->minmax_source != NULL,
+      .lod_bias_trigger_mask = fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
+      .needs_long_texel = fs_api->long_texel_source != NULL,
+      .min_lod_unemulated_mask = min_lod_mask,
+      .root_gpu = root_alloc.gpu,
+      .root_cpu = root_alloc.cpu,
+      .root_size = sizeof(root_copy),
+      .fs2cs = {
+         .vs_ref = vs_ref,
+         .fs_ref = fs_ref,
+         .key = key,
+         .global_size = {tiles_x * wg_sz, tiles_y * wg_sz, 1u},
+         .local_size = {wg_sz, wg_sz, 1u},
+         .fs_lod_bias_trigger_mask =
+            fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
+      },
+   };
+   hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == 1);
+   CHECK(f->cs.lazy_twin_sites == 1);
+   CHECK(f->cmd.lazy_twin_needs_border && f->cmd.lazy_twin_needs_long_texel);
+   CHECK((f->cmd.lazy_twin_min_lod_mask & min_lod_mask) == min_lod_mask);
+
+   uint8_t before[AGX3_CDM_DIRECT_LAUNCH_SIZE];
+   memcpy(before, record, sizeof(before));
+   const uint64_t va_before = decode_agx3_cdm_program_va(before);
+   CHECK(va_before != 0);
+
+   /* 1. Fast path: submitting before any emulation flag activates is a no-op. */
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   const uint32_t gen0 = p_atomic_read(&f->cmd.pack_gen);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
+   CHECK(f->cmd.lazy_twin_bos.size == 0);
+   CHECK(memcmp(before, record, sizeof(before)) == 0);
+
+   /* 2. Flip long_texel_buffer AFTER vkEndCommandBuffer(): patches FS2CS CDM
+    * dispatch to the long-texel promoted twin cleanly. */
+   p_atomic_set(&f->pdev.long_texel_buffer, 1);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel) == 1);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 0);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+   CHECK(f->cmd.lazy_twin_bos.size > 0);
+   uint8_t after_long[AGX3_CDM_DIRECT_LAUNCH_SIZE];
+   memcpy(after_long, record, sizeof(after_long));
+   const uint64_t va_long = decode_agx3_cdm_program_va(after_long);
+   CHECK(va_long != 0 && va_long != va_before);
+
+   /* Idempotent repeat submit. */
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+   CHECK(memcmp(after_long, record, sizeof(after_long)) == 0);
+
+   /* 3. Flip border_emulation + min_lod_emulation_mask later: upgrades the
+    * already-patched FS2CS site (exercising nir_tex_src_lod_bias_min_agx
+    * lowering in hk_nir_fs2cs.c end-to-end!). */
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, min_lod_mask);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
+   CHECK((p_atomic_read(&f->cmd.lazy_twin_patched_min_lod_mask) &
+          min_lod_mask) == min_lod_mask);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 2);
+   const uint64_t va_full = decode_agx3_cdm_program_va(record);
+   CHECK(va_full != 0 && va_full != va_long && va_full != va_before);
+
+   /* 4. Stream move/retarget helper updates HK_LAZY_TWIN_SITE_FS2CS too. */
+   uint8_t moved_buf[256] = {0};
+   struct hk_cs dst_cs = {0};
+   const size_t rec_off = (uint8_t *)record - (uint8_t *)f->cs.start;
+   memcpy(moved_buf, (uint8_t *)f->cs.start + rec_off, sizeof(before));
+   hk_cmd_buffer_move_lazy_twin_sites(&f->cmd, &f->cs, &dst_cs,
+                                      f->cs.start, f->cs.current,
+                                      moved_buf, rec_off);
+   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   CHECK(sites[0].cs == &dst_cs && sites[0].record == moved_buf);
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   hk_fs2cs_cache_finish(&f->dev);
+   fixture_finish(f);
+   free(f);
+}
+
+/* On G18G, agx_chip_direct_compute_uniform_dma() is true, so FS2CS must skip
+ * compute-bind-point DMA spans in hk_g17p_compute_uniform_ranges() and append
+ * each graphics-bind-point DMA span exactly once. */
+static void
+test_g18g_fs2cs_uniform_dma_no_duplicate(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G18G);
+   CHECK(agx_chip_direct_compute_uniform_dma(f->dev.dev.chip));
+
+   struct hk_shader shader = {0};
+   shader.info.stage = MESA_SHADER_COMPUTE;
+   shader.info.agx3_root_uniform = 0;
+   shader.b.info.agx3_uniform_dma_count = 1;
+   shader.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = 4, /* root + 4 -> descriptor set 0 */
+      .offset_B = 16,
+      .dest = 32,
+      .halfs = 8,
+   };
+
+   struct hk_root_descriptor_table root_copy = {0};
+   root_copy.root_desc_addr = UINT64_C(0x74000000);
+   root_copy.sets[0] = UINT64_C(0x77000000);
+   f->cmd.state.gfx.descriptors.root.sets[0] = UINT64_C(0x77000000);
+
+   const uint64_t compute_cases[2] = {0, UINT64_C(0x55000000)};
+   for (unsigned ci = 0; ci < 2; ++ci) {
+      f->cmd.state.cs.descriptors.root.sets[0] = compute_cases[ci];
+
+      struct agx3_ioto_uniform_range ranges[16];
+      size_t count = 0;
+      CHECK(hk_fs2cs_build_uniform_ranges(&f->cmd, &root_copy, &shader,
+                                          root_copy.root_desc_addr, 0, ranges,
+                                          ARRAY_SIZE(ranges), &count));
+
+      unsigned dma_matches = 0;
+      for (unsigned i = 0; i < count; ++i) {
+         if (ranges[i].start_halfs == 32) {
+            dma_matches++;
+            CHECK(ranges[i].size_halfs == 8);
+            CHECK(ranges[i].address == UINT64_C(0x77000010));
+         }
+      }
+      CHECK(dma_matches == 1);
+   }
+
+   fixture_finish(f);
+   free(f);
+}
+
+/* On G18G, consecutive independent FS2CS dispatches elide the preceding
+ * launch's trailing flags=5 CDM barrier, matching standalone G18G app
+ * dispatches (#3227) and M5 FS2CS. Clearing app_dispatch_end (barrier or
+ * overlapping attachment) or pinning the barrier (alias_pin) preserves it, and
+ * hitting HK_G18_BATCH_LAUNCHES seals the stream and disarms app_dispatch_end. */
+static void
+test_g18g_fs2cs_barrier_elision(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G18G);
+   CHECK(agx_chip_elide_app_dispatch_barrier(f->dev.dev.chip));
+
+   struct agx_bo *code_bo =
+      alloc_fake_bo(&f->dev.dev, 4096, AGX_BO_EXEC | AGX_BO_LOW_VA);
+   struct hk_linked_shader linked = {0};
+   linked.b.bo = code_bo;
+   linked.b.size = 64;
+   linked.b.nr_gprs = 16;
+
+   struct hk_shader shader = {0};
+   shader.info.stage = MESA_SHADER_COMPUTE;
+   shader.b.info.stage = MESA_SHADER_COMPUTE;
+   shader.b.info.agx3_staging_known = true;
+   shader.info.agx3_root_uniform = 0;
+   shader.only_linked = &linked;
+
+   struct agx_ptr root_alloc =
+      hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
+   CHECK(root_alloc.cpu && root_alloc.gpu);
+   struct hk_root_descriptor_table root_copy = {0};
+   root_copy.root_desc_addr = root_alloc.gpu;
+   memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
+
+   /* 1. First FS2CS dispatch emits launch + trailing flags=5 strong barrier and
+    *    arms app_dispatch_end. */
+   void *rec1 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec1));
+   CHECK(rec1 == f->cs.start);
+   uint8_t *after1 = (uint8_t *)f->cs.current;
+   const size_t one_len = (size_t)(after1 - (uint8_t *)f->cs.start);
+   CHECK(one_len > AGX3_CDM_BARRIER_SIZE);
+   CHECK(f->cs.strong_flush_end == after1);
+   CHECK(f->cs.app_dispatch_end == after1);
+   CHECK(f->cs.memory_flush_end == NULL);
+   CHECK(f->cs.stats.cmds == 1);
+
+   /* 2. Consecutive independent FS2CS dispatch rewinds the 4-byte trailing
+    *    barrier from dispatch 1 and re-arms app_dispatch_end. */
+   void *rec2 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec2));
+   CHECK(rec2 == after1 - AGX3_CDM_BARRIER_SIZE);
+   uint8_t *after2 = (uint8_t *)f->cs.current;
+   CHECK((size_t)(after2 - after1) == one_len - AGX3_CDM_BARRIER_SIZE);
+   CHECK(f->cs.strong_flush_end == after2);
+   CHECK(f->cs.app_dispatch_end == after2);
+   CHECK(f->cs.stats.cmds == 2);
+
+   /* 3. Disarming app_dispatch_end (as a barrier or overlapping FS2CS pass
+    *    does) keeps dispatch 2's trailing flags=5 barrier intact. */
+   f->cs.app_dispatch_end = NULL;
+   void *rec3 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec3));
+   CHECK(rec3 == after2);
+   uint8_t *after3 = (uint8_t *)f->cs.current;
+   CHECK((size_t)(after3 - after2) == one_len);
+   CHECK(f->cs.strong_flush_end == after3);
+   CHECK(f->cs.app_dispatch_end == after3);
+   CHECK(f->cs.stats.cmds == 3);
+
+   /* 4. Pinning the trailing barrier with alias_pin also preserves it. */
+   f->cs.alias_pin = after3;
+   void *rec4 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec4));
+   CHECK(rec4 == after3);
+   uint8_t *after4 = (uint8_t *)f->cs.current;
+   CHECK((size_t)(after4 - after3) == one_len);
+   CHECK(f->cs.strong_flush_end == after4);
+   CHECK(f->cs.app_dispatch_end == after4);
+   CHECK(f->cs.stats.cmds == 4);
+
+   /* 5. Reaching HK_G18_BATCH_LAUNCHES seals the stream, appends terminate,
+    *    and disarms app_dispatch_end. */
+   f->cs.stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+   void *rec5 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec5));
+   CHECK(rec5 == after4 - AGX3_CDM_BARRIER_SIZE);
+   CHECK(f->cs.g18_dispatch_sealed);
+   CHECK(f->cs.app_dispatch_end == NULL);
+   CHECK((uint8_t *)f->cs.current ==
+         (uint8_t *)f->cs.strong_flush_end + AGX3_CDM_STREAM_TERMINATE_SIZE);
+
+   fixture_finish(f);
+   free(f);
+}
+
+static void
+test_g18g_preamble_hoist_dispatch(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G18G);
+   f->dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION |
+                                 DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+
+   struct agx_bo *code_bo =
+      alloc_fake_bo(&f->dev.dev, 4096, AGX_BO_EXEC | AGX_BO_LOW_VA);
+   struct hk_linked_shader linked = {0};
+   linked.b.bo = code_bo;
+   linked.b.size = 64;
+   linked.b.nr_gprs = 16;
+
+   struct hk_shader preamble_cs = {0};
+   preamble_cs.info.stage = MESA_SHADER_COMPUTE;
+   preamble_cs.b.info.stage = MESA_SHADER_COMPUTE;
+   preamble_cs.b.info.agx3_staging_known = true;
+   preamble_cs.b.info.agx3_staging_halfs = 8;
+   preamble_cs.only_linked = &linked;
+
+   f->cmd.current_cs.pre_gfx = &f->cs;
+   const uint64_t root_va = UINT64_C(0x76000000);
+   const uint64_t out_va = UINT64_C(0x76001000);
+
+   /* 1. With visible completion, G18G emits a memory-scoped flags=5 strong
+    *    flush, marks pre_gfx_writes_preamble, and merges g18 resources. */
+   CHECK(hk_dispatch_preamble_cs(&f->cmd, &preamble_cs, root_va, out_va));
+   CHECK(f->cs.stats.cmds == 1);
+   CHECK(f->cs.strong_flush_end == f->cs.current);
+   CHECK(f->cs.memory_flush_end == f->cs.strong_flush_end);
+   CHECK(f->cs.pre_gfx_writes_preamble);
+   CHECK(f->cs.g18_compute_resources.version == 2);
+   CHECK(f->cs.g18_compute_resources.registers_16 == 16);
+   CHECK(f->cs.g18_compute_resources.staging_16 == 8);
+   CHECK(f->cs.g18_compute_resources.local_size[0] == 1 &&
+         f->cs.g18_compute_resources.local_size[1] == 1 &&
+         f->cs.g18_compute_resources.local_size[2] == 1);
+   CHECK(!f->cs.g18_dispatch_sealed);
+
+   /* 2. Without visible completion or alias scope, memory_flush_end stays NULL
+    *    while strong_flush_end still tracks the trailing barrier. */
+   f->dev.dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   CHECK(hk_dispatch_preamble_cs(&f->cmd, &preamble_cs, root_va, out_va));
+   CHECK(f->cs.stats.cmds == 2);
+   CHECK(f->cs.strong_flush_end == f->cs.current);
+   CHECK(f->cs.memory_flush_end == NULL);
+
+   /* 3. Scratch without DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES is refused. */
+   linked.b.scratch_size = 256;
+   f->dev.dev.params.features &= ~DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   CHECK(!hk_dispatch_preamble_cs(&f->cmd, &preamble_cs, root_va, out_va));
+   CHECK(f->cs.stats.cmds == 2);
+   linked.b.scratch_size = 0;
+   f->dev.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+
+   /* 4. Reaching HK_G18_BATCH_LAUNCHES seals the stream and appends terminate. */
+   f->cs.stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+   CHECK(hk_dispatch_preamble_cs(&f->cmd, &preamble_cs, root_va, out_va));
+   CHECK(f->cs.g18_dispatch_sealed);
+   CHECK((uint8_t *)f->cs.current ==
+         (uint8_t *)f->cs.strong_flush_end + AGX3_CDM_STREAM_TERMINATE_SIZE);
+
+   f->cmd.current_cs.pre_gfx = NULL;
+   fixture_finish(f);
+   free(f);
+}
+
+
+static nir_shader *
+build_sampled_2d_compute_shader_lod(bool dynamic_lod)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      dynamic_lod ? "lod bias dyn cs" : "lod bias zero cs");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "combined_sampler");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *uv = nir_fmul_imm(&b, nir_u2f32(&b, nir_vec2(&b, tid, tid)), 0.0625f);
+   nir_def *lod = dynamic_lod ? nir_fmul_imm(&b, nir_u2f32(&b, tid), 0.125f)
+                              : nir_imm_float(&b, 0.0f);
+   nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+   nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+   txl->op = nir_texop_txl;
+   txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txl->coord_components = 2;
+   txl->dest_type = nir_type_float32;
+   txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   nir_def_init(&txl->instr, &txl->def, 4, 32);
+   nir_builder_instr_insert(&b, &txl->instr);
+
+   nir_def *out_ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                             .base = 0, .range = 8);
+   nir_def *addr = nir_iadd(&b, out_ptr, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2));
+   nir_deref_instr *dst = nir_build_deref_cast_with_alignment(
+      &b, addr, nir_var_mem_global, glsl_uint_type(), 0, 4, 0);
+   nir_store_deref(&b, dst, nir_f2u32(&b, nir_channel(&b, &txl->def, 0)), 1);
+   return b.shader;
+}
+
+static nir_shader *
+build_fs2cs_sampled_vs_lod(bool dynamic_lod)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options,
+      dynamic_lod ? "fs2cs dyn lod vs" : "fs2cs zero lod vs");
+   b.shader->info.internal = false;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "vs_sampler");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *pos =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_variable *uv_out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec2_type(), "uv");
+   uv_out->data.location = VARYING_SLOT_VAR0;
+
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *x = nir_u2f32(&b, nir_ishl_imm(&b, nir_iand_imm(&b, vid, 1), 1));
+   nir_def *y = nir_u2f32(&b, nir_iand_imm(&b, vid, 2));
+   nir_def *uv = nir_vec2(&b, x, y);
+   nir_def *lod = dynamic_lod ? nir_fmul_imm(&b, nir_u2f32(&b, vid), 0.125f)
+                              : nir_imm_float(&b, 0.0f);
+   nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+   nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+   txl->op = nir_texop_txl;
+   txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txl->coord_components = 2;
+   txl->dest_type = nir_type_float32;
+   txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   nir_def_init(&txl->instr, &txl->def, 4, 32);
+   nir_builder_instr_insert(&b, &txl->instr);
+
+   nir_def *p = nir_vec4(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, x, 2.0f), -1.0f),
+                         nir_fadd_imm(&b, nir_fmul_imm(&b, y, 2.0f), -1.0f),
+                         nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+   nir_store_var(&b, pos, p, 0xf);
+   nir_store_var(&b, uv_out,
+                 nir_fadd(&b, uv, nir_channels(&b, &txl->def, 0x3)), 0x3);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static nir_shader *
+build_fs2cs_sampled_fs_lod(bool dynamic_lod)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options,
+      dynamic_lod ? "fs2cs dyn lod fs" : "fs2cs zero lod fs");
+   b.shader->info.internal = false;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "fs_sampler");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *uv_in =
+      nir_variable_create(b.shader, nir_var_shader_in, glsl_vec2_type(), "uv");
+   uv_in->data.location = VARYING_SLOT_VAR0;
+   uv_in->data.interpolation = INTERP_MODE_SMOOTH;
+
+   nir_variable *out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "col");
+   out->data.location = FRAG_RESULT_DATA0;
+
+   nir_def *uv = nir_load_var(&b, uv_in);
+   nir_def *lod = dynamic_lod ? nir_channel(&b, uv, 0) : nir_imm_float(&b, 0.0f);
+   nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+   nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+   txl->op = nir_texop_txl;
+   txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txl->coord_components = 2;
+   txl->dest_type = nir_type_float32;
+   txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   nir_def_init(&txl->instr, &txl->def, 4, 32);
+   nir_builder_instr_insert(&b, &txl->instr);
+
+   nir_store_var(&b, out, &txl->def, 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+/* Verify reusable command-buffer LOD-bias mask transitions across:
+ *   0 -> NONZERO_ONLY -> unchanged -> ALL|NONZERO_ONLY -> unchanged
+ * for:
+ *  1. Mixed compute CB (txl(0) + txl(dyn)): NONZERO_ONLY patches only txl(dyn),
+ *     ALL|NONZERO_ONLY patches only txl(0) and skips already-promoted txl(dyn).
+ *  2. txl(dyn)-only compute CB: NONZERO_ONLY -> ALL|NONZERO_ONLY allocates zero
+ *     new BOs, leaves pack_gen & record bytes untouched, and advances
+ *     lazy_twin_patched_lod_bias_mask so later submits stay on the fast path.
+ *  3. Mixed-trigger FS2CS site (VS txl(dyn), FS txl(0)): NONZERO_ONLY promotes
+ *     VS, ALL|NONZERO_ONLY still promotes FS (does not falsely skip).
+ *  4. FS-only txl(dyn) FS2CS site: NONZERO_ONLY -> ALL|NONZERO_ONLY skips
+ *     redundant re-patching cleanly. */
+static void
+test_agx3_lod_bias_reusable_cb_transitions(enum agx_chip chip)
+{
+   /* --- 1. Mixed compute CB: txl(0) + txl(dyn) --- */
+   {
+      struct patch_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, chip);
+      struct hk_descriptor_set_layout *late_layout =
+         create_late_sampler_layout(&f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+      struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+      p_atomic_set(&f->pdev.border_emulation, 0);
+      p_atomic_set(&f->pdev.minmax_emulation, 0);
+      p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+      p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+      struct hk_api_shader *cs_zero =
+         compile_stage(&f->dev, MESA_SHADER_COMPUTE,
+                       build_sampled_2d_compute_shader_lod(false), 1, layouts);
+      struct hk_api_shader *cs_dyn =
+         compile_stage(&f->dev, MESA_SHADER_COMPUTE,
+                       build_sampled_2d_compute_shader_lod(true), 1, layouts);
+      CHECK(cs_zero->lod_bias_source != NULL && !cs_zero->lod_bias_emulating);
+      CHECK(cs_dyn->lod_bias_source != NULL && !cs_dyn->lod_bias_emulating);
+      CHECK(cs_zero->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
+      CHECK(cs_dyn->lod_bias_trigger_mask ==
+            (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+
+      f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+      f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+      hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+
+      f->cmd.state.cs.shader = cs_zero;
+      hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+      f->cmd.state.cs.shader = cs_dyn;
+      hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+
+      CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                       struct hk_lazy_twin_site) == 2);
+      struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+      CHECK(sites[0].lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
+      CHECK(sites[1].lod_bias_trigger_mask ==
+            (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+
+      uint8_t before[2][40];
+      memcpy(before[0], sites[0].record, 40);
+      memcpy(before[1], sites[1].record, 40);
+
+      struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+      const uint32_t gen0 = p_atomic_read(&f->cmd.pack_gen);
+
+      /* State 0: no-op. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
+      CHECK(f->cmd.lazy_twin_bos.size == 0);
+      CHECK(memcmp(before[0], sites[0].record, 40) == 0);
+      CHECK(memcmp(before[1], sites[1].record, 40) == 0);
+
+      /* State 0 -> NONZERO_ONLY: only txl(dyn) patched; txl(0) untouched. */
+      p_atomic_set(&f->pdev.lod_bias_emulation, HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_lod_bias_mask) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(memcmp(before[0], sites[0].record, 40) == 0);
+      CHECK(decode_agx3_cdm_program_va(sites[1].record) !=
+            decode_agx3_cdm_program_va(before[1]));
+
+      struct hk_api_shader *dyn_twin_nz =
+         hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false);
+      CHECK(dyn_twin_nz && dyn_twin_nz != cs_dyn &&
+            dyn_twin_nz->lod_bias_emulating);
+
+      uint8_t after_nz[2][40];
+      memcpy(after_nz[0], sites[0].record, 40);
+      memcpy(after_nz[1], sites[1].record, 40);
+
+      /* Unchanged repeat submit at NONZERO_ONLY: no-op. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      CHECK(memcmp(after_nz[0], sites[0].record, 40) == 0);
+      CHECK(memcmp(after_nz[1], sites[1].record, 40) == 0);
+
+      /* NONZERO_ONLY -> ALL|NONZERO_ONLY: only txl(0) patched; txl(dyn) bytes
+       * remain bit-for-bit identical and cached twin pointer is unchanged. */
+      p_atomic_set(&f->pdev.lod_bias_emulation,
+                   HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 2);
+      CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_lod_bias_mask) ==
+            (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+      CHECK(decode_agx3_cdm_program_va(sites[0].record) !=
+            decode_agx3_cdm_program_va(before[0]));
+      CHECK(memcmp(after_nz[1], sites[1].record, 40) == 0);
+      CHECK(hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false) ==
+            dyn_twin_nz);
+
+      uint8_t after_all[2][40];
+      memcpy(after_all[0], sites[0].record, 40);
+      memcpy(after_all[1], sites[1].record, 40);
+
+      /* Unchanged repeat submit at ALL|NONZERO_ONLY: no-op. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 2);
+      CHECK(memcmp(after_all[0], sites[0].record, 40) == 0);
+      CHECK(memcmp(after_all[1], sites[1].record, 40) == 0);
+
+      hk_api_shader_destroy(&f->dev.vk, &cs_zero->vk, NULL);
+      hk_api_shader_destroy(&f->dev.vk, &cs_dyn->vk, NULL);
+      free(late_layout);
+      fixture_finish(f);
+      free(f);
+   }
+
+   /* --- 2. txl(dyn)-only compute CB: NONZERO_ONLY -> ALL is zero-work --- */
+   {
+      struct patch_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, chip);
+      struct hk_descriptor_set_layout *late_layout =
+         create_late_sampler_layout(&f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+      struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+      p_atomic_set(&f->pdev.border_emulation, 0);
+      p_atomic_set(&f->pdev.minmax_emulation, 0);
+      p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+      p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+      struct hk_api_shader *cs_dyn =
+         compile_stage(&f->dev, MESA_SHADER_COMPUTE,
+                       build_sampled_2d_compute_shader_lod(true), 1, layouts);
+      CHECK(cs_dyn->lod_bias_trigger_mask ==
+            (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+
+      f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+      f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+      hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+      f->cmd.state.cs.shader = cs_dyn;
+      hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+
+      struct hk_lazy_twin_site *site = f->cmd.lazy_twin_sites.data;
+      struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+      const uint32_t gen0 = p_atomic_read(&f->cmd.pack_gen);
+
+      p_atomic_set(&f->pdev.lod_bias_emulation, HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      const size_t bos_after_nz = f->cmd.lazy_twin_bos.size;
+      CHECK(bos_after_nz > 0);
+      uint8_t after_nz[40];
+      memcpy(after_nz, site->record, 40);
+
+      p_atomic_set(&f->pdev.lod_bias_emulation,
+                   HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      CHECK(f->cmd.lazy_twin_bos.size == bos_after_nz);
+      CHECK(memcmp(after_nz, site->record, 40) == 0);
+      CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_lod_bias_mask) ==
+            (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+
+      /* Subsequent submit takes the fast path with zero work. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      CHECK(f->cmd.lazy_twin_bos.size == bos_after_nz);
+      CHECK(memcmp(after_nz, site->record, 40) == 0);
+
+      hk_api_shader_destroy(&f->dev.vk, &cs_dyn->vk, NULL);
+      free(late_layout);
+      fixture_finish(f);
+      free(f);
+   }
+
+   /* --- 3 & 4. FS2CS reusable CB: mixed-trigger (VS dyn + FS zero) vs
+    *            FS-only dyn trigger --- */
+   for (unsigned mixed = 0; mixed < 2; ++mixed) {
+      struct patch_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, chip);
+      hk_fs2cs_cache_init(&f->dev);
+
+      struct hk_descriptor_set_layout *late_layout =
+         create_late_sampler_layout(&f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+      struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+      p_atomic_set(&f->pdev.border_emulation, 0);
+      p_atomic_set(&f->pdev.minmax_emulation, 0);
+      p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+      p_atomic_set(&f->pdev.long_texel_buffer, 0);
+      p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+      struct hk_api_shader *vs_api = compile_stage(
+         &f->dev, MESA_SHADER_VERTEX,
+         mixed ? build_fs2cs_sampled_vs_lod(true) : build_plain_fullscreen_vs(),
+         1, layouts);
+      struct hk_api_shader *fs_api = compile_stage(
+         &f->dev, MESA_SHADER_FRAGMENT,
+         build_fs2cs_sampled_fs_lod(!mixed), 1, layouts);
+      CHECK(vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir != NULL);
+      CHECK(fs_api->variants[0].fs2cs_nir != NULL);
+      if (mixed) {
+         CHECK(vs_api->lod_bias_trigger_mask ==
+               (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+         CHECK(fs_api->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
+      } else {
+         CHECK(vs_api->lod_bias_source == NULL);
+         CHECK(fs_api->lod_bias_trigger_mask ==
+               (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+      }
+
+      struct hk_shader *vs_s = &vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs_s = &fs_api->variants[0];
+      struct hk_fs2cs_key key = {0};
+      key.vs_id = vs_s->fs2cs_id;
+      key.fs_id = fs_s->fs2cs_id;
+      key.num_verts = 3;
+      key.topology = HK_FS2CS_TOPO_TRI_LIST;
+      key.rt_count = 1;
+      key.pbe_set = 1;
+      key.rts[0].base_type = HK_FS2CS_RT_FLOAT;
+      key.rts[0].clamp_mode = HK_FS2CS_CLAMP_UNORM;
+      key.rts[0].write_mask = 0xf;
+      key.rts[0].fs_loc = 0;
+
+      struct hk_shader *fs2cs_cs =
+         hk_fs2cs_get_or_compile(&f->dev, vs_s, fs_s, &key, NULL);
+      CHECK(fs2cs_cs != NULL && fs2cs_cs->only_linked != NULL);
+
+      struct agx_ptr root_alloc =
+         hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
+      CHECK(root_alloc.cpu && root_alloc.gpu);
+      struct hk_root_descriptor_table root_copy = {0};
+      root_copy.root_desc_addr = root_alloc.gpu;
+      root_copy.sets[0] = UINT64_C(0x75000000);
+      root_copy.sets[1] = UINT64_C(0x76000000);
+      memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
+
+      void *record = NULL;
+      if (agx_chip_hal300_path(chip)) {
+         CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                    root_alloc.gpu, 8, 8, 8, &record));
+      } else {
+         CHECK(hk_fs2cs_dispatch_g17p(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                      root_alloc.gpu, 8, 8, 8, &record));
+      }
+      CHECK(record != NULL);
+
+      const uint8_t vs_lb =
+         vs_api->lod_bias_source ? vs_api->lod_bias_trigger_mask : 0;
+      const uint8_t fs_lb =
+         fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0;
+      struct hk_lazy_twin_site site = {
+         .kind = HK_LAZY_TWIN_SITE_FS2CS,
+         .cs = &f->cs,
+         .record = record,
+         .lod_bias_trigger_mask = vs_lb | fs_lb,
+         .root_gpu = root_alloc.gpu,
+         .root_cpu = root_alloc.cpu,
+         .root_size = sizeof(root_copy),
+         .fs2cs = {
+            .vs_ref = hk_api_shader_get_lazy_twin_ref(vs_api),
+            .fs_ref = hk_api_shader_get_lazy_twin_ref(fs_api),
+            .key = key,
+            .global_size = {64u, 64u, 1u},
+            .local_size = {8u, 8u, 1u},
+            .vs_lod_bias_trigger_mask = vs_lb,
+            .fs_lod_bias_trigger_mask = fs_lb,
+         },
+      };
+      hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+
+      struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+      const uint32_t gen0 = p_atomic_read(&f->cmd.pack_gen);
+      const uint64_t va0 = decode_agx3_cdm_program_va(record);
+      CHECK(va0 != 0);
+
+      /* State 0: no-op. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
+      CHECK(decode_agx3_cdm_program_va(record) == va0);
+
+      /* State 0 -> NONZERO_ONLY: patches (VS in mixed, FS in fs-only). */
+      p_atomic_set(&f->pdev.lod_bias_emulation, HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      const uint64_t va_nz = decode_agx3_cdm_program_va(record);
+      CHECK(va_nz != 0 && va_nz != va0);
+      const size_t bos_nz = f->cmd.lazy_twin_bos.size;
+
+      /* Unchanged repeat at NONZERO_ONLY: no-op. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      CHECK(decode_agx3_cdm_program_va(record) == va_nz);
+
+      /* NONZERO_ONLY -> ALL|NONZERO_ONLY:
+       *  - mixed: MUST still patch FS (pack_gen == gen0 + 2, VA changes again).
+       *  - fs-only: MUST skip (pack_gen == gen0 + 1, VA & BOs unchanged). */
+      p_atomic_set(&f->pdev.lod_bias_emulation,
+                   HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      if (mixed) {
+         CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 2);
+         const uint64_t va_all = decode_agx3_cdm_program_va(record);
+         CHECK(va_all != 0 && va_all != va_nz);
+      } else {
+         CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+         CHECK(f->cmd.lazy_twin_bos.size == bos_nz);
+         CHECK(decode_agx3_cdm_program_va(record) == va_nz);
+      }
+
+      /* Repeat at ALL|NONZERO_ONLY: fast path no-op. */
+      const uint32_t gen_final = p_atomic_read(&f->cmd.pack_gen);
+      const size_t bos_final = f->cmd.lazy_twin_bos.size;
+      const uint64_t va_final = decode_agx3_cdm_program_va(record);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen_final);
+      CHECK(f->cmd.lazy_twin_bos.size == bos_final);
+      CHECK(decode_agx3_cdm_program_va(record) == va_final);
+
+      hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, NULL);
+      hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, NULL);
+      hk_fs2cs_cache_finish(&f->dev);
+      free(late_layout);
+      fixture_finish(f);
+      free(f);
+   }
+}
+
 int
 main(void)
 {
@@ -2295,9 +4351,28 @@ main(void)
    test_compute_end_to_end(AGX_CHIP_G14G);
    test_compute_end_to_end(AGX_CHIP_G17P);
    test_compute_end_to_end(AGX_CHIP_G17S);
+   test_compute_end_to_end(AGX_CHIP_G18G);
    test_graphics_vs_fs_patching(AGX_CHIP_G14G);
    test_graphics_vs_fs_patching(AGX_CHIP_G17P);
    test_graphics_vs_fs_patching(AGX_CHIP_G17S);
+   test_graphics_vs_fs_patching(AGX_CHIP_G18G);
+   test_agx3_ray_query_twin_uniforms(AGX_CHIP_G16G);
+   test_agx3_ray_query_twin_uniforms(AGX_CHIP_G17P);
+   test_agx3_compute_ray_query_twin_uniforms(AGX_CHIP_G15G);
+   test_agx3_compute_ray_query_twin_uniforms(AGX_CHIP_G16G);
+   test_agx3_compute_ray_query_twin_uniforms(AGX_CHIP_G17P);
+   for (enum epilog_uniforms mode = EPILOG_BLEND_CONSTANTS;
+        mode <= EPILOG_SPILL_TABLE; ++mode) {
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G15G, mode);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G16G, mode);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G17P, mode);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, mode);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode);
+   }
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE);
+   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G15G);
+   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G16G);
+   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G17P);
    test_agx3_no_helper_scratch(AGX_CHIP_G17P);
    test_agx3_no_helper_scratch(AGX_CHIP_G17S);
    test_edge_cases_g17p();
@@ -2305,6 +4380,7 @@ main(void)
    test_compute_workgroup_split_mismatch(AGX_CHIP_G14G);
    test_compute_workgroup_split_mismatch(AGX_CHIP_G17P);
    test_compute_workgroup_split_mismatch(AGX_CHIP_G17S);
+   test_compute_workgroup_split_mismatch(AGX_CHIP_G18G);
    test_unsignaled_external_wait_patching();
    test_m5_graphics_spilling_twin_render_resources(true);
    test_m5_graphics_spilling_twin_render_resources(false);
@@ -2318,6 +4394,22 @@ main(void)
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17P);
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17S);
    test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy();
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17S,
+                                                 HK_FS2CS_BLOCK_NONE);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G18G,
+                                                 HK_FS2CS_BLOCK_NONE);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
+                                                 HK_FS2CS_BLOCK_NONE);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
+                                                 HK_FS2CS_BLOCK_U8NORM_4);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
+                                                 HK_FS2CS_BLOCK_F16_4);
+   test_g18g_fs2cs_uniform_dma_no_duplicate();
+   test_g18g_fs2cs_barrier_elision();
+   test_g18g_preamble_hoist_dispatch();
+   test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G17P);
+   test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G17S);
+   test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G18G);
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

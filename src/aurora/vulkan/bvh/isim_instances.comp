@@ -105,6 +105,12 @@ main()
          return;
       }
       blas_id = expected;
+   } else {
+      // An updatable structure retains an instance of one that has no nodes
+      // to enter. Keep the mask 0 that agx3_leaf.comp gave it.
+      uint64_t blas = DEREF(REF(uint64_t)(record + 88ul));
+      if (blas == 0ul || DEREF(REF(uint32_t)(blas + 160ul)) == 0u)
+         mask = 0u;
    }
    // RIA1/2/3 get_primitive_acceleration_structure_instance_acceleration_structure
    // loads this word by instance ID. The Vulkan tuple has a constant 1 here.

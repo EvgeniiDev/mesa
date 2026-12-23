@@ -272,8 +272,8 @@ add_immediate(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
     * operation, with f50=3/f51=48 and an eight-slot wait bank. Field 15 is
     * the rounding of the narrowing: 0 rounds to nearest even, 1 rounds
     * toward zero. Measured with this encoder on AGX3B hardware (G15S and
-    * G16G): with only field 15 cleared, toward-zero fragment outputs to
-    * RGBA16Float store 0.6 as 0x38cd (nearest even) instead of
+    * G16G): with only field 15 cleared, the toward-zero cases of suite3d
+    * formats_rgba16float store 0.6 as 0x38cd (nearest even) instead of
     * 0x38cc (toward zero), and nothing else changes. AGX3C takes the same
     * field in its longest form. Only the longest f32add form leaves field 15
     * free (10 bytes on AGX3B, 12 on AGX3C), so `rtz` selects that form.

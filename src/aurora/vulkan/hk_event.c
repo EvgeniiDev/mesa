@@ -306,7 +306,7 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
          if (agx_chip_native_agx3(dev->dev.chip)) {
             /* Clear/write all 64 bits in a single dispatch so a reset wipes any
              * upper bits left by an earlier 64-bit retirement timestamp. */
-            hk_cdm_cache_flush(dev, cs);
+            hk_cdm_publish_flush(dev, cs);
             hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, event->addr,
                                    HK_EVENT_SLOT_SIZE, set ? 1 : 0);
             struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
@@ -341,6 +341,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                 const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
 
    if (unlikely(pDependencyInfo->pNext)) {
@@ -355,11 +356,14 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    }
 
    hk_flush_deferred_clears(cmd);
+   hk_sync_fold_att_barrier(cmd);
+   hk_sync_fold_barrier_skip(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
    cmd->state.uses_events = true;
    perf_debug(cmd, "Set event");
+   hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
 
    assert(pDependencyInfo->sType == VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
    hk_cmd_note_alias_fd_dep(cmd, pDependencyInfo);
@@ -381,6 +385,8 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
       cs = cmd->current_cs.cs;
    }
    if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER))) {
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
       if (!hk_cmd_alias_scope(cmd)) {
          hk_cdm_note_alias_site(cmd, cs);
       } else if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
@@ -412,8 +418,11 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                   VkPipelineStageFlags2 stageMask)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    hk_flush_deferred_clears(cmd);
+   hk_sync_fold_att_barrier(cmd);
+   hk_sync_fold_barrier_skip(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
@@ -463,8 +472,12 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                   const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
+   hk_sync_fold_att_barrier(cmd);
+   hk_sync_fold_barrier_skip(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
+   hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
    if (cmd->current_cs.gfx)
       hk_sync_restore_usc_inval(cmd, cmd->current_cs.gfx);
 
@@ -498,6 +511,23 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    }
 
    hk_flush_deferred_clears(cmd);
+   /* Close any open physical render stream before emitting a CDM event poll
+    * or recording wait dependencies via hk_sync_pipeline_barrier_info().
+    * This is intentionally unconditional across polling and non-polling chips:
+    * on polling chips (G17P), post-wait draws must open a resumed VDM stream
+    * ordered after the CDM poll P1 rather than continuing V1 ahead of P1; on
+    * non-polling chips, hk_sync_pipeline_barrier_info() updates cmd->sync.req
+    * for future streams rather than retrofitting cmd->current_cs.gfx->sync.dep,
+    * so leaving V1 open would drop dependencies (e.g., on pre-pass compute
+    * work) for post-wait draws. */
+   if (eventCount && cmd->sync.in_pass &&
+       (cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
+        cmd->current_cs.post_gfx)) {
+      if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask))
+         hk_m5_materialize_deferred_colors(cmd, NULL);
+      hk_cmd_buffer_end_graphics(cmd);
+   }
+
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    cmd->state.uses_events = true;
    hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_COMPUTE);
@@ -572,6 +602,10 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
          cmd, &pDependencyInfos[i],
          hk_event_wait_polls(dev) ? 0 : src_kinds, &init_dst);
 
+      if (cmd->current_cs.cs) {
+         cmd->current_cs.cs->app_dispatch_end = NULL;
+         cmd->current_cs.cs->overlap_precomp_end = NULL;
+      }
       /* AGX2 has no polling wait; this boundary is an ordering dependency
        * like a pipeline barrier. Carry it to the next CDM launch (or to the
        * trailing edge of the open compute stream when it closes). */
@@ -617,6 +651,11 @@ hk_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
                            dstStageMask, memoryBarrierCount, pMemoryBarriers,
                            bufferMemoryBarrierCount, pBufferMemoryBarriers,
                            imageMemoryBarrierCount, pImageMemoryBarriers);
+   if (cmd->sync.brl_event_poll) {
+      const uint16_t dst_kinds = hk_sync_kinds_dst(dstStageMask);
+      if (dst_kinds)
+         hk_sync_after_stream(cmd, cmd->sync.brl_event_poll, dst_kinds);
+   }
    cmd->state.brl_legacy_event_wait = false;
    brl_sync_event_done(cmd);
 }

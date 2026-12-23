@@ -91,9 +91,10 @@ struct agx_varyings_fs {
    /* Whether gl_FragCoord.z is read */
    bool reads_z;
 
-   /* Whether the barycentric coordinates are read. Linked, whether they are
-    * read from the two words the clipper adds after W and Z: agx_fast_link()
-    * clears it where agx_chip_output_select_barycentrics() is false. */
+   /* Whether the barycentric coordinates are read, from the two words the
+    * clipper adds after W and Z. OUTPUT_SELECT bit 22 makes it interpolate
+    * them like a varying on every generation (measured on G17P, G15G, G17G,
+    * and G18G). */
    bool reads_barycentrics;
 
    /* Coefficient register bindings */
@@ -389,6 +390,7 @@ struct agx_shader_info {
     * explicit scratch below spill_base_B and non-spill TPS reservations). */
    uint32_t spill_base_B;
    uint32_t ra_spill_ops;
+   uint32_t loop_ra_spill_ops;
    uint32_t innermost_loop_ra_spill_ops;
    uint32_t ra_spill_bytes;
    uint32_t device_loads;
@@ -401,6 +403,8 @@ struct agx_shader_info {
    bool sampled_cap_dense;
    bool has_dense_sample_block;
    bool has_pure_load_block;
+   bool fs_spill_ra_hoist_rescued;
+   bool m5_matmad_ilp_capped;
 
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
@@ -614,7 +618,7 @@ agx_device_key_set_target(struct agx_device_key *dev, enum agx_chip chip)
  * destination, with field 15 set. Measured with this encoder on AGX3B
  * hardware (G15S and G16G): field 15 = 1 rounds toward zero, field 15 = 0
  * rounds to nearest even, and toggling field 15 alone flips the stored
- * RGBA16Float values of toward-zero fragment outputs between the
+ * RGBA16Float values of suite3d formats_rgba16float_float_*_rtz between the
  * two. AGX3C takes the same field in its 12-byte f32add form, the only form
  * that leaves it free there as on AGX3B (10 bytes). G18G
  * (emit_agx3d) is not measured, so it keeps the software lowering.
@@ -854,6 +858,23 @@ struct agx_shader_key {
     */
    bool secondary;
 
+   /* Tier 0 fast-compile mode: compile in a single direct pass (skipping
+    * speculative occupancy/unroll/hoist/remat/shifted-index retries, ILP
+    * scheduling, and heavy optional NIR transforms) for minimum first-time
+    * pipeline creation latency while a background worker compiles Tier 1. */
+   bool fast_compile;
+
+   /* Clamp the radicand of fsqrt(1 - x*x - y*y) to >= 0 in compute shaders
+    * when x and y decode 16-bit unsigned normalized components via
+    * u * (2/65535) - 1 (enabled per-application via driconf). */
+   bool clamp_unorm16_unit_z_sqrt;
+
+   /* The compute kernel is a stage of a graphics pipeline, such as a vertex
+    * shader in front of a geometry shader. Another pipeline may compute the
+    * same positions in the same or a different stage, so leave out the
+    * optimizations that change the rounding of compute shaders only. */
+   bool graphics_kernel;
+
    /* G17P inline blending compiles a fragment program again with its colour
     * epilog inlined. The draw keeps loading the split main program's uniform
     * window, so promoted constants must sit where that program's rodata has
@@ -932,15 +953,31 @@ bool agx_nir_lower_sample_mask_one_update(nir_shader *s);
 bool agx_nir_lower_sample_mask_one_update_m5(nir_shader *s);
 bool agx_nir_lower_sample_mask_deferred_g17p(nir_shader *s, bool *a2c_in_main);
 bool agx_nir_lower_sample_mask_deferred_m5(nir_shader *s, bool early_update);
-/* clipped_barycentrics: agx_chip_clipped_barycentrics() */
-bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying,
-                                 bool clipped_barycentrics);
+bool agx_nir_share_center_w(nir_shader *s, unsigned samples);
+bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying);
 /* The slots of the PerVertexKHR inputs. */
 uint64_t agx_nir_per_vertex_inputs(nir_shader *s);
 
 bool agx_nir_lower_clip_m1_1(struct nir_shader *s);
 bool agx_nir_clip_m1_1_complete(struct nir_shader *s);
 bool agx_nir_lower_cull_distance_vs(struct nir_shader *s);
+
+/* Move the gl_CullDistance inputs of a fragment shader, or outputs of another
+ * stage, from behind gl_ClipDistance in the CLIP_DIST slots to the CULL_DIST
+ * slots, so that each array can have its own interpolation qualifier. Both
+ * sides of the interface have to do it, after agx_nir_lower_cull_distance_vs()
+ * and nir_opt_varyings(). PerVertexKHR inputs, which are read as the stage
+ * before stored them, stay.
+ */
+bool agx_nir_separate_cull_distances(struct nir_shader *s);
+
+/* Pack the distances that a fragment shader reads as the stage before it does.
+ * It can declare fewer clip distances than that stage writes, or none, and then
+ * its cull distances are packed at another place.
+ */
+bool agx_nir_link_distance_inputs(struct nir_shader *fs,
+                                  const struct nir_shader *producer);
+
 bool agx_nir_lower_cull_distance_fs(struct nir_shader *s,
                                     unsigned nr_distances);
 bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
@@ -961,6 +998,19 @@ bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
  * cross-admit tags. */
 #define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 4096u
 #define AGX3_CPROG_FS_STATIC_SPILL_VERSION 2u
+/* Compute: the launch's thread-invariant spill frame (direct-template word 1,
+ * in words, rounded up to 16 bytes) holds the inputs and the spills above
+ * them. Bounded by the 16-bit byte offset of the spill forms. Its own tag,
+ * so a certificate never crosses stages. */
+#define AGX3_CPROG_CS_STATIC_SPILL_MAX_B 65536u
+#define AGX3_CPROG_CS_STATIC_SPILL_VERSION 3u
+/* Mesh (G17P): the VDM mesh state's 22-bit raw_mesh_template encodes the
+ * thread-invariant spill frame in bits [20:3] as ALIGN_POT(ti_bytes, 16) / 4.
+ * Bound it to AGX3_G17P_MAX_SPILL_B (4 KiB), matching G17P graphics scratch,
+ * with its own stage tag so certificates never cross stages. */
+#define AGX3_CPROG_MESH_STATIC_SPILL_MAX_B 4096u
+#define AGX3_CPROG_MESH_STATIC_SPILL_VERSION 4u
+unsigned agx3_cprog_static_spill_version(mesa_shader_stage stage);
 bool agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info);
 
 /* The bounded native CProg shape graphics and G17P compute stages admit:

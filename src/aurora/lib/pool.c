@@ -17,9 +17,22 @@
 
 /* Transient command stream pooling: command stream uploads try to simply copy
  * into wherever we left off. If there isn't space, we allocate a new entry
- * into the pool and copy there */
+ * into the pool and copy there. Slabs start at AGX_POOL_INITIAL_SLAB_SIZE
+ * (32 KiB) and double up to AGX_POOL_MAX_SLAB_SIZE (256 KiB). */
 
-#define POOL_SLAB_SIZE (256 * 1024)
+static inline size_t
+agx_pool_slab_size(const struct agx_pool *pool)
+{
+   return pool->next_slab_size ? pool->next_slab_size
+                               : (size_t)AGX_POOL_INITIAL_SLAB_SIZE;
+}
+
+static inline void
+agx_pool_advance_slab_size(struct agx_pool *pool, size_t cur_slab_sz)
+{
+   pool->next_slab_size =
+      MIN2(cur_slab_sz * 2, (size_t)AGX_POOL_MAX_SLAB_SIZE);
+}
 
 static struct agx_bo *
 agx_pool_alloc_backing(struct agx_pool *pool, size_t bo_sz, unsigned align)
@@ -41,8 +54,6 @@ agx_pool_alloc_backing(struct agx_pool *pool, size_t bo_sz, unsigned align)
    }
 
    util_dynarray_append(&pool->bos, bo);
-   pool->transient_bo = bo;
-   pool->transient_offset = 0;
 
    return bo;
 }
@@ -58,11 +69,19 @@ agx_pool_init(struct agx_pool *pool, struct agx_device *dev, const char *label,
    pool->dev = dev;
    pool->create_flags = create_flags;
    pool->label = label;
+   pool->next_slab_size = AGX_POOL_INITIAL_SLAB_SIZE;
    pool->bos = UTIL_DYNARRAY_INIT;
    pool->host = UTIL_DYNARRAY_INIT;
 
-   if (prealloc && dev)
-      agx_pool_alloc_backing(pool, POOL_SLAB_SIZE, 0);
+   if (prealloc && dev) {
+      const size_t slab_sz = agx_pool_slab_size(pool);
+      struct agx_bo *bo = agx_pool_alloc_backing(pool, slab_sz, 0);
+      if (bo) {
+         pool->transient_bo = bo;
+         pool->transient_offset = 0;
+         agx_pool_advance_slab_size(pool, slab_sz);
+      }
+   }
 }
 
 void
@@ -86,6 +105,7 @@ agx_pool_cleanup(struct agx_pool *pool)
    util_dynarray_fini(&pool->host);
    pool->transient_bo = NULL;
    pool->transient_offset = 0;
+   pool->next_slab_size = AGX_POOL_INITIAL_SLAB_SIZE;
    pool->failed = false;
 }
 
@@ -124,11 +144,14 @@ agx_pool_try_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
    }
 
    /* Find or create a suitable BO */
-   struct agx_bo *bo = pool->transient_bo;
+   struct agx_bo *old_bo = pool->transient_bo;
+   struct agx_bo *bo = old_bo;
    const size_t align_mask = (size_t)alignment - 1;
    const size_t rem = pool->transient_offset & align_mask;
    const size_t pad = rem ? ((size_t)alignment - rem) : 0;
    size_t offset = 0;
+   size_t slab_sz = 0;
+   bool keep_old_slab = false;
 
    const bool fits_current =
       bo != NULL && bo->va != NULL &&
@@ -147,8 +170,9 @@ agx_pool_try_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
          return (struct agx_ptr){0};
       }
 
+      slab_sz = agx_pool_slab_size(pool);
       const size_t bo_sz =
-         ALIGN_POT(MAX2((size_t)POOL_SLAB_SIZE, sz), AIL_PAGESIZE);
+         ALIGN_POT(MAX2(slab_sz, sz), AIL_PAGESIZE);
       struct agx_bo *fresh = agx_pool_alloc_backing(pool, bo_sz, alignment);
 
       if (unlikely(fresh == NULL)) {
@@ -158,6 +182,19 @@ agx_pool_try_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
          pool->failed = true;
          return (struct agx_ptr){0};
       }
+
+      /* Retain the existing active slab when it still has strictly more
+       * remaining capacity than the newly allocated BO (e.g., an oversized or
+       * high-alignment fallback allocation) to avoid stranding slab space.
+       * Always advance next_slab_size once mapped so repeated medium fallback
+       * requests still grow to larger slabs. */
+      const size_t old_rem =
+         (old_bo != NULL && old_bo->va != NULL &&
+          pool->transient_offset <= old_bo->size)
+            ? (old_bo->size - pool->transient_offset)
+            : 0;
+      const size_t new_rem = fresh->size - sz;
+      keep_old_slab = old_bo != NULL && old_rem > new_rem;
 
       bo = fresh;
       offset = 0;
@@ -171,7 +208,15 @@ agx_pool_try_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
       return (struct agx_ptr){0};
    }
 
-   pool->transient_offset = offset + sz;
+   if (likely(fits_current)) {
+      pool->transient_offset = offset + sz;
+   } else {
+      agx_pool_advance_slab_size(pool, slab_sz);
+      if (!keep_old_slab) {
+         pool->transient_bo = bo;
+         pool->transient_offset = sz;
+      }
+   }
 
    struct agx_ptr ret = {
       .cpu = (uint8_t *)map + offset,

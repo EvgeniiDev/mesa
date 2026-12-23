@@ -61,6 +61,9 @@ struct agx_texture_lower_options {
     * the primary mapping, so nothing else delivers
     * sparseResidencyNonResidentStrict for these reads. */
    bool sparse_buffer_residency;
+
+   /* Omit the raw-memory fallback for > 2^28-element integer texel buffers. */
+   bool no_long_buffer;
 };
 
 static_assert(AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET ==
@@ -314,11 +317,30 @@ atomic_pending_after(nir_block *block, bool pending, nir_intrin_filter_cb atomic
 }
 
 static bool
+impl_has_matching_intrinsic(nir_function_impl *impl,
+                            nir_intrin_filter_cb filter)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             filter(nir_instr_as_intrinsic(instr), NULL))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 fence_image_atomics(nir_shader *s, nir_intrin_filter_cb atomic)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, s) {
+      if (!impl_has_matching_intrinsic(impl, atomic)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_metadata_require(impl, nir_metadata_block_index);
       BITSET_WORD *out = BITSET_RZALLOC(NULL, impl->num_blocks);
 
@@ -919,7 +941,7 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
     * get a zero texel.
     */
    /* Long views have unsigned integer formats only. */
-   const bool may_be_long = !is_float;
+   const bool may_be_long = !is_float && !(options && options->no_long_buffer);
    if (fixed_format == AGX_BUFFER_NOT_RGB32 && !may_be_long)
       fixed_format = 0;
 
@@ -1920,42 +1942,93 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
                            coord);
       }
    } else if (hw_txf_bounds && tex->op == nir_texop_txf &&
-              (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+              (tex->sampler_dim == GLSL_SAMPLER_DIM_1D ||
+               tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
                tex->sampler_dim == GLSL_SAMPLER_DIM_3D) &&
-              has_nonzero_lod(tex) &&
               nir_tex_instr_src_index(tex, nir_tex_src_min_lod) < 0 &&
               !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)) {
-      /* Spatial coordinates and saturated 16-bit array layers are bounded in
-       * hardware, but an out-of-range LOD (including 65536/-65536 saturated
-       * to 0xFFFF before 16-bit narrowing) must be checked against the view's
-       * mip count and clamped to a safe hardware level. */
-      nir_src *lod_src =
-         &tex->src[nir_tex_instr_src_index(tex, nir_tex_src_lod)].src;
-      nir_def *lod = nir_u2u32(b, lod_src->ssa);
-      nir_def *levels = nir_build_texture_query(
-         b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
-      g17p_txf_oob = nir_uge(b, lod, levels);
-      if (g17p_txf_zero_oob)
-         g17p_txf_oob = g17p_txf_oob
-               ? nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob)
-               : g17p_txf_zero_oob;
-      nir_src_rewrite(lod_src,
-                      nir_bcsel(b, g17p_txf_oob, nir_imm_int(b, 0), lod));
+      /* Spatial coordinates are bounded in hardware. On Gen9, an out-of-range
+       * array layer clamps to the view's last layer instead of returning zero,
+       * so check non-zero array layers against the view's layer count. */
+      g17p_txf_handled = true;
+      const bool check_layer =
+         gen9 && tex->is_array &&
+         !nir_scalar_is_zero(
+            nir_scalar_resolved(coord, tex->coord_components - 1));
+      if (check_layer) {
+         const unsigned lc = tex->coord_components - 1;
+         nir_def *size = txf_texture_size(b, tex);
+         g17p_txf_oob =
+            nir_uge(b, nir_channel(b, coord, lc), nir_channel(b, size, lc));
+      }
+      if (has_nonzero_lod(tex)) {
+         /* Out-of-range LOD (including 65536/-65536 saturated to 0xFFFF before
+          * 16-bit narrowing) must be checked against the view's mip count and
+          * clamped to a safe hardware level. */
+         nir_src *lod_src =
+            &tex->src[nir_tex_instr_src_index(tex, nir_tex_src_lod)].src;
+         nir_def *lod = nir_u2u32(b, lod_src->ssa);
+         nir_def *levels = nir_build_texture_query(
+            b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
+         nir_def *oob_lod = nir_uge(b, lod, levels);
+         g17p_txf_oob =
+            g17p_txf_oob ? nir_ior(b, g17p_txf_oob, oob_lod) : oob_lod;
+         if (g17p_txf_zero_oob)
+            g17p_txf_oob = nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob);
+         nir_src_rewrite(lod_src,
+                         nir_bcsel(b, g17p_txf_oob, nir_imm_int(b, 0), lod));
+      } else if (g17p_txf_oob && g17p_txf_zero_oob) {
+         g17p_txf_oob = nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob);
+      }
+      if (check_layer && g17p_txf_oob) {
+         const unsigned lc = tex->coord_components - 1;
+         coord = nir_vector_insert_imm(
+            b, coord,
+            nir_bcsel(b, g17p_txf_oob, nir_imm_intN_t(b, 0, coord->bit_size),
+                      nir_channel(b, coord, lc)),
+            lc);
+      }
    } else if (hw_txf_bounds && tex->op == nir_texop_txf_ms && ms_idx &&
               !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)) {
-      /* Check the saturated sample index against the view's sample count and
-       * clamp invalid sample indices to 0 before packing so hardware never
-       * fetches an invalid sample and robustImageAccess2 returns zero / alpha
-       * one. */
+      /* Check the saturated sample index (and on Gen9, spatial X/Y and
+       * non-zero array layer, since Gen9 clamps out-of-range 2D-MS spatial
+       * coordinates instead of returning zero) against the view bounds so
+       * hardware never fetches an invalid sample or clamped texel/layer and
+       * robustImageAccess2 returns zero / alpha one. */
+      g17p_txf_handled = true;
       nir_def *sample = nir_u2u32(b, ms_idx);
       nir_def *samples = nir_build_texture_query(
          b, tex, nir_texop_texture_samples, 1, nir_type_int32, false, false);
       g17p_txf_oob = nir_uge(b, sample, samples);
+      const bool check_layer =
+         gen9 && tex->is_array &&
+         !nir_scalar_is_zero(
+            nir_scalar_resolved(coord, tex->coord_components - 1));
+      if (gen9) {
+         nir_def *size = txf_texture_size(b, tex);
+         nir_def *oob_xy = nir_ior(
+            b, nir_uge(b, nir_channel(b, coord, 0), nir_channel(b, size, 0)),
+            nir_uge(b, nir_channel(b, coord, 1), nir_channel(b, size, 1)));
+         g17p_txf_oob = nir_ior(b, g17p_txf_oob, oob_xy);
+         if (check_layer) {
+            const unsigned lc = tex->coord_components - 1;
+            g17p_txf_oob = nir_ior(
+               b, g17p_txf_oob,
+               nir_uge(b, nir_channel(b, coord, lc),
+                       nir_channel(b, size, lc)));
+         }
+      }
       if (g17p_txf_zero_oob)
-         g17p_txf_oob = g17p_txf_oob
-               ? nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob)
-               : g17p_txf_zero_oob;
+         g17p_txf_oob = nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob);
       ms_idx = nir_bcsel(b, g17p_txf_oob, nir_imm_intN_t(b, 0, 16), ms_idx);
+      if (check_layer) {
+         const unsigned lc = tex->coord_components - 1;
+         coord = nir_vector_insert_imm(
+            b, coord,
+            nir_bcsel(b, g17p_txf_oob, nir_imm_intN_t(b, 0, coord->bit_size),
+                      nir_channel(b, coord, lc)),
+            lc);
+      }
    }
 
    /* Without image robustness an out-of-range layer only has to stay memory
@@ -2431,7 +2504,8 @@ lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *desc_address = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
    nir_def *valid =
       libagx_pbe_atomic_valid_gen9(b, desc_address, nir_imm_int(b, blocksize_B));
-   nir_def *zero = nir_imm_zero(b, num_comps, bit_size);
+   const bool result_used = !list_is_empty(&intr->def.uses);
+   nir_def *zero = result_used ? nir_imm_zero(b, num_comps, bit_size) : NULL;
 
    nir_push_if(b, valid);
    nir_def *address = nir_bindless_image_texel_address(
@@ -2448,7 +2522,10 @@ lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
    nir_pop_if(b, NULL);
 
    b->shader->info.use_lowered_image_to_global = true;
-   nir_def_replace(&intr->def, nir_if_phi(b, global, zero));
+   if (result_used)
+      nir_def_replace(&intr->def, nir_if_phi(b, global, zero));
+   else
+      nir_instr_remove(&intr->instr);
    return true;
 }
 
@@ -2664,7 +2741,7 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
    const enum pipe_format format = nir_intrinsic_format(intr);
    const uint32_t format_kind =
       format == PIPE_FORMAT_NONE ? 0 : agx_texel_buffer_long_kind(format);
-   if (buffer_metadata && rw &&
+   if (buffer_metadata && rw && !(options && options->no_long_buffer) &&
        nir_alu_type_get_base_type(data_type) != nir_type_float &&
        (format == PIPE_FORMAT_NONE || format_kind)) {
       nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
@@ -3328,16 +3405,18 @@ lower_g17p_projected_3d_runtime_offset(nir_builder *b, nir_instr *instr,
       return false;
 
    b->cursor = nir_before_instr(instr);
-   nir_def *coord = tex->src[coord_idx].src.ssa;
+   nir_def *coord = nir_f2fN(b, tex->src[coord_idx].src.ssa, 32);
    nir_def *projector =
-      nir_steal_tex_src(tex, nir_tex_src_projector);
+      nir_f2fN(b, nir_steal_tex_src(tex, nir_tex_src_projector), 32);
    nir_def *offset = nir_steal_tex_src(tex, nir_tex_src_offset);
    nir_def *size_rcp = nir_frcp(b, nir_i2f32(b,
       nir_get_texture_size(b, tex)));
    nir_def *homogeneous_scale = nir_fmul(b, size_rcp, projector);
    nir_def *homogeneous =
       nir_ffma(b, nir_i2f32(b, offset), homogeneous_scale, coord);
-   nir_src_rewrite(&tex->src[coord_idx].src,
+   const int new_coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   assert(new_coord_idx >= 0);
+   nir_src_rewrite(&tex->src[new_coord_idx].src,
                    nir_fmul(b, homogeneous, nir_frcp(b, projector)));
    return true;
 }
@@ -3417,6 +3496,17 @@ agx_nir_lower_rectangle_lod(nir_shader *s)
                               nir_metadata_control_flow, NULL);
 }
 
+/* Integer fetches, whose offset is plain coordinate addition. */
+static bool
+lower_agx3_fetch_offset(const nir_instr *instr, UNUSED const void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   const nir_tex_instr *tex = nir_instr_as_tex(instr);
+   return tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms;
+}
+
 bool
 agx_nir_lower_g17p_texture_early(nir_shader *s, bool support_lod_bias,
                                  bool sampler_has_lod_bias)
@@ -3425,11 +3515,16 @@ agx_nir_lower_g17p_texture_early(nir_shader *s, bool support_lod_bias,
    const unsigned runtime_offset_modes =
       g17p_3d_runtime_offset_modes(s);
 
-   /* HAL200's texture_load has no witnessed integer-offset form.  A txf
-    * offset is defined as integer coordinate addition, so lower it before
-    * descriptor binding instead of admitting an unencodable backend source. */
+   /* The AGX3 texture_load has no witnessed integer-offset form. A fetch
+    * offset, single or multisampled, is defined as integer coordinate
+    * addition, so lower it before descriptor binding instead of admitting an
+    * unencodable backend source. The robustness checks added later compare the
+    * coordinate alone, so it must include the offset by then.
+    * (.lower_txf_offset leaves multisampled fetches alone.) */
    NIR_PASS(progress, s, nir_lower_tex,
-            &(nir_lower_tex_options){.lower_txf_offset = true});
+            &(nir_lower_tex_options){
+               .lower_offset_filter = lower_agx3_fetch_offset,
+            });
    if (runtime_offset_modes & G17P_PROJECTED_3D_RUNTIME_OFFSET) {
       NIR_PASS(progress, s, nir_shader_instructions_pass,
                lower_g17p_projected_3d_runtime_offset,
@@ -3483,7 +3578,8 @@ lower_agx3d_implicit_min_lod(nir_builder *b, nir_tex_instr *tex,
       nir_def *coord = tex->src[coord_idx].src.ssa;
       unsigned spatial_components =
          tex->coord_components - (tex->is_array ? 1 : 0);
-      nir_def *spatial = nir_trim_vector(b, coord, spatial_components);
+      nir_def *spatial =
+         nir_f2fN(b, nir_trim_vector(b, coord, spatial_components), 32);
       nir_def *dPdx = nir_ddx(b, spatial);
       nir_def *dPdy = nir_ddy(b, spatial);
 
@@ -3532,8 +3628,7 @@ lower_agx3d_implicit_min_lod(nir_builder *b, nir_tex_instr *tex,
                          0.5f),
             -1.0f);
       } else {
-         unsigned component_mask =
-            tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 7 : 3;
+         unsigned component_mask = nir_component_mask(spatial_components);
          nir_def *size = nir_channels(
             b, nir_i2f32(b, nir_get_texture_size(b, tex)), component_mask);
          nir_def *scaled_dx = nir_fmul(b, dPdx, size);
@@ -3646,7 +3741,8 @@ lower_agx3d_txl_runtime_offset(nir_builder *b, nir_tex_instr *tex,
 
    nir_def *size = nir_imax(b, nir_ushr(b, txs0, level), nir_imm_int(b, 1));
    nir_def *scale = nir_frcp(b, nir_i2f32(b, size));
-   nir_def *spatial = nir_trim_vector(b, coord, spatial_components);
+   nir_def *spatial =
+      nir_f2fN(b, nir_trim_vector(b, coord, spatial_components), 32);
    nir_def *offset_spatial =
       nir_fadd(b, spatial, nir_fmul(b, nir_i2f32(b, offset), scale));
 
@@ -3654,11 +3750,13 @@ lower_agx3d_txl_runtime_offset(nir_builder *b, nir_tex_instr *tex,
    if (tex->is_array) {
       unsigned a = tex->coord_components - 1;
       new_coord = nir_pad_vector(b, offset_spatial, tex->coord_components);
-      new_coord =
-         nir_vector_insert_imm(b, new_coord, nir_channel(b, coord, a), a);
+      new_coord = nir_vector_insert_imm(
+         b, new_coord, nir_f2fN(b, nir_channel(b, coord, a), 32), a);
    }
 
-   nir_src_rewrite(&tex->src[coord_idx].src, new_coord);
+   const int new_coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   assert(new_coord_idx >= 0);
+   nir_src_rewrite(&tex->src[new_coord_idx].src, new_coord);
    return true;
 }
 
@@ -3831,7 +3929,9 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
    const bool image_sideband = generation & AGX_NIR_TEXTURE_IMAGE_SIDEBAND;
    const bool hw_txf_bounds = generation & AGX_NIR_TEXTURE_HW_TXF_BOUNDS;
    const bool level_zero_extent = generation & AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT;
-   generation &= ~(AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT |
+   const bool no_long_buffer = generation & AGX_NIR_TEXTURE_NO_LONG_BUFFER;
+   generation &= ~(AGX_NIR_TEXTURE_NO_LONG_BUFFER |
+                   AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT |
                    AGX_NIR_TEXTURE_HW_TXF_BOUNDS |
                    AGX_NIR_TEXTURE_GENERATION_G18G |
                    AGX_NIR_TEXTURE_IMAGE_SIDEBAND);
@@ -3853,6 +3953,15 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
       .hw_txf_bounds = hw_txf_bounds,
       .sparse_ro_offset = sparse_ro_offset,
       .sparse_buffer_residency = sparse_buffer_residency,
+      .no_long_buffer = no_long_buffer,
+   };
+
+   nir_tex_src_type_constraints tex_constraints_32 = {
+      [nir_tex_src_coord] = {true, 32},
+      [nir_tex_src_comparator] = {true, 32},
+      [nir_tex_src_offset] = {true, 32},
+      [nir_tex_src_ddx] = {true, 32},
+      [nir_tex_src_ddy] = {true, 32},
    };
 
    nir_tex_src_type_constraints tex_constraints = {
@@ -3886,6 +3995,11 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
             nir_metadata_control_flow, NULL);
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_images,
             nir_metadata_control_flow, (void *)&options);
+   /* Widen 16-bit texture coordinates, comparators, offsets, and gradients
+    * (e.g. from GLES mediump lowering) to 32-bit before any texture pass
+    * compares them against 32-bit sizes, packs bank-6 offsets, or calls
+    * libagx_lower_txf_robustness* helpers whose parameters are 32-bit. */
+   NIR_PASS(progress, s, nir_legalize_16bit_sampler_srcs, tex_constraints_32);
    /* AGX3 samples in the explicit-level stages have no gradient form with a
     * minimum LOD (the packers refuse it), so a clamped gradient sample there,
     * from the API or from image view minLod, samples the clamped level its
@@ -3982,10 +4096,13 @@ agx_nir_lower_texture_with_buffer_metadata(nir_shader *s, unsigned generation,
                                            uint64_t sparse_ro_offset,
                                            bool sparse_buffer_residency)
 {
-   /* hk's image robustness covers both formatless loads and texel fetches. */
+   /* hk's image robustness covers both formatless loads and texel fetches.
+    * When HW_TXF_BOUNDS is set, texel fetches use the hardware-bounded path
+    * while formatless image loads still retain their Gen9 software bounds. */
+   const bool hw_txf_bounds = generation & AGX_NIR_TEXTURE_HW_TXF_BOUNDS;
    return lower_texture(s, generation, true, robust_formatless_images,
-                        robust_formatless_images, sparse_ro_offset,
-                        sparse_buffer_residency, NULL);
+                        robust_formatless_images && !hw_txf_bounds,
+                        sparse_ro_offset, sparse_buffer_residency, NULL);
 }
 
 bool

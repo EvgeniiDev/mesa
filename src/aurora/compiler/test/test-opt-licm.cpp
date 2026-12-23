@@ -1035,11 +1035,11 @@ TEST(OptLicm, PackSamplerLodRespectsConstrainedSamplerBank)
                 expect_hoist ? 0u : nr_packs);
    };
 
-   /* 55 packs: 8 reserved + 4 coords + 110 packed + 4 bank_width = 126 <= 128.
-    * 58 packs: 8 reserved + 4 coords + 116 packed + 4 bank_width = 132 > 128
+   /* 59 packs: 4 coords + 118 packed + 4 bank_width = 126 <= 128.
+    * 62 packs: 4 coords + 124 packed + 4 bank_width = 132 > 128
     * (still well below 160 total halves with 8-half sample vec4). */
-   ASSERT_NO_FATAL_FAILURE(run_case(55, true));
-   ASSERT_NO_FATAL_FAILURE(run_case(58, false));
+   ASSERT_NO_FATAL_FAILURE(run_case(59, true));
+   ASSERT_NO_FATAL_FAILURE(run_case(62, false));
 }
 
 /* On G18G, a 64-half-constrained coordinate value also occupies the enclosing
@@ -1629,20 +1629,20 @@ TEST(OptLicm, IncrementalDomCseMatchesFreshLivenessAndBankTightening)
    agx_block_add_successor(b_use, b_merge);
 
    /* b0 defines c0 = mov u0 (used only by ALU in b_sib -> limit 128 on G18G)
-    * and safe0 = mov u2 (safe to merge). Also 27 G18G 64-half-constrained
-    * coords (54 halves + 8 reserved = 62 halves live in b_sib; + width 2 = 64). */
+    * and safe0 = mov u2 (safe to merge). Also 31 G18G 64-half-constrained
+    * coords (62 halves live in b_sib; + width 2 = 64). */
    b->cursor = agx_after_block(b0);
    agx_index c0 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
    agx_index safe0 = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
-   agx_index coords[27];
-   for (unsigned i = 0; i < 27; ++i)
+   agx_index coords[31];
+   for (unsigned i = 0; i < 31; ++i)
       coords[i] = agx_mov(b, agx_uniform(10 + 2 * i, AGX_SIZE_32));
 
    /* b_sib uses c0 as plain ALU (so c0 is already live across b_sib) and uses
-    * all 27 64-half coords as G18G texture loads (filling the 64-half bank). */
+    * all 31 64-half coords as G18G texture loads (filling the 64-half bank). */
    b->cursor = agx_after_block(b_sib);
    agx_index sib_acc = agx_iadd(b, c0, safe0, 0);
-   for (unsigned i = 0; i < 27; ++i) {
+   for (unsigned i = 0; i < 31; ++i) {
       agx_index t = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
       agx_texture_load_to(b, t, coords[i], agx_immediate(0), agx_immediate(0),
                           agx_immediate(0), agx_immediate(0), agx_null(),
@@ -1800,4 +1800,141 @@ TEST(OptLicm, LargeMultiLoopPostSpillLicmAndDomCseScaleLocally)
     * finishes in tens of milliseconds. */
    EXPECT_LT(elapsed_ms, 750) << "LICM + dom-CSE took " << elapsed_ms << " ms";
    ralloc_free(mem);
+}
+
+TEST(OptLicm, FastOutPathsAndKeyOverflowFallback)
+{
+   /* 1. Loop-free shader: agx_opt_licm fast-outs; agx_opt_cse_uniform_dom
+    * fast-outs when uniform copies are distinct across blocks; and
+    * agx_opt_sink_immediates still sinks a loop-free single-use MOV_IMM. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *tail = agx_test_block(b->shader);
+      agx_block_add_successor(entry, tail);
+
+      b->cursor = agx_after_block(entry);
+      agx_index u0 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+      agx_index u0_same = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+      agx_index k = agx_mov_imm(b, 32, 0x42);
+      agx_index s = agx_iadd(b, u0, u0_same, 0);
+
+      b->cursor = agx_after_block(tail);
+      agx_index u1 = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+      agx_index out = agx_iadd(b, agx_iadd(b, s, u1, 0), k, 0);
+      agx_unit_test(b, out);
+
+      agx_compute_liveness(b->shader);
+      unsigned demand = agx_calc_register_demand(b->shader, false);
+      EXPECT_FALSE(agx_opt_licm(b->shader, demand, 104));
+      EXPECT_FALSE(agx_opt_cse_uniform_dom(b->shader, demand, 104));
+      EXPECT_TRUE(agx_opt_sink_immediates(b->shader));
+      EXPECT_EQ(count(entry, AGX_OPCODE_MOV_IMM), 0u);
+      EXPECT_EQ(count(tail, AGX_OPCODE_MOV_IMM), 1u);
+      ralloc_free(mem);
+   }
+
+   /* 2. >64 distinct uniform keys with a cross-block duplicate must still
+    * trigger agx_opt_cse_uniform_dom() via the overflow fallback. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *tail = agx_test_block(b->shader);
+      agx_block_add_successor(entry, tail);
+
+      b->cursor = agx_after_block(entry);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 66; ++i) {
+         agx_index u = agx_mov(b, agx_uniform(i * 2, AGX_SIZE_32));
+         acc = agx_iadd(b, acc, u, 0);
+      }
+
+      b->cursor = agx_after_block(tail);
+      agx_index dup = agx_mov(b, agx_uniform(65 * 2, AGX_SIZE_32));
+      acc = agx_iadd(b, acc, dup, 0);
+      agx_unit_test(b, acc);
+
+      agx_compute_liveness(b->shader);
+      unsigned demand = agx_calc_register_demand(b->shader, false);
+      EXPECT_TRUE(agx_opt_cse_uniform_dom(b->shader, demand + 8, 256));
+      EXPECT_EQ(count_uniform_mov(tail), 0u);
+      ralloc_free(mem);
+   }
+}
+
+/* M5 high-pressure compute loops sink pure thread-constant coordinate DAGs
+ * (GET_SR + uniforms + pure ALU) that are dead inside the loop into the
+ * post-loop dominator block, deduplicating shared sub-expressions and leaving
+ * non-M5 targets and uniform-writing shaders untouched. */
+TEST(OptLicm, SinksM5DeadLoopCoordinateDagsIntoExit)
+{
+   struct Case {
+      enum agx_isa_encoding enc;
+      bool write_uniform;
+      bool expect_sink;
+   };
+   const Case cases[] = {
+      {AGX_ISA_ENCODING_AGX3C, false, true},
+      {AGX_ISA_ENCODING_AGX3B, false, true},
+      {AGX_ISA_ENCODING_AGX2, false, false},
+      {AGX_ISA_ENCODING_AGX3C, true, false},
+   };
+
+   for (const Case &tc : cases) {
+      Loop l;
+      agx_builder *b = l.b;
+      l.key.dev.encoding = tc.enc;
+      if (tc.enc == AGX_ISA_ENCODING_AGX3C)
+         l.key.dev.chip = AGX_CHIP_G17C;
+
+      b->cursor = agx_after_block(l.entry);
+      /* Hold >= 64 live-in halves across the loop body. */
+      agx_index live_vals[34];
+      for (unsigned i = 0; i < 34; ++i) {
+         live_vals[i] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_preload_to(b, live_vals[i], agx_register(i * 2, AGX_SIZE_32));
+      }
+      if (tc.write_uniform) {
+         agx_mov_to(b, agx_uniform(0, AGX_SIZE_32), live_vals[0]);
+      }
+
+      /* Two dead-in-loop epilogue coordinate values sharing GET_SR + IMAD. */
+      agx_index wg = agx_get_sr(b, 32, AGX_SR_THREADGROUP_POSITION_IN_GRID_X);
+      agx_index base = agx_imad(b, wg, agx_immediate(64),
+                                agx_uniform(4, AGX_SIZE_32), 0);
+      agx_index c0 = agx_iadd(b, base, agx_immediate(1), 0);
+      agx_index c1 = agx_iadd(b, base, agx_immediate(2), 0);
+
+      b->cursor = agx_after_block(l.body);
+      agx_index acc = live_vals[0];
+      for (unsigned i = 1; i < 34; ++i)
+         acc = agx_iadd(b, acc, live_vals[i], 0);
+
+      b->cursor = agx_after_block(l.exit);
+      agx_index out = agx_iadd(b, acc, agx_iadd(b, c0, c1, 0), 0);
+      agx_unit_test(b, out);
+
+      EXPECT_EQ(agx_opt_sink_immediates(b->shader), tc.expect_sink);
+      if (tc.expect_sink) {
+         agx_dce(b->shader, true);
+         /* Shared GET_SR + IMAD cloned once into exit; entry copies DCE'd. */
+         EXPECT_EQ(count(l.entry, AGX_OPCODE_GET_SR), 0u);
+         EXPECT_EQ(count(l.exit, AGX_OPCODE_GET_SR), 1u);
+         EXPECT_EQ(count(l.exit, AGX_OPCODE_IMAD), 1u);
+      } else {
+         EXPECT_EQ(count(l.exit, AGX_OPCODE_GET_SR), 0u);
+      }
+   }
 }

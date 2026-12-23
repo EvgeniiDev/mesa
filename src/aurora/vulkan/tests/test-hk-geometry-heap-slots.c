@@ -18,6 +18,7 @@
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
+#include "libagx_dgc.h"
 #include "poly/geometry.h"
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
@@ -260,7 +261,7 @@ test_queue_topology_gating(void)
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      struct test_fixture f;
+      static struct test_fixture f;
       fixture_init(&f, chips[c], false);
 
       /* No queues created: conservative false. */
@@ -317,7 +318,7 @@ test_queue_topology_gating(void)
 static void
 test_sequential_reuse(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
    /* Pre-warm slot 0 as pipeline/shader creation does. */
@@ -358,7 +359,7 @@ test_sequential_reuse(void)
 static void
 test_concurrent_live_and_release(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
    CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
 
@@ -403,7 +404,7 @@ test_concurrent_live_and_release(void)
 static void
 test_saturated_counterexample(unsigned reset_idx, bool multi_queue)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, false);
    fixture_add_queue(&f, 0, 0, MEDIUM, 0);
    if (multi_queue)
@@ -469,7 +470,7 @@ enum test_trim_loss_mode {
 static void
 test_idle_trim(enum test_trim_loss_mode mode)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
    struct hk_cmd_buffer a, b, live;
@@ -531,7 +532,7 @@ test_idle_trim(enum test_trim_loss_mode mode)
 static void
 test_multipass_wraparound_and_double_reset(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
    struct hk_cmd_buffer cmd;
@@ -562,7 +563,7 @@ test_multipass_wraparound_and_double_reset(void)
 static void
 test_oom_and_map_failure_cleanup(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
    /* With no allocated slots, an allocation failure sets the recording error. */
@@ -621,7 +622,7 @@ test_oom_and_map_failure_cleanup(void)
 static void
 test_oom_rotates_across_allocated_slots(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
    struct hk_cmd_buffer cbs[3];
@@ -654,7 +655,7 @@ test_agx2_ring_and_growth(void)
 {
    const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      struct test_fixture f;
+      static struct test_fixture f;
       fixture_init(&f, chips[c], true);
       f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
       f.dev.heap_slot_max_B = 512 * (UINT64_C(1) << 20);
@@ -717,7 +718,7 @@ stress_worker(void *ptr)
 static void
 test_multithreaded_stress(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
    CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
 
@@ -753,7 +754,7 @@ submit_cmd(struct test_fixture *f, struct hk_cmd_buffer *cmd)
 static void
 test_overflow_grows_slots(void)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    uint32_t status[HK_HEAP_SLOTS] = {0};
    fixture_init(&f, AGX_CHIP_G17P, true);
    f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
@@ -953,7 +954,7 @@ test_heap_rodata_writeback(void)
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      struct test_fixture f;
+      static struct test_fixture f;
       struct agx_bo sampler_bo = {0};
       struct agx_va sampler_va = {.addr = UINT64_C(0x200000000), .size_B = 4096};
       fixture_init(&f, chips[c], true);
@@ -1001,7 +1002,7 @@ enum m5_heap_reset_case {
 static void
 run_m5_heap_reset_recording_case(enum m5_heap_reset_case mode)
 {
-   struct test_fixture f;
+   static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17S, true);
    f.dev.dev.params.features |= DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
    f.dev.dev.params.num_clusters_total = 2;
@@ -1162,6 +1163,88 @@ test_m5_heap_reset_recording_path(void)
    run_m5_heap_reset_recording_case(M5_HEAP_RESET_JOIN_POSTGFX_CMD);
 }
 
+/* An imported object draw whose entries had no room was left out by the GPU,
+ * and its record says which size had room: the slots grow to that at once. The
+ * device is never lost for it, not at heap_slot_max_B and not on a ring, where
+ * an overflow of the same slot does lose it. */
+static void
+test_task_records_grow_slots(void)
+{
+   static struct test_fixture f;
+   uint32_t status[HK_HEAP_SLOTS] = {0};
+   fixture_init(&f, AGX_CHIP_G17P, true);
+   f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   f.dev.heap_slot_max_B = 1024 * MIB;
+   f.dev.rodata.heap_overflow = status;
+
+   struct libagx_task_record recs[3] = {
+      {.max_children = 4, .task_count = 100},
+      {.max_children = 1000, .task_count = 5300}, /* past ten launches */
+      {.max_children = 0, .task_count = 0},
+   };
+   struct hk_cmd_buffer cmd;
+   cmd_init(&f, &cmd);
+#define RECORD_ALL()                                                           \
+   for (unsigned i = 0; i < ARRAY_SIZE(recs); ++i)                             \
+      util_dynarray_append(&cmd.task_records, &recs[i])
+
+   /* Nothing was left out for want of room: the slots stay. */
+   RECORD_ALL();
+   hk_cmd_check_task_records(&cmd);
+   CHECK(cmd.task_records.size == 0);
+   CHECK(f.dev.heap_slot_size_B == 128 * MIB);
+
+   /* A grid past the limits needs no larger heap. */
+   recs[0].left_out = LIBAGX_TASK_GRID_TOO_LARGE;
+   recs[0].task_count = 0;
+   RECORD_ALL();
+   hk_cmd_check_task_records(&cmd);
+   CHECK(f.dev.heap_slot_size_B == 128 * MIB);
+
+   /* The largest of a recording counts, and one step is enough. */
+   recs[0].left_out = 171;
+   recs[2].left_out = 300;
+   RECORD_ALL();
+   hk_cmd_check_task_records(&cmd);
+   CHECK(f.dev.heap_slot_size_B == 512 * MIB);
+   CHECK(hk_cmd_ensure_geometry_heap(&cmd));
+   CHECK(f.dev.heap_slot_bytes[cmd.heap_slot] == 512 * MIB);
+
+   /* Recorded before the slots grew: large enough by now. */
+   RECORD_ALL();
+   hk_cmd_check_task_records(&cmd);
+   CHECK(f.dev.heap_slot_size_B == 512 * MIB);
+
+   /* More than the largest slot: that size, and no loss, then or later. */
+   recs[2].left_out = 87467;
+   for (unsigned n = 0; n < 2; ++n) {
+      RECORD_ALL();
+      hk_cmd_check_task_records(&cmd);
+      CHECK(f.dev.heap_slot_size_B == 1024 * MIB);
+      CHECK(hk_device_grow_geometry_heap(&f.dev));
+   }
+   status[0] = 1024;
+   CHECK(!hk_device_grow_geometry_heap(&f.dev));
+   cmd_reset(&cmd);
+   check_no_leases(&f.dev);
+   fixture_fini(&f);
+
+   /* A round-robin ring never grows. */
+   memset(status, 0, sizeof(status));
+   fixture_init(&f, AGX_CHIP_G17P, false);
+   f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   f.dev.heap_slot_max_B = 1024 * MIB;
+   f.dev.rodata.heap_overflow = status;
+   cmd.vk.base.device = &f.dev.vk;
+   RECORD_ALL();
+   hk_cmd_check_task_records(&cmd);
+   CHECK(f.dev.heap_slot_size_B == 128 * MIB);
+   CHECK(hk_device_grow_geometry_heap(&f.dev));
+#undef RECORD_ALL
+   util_dynarray_fini(&cmd.task_records);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -1183,6 +1266,7 @@ main(void)
    test_agx2_ring_and_growth();
    test_multithreaded_stress();
    test_overflow_grows_slots();
+   test_task_records_grow_slots();
    test_heap_rodata_writeback();
    test_m5_heap_reset_recording_path();
    return 0;

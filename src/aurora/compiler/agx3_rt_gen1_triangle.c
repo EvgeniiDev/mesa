@@ -156,9 +156,17 @@ static void finish_second(struct stream *s){
  * non-opaque triangles under COMMIT_OPAQUE are cleanly ignored without touching
  * the instance mask at 1792.
  *
- * Only the queue full check and its if/else frame (ops 609..617 and 626)
- * are queue handling. Keep ops 618..625: op 606 loads the default leaf
- * action 0x4000, op 619 selects its replacement and ops 620..625
+ * Omitting the non-opaque enqueue arm (ops 440..578) also removes the
+ * scoreboard waits on that path for the asynchronous SCS loads issued at ops
+ * 169 (slot 2 -> r18) and 170 (slot 3 -> r74), which are consumed right after
+ * the merge at ops 581/586/587. Replace op 579 (clr r19, exclusive to the
+ * non-opaque arm; op 439 branches past it to op 580) with a 16-bit
+ * `r19 = r19 & 0` carrying wait mask 0x3f so r18/r74 are drained before op 581
+ * without adding instructions to the opaque fast path.
+ *
+ * Only the queue full check and its if/else frame (ops 599..607 and 616)
+ * are queue handling. Keep ops 608..615: op 596 loads the default leaf
+ * action 0x4000, op 609 selects its replacement and ops 610..615
  * conditionally update the hit word at query offset 260. Skipping them
  * left every finished leaf at 0x4000, and traversal measurably ended at
  * the first leaf it finished. */
@@ -166,37 +174,38 @@ static void finish_second(struct stream *s){
 static bool
 agx3b_triangle_compact_skip(unsigned j)
 {
-   return j == 335u || (j >= 450u && j <= 588u) || (j >= 609u && j <= 617u) ||
-          j == 626u;
+   return (j >= 440u && j <= 578u) || (j >= 599u && j <= 607u) ||
+          j == 616u;
 }
 
-/* The instance push writes a second 32-byte ray at +0x20000 (ops
- * 330/331). Primitive profiles never push. Use the ray written by the
- * kernel for the shear, the distance bound and the committed distance.
- * The batch's leaf offset and high address half are independent of level.
- * Uniform numbers include the two context words before triangle_constants.
+/* The instance push writes a second 32-byte ray at +0x20000. Primitive
+ * profiles never push. Use the ray written by the kernel for the shear, the
+ * distance bound and the committed distance. The batch's leaf offset and high
+ * address half are independent of level. Uniform numbers include the two
+ * context words before triangle_constants. Ops are named by their offset,
+ * which stays when an op before them is folded away.
  */
 static bool
-primitive_op(unsigned j, const struct agx3_rt_gen1_native_op *op,
-             bool compact, uint8_t *bytes, uint8_t *len)
+primitive_op(const struct agx3_rt_gen1_native_op *op, bool compact,
+             uint8_t *bytes, uint8_t *len)
 {
    struct agx3_field_kv fields[2];
    unsigned count = 1;
-   switch (j) {
-   case 11: /* tmax and control */
-   case 374: case 423: /* committed tmax */
-   case 450: /* candidate tmax */
+   switch (op->offset) {
+   case 82: /* tmax and control */
+   case 3226: case 3742: /* committed tmax */
+   case 4022: /* candidate tmax */
       /* r62 = 0x8000 + 32 * ray. Selector 3 scales the index by 8. */
       fields[0] = (struct agx3_field_kv){15, 3};
       break;
-   case 25:
-      /* Base of the three indexed origin/direction pairs (ops 26..28).
+   case 244:
+      /* Base of the three indexed origin/direction pairs that follow.
        * Replace u35 << 4 (0x28000) with u19 (0x8000), as in op 7. */
       fields[0] = (struct agx3_field_kv){32, 19};
       fields[1] = (struct agx3_field_kv){54, 0};
       count = 2;
       break;
-   case 629:
+   case 5530:
       /* Return token: ray | action, level 0 (u4 = 0, u32 = 0x1000). */
       fields[0] = (struct agx3_field_kv){31, 4};
       break;
@@ -210,9 +219,13 @@ primitive_op(unsigned j, const struct agx3_rt_gen1_native_op *op,
 static bool
 triangle_skip(unsigned j, bool compact, bool primitive)
 {
-   /* Neither hit path has a current instance to copy to the committed one. */
+   const unsigned offset = agx3_rt_gen1_triangle_ops[j].offset;
+
+   /* Neither hit path has a current instance to copy to the committed one:
+    * two loads and two stores each. */
    return (compact && agx3b_triangle_compact_skip(j)) ||
-          (primitive && ((j >= 393 && j <= 396) || (j >= 442 && j <= 445)));
+          (primitive && ((offset >= 3424 && offset <= 3466) ||
+                         (offset >= 3940 && offset <= 3982)));
 }
 
 static void body(struct stream *s,bool corrected,bool compact, bool apple, bool primitive){
@@ -223,8 +236,13 @@ static void body(struct stream *s,bool corrected,bool compact, bool apple, bool 
   if(corrected&&op->offset==620)prepare_policy(s,false);
   if(corrected&&op->offset==1096)prepare_second(s);
   uint8_t bytes[16],n;
+  if(compact&&j==579u){
+   RT_ENSURE(agx3_alu_bit_imm(AGX_ISA_ENCODING_AGX3B,AGX3_ALU_BAND,true,19,19,0,AGX3_ALU_HINT_NONE,0x3f,bytes,&n));
+   append(s,bytes,n,"compact-drain-scoreboard",op->offset);
+   continue;
+  }
   if(op->target!=UINT32_MAX)RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B,true,bytes,&n));
-  else if(primitive)RT_ENSURE(primitive_op(j, op, compact, bytes, &n));
+  else if(primitive)RT_ENSURE(primitive_op(op, compact, bytes, &n));
   else RT_ENSURE(agx3_gen1_compose_callback(op, compact, apple, bytes, &n));
   RT_ENSURE(n==op->size);append(s,bytes,n,agx3_mnemonic_name(op->name),op->offset);
   if(corrected){switch(op->offset){case 648:residual_zero(s,72,10,76,78,1,512,1024);break;case 700:residual_zero(s,80,82,84,86,2,2048,4096);break;case 722:residual_zero(s,88,18,90,92,4,8192,16384);break;case 908:finish_policy(s,72);break;

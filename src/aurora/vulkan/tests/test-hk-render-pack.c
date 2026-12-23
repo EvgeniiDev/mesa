@@ -1337,6 +1337,13 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+void
+hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* The depth value tracking counts here; nothing reads the counters. */
 uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
 bool hk_zclear_stats_enabled;
@@ -2257,8 +2264,7 @@ test_tail_cs_alive(void)
      hk_render_pack_tail_cs_alive(with_pre, pre_vdm));
 
    /* Multi-stream CB ending in [other, pre_gfx, VDM_tail, post_heap_reset]
-    * stays alive when HK_ROBUST_IDX_UNSHATTER is enabled and reverts to
-    * refusal under HK_ROBUST_IDX_UNSHATTER=0. */
+    * stays alive. */
    struct hk_cmd_buffer *multi_tail = new_cmd();
    add_stream(multi_tail, false);
    add_stream(multi_tail, true);
@@ -2271,12 +2277,6 @@ test_tail_cs_alive(void)
    mt_post->sync.kind = 0;
    T("tail_cs_alive: multi-stream CB with trailing ring heap reset accepted",
      hk_render_pack_tail_cs_alive(multi_tail, mt_vdm));
-   setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
-   hk_robust_idx_unshatter_reset_cache();
-   T("tail_cs_alive: HK_ROBUST_IDX_UNSHATTER=0 restores single-VDM check",
-     !hk_render_pack_tail_cs_alive(multi_tail, mt_vdm));
-   unsetenv("HK_ROBUST_IDX_UNSHATTER");
-   hk_robust_idx_unshatter_reset_cache();
 }
 
 static void
@@ -3672,9 +3672,6 @@ test_empty_bridge_cb_pack(void)
 static void
 test_robust_index_unshatter_pack(void)
 {
-   unsetenv("HK_ROBUST_IDX_UNSHATTER");
-   hk_robust_idx_unshatter_reset_cache();
-
    /* 1. Two compatible single-VDM CBs with inline robust-index pre_gfx
     *    (heap_slot=0, uses_heap=false, no post_gfx) hoist both pre_gfx streams
     *    ahead of the merged render with exact CDM->VDM ordering. */
@@ -3943,18 +3940,6 @@ test_robust_index_unshatter_pack(void)
               sl_suf_cs[0].sync.resolved.index &&
            sl_suf_cs[1].sync.resolved.barrier_ta[HK_SYNC_CDM] ==
               sl_suf_cs[0].sync.resolved.index);
-
-      /* HK_ROBUST_IDX_UNSHATTER=0 restores legacy multi-stream uses_heap refusal. */
-      setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
-      hk_robust_idx_unshatter_reset_cache();
-      T("HK_ROBUST_IDX_UNSHATTER=0 refuses multi-stream tail uses_heap",
-        !strcmp(hk_render_pack_edge_refusal(cb_tail, true) ?: "",
-                "geometry heap"));
-      T("HK_ROBUST_IDX_UNSHATTER=0 refuses multi-stream head uses_heap",
-        !strcmp(hk_render_pack_edge_refusal(cb_head, false) ?: "",
-                "geometry heap"));
-      unsetenv("HK_ROBUST_IDX_UNSHATTER");
-      hk_robust_idx_unshatter_reset_cache();
    }
 }
 
@@ -4007,34 +3992,17 @@ test_tier2_alias_opt_att_render_pack(void)
 static void
 test_pass_merge_unrelated_image_barrier_unified(void)
 {
-   /* Verify env var escape hatch HK_PASS_MERGE_UNIFIED_EXT (default enabled,
-    * =0 disables, =1/unset enables). */
-   unsetenv("HK_PASS_MERGE_UNIFIED_EXT");
-   hk_pass_merge_unified_ext_set_for_test(-1);
-   T("unified_ext: default enabled when env unset",
-     hk_pass_merge_unified_ext_enabled());
-   setenv("HK_PASS_MERGE_UNIFIED_EXT", "0", 1);
-   hk_pass_merge_unified_ext_set_for_test(-1);
-   T("unified_ext: HK_PASS_MERGE_UNIFIED_EXT=0 disables extension",
-     !hk_pass_merge_unified_ext_enabled());
-   setenv("HK_PASS_MERGE_UNIFIED_EXT", "1", 1);
-   hk_pass_merge_unified_ext_set_for_test(-1);
-   T("unified_ext: HK_PASS_MERGE_UNIFIED_EXT=1 enables extension",
-     hk_pass_merge_unified_ext_enabled());
-   unsetenv("HK_PASS_MERGE_UNIFIED_EXT");
-   hk_pass_merge_unified_ext_set_for_test(1);
-
    /* === Part A: unrelated VkImageMemoryBarrier2 does not set att_available === */
    const VkPipelineStageFlags2 src_att =
       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
    const VkAccessFlags2 acc_att_w = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
    T("partA: unrelated local image barrier does not set att_available",
      !hk_pass_merge_image_barrier_makes_att_available(
-        src_att, acc_att_w, true, hk_pass_merge_unified_ext_enabled()));
+        src_att, acc_att_w, true, true));
    T("partA: global/buffer/aliasing/attachment barrier still sets att_available",
      hk_pass_merge_image_barrier_makes_att_available(
-        src_att, acc_att_w, false, hk_pass_merge_unified_ext_enabled()));
-   T("partA: escape hatch restores att_available on unrelated image barrier",
+        src_att, acc_att_w, false, true));
+   T("partA: legacy fallback sets att_available on unrelated image barrier",
      hk_pass_merge_image_barrier_makes_att_available(src_att, acc_att_w, true,
                                                      false));
 
@@ -4162,13 +4130,6 @@ test_pass_merge_unrelated_image_barrier_unified(void)
         tail_why && !strcmp(tail_why, "deferred clear"));
       T("partB: unrelated suffix deferred clear does not block multi-stream head edge",
         head_why == NULL);
-
-      /* Escape hatch disables head-edge deferred-clear narrowing. */
-      hk_pass_merge_unified_ext_set_for_test(0);
-      head_why = hk_render_pack_edge_refusal(mc, false);
-      T("partB: HK_PASS_MERGE_UNIFIED_EXT=0 restores blanket deferred-clear refusal",
-        head_why && !strcmp(head_why, "deferred clear"));
-      hk_pass_merge_unified_ext_set_for_test(1);
 
       /* Negative controls on head edge: targeting head attachment, aliasing
        * head attachment, owning head VDM, NULL image, or external image. */
@@ -4303,14 +4264,7 @@ test_pass_merge_unrelated_image_barrier_unified(void)
         !hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
                                                   img_ov));
 
-      /* 3. Escape hatch: HK_PASS_MERGE_UNIFIED_EXT=0 rejects own CLEAR/DONT_CARE. */
-      hk_pass_merge_unified_ext_set_for_test(0);
-      T("partD: HK_PASS_MERGE_UNIFIED_EXT=0 rejects own UNDEFINED transition",
-        hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
-                                                 img_ov));
-      hk_pass_merge_unified_ext_set_for_test(1);
-
-      /* 4. Negative: RESUMING pass ignores loadOp -> MUST reject! */
+      /* 3. Negative: RESUMING pass ignores loadOp -> MUST reject! */
       pass.flags = VK_RENDERING_RESUMING_BIT;
       pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
       T("partD: RESUMING pass rejects even with CLEAR loadOp",
@@ -4789,7 +4743,8 @@ static void
 init_rpack_pre_cdm(struct hk_cs *cs, struct hk_cmd_buffer *owner,
                    uint8_t *buf, size_t launch_bytes, uint8_t fill_byte,
                    uint32_t bar_word, const uint8_t term[4],
-                   bool robust_only, bool visible_completion, uint8_t heap_slot,
+                   bool robust_only, bool visible_completion,
+                   bool memory_scope, uint8_t heap_slot,
                    uint16_t precomp_prog, uint64_t threads)
 {
    memset(cs, 0, sizeof(*cs));
@@ -4810,7 +4765,8 @@ init_rpack_pre_cdm(struct hk_cs *cs, struct hk_cmd_buffer *owner,
    cs->current = buf + launch_bytes + 8;
    cs->end = buf + launch_bytes + 8;
    cs->strong_flush_end = buf + launch_bytes + 4;
-   cs->memory_flush_end = visible_completion ? cs->strong_flush_end : NULL;
+   cs->memory_flush_end =
+      (visible_completion && memory_scope) ? cs->strong_flush_end : NULL;
    cs->visible_completion = visible_completion;
    cs->anatomy_precomp[0].program = precomp_prog;
    cs->anatomy_precomp[0].dispatches = 1;
@@ -4820,9 +4776,6 @@ init_rpack_pre_cdm(struct hk_cs *cs, struct hk_cmd_buffer *owner,
 static void
 test_robust_index_pre_cs_coalesce(void)
 {
-   unsetenv("HK_ROBUST_IDX_BATCH");
-   hk_robust_idx_batch_reset_cache();
-
    uint8_t term[AGX3_CDM_STREAM_TERMINATE_SIZE];
    if (!agx3_cdm_stream_terminate_pack(chip, term))
       return;
@@ -4830,8 +4783,13 @@ test_robust_index_pre_cs_coalesce(void)
    struct hk_device dev = {0};
    dev.dev.chip = chip;
    const bool m5 = agx_chip_g17_m5(chip);
-   if (m5)
-      dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   const bool g18 = agx_chip_is_agx3d(chip);
+   const bool vis = m5 || g18;
+   if (vis)
+      dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   if (g18)
+      dev.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   const bool mem_scope = hk_cdm_memory_scope_form(&dev);
    const uint32_t strong_bar = 0xdeadbeefu;
 
    /* 1. Three consecutive inline robust-index pre_cs streams coalesce into 1
@@ -4844,11 +4802,11 @@ test_robust_index_pre_cs_coalesce(void)
       struct hk_cs post = {0};
       uint8_t b0[128], b1[128], b2[128];
       init_rpack_pre_cdm(&pre[0], pkt, b0, 20, 0x11, strong_bar, term, true,
-                         m5, 0, 82, 64);
+                         vis, mem_scope, 0, 82, 64);
       init_rpack_pre_cdm(&pre[1], pkt, b1, 24, 0x22, strong_bar, term, true,
-                         m5, 0, 82, 288);
+                         vis, mem_scope, 0, 82, 288);
       init_rpack_pre_cdm(&pre[2], pkt, b2, 16, 0x33, strong_bar, term, true,
-                         m5, 0, 82, 128);
+                         vis, mem_scope, 0, 82, 128);
       pre[0].sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
       pre[1].sync.dep[HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
       pre[2].sync.dep[HK_SYNC_VDM].prior = HK_SYNC_XFER;
@@ -4896,6 +4854,9 @@ test_robust_index_pre_cs_coalesce(void)
       T("3 inline pre_cs coalesce to 1 CDM stream", new_n == 1);
       T("coalesced pre_cs updates addr, stats, and merged anatomy_precomp",
         pre[0].addr == UINT64_C(0x50000000) && pre[0].stats.cmds == 3 &&
+        pre[0].visible_completion == vis &&
+        pre[0].memory_flush_end ==
+           ((vis && mem_scope) ? pre[0].strong_flush_end : NULL) &&
         pre[0].anatomy_precomp[0].program == 82 &&
         pre[0].anatomy_precomp[0].dispatches == 3 &&
         pre[0].anatomy_precomp[0].threads == 64 + 288 + 128 &&
@@ -4927,13 +4888,13 @@ test_robust_index_pre_cs_coalesce(void)
       struct hk_cs pre[4];
       uint8_t b0[128], b1[128], b2[128], b3[128];
       init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x01, strong_bar, term, false,
-                         m5, 0, 10, 32);
+                         vis, mem_scope, 0, 10, 32);
       init_rpack_pre_cdm(&pre[1], pkt, b1, 20, 0x02, strong_bar, term, true,
-                         m5, 0, 82, 32);
+                         vis, mem_scope, 0, 82, 32);
       init_rpack_pre_cdm(&pre[2], pkt, b2, 24, 0x03, strong_bar, term, true,
-                         m5, 0, 82, 64);
+                         vis, mem_scope, 0, 82, 64);
       init_rpack_pre_cdm(&pre[3], pkt, b3, 16, 0x04, strong_bar, term, false,
-                         m5, 0, 11, 32);
+                         vis, mem_scope, 0, 11, 32);
       pre[1].sync.dep[HK_SYNC_CDM].cut = &pre[0];
       pre[2].sync.dep[HK_SYNC_CDM].cut = &pre[1]; /* internal cut -> keep barrier! */
       pre[3].sync.dep[HK_SYNC_CDM].cut = &pre[2];
@@ -4970,18 +4931,17 @@ test_robust_index_pre_cs_coalesce(void)
    }
 
    /* 3. Heap slots: same heap_slot coalesces while keeping intermediate strong
-    *    barrier; disjoint heap_slots stay separate; HK_ROBUST_IDX_BATCH=0
-    *    disables coalescing cleanly. */
+    *    barrier; disjoint heap_slots stay separate. */
    {
       struct hk_cmd_buffer *pkt = new_cmd();
       struct hk_cs pre[3];
       uint8_t b0[128], b1[128], b2[128];
       init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x41, strong_bar, term, true,
-                         m5, 1, 82, 32);
+                         vis, mem_scope, 1, 82, 32);
       init_rpack_pre_cdm(&pre[1], pkt, b1, 16, 0x42, strong_bar, term, true,
-                         m5, 1, 82, 32);
+                         vis, mem_scope, 1, 82, 32);
       init_rpack_pre_cdm(&pre[2], pkt, b2, 16, 0x43, strong_bar, term, true,
-                         m5, 2, 82, 32);
+                         vis, mem_scope, 2, 82, 32);
       struct hk_rpack_pre_group groups[4];
       unsigned ng = 0;
       hk_render_pack_pre_cs_plan(&dev, pre, 3, term, sizeof(term), false, 0,
@@ -4999,14 +4959,182 @@ test_robust_index_pre_cs_coalesce(void)
       T("patched alias_sites with alias_scope admits pre_cs coalescing",
         hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
                                                 sizeof(term), true));
+   }
 
-      setenv("HK_ROBUST_IDX_BATCH", "0", 1);
-      hk_robust_idx_batch_reset_cache();
-      T("HK_ROBUST_IDX_BATCH=0 disables pre_cs coalescing",
-        hk_render_pack_pre_cs_plan(&dev, pre, 3, term, sizeof(term), true, 0,
-                                   groups, &ng) == 0 && ng == 0);
-      unsetenv("HK_ROBUST_IDX_BATCH");
-      hk_robust_idx_batch_reset_cache();
+   /* 4. G18G: merge g18_compute_resources across coalesced pre_cs streams and
+    *    split groups at HK_G18_BATCH_LAUNCHES. */
+   if (g18) {
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs pre[3];
+      uint8_t b0[128], b1[128], b2[128];
+      init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x51, strong_bar, term, true,
+                         true, mem_scope, 0, 82, 32);
+      init_rpack_pre_cdm(&pre[1], pkt, b1, 16, 0x52, strong_bar, term, true,
+                         true, mem_scope, 0, 82, 32);
+      init_rpack_pre_cdm(&pre[2], pkt, b2, 16, 0x53, strong_bar, term, true,
+                         true, mem_scope, 0, 82, 32);
+      pre[0].stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+      pre[1].stats.cmds = 1;
+      pre[2].stats.cmds = 1;
+      pre[0].g18_compute_resources = (struct drm_asahi_g18_compute_resources){
+         .version = 1,
+         .registers_16 = 4,
+         .scratch_bytes = 256,
+         .local_size = {32, 1, 1},
+      };
+      pre[1].g18_compute_resources = (struct drm_asahi_g18_compute_resources){
+         .version = 1,
+         .registers_16 = 8,
+         .scratch_bytes = 64,
+         .local_bytes = 1024,
+         .local_size = {64, 1, 1},
+      };
+      pre[2].g18_compute_resources = (struct drm_asahi_g18_compute_resources){
+         .version = 1,
+         .registers_16 = 16,
+      };
+      list_inithead(&pkt->control_streams);
+      for (unsigned i = 0; i < 3; ++i)
+         list_addtail(&pre[i].node, &pkt->control_streams);
+
+      struct hk_rpack_pre_group groups[4];
+      unsigned ng = 0;
+      const size_t plan_B = hk_render_pack_pre_cs_plan(
+         &dev, pre, 3, term, sizeof(term), false, 0, groups, &ng);
+      T("G18G pre_cs plan splits at HK_G18_BATCH_LAUNCHES",
+        ng == 1 && groups[0].first == 0 && groups[0].count == 2 && plan_B > 0);
+
+      uint8_t out_buf[4096];
+      assert(plan_B <= sizeof(out_buf));
+      const unsigned new_n = hk_render_pack_pre_cs_coalesce(
+         &dev, pkt, NULL, pre, 3, NULL, 0, groups, ng, out_buf,
+         UINT64_C(0x70000000), term, sizeof(term));
+      T("G18G pre_cs coalesce merges g18_compute_resources and seals at cap",
+        new_n == 2 && pre[0].stats.cmds == HK_G18_BATCH_LAUNCHES &&
+        pre[0].g18_dispatch_sealed &&
+        pre[0].g18_compute_resources.version == 1 &&
+        pre[0].g18_compute_resources.registers_16 == 8 &&
+        pre[0].g18_compute_resources.scratch_bytes == 256 &&
+        pre[0].g18_compute_resources.local_bytes == 1024 &&
+        pre[0].g18_compute_resources.local_size[0] == 64 &&
+        pre[1].g18_compute_resources.registers_16 == 16);
+
+      /* Without DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION, G18G falls back
+       * to a strong-flush boundary (visible_completion = false). */
+      struct hk_device dev_novis = dev;
+      dev_novis.dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+      init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x61, strong_bar, term, true,
+                         false, false, 0, 82, 32);
+      init_rpack_pre_cdm(&pre[1], pkt, b1, 16, 0x62, strong_bar, term, true,
+                         false, false, 0, 82, 32);
+      list_inithead(&pkt->control_streams);
+      list_addtail(&pre[0].node, &pkt->control_streams);
+      list_addtail(&pre[1].node, &pkt->control_streams);
+      ng = 0;
+      const size_t plan_novis = hk_render_pack_pre_cs_plan(
+         &dev_novis, pre, 2, term, sizeof(term), false, 0, groups, &ng);
+      const unsigned novis_n = hk_render_pack_pre_cs_coalesce(
+         &dev_novis, pkt, NULL, pre, 2, NULL, 0, groups, ng, out_buf,
+         UINT64_C(0x71000000), term, sizeof(term));
+      T("G18G without visible_completion coalesces on strong-flush boundary",
+        plan_novis > 0 && ng == 1 && novis_n == 1 &&
+        !pre[0].visible_completion && pre[0].memory_flush_end == NULL);
+   }
+
+   /* 5. Eligibility rejects streams carrying patch sites or non-mergeable
+    *    compute boundaries, and coalescing preserves scratch, compute
+    *    attachments (enforcing max_attachments), and vertex/image sync flags. */
+   {
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs pre[3];
+      uint8_t b0[128], b1[128], b2[128];
+      init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x71, strong_bar, term, true,
+                         vis, mem_scope, 0, 82, 32);
+      init_rpack_pre_cdm(&pre[1], pkt, b1, 16, 0x72, strong_bar, term, true,
+                         vis, mem_scope, 0, 82, 32);
+      init_rpack_pre_cdm(&pre[2], pkt, b2, 16, 0x73, strong_bar, term, true,
+                         vis, mem_scope, 0, 82, 32);
+
+      pre[0].sparse_sites = 1;
+      T("sparse_sites rejects pre_cs coalescing",
+        !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                 sizeof(term), true));
+      pre[0].sparse_sites = 0;
+
+      pre[0].lazy_twin_sites = 1;
+      T("lazy_twin_sites rejects pre_cs coalescing",
+        !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                 sizeof(term), true));
+      pre[0].lazy_twin_sites = 0;
+
+      pre[0].g17p_storage_no_merge = true;
+      T("g17p_storage_no_merge rejects pre_cs coalescing",
+        !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                 sizeof(term), false));
+      pre[0].g17p_storage_no_merge = false;
+
+      pre[0].sync.brl_transition = true;
+      T("brl_transition rejects pre_cs coalescing",
+        !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                 sizeof(term), false));
+      pre[0].sync.brl_transition = false;
+
+      /* Merge scratch, auxiliary metadata, attachments, and vtx/img sync. */
+      hk_drm_attachment_set_init(&pre[0].compute_attachments);
+      hk_drm_attachment_set_init(&pre[1].compute_attachments);
+      hk_drm_attachment_set_init(&pre[2].compute_attachments);
+      T("add pre[0] attachment",
+        hk_drm_attachment_set_add(&pre[0].compute_attachments,
+                                  UINT64_C(0x10000000), 4096));
+      T("add pre[1] attachment",
+        hk_drm_attachment_set_add(&pre[1].compute_attachments,
+                                  UINT64_C(0x20000000), 4096));
+      T("add pre[2] attachment",
+        hk_drm_attachment_set_add(&pre[2].compute_attachments,
+                                  UINT64_C(0x30000000), 4096));
+      pre[1].compute_attachments.complete = false;
+      pre[1].scratch.cs.main = true;
+      pre[1].scratch.cs.preamble = true;
+      pre[1].uses_sampler_heap = true;
+      pre[1].m5_matrix_ops = true;
+      pre[1].pre_gfx_writes_preamble = true;
+      pre[0].sync.pre_gfx_no_img_sync = true;
+      pre[1].sync.pre_gfx_no_img_sync = false;
+      pre[1].sync.vtx_exec = true;
+      pre[1].sync.vtx_mem = true;
+      pre[1].sync.vtx_vb = true;
+      pre[1].sync.vtx_ubo = true;
+
+      struct hk_device dev_att = dev;
+      dev_att.dev.params.max_attachments = 2;
+      struct hk_rpack_pre_group groups[4];
+      unsigned ng = 0;
+      const size_t plan_B = hk_render_pack_pre_cs_plan(
+         &dev_att, pre, 3, term, sizeof(term), false, 0, groups, &ng);
+      const bool att_limited = agx_chip_uses_attachment_hints(chip);
+      T("pre_cs plan enforces compute attachment limit on attachment-hint chips",
+        plan_B > 0 && ng == 1 && groups[0].first == 0 &&
+        groups[0].count == (att_limited ? 2u : 3u));
+
+      list_inithead(&pkt->control_streams);
+      for (unsigned i = 0; i < 3; ++i)
+         list_addtail(&pre[i].node, &pkt->control_streams);
+
+      uint8_t out_buf[4096];
+      assert(plan_B <= sizeof(out_buf));
+      const unsigned new_n = hk_render_pack_pre_cs_coalesce(
+         &dev_att, pkt, NULL, pre, 3, NULL, 0, groups, ng, out_buf,
+         UINT64_C(0x72000000), term, sizeof(term));
+      T("pre_cs coalesce merges scratch, attachments, and vtx/img sync flags",
+        new_n == (att_limited ? 2u : 1u) &&
+        pre[0].scratch.cs.main && pre[0].scratch.cs.preamble &&
+        pre[0].uses_sampler_heap && pre[0].m5_matrix_ops &&
+        pre[0].pre_gfx_writes_preamble &&
+        pre[0].compute_attachments.count == (att_limited ? 2u : 3u) &&
+        !pre[0].compute_attachments.complete &&
+        !pre[0].sync.pre_gfx_no_img_sync &&
+        pre[0].sync.vtx_exec && pre[0].sync.vtx_mem &&
+        pre[0].sync.vtx_vb && pre[0].sync.vtx_ubo);
    }
 }
 
@@ -5039,7 +5167,7 @@ main(int argc, char **argv)
    }
 
    static const enum agx_chip chips[] = {
-      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G,
    };
    test_tail_cs_alive();
    test_stamp_compatibility();

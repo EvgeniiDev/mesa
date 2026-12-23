@@ -10,6 +10,7 @@
 #include "util/macros.h"
 #include "util/u_debug.h"
 #include "agx_compiler.h"
+#include "agx_shader_profile.h"
 #include "agx_nir.h"
 #include "util/bitset.h"
 #include "util/set.h"
@@ -313,6 +314,7 @@ instr_cost(nir_instr *instr, const void *data)
 struct preamble_weight_ctx {
    const struct set *branches;
    const nir_cf_node *top_level_guard;
+   bool traces_rays;
 };
 
 static bool
@@ -403,13 +405,23 @@ execution_weight(nir_block *block, const void *data)
    const struct preamble_weight_ctx *wctx = data;
    if (!wctx)
       return weight;
+   bool in_loop = false;
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop) {
+         in_loop = true;
+         break;
+      }
+   }
+   bool past_loop = false;
    for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
       if (node == wctx->top_level_guard)
          continue;
-      if (is_branch(wctx->branches, node))
-         weight /= 8.0f;
-      else if (node->type == nir_cf_node_loop)
+      if (node->type == nir_cf_node_loop) {
          weight *= 8.0f;
+         past_loop = true;
+      } else if (is_branch(wctx->branches, node)) {
+         weight /= (in_loop && !past_loop) ? 2.0f : 8.0f;
+      }
    }
    return MIN2(weight, 64.0f);
 }
@@ -429,11 +441,171 @@ collect_ifs(struct exec_list *list, struct util_dynarray *ifs)
    }
 }
 
+/* Return true if `nif` has the shape nir_opt_collapse_if() can collapse with a
+ * child if (<block> <child_if> <block> and empty else_list on both).
+ */
+static bool
+if_may_collapse(nir_if *nif)
+{
+   if (exec_list_length(&nif->then_list) != 3 ||
+       !nir_cf_list_is_empty_block(&nif->else_list))
+      return false;
+
+   nir_cf_node *mid = nir_cf_node_next(&nir_if_first_then_block(nif)->cf_node);
+   if (!mid || mid->type != nir_cf_node_if)
+      return false;
+
+   return nir_cf_list_is_empty_block(&nir_cf_node_as_if(mid)->else_list);
+}
+
+static bool
+alu_is_counted_by_peephole_select(const nir_alu_instr *alu)
+{
+   switch (alu->op) {
+   case nir_op_fsat:
+   case nir_op_mov:
+   case nir_op_fneg:
+   case nir_op_ineg:
+   case nir_op_fabs:
+   case nir_op_iabs:
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+   case nir_op_vec5:
+   case nir_op_vec8:
+   case nir_op_vec16:
+   case nir_op_fmul:
+   case nir_op_fmulz:
+      return false;
+   default:
+      return true;
+   }
+}
+
+/* Return true if `block` contains an instruction that neither nir_opt_preamble
+ * can hoist nor nir_opt_peephole_select(flatten) can flatten (or pushes the
+ * count of divergent counted ALU instructions strictly above `alu_limit`).
+ */
+static bool
+block_prevents_flatten(nir_block *block,
+                       const nir_opt_peephole_select_options *flatten,
+                       bool count_div_alu, unsigned alu_limit,
+                       unsigned *div_alu_count)
+{
+   const bool unlimited = flatten->limit == ~0u;
+
+   nir_foreach_instr(instr, block) {
+      switch (instr->type) {
+      case nir_instr_type_jump:
+      case nir_instr_type_call:
+      case nir_instr_type_cmat_call:
+         return true;
+      case nir_instr_type_tex:
+         if (!unlimited && nir_instr_as_tex(instr)->def.divergent)
+            return true;
+         break;
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_terminate:
+         case nir_intrinsic_terminate_if:
+         case nir_intrinsic_demote:
+         case nir_intrinsic_demote_if:
+            if (!unlimited && !flatten->discard_ok)
+               return true;
+            break;
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_agx:
+         case nir_intrinsic_load_shared:
+         case nir_intrinsic_load_scratch:
+         case nir_intrinsic_image_load:
+         case nir_intrinsic_bindless_image_load:
+         case nir_intrinsic_image_deref_load:
+            if (!unlimited && intr->def.divergent)
+               return true;
+            break;
+         default:
+            /* Any side-effecting intrinsic (stores, atomics, barriers, etc.)
+             * cannot be hoisted into the preamble or flattened. */
+            if (!(nir_intrinsic_infos[intr->intrinsic].flags &
+                  NIR_INTRINSIC_CAN_ELIMINATE))
+               return true;
+            break;
+         }
+         break;
+      }
+      case nir_instr_type_alu:
+         if (count_div_alu) {
+            const nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->def.divergent && alu_is_counted_by_peephole_select(alu)) {
+               if (++(*div_alu_count) > alu_limit)
+                  return true;
+            }
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
+static bool
+if_provably_survives_flatten(nir_if *nif,
+                             const nir_opt_peephole_select_options *flatten);
+
+static bool
+cf_list_has_surviving_cf(struct exec_list *list,
+                         const nir_opt_peephole_select_options *flatten)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if &&
+          if_provably_survives_flatten(nir_cf_node_as_if(node), flatten))
+         return true;
+   }
+   return false;
+}
+
+/* Return true if `nif` is guaranteed to remain a branch after nir_opt_preamble
+ * followed by nir_opt_peephole_select(flatten), without cloning the shader.
+ */
+static bool
+if_provably_survives_flatten(nir_if *nif,
+                             const nir_opt_peephole_select_options *flatten)
+{
+   if (if_may_collapse(nif))
+      return false;
+
+   nir_block *then_block = nir_if_first_then_block(nif);
+   nir_block *else_block = nir_if_first_else_block(nif);
+   if (nir_if_last_then_block(nif) != then_block ||
+       nir_if_last_else_block(nif) != else_block) {
+      return cf_list_has_surviving_cf(&nif->then_list, flatten) ||
+             cf_list_has_surviving_cf(&nif->else_list, flatten);
+   }
+
+   const bool unlimited = flatten->limit == ~0u;
+   const bool count_div_alu =
+      !unlimited && nif->control != nir_selection_control_flatten;
+   const unsigned alu_limit =
+      nif->control == nir_selection_control_dont_flatten ? 0u : flatten->limit;
+   unsigned div_alu_count = 0;
+
+   return block_prevents_flatten(then_block, flatten, count_div_alu, alu_limit,
+                                 &div_alu_count) ||
+          block_prevents_flatten(else_block, flatten, count_div_alu, alu_limit,
+                                 &div_alu_count);
+}
+
 /* The ifs of the main program that are still branches once flatten, the
  * nir_opt_peephole_select that runs after the constant program is formed,
  * has seen it. Found by forming an unweighted constant program on a clone and
- * flattening that, so the rule is the select pass's own. Without flatten,
- * every if is a branch. */
+ * flattening that, so the rule is the select pass's own. Without flatten, or
+ * when every if is provably un-flattenable, skip the shader clone and return
+ * every if directly. */
 static struct set *
 surviving_branches(nir_shader *nir, const nir_opt_preamble_options *options,
                    const unsigned *sizes,
@@ -446,8 +618,19 @@ surviving_branches(nir_shader *nir, const nir_opt_preamble_options *options,
       return NULL;
    }
 
-   struct set *branches = NULL;
+   bool all_survive = !flatten;
    if (flatten) {
+      all_survive = true;
+      util_dynarray_foreach(&ifs, nir_if *, nif) {
+         if (!if_provably_survives_flatten(*nif, flatten)) {
+            all_survive = false;
+            break;
+         }
+      }
+   }
+
+   struct set *branches = NULL;
+   if (!all_survive) {
       struct util_dynarray clone_ifs = UTIL_DYNARRAY_INIT;
       struct util_dynarray left = UTIL_DYNARRAY_INIT;
       unsigned used[nir_preamble_num_classes];
@@ -683,10 +866,39 @@ agx3c_fneg_all_uses_fold_uniform(const nir_def *def)
    return any;
 }
 
+/* Ray tracing pipelines inline their hit shaders many ifs deep and repeat one
+ * descriptor table load at dozens of sites. Depth says little about how often
+ * those run, so never discount below the weight of two ifs: what the sites save
+ * together can then win a uniform.
+ */
+static float
+agx3c_execution_weight(nir_block *block, const void *data)
+{
+   const struct preamble_weight_ctx *wctx = data;
+   float weight = execution_weight(block, data);
+   return wctx && wctx->traces_rays ? MAX2(weight, 1.0f / 64.0f) : weight;
+}
+
+static bool
+traces_rays(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_intersect_ray_agx)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static float
 instr_cost_agx3c(nir_instr *instr, const void *data)
 {
-   float weight = execution_weight(instr->block, data);
+   float weight = agx3c_execution_weight(instr->block, data);
    if (instr->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       if (alu->def.bit_size <= 32) {
@@ -698,6 +910,19 @@ instr_cost_agx3c(nir_instr *instr, const void *data)
       }
    }
    return instr_cost(instr, data) * weight;
+}
+
+static float
+fog_uniform_cost(nir_instr *instr, const void *data)
+{
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->def.num_components == 1 &&
+          (intr->intrinsic == nir_intrinsic_load_constant_agx ||
+           intr->intrinsic == nir_intrinsic_load_ubo))
+         return 50.0f * agx3c_execution_weight(instr->block, data);
+   }
+   return instr_cost_agx3c(instr, data);
 }
 
 /* G17P's vertex output store reads its 16-bit index from the uniform file
@@ -813,7 +1038,7 @@ rewrite_cost_agx3c(nir_def *def, const void *data)
       return 1e30f;
    const struct preamble_weight_ctx *wctx = data;
    nir_block *block = nir_def_block(def);
-   float weight = execution_weight(block, data);
+   float weight = agx3c_execution_weight(block, data);
    if (wctx && nir_def_instr(def)->type == nir_instr_type_phi &&
        is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)) &&
        nir_cf_node_prev(&block->cf_node) != wctx->top_level_guard)
@@ -1376,13 +1601,12 @@ agx_nir_export_select_flags_as_halves(nir_shader *nir, bool branches)
  * reads past it never runs, and reading past the end of the allocation faults.
  *
  * The descriptor says how much is bound, so read the zero page instead when the
- * load would leave the binding. That costs nothing on a path that really runs,
+ * load starts past it. That costs nothing on a path that really runs,
  * and it is added only to the loads that do move: a load left in the main
  * program stays under its branch, as it was.
  */
 static nir_intrinsic_instr *
-speculative_descriptor(const nir_intrinsic_instr *load, unsigned *start_out,
-                       unsigned *end_out)
+speculative_descriptor(const nir_intrinsic_instr *load, unsigned *start_out)
 {
    if ((load->intrinsic != nir_intrinsic_load_agx &&
         load->intrinsic != nir_intrinsic_load_constant_agx) ||
@@ -1437,7 +1661,6 @@ speculative_descriptor(const nir_intrinsic_instr *load, unsigned *start_out,
       return NULL;
 
    *start_out = (unsigned)start_B;
-   *end_out = (unsigned)((uint64_t)start_B + size_B);
    return desc;
 }
 
@@ -1518,8 +1741,8 @@ allow_speculative_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
 {
    struct speculative_load_state *state = data;
    const unsigned halves = load->def.num_components * 2;
-   unsigned start, end;
-   nir_intrinsic_instr *desc = speculative_descriptor(load, &start, &end);
+   unsigned start;
+   nir_intrinsic_instr *desc = speculative_descriptor(load, &start);
    if (load->instr.block->cf_node.parent->type == nir_cf_node_function ||
        !desc || (!state->soft_fault && def_feeds_bounds_check(&load->def, desc, 0)) ||
        (nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE) ||
@@ -1544,9 +1767,8 @@ has_speculative_load_candidate(const nir_shader *nir, bool soft_fault)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            unsigned start, end;
-            nir_intrinsic_instr *desc =
-               speculative_descriptor(intr, &start, &end);
+            unsigned start;
+            nir_intrinsic_instr *desc = speculative_descriptor(intr, &start);
             if (desc && !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) &&
                 (soft_fault || !def_feeds_bounds_check(&intr->def, desc, 0)))
                return true;
@@ -1596,23 +1818,26 @@ static bool
 guard_speculative_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
 {
    const bool soft_fault = *(const bool *)data;
-   unsigned start, end;
-   nir_intrinsic_instr *desc = speculative_descriptor(load, &start, &end);
+   unsigned start;
+   nir_intrinsic_instr *desc = speculative_descriptor(load, &start);
    if (!desc || !(nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE))
       return false;
    if (!soft_fault && def_feeds_bounds_check(&load->def, desc, 0))
       return false;
 
-   /* On soft-fault targets, widened robust buffer loads can be partially
-    * in-bounds (start < bound < end) with per-word bounds_agx zeroing OOB
-    * tail lanes while soft-fault absorbs any unmapped tail bytes. Guarding on
-    * bound > start preserves every strictly in-bounds word while still
-    * redirecting null descriptors (bound == 0) and wholly OOB reads to
-    * AGX_ZERO_PAGE_ADDRESS. */
+   /* The range may end inside the load. CSE merges reads that the shader makes
+    * on different paths, of which it may take only the one that is in range,
+    * and widened robust loads zero each word past the end with a bounds_agx of
+    * its own. So test only the first byte: every word in range is then read
+    * from the buffer, while null descriptors (bound == 0) and loads wholly out
+    * of range go to AGX_ZERO_PAGE_ADDRESS.
+    *
+    * If the first byte is in range, the load ends at most 15 bytes past the
+    * range. Past the end of the allocation those bytes soft fault or, without
+    * soft faults, read the zeroes mapped behind it (agx_va::guard_bound). */
    b->cursor = nir_before_instr(&load->instr);
    nir_def *bound = nir_channel(b, &desc->def, 2);
-   nir_def *in_bounds =
-      soft_fault ? nir_ugt_imm(b, bound, start) : nir_uge_imm(b, bound, end);
+   nir_def *in_bounds = nir_ugt_imm(b, bound, start);
    nir_src_rewrite(&load->src[0],
                    nir_bcsel(b, in_bounds, load->src[0].ssa,
                              nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS)));
@@ -1967,6 +2192,15 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
                                    : (agx3c ? rewrite_cost_agx3d
                                             : rewrite_cost_g17p);
    }
+   /* Reserve four halfwords below the usual 480 for fog constants.
+    * Preserve any tighter limit supplied by the caller. */
+   const bool fog = g17p && nir->info.stage == MESA_SHADER_COMPUTE &&
+                    agx_shader_profile(nir)->kind == AGX_PROFILE_FOG;
+   if (fog) {
+      options.instr_cost_cb = fog_uniform_cost;
+      if (!max_general_uniforms || max_general_uniforms > 476)
+         max_general_uniforms = 476;
+   }
    /* The AGX3B encoding: the uniform file the preamble fills is the
     * encoding's. */
    const bool agx3b = g17p && !agx3c;
@@ -2009,16 +2243,33 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
       options.cb_data = &weight_ctx;
    } else if (agx3c) {
+      /* Match AGX3B compute/vertex general uniform capacity (504 halves) while
+       * preserving any caller cap (including the 476-half fog reserve) and
+       * reserving room below AGX_NUM_UNIFORMS (512) for hot promoted constants. */
+      const bool agx3c_expanded_stage =
+         nir->info.stage == MESA_SHADER_COMPUTE ||
+         nir->info.stage == MESA_SHADER_VERTEX;
+      if (agx3c_expanded_stage)
+         options.preamble_storage_size[nir_preamble_class_general] = 504;
       if (max_general_uniforms)
          options.preamble_storage_size[nir_preamble_class_general] =
             MIN2(options.preamble_storage_size[nir_preamble_class_general],
                  max_general_uniforms);
+      if (agx3c_expanded_stage) {
+         const unsigned const_reserve = agx3b_promoted_constant_reserve(nir);
+         if (const_reserve && AGX_NUM_UNIFORMS > const_reserve) {
+            options.preamble_storage_size[nir_preamble_class_general] =
+               MIN2(options.preamble_storage_size[nir_preamble_class_general],
+                    AGX_NUM_UNIFORMS - const_reserve);
+         }
+      }
       nir_divergence_analysis(nir);
       options.avoid_instr_cb =
          agx3c_non_g18g ? agx3c_avoid_zero_hi_pack : agx3d_avoid_zero_hi_pack;
       if (agx3c_non_g18g) {
          branches = surviving_branches(nir, &options, sizes, flatten);
          weight_ctx.branches = branches;
+         weight_ctx.traces_rays = traces_rays(nir);
          options.cb_data = &weight_ctx;
       }
    }
@@ -2026,11 +2277,12 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
    struct set *promoted_speculative = NULL;
    /* AGX_ZERO_PAGE_ADDRESS is bound in every VM (agx_device.c), including
     * AGX3C (G17S/M5), so bounds-guarded speculative buffer-descriptor reads
-    * in vertex, fragment and compute shaders can be hoisted into the preamble
-    * across all generations. */
+    * in vertex, fragment, compute and mesh shaders can be hoisted into the
+    * preamble across all generations. */
    if ((nir->info.stage == MESA_SHADER_FRAGMENT ||
         nir->info.stage == MESA_SHADER_COMPUTE ||
-        nir->info.stage == MESA_SHADER_VERTEX) &&
+        nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_MESH) &&
        has_speculative_load_candidate(nir, soft_fault)) {
       promoted_speculative = _mesa_pointer_set_create(NULL);
       struct speculative_load_state spec_state = {

@@ -136,10 +136,12 @@ isim_dynamic_link_v1(struct hk_shader *s, bool fs, const uint8_t *blob, size_t s
 /* Version 2: version, flags, UVS words, CF registers, user varying count,
  * clip distance count, binding count, then (code, spec) per binding in CF
  * order. spec is width - 1 | mode << 2 | 16-bit << 4 with mode 0
- * perspective, 1 flat, 2 linear. 1/W may only come first and Z only after
- * it; the point coordinate, primitive ID and the barycentric weights of
- * vertices 0 and 1 (over w, and linear) may follow anywhere. Apple's compiler
- * reads the ones over w without 1/W where nothing else needs 1/W.
+ * perspective, 1 flat, 2 linear. 1/W may only come first; Z, the point
+ * coordinate, primitive ID and the barycentric weights of vertices 0 and 1
+ * (over w, and linear) may follow anywhere. Apple's compiler gives the first
+ * registers to what a fragment reads before it discards, so Z can stand
+ * behind a varying (accept word CO). It reads the weights over w without 1/W
+ * where nothing else needs 1/W.
  *
  * UVS words: position, 32-bit smooth/flat/linear, the 16-bit groups in the
  * same order packed in pairs and padded to words, point size, the
@@ -175,8 +177,7 @@ isim_dynamic_link_v2(struct hk_shader *s, bool fs, const uint8_t *blob, size_t s
          const unsigned bit = BITFIELD_BIT(code - ISIM_LINK_W);
          const bool ok =
             (code == ISIM_LINK_W && spec == 0 && i == 0) ||
-            (code == ISIM_LINK_Z && spec == 0 &&
-             i == !!(specials & BITFIELD_BIT(0))) ||
+            (code == ISIM_LINK_Z && spec == 0) ||
             (code == ISIM_LINK_COORD && spec == 1) ||
             (code == ISIM_LINK_PRIMITIVE && spec == 4) ||
             (code == ISIM_LINK_BARY && spec == 1) ||

@@ -28,3 +28,26 @@ poly_heap_size_units(uint64_t bytes, uint32_t capacity, uint32_t *units)
    *units = (bytes + POLY_HEAP_UNIT_B - 1) / POLY_HEAP_UNIT_B;
    return *units <= capacity;
 }
+
+/* Whether an allocation whose caller can do without it may take its place in
+ * a heap of `capacity` units used up to `offset`. A quarter of the heap stays
+ * free for the callers that can't (poly_heap_try_alloc_optional()).
+ */
+static inline bool
+poly_heap_optional_fits(uint32_t offset, uint64_t bytes, uint32_t capacity)
+{
+   uint32_t units;
+   return poly_heap_size_units(bytes, capacity, &units) &&
+          poly_heap_allocation_fits(offset, units, capacity - capacity / 4);
+}
+
+/* The MiB of the smallest heap that has room for it. */
+static inline uint32_t
+poly_heap_optional_MiB(uint32_t offset, uint64_t bytes)
+{
+   const uint64_t units =
+      offset + bytes / POLY_HEAP_UNIT_B + (bytes % POLY_HEAP_UNIT_B != 0);
+   const uint64_t units_per_MiB = (1u << 20) / POLY_HEAP_UNIT_B / 4 * 3;
+   const uint64_t MiB = units / units_per_MiB + (units % units_per_MiB != 0);
+   return MiB < UINT32_MAX ? (uint32_t)MiB : UINT32_MAX;
+}

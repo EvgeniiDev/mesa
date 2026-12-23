@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* The compute container and the ISC1 forms past it that isim_decode_compute
@@ -235,6 +236,9 @@ struct isim_intersection_leaf {
    uint8_t buffers[ISIM_CS_MAX_LEAF_BUFFERS], literals[ISIM_CS_MAX_LEAF_LITERALS];
 };
 
+/* The binding of the buffer that is a draw's task record (struct isim_compute). */
+#define ISIM_OBJECT_RECORD 0xff
+
 struct isim_compute {
    uint8_t digest[32];
    /* The code runs main at entry and a constant program of pre_size bytes,
@@ -259,6 +263,11 @@ struct isim_compute {
    /* Variant: each dynamic threadgroup argument's byte offset, by index. */
    uint32_t tg_offset[31];
    uint32_t shared_total;
+   /* An object function's kernel (hk_isim_object_kernel.h): it runs for a mesh
+    * draw, and buffer i is the draw's vertex binding[i], or its task record
+    * (ISIM_OBJECT_RECORD). Nothing is pushed for it. */
+   bool object;
+   uint8_t binding[31];
    /* Linked functions (ISF1): table arguments' buffer slots, ascending,
     * callee offsets from main and the immediates to relocate. */
    uint8_t ntables, npatch;

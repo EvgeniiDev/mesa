@@ -65,13 +65,13 @@ agx_ppp_hal300_graphics_core_pack_g18g(
 
    if (fields->general_varyings) {
       /* Field widths: a 7-bit binding count, 8-bit class counts and a 4-byte
-       * VIT alignment. OUTPUT_SELECT is held to what Gallium emits: clip
-       * planes 0..7, varyings, point size and fragcoord Z. Native597 carries
-       * the same G18 records with viewport/layer outputs: viewport is bit 19;
-       * layer requires both bits 19 and 20. */
+       * VIT alignment. OUTPUT_SELECT allows clip planes 0..7, varyings, point
+       * size, viewport/layer (viewport is bit 19; layer requires bits 19+20),
+       * fragcoord Z (bit 21), and clipped barycentric coordinates (bit 22,
+       * hardware-verified on G18G and G17G). */
       if (!agx_chip_is_agx3d(chip) || fields->cf_binding_count > 0x7f ||
           ((fields->varying_counts_32 | fields->varying_counts_16) >> 24) ||
-          (fields->output_select & ~UINT32_C(0x003d00ff)) ||
+          (fields->output_select & ~UINT32_C(0x007d00ff)) ||
           ((fields->output_select & UINT32_C(0x00180000)) ==
              UINT32_C(0x00100000)) ||
           fields->uvs_words < 4 || fields->uvs_words > 0xff ||
@@ -335,7 +335,6 @@ agx_ppp_hal300_graphics_core_pack(
          ((fields->vertex_varying_components || fields->cf_binding_count)
              ? 0x10000 : 0) |
          (fields->fragment_reads_depth ? 0x200000 : 0) |
-         (fields->fragment_reads_barycentrics ? 0x400000 : 0) |
          ((UINT32_C(1) << fields->clip_distance_words) - 1);
       if (fields->vertex_varying_components > max_user_words ||
           fields->fragment_varying_components >
@@ -348,7 +347,7 @@ agx_ppp_hal300_graphics_core_pack(
           fields->uvs_words != 4 + fields->vertex_varying_components +
              fields->point_size_output + fields->layer_output +
              fields->clip_distance_words ||
-          fields->output_select != expected_output_select ||
+          (fields->output_select & ~UINT32_C(0x00400000)) != expected_output_select ||
           !fields->cf_binding_count || fields->cf_binding_count > 127 ||
           fields->cf_register_count < fields->cf_binding_count ||
           fields->cf_register_count > 127 ||
@@ -363,8 +362,7 @@ agx_ppp_hal300_graphics_core_pack(
              fields->clip_distance_words + fields->vertex_varying_components >
              max_uvs_words ||
           fields->fragment_varying_components >
-             fields->vertex_varying_components || fields->needs_primitive_id ||
-          fields->fragment_reads_barycentrics)
+             fields->vertex_varying_components || fields->needs_primitive_id)
          return false;
 
       if (fields->fragment_varying_components || fields->fragment_reads_depth ||
