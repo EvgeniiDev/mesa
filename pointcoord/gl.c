@@ -24,7 +24,10 @@ static const struct { const char *name, *q, *body; int need; } cases[] = {
    {"gl_PointCoord and a flat input", "flat", "o = vec4(gl_PointCoord, c.b, 1);", 7},
    {"gl_PointCoord and a noperspective input", "noperspective", "o = vec4(gl_PointCoord, c.b, 1);", 7},
    {"gl_PointCoord, an input and gl_FragCoord.z", "", "o = vec4(gl_PointCoord, c.b + gl_FragCoord.z - 0.5, 1);", 7},
+   {"gl_PointCoord.y alone", "", "o = vec4(0, gl_PointCoord.y, 0, 1);", 2},
    {"gl_PointCoord.y and an input", "", "o = vec4(0, gl_PointCoord.y, c.b, 1);", 6},
+   {"gl_TexCoord[0].y with GL_COORD_REPLACE", "", "o = vec4(0, gl_TexCoord[0].y, 0, 1);", 2},
+   {"gl_TexCoord[0] with GL_COORD_REPLACE and an input", "", "o = vec4(gl_TexCoord[0].xy + gl_TexCoord[0].zw - vec2(0, 1), c.b, 1);", 7},
    {"an input alone", "", "o = vec4(0, 0, c.b, 1);", 4},
    {"GL_COORD_REPLACE without shaders", NULL, NULL, 7},
 };
@@ -90,11 +93,11 @@ main(int argc, char **argv)
       if (argc > 1 && strcmp(argv[1], cases[i].name))
          continue;
       gl.Clear(GL_COLOR_BUFFER_BIT);
+      gl.TexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, !cases[i].body || strstr(cases[i].body, "gl_TexCoord"));
       if (cases[i].body) {
          gl.UseProgram(program(cases[i].q, cases[i].body));
       } else {
          gl.Enable(GL_TEXTURE_2D);
-         gl.TexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
       }
       gl.Begin(GL_POINTS);
       for (int p = 0; p < 3; ++p) {

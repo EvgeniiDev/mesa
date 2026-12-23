@@ -11,6 +11,7 @@ gl_PointCoord and an input||vec4(gl_PointCoord, c.b, 1)|7
 gl_PointCoord and a flat input|flat|vec4(gl_PointCoord, c.b, 1)|7
 gl_PointCoord and a noperspective input|noperspective|vec4(gl_PointCoord, c.b, 1)|7
 gl_PointCoord, an input and gl_FragCoord.z||vec4(gl_PointCoord, c.b + gl_FragCoord.z - 0.5, 1)|7
+gl_PointCoord.y alone|none|vec4(0, gl_PointCoord.y, 0, 1)|2
 gl_PointCoord.y and an input||vec4(0, gl_PointCoord.y, c.b, 1)|6
 an input alone||vec4(0, 0, c.b, 1)|4
 T
