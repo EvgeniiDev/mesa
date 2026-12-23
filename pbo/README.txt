@@ -9,14 +9,17 @@ OpenGL textures from a buffer object on M5 (mesa#4144): dEQP cases with two driv
 
 Nothing is installed or changed on the Mac. Run as an ordinary user that can read the kernel log. No root, window or sound.
 
-  ./run.sh both 5      both drivers, one after the other. I expect less than a minute.
+  ./run.sh both 5      first the repaired driver, then the old one. I expect a few minutes: cases that differ run again.
 
-The script is the one of the earlier dEQP kit. SIGTERM ends it within two seconds. It stops by itself, with a STOPPED line, at the first GPU event in
+A GPU fault is unlikely, but possible: "old" reads up to 30 textures from a wrong address (a quarter of the right one). That is the bug.
+With 8 of these cases and two drivers, an M5 Pro had no fault. "new" runs first, so if "old" causes one, the result that counts is there.
+
+Apart from the order, the script is the one of the earlier dEQP kit. SIGTERM ends it within two seconds. It stops by itself, with a STOPPED line, at the first GPU event in
 the kernel log, at the first case that hangs for 60 seconds, and when nothing has come out for two minutes. Please don't repeat it then.
 Cases with different results run three more times alone with both drivers.
 
 Expected on M5: lines "differs: ... rgb32... old Fail, new Pass", at least the 8 cases of mesa#4144, and at the end "0 of them got worse".
-"new" should have no failing rgb32 case left. On other chips nothing should differ. Failures that both drivers have are listed in out-deqp/ too.
+"new" should say "30 of 30 rgb32 cases pass". On other chips nothing should differ. Failures that both drivers have are listed in out-deqp/ too.
 Please bring back out-deqp/.
 Exit: 0 all done, nothing worse; 1 something got worse; 2 STOPPED; 3 not finished; 4 couldn't start.
 Built on GitHub: @RUN@

@@ -39,11 +39,17 @@ jobs:
           sed -E 's/\.[^.]*$//' $k/parts/01/*.txt | sort | uniq -c
           # the script of the earlier kit, with another title and without GLES 2 cases
           sed -e '2s/.*/# Textures from a buffer object (mesa#4144): dEQP-GLES 3 and 3.1 with two OpenGL drivers. What differs?/' \
-            -e 's/^      for s in gles2 gles3 gles31; do$/      for s in gles3 gles31; do/' deqp-run.sh > $k/run.sh; chmod +x $k/run.sh; diff deqp-run.sh $k/run.sh || true
+            -e 's/^      for s in gles2 gles3 gles31; do$/      for s in gles3 gles31; do/' \
+            -e '/^rc=0$\|; rc=0$/,$ s/^for k in old new; do \(.*\) drive "$k"; r=$?;/for k in new old; do \1 drive "$k"; r=$?; ((r)) || say "$k: $(grep -c "rgb32.*,Pass" "$o\/$k\/01.csv") of $(grep -c rgb32 "$o\/$k\/01.csv") rgb32 cases pass";/' \
+            -e 's/^   for _ in 1 2 3; do for k in old new; do driver/   for _ in 1 2 3; do for k in new old; do driver/' deqp-run.sh > $k/run.sh; [ "$(grep -c 'for k in new old' $k/run.sh)" = 2 ]; chmod +x $k/run.sh; diff deqp-run.sh $k/run.sh || true
           sed -i "s|@BEFORE@|$b|; s|@AFTER@|$a|; s|@RGB32@|$RGB32|; s|@COUNT@|$(cat $k/parts/01/*.txt | wc -l)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" pbo/README.txt; cp pbo/README.txt $k/; ! grep -n '@[A-Z0-9]*@' $k/README.txt
           echo "=== the whole script with the software renderer: nothing may differ"
           cp -r $k try; for d in old new; do rm try/$d/*.so*; cp /usr/lib64/libEGL_mesa.so.0 try/$d/; echo llvmpipe > try/$d/IS; done; : > klog
           KLOG=$PWD/klog try/run.sh both 8 && echo "exit 0" || echo "exit $?"
+          echo "=== a made-up GPU fault as soon as the old driver runs: the new one must be complete"
+          cp -r try fault; rm -r fault/out-deqp; : > klog2
+          (until ls -d fault/out-deqp/*/old/part >/dev/null 2>&1; do sleep 0.2; done; echo 'agx: GPU fault (made up)' >> klog2) &
+          KLOG=$PWD/klog2 fault/run.sh both 8 && e=0 || e=$?; echo "exit $e"; [ $e = 2 ]; ls fault/out-deqp/*/*; [ "$(wc -l < fault/out-deqp/*/new/01.csv)" = "$(cat $k/parts/01/*.txt | wc -l)" ]; ! ls fault/out-deqp/*/old/01.csv; wait
           echo "=== one result made worse and one better by hand"
           sed -i '0,/,Pass/s//,Fail/' try/out-deqp/*/new/01.csv; c=$(grep -m3 rgb32 try/out-deqp/*/old/01.csv | tail -1 | cut -d, -f1); sed -i "s/^$c,Pass/$c,Fail/" try/out-deqp/*/old/01.csv
           KLOG=$PWD/klog try/run.sh compare && echo "exit 0" || echo "exit $?"
