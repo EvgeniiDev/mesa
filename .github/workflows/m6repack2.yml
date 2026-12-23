@@ -1,0 +1,46 @@
+name: second multisampling kit for M6, packed again
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/m6repack2.yml']
+permissions:
+  contents: read
+  actions: read
+env:
+  PARTS: 51434855186
+  AFTER: 63be864c636fe6a9f4cfc39dfece114bcb028e1c
+  H4082: e16b1f25aaac64a30e4d4bbe7f6797a0d22b4422
+  H4093: 465751abf74bb3db4513b07f2bea41cc39e033e1
+jobs:
+  kit:
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'm6-*', path: parts, run-id: '${{ env.PARTS }}', github-token: '${{ github.token }}' }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          k=m6-multisample-kit-2; mkdir $k; cp -r parts/m6-programs/* parts/m6-driver/{driver,lib} $k/; cp m6b/run.sh m6b/README.md $k/
+          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > $k/lib/egl.json
+          chmod +x $k/run.sh $k/multisample-*; dnf install -y -q binutils libglvnd-egl zstd systemd >/dev/null 2>&1 || true
+          readelf -V $k/*/*.so* $k/multisample-* | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1 | cut -d_ -f2 > $k/lib/GLIBC; cat $k/lib/GLIBC
+          sed -i "s|@H4082@|$H4082|; s|@H4093@|$H4093|; s|@DRIVER@|$AFTER|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ env.PARTS }}|" $k/README.md
+          ! grep -n '@[A-Z0-9]*@' $k/README.md
+          echo "=== on a simulated M6: nothing is drawn there, so every case must be wrong, but the draws must go out"
+          cp -r $k try; shim=$PWD/parts/m6-driver/shim/libasahi_noop_drm_shim.so
+          sed -i "s|env LD_LIBRARY_PATH|env LD_PRELOAD=$shim ASAHI_SHIM_CHIP=g18g ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 LD_LIBRARY_PATH|" try/run.sh
+          try/run.sh | grep -v '^WRONG' || echo "exit ${PIPESTATUS[0]}"
+          for d in driver; do echo "$d, refused draws: $(awk -v d="### $d," 'index($0, "###") == 1 {on = index($0, d) == 1} on' try/result/log.txt | grep -c 'exceeds the native\|cannot encode' || true)"; done
+          grep -E 'error|refused|encode' try/result/log.txt | cut -c1-160 | sort | uniq -c | sort -rn | head || true
+          echo "=== a made-up GPU event with everything private in it: it must stop, and nothing of that may be in the result"
+          mkdir bin; n=$(uname -n) u=$(id -un); printf '#!/bin/sh\ncase "$*" in *--show-cursor*) echo "-- cursor: x";; *) echo "[1.0] kernel: asahi 0.gpu: GPU fault: only a test, %s@%s /home/%s/kit 02:00:5e:10:00:01 192.0.2.7 2001:db8::17 serial C02TEST12345 fault_info=0x1234 end";; esac\n' "$u" "$n" "$u" > bin/journalctl; chmod +x bin/journalctl
+          PATH=$PWD/bin:$PATH try/run.sh > stop.txt && echo "exit 0" || echo "exit $?"; tail -3 stop.txt
+          grep -q STOPPED try/result/RESULT.txt; grep -q 'only a test.*fault_info=0x1234 end' try/result/RESULT.txt
+          for x in "$n" /home/ 02:00:5e 192.0.2 2001:db8 C02TEST; do if grep -rnF -- "$x" try/result stop.txt; then echo "LEAK: $x"; exit 1; fi; done; echo "none of it is in the result"
+          (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
+          tar -I 'zstd -12 -T0' --owner=0 --group=0 --numeric-owner -cf $k.tar.zst $k; ls -la $k $k/lib; du -sh $k; ls -la $k.tar.zst; sha256sum $k.tar.zst; cat $k/README.md
+      - uses: actions/upload-artifact@v4
+        with: { name: m6-multisample-kit-2, path: m6-multisample-kit-2.tar.zst, compression-level: 0, retention-days: 90 }

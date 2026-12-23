@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { part: whole, ref: e16b1f25aaac64a30e4d4bbe7f6797a0d22b4422 }
+          - { part: whole, ref: 680f0132c467d8cb424c615f36b867b59acf848d }
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 45
@@ -39,7 +39,7 @@ jobs:
           t "whole change" 'multisample-off|viewport-edge|split-clear|repeat-draw|reload-elision'
           grep -hE "whole pixels:" build/meson-logs/testlog.txt | sort | uniq -c || true
           s=src/gallium/drivers/aurora/agx_state.c; cp $s keep.c
-          sed -i -E 's/((primitive_msaa|bresenham_lines) = )agx_lines_multisample_off\(batch\)/\1false/' $s; diff keep.c $s | grep '^>' || true
-          t "without the bit for lines" multisample-off
-          cp keep.c $s; sed -i 's/\.cull = IS_DIRTY(RS) || IS_DIRTY(PRIM),/.cull = IS_DIRTY(RS),/' $s; diff keep.c $s | grep '^>' || true
+          sed -i -E 's/((primitive_msaa|bresenham_lines) = )agx_lines_multisample_off\(batch\)/\1false/' $s; git diff --no-index -U0 keep.c $s | grep '^[+]' || true
+          t "without the bit for lines" multisample-off; ! git diff --quiet --no-index $s keep.c
+          cp keep.c $s; sed -i 's/\.cull = IS_DIRTY(RS) || IS_DIRTY(PRIM),/.cull = IS_DIRTY(RS),/' $s; git diff --no-index -U0 keep.c $s | grep '^[+]' || true
           t "M1 sends the record only with a new rasterizer state" 'g13g-multisample-off'
