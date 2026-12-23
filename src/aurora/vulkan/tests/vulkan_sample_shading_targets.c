@@ -137,6 +137,9 @@ static const struct {
    {"writes, barrier", WRITES | BARRIER},
    {"interlock", INTERLOCK},
    {"interlock, blend", INTERLOCK | BLEND},
+   /* The depth write is behind the critical section, ahead of the colours. */
+   {"interlock, depth", INTERLOCK | DEPTH},
+   {"interlock, blend, depth", INTERLOCK | BLEND | DEPTH},
    {"discard, early tests", KILL | EARLY_TESTS},
    {"writes, discard, blend, sample mask",
     WRITES | KILL | BLEND | SAMPLE_MASK},
@@ -204,7 +207,8 @@ static VkCommandPool pool;
 static VkPipelineLayout layout;
 static VkDescriptorSet set;
 static VkShaderModule vs, vs_cull, vs_layered;
-static VkShaderModule fs, fs_depth, fs_stencil, fs_early, fs_mask, fs_interlock;
+static VkShaderModule fs, fs_depth, fs_stencil, fs_early, fs_mask, fs_interlock,
+   fs_interlock_depth;
 static VkImageView depth_view, layered_depth_view, depth_stencil_view;
 static VkQueryPool queries;
 static VkSampleCountFlagBits samples;
@@ -534,6 +538,9 @@ create_objects(void)
                            sizeof(sample_shading_targets_mask_frag));
    fs_interlock = create_module(sample_shading_targets_interlock_frag,
                                 sizeof(sample_shading_targets_interlock_frag));
+   fs_interlock_depth =
+      create_module(sample_shading_targets_interlock_depth_frag,
+                    sizeof(sample_shading_targets_interlock_depth_frag));
 
    CHECK(vkCreateQueryPool(
       dev,
@@ -639,7 +646,9 @@ create_pipeline(unsigned f, uint32_t targets, uint32_t flags,
                {
                   .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                   .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                  .module = flags & STENCIL       ? fs_stencil
+                  .module = flags & STENCIL ? fs_stencil
+                            : (flags & INTERLOCK) && (flags & DEPTH)
+                               ? fs_interlock_depth
                             : flags & DEPTH       ? fs_depth
                             : flags & EARLY_TESTS ? fs_early
                             : flags & MASK_OUTPUT ? fs_mask
