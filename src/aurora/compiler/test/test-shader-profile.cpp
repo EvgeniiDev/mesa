@@ -1045,6 +1045,59 @@ TEST(ShaderProfile, IndependentFilterTapsLeadWithFirstConsumer)
    }
 }
 
+TEST(ShaderProfile, G18GFilterTapsLeadWithFirstConsumer)
+{
+   G18GProgram p(MESA_SHADER_COMPUTE);
+   agx_builder *b = p.b;
+   agx_index x = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   agx_index y = agx_preload(b, agx_register(10, AGX_SIZE_32));
+   agx_index layer = agx_preload(b, agx_register(12, AGX_SIZE_32));
+   agx_index texel[5];
+   for (unsigned i = 0; i < 5; ++i) {
+      agx_index offset = agx_fadd(b, x, agx_uniform(10 + 2 * i, AGX_SIZE_32));
+      agx_index u = agx_fmul(b, offset, x);
+      agx_index coords = agx_vec_temp(p.ctx, AGX_SIZE_32, 3);
+      agx_instr *collect = agx_collect_to(b, coords, 3);
+      collect->src[0] = u;
+      collect->src[1] = y;
+      collect->src[2] = layer;
+      texel[i] = agx_vec_temp(p.ctx, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, texel[i], coords, agx_zero(), agx_zero(),
+                            agx_immediate(i), agx_zero(), agx_null(),
+                            AGX_DIM_2D_ARRAY, AGX_LOD_MODE_LOD_MIN, 15, false,
+                            false, false, AGX_GATHER_NONE, false);
+   }
+   agx_index sum = agx_null();
+   for (int i = 4; i >= 0; --i) {
+      agx_instr *split = agx_split(b, 4, texel[i]);
+      for (unsigned c = 0; c < 4; ++c)
+         split->dest[c] = agx_temp(p.ctx, AGX_SIZE_32);
+   }
+   agx_foreach_instr_global_safe(p.ctx, I) {
+      if (I->op == AGX_OPCODE_SPLIT)
+         sum = agx_is_null(sum) ? I->dest[0] : agx_fadd(b, sum, I->dest[0]);
+   }
+   agx_export(b, sum, 8);
+   agx_stop(b);
+
+   /* As in the compiler, the coordinates of an array sample are split. */
+   ASSERT_TRUE(agx3_split_texture_coordinates(p.ctx));
+   agx_dce(p.ctx, true);
+   agx3_fold_scheduled_addresses(p.ctx);
+   unsigned k = 0;
+   agx_foreach_instr_global(p.ctx, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         ASSERT_LT(k, 5u);
+         EXPECT_EQ(I->dest[0].value, texel[4 - k].value);
+         ++k;
+      }
+   }
+   EXPECT_EQ(k, 5u);
+
+   ASSERT_NO_FATAL_FAILURE(p.allocate());
+   p.encode();
+}
+
 TEST(ShaderProfile, MaterialScalePreservesTheLowWord)
 {
    enum Case { Fold, Reverse, Shared, Sat, Smaller, Larger, Neg, Stage, Add };

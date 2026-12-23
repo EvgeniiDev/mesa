@@ -19962,8 +19962,7 @@ agx3_fold_scheduled_addresses(agx_context *ctx)
          agx_validate(ctx, "bounded vertex strides");
    }
 
-   if (agx3_spaces_reads(ctx) && ctx->stage == MESA_SHADER_COMPUTE &&
-       !agx_is_g18g(&key->dev))
+   if (agx3_spaces_reads(ctx) && ctx->stage == MESA_SHADER_COMPUTE)
       AGX_PASS(ctx, agx3_schedule_filter_taps);
 
    if (agx3_spaces_reads(ctx) && ctx->stage == MESA_SHADER_FRAGMENT &&
