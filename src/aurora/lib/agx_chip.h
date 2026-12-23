@@ -271,7 +271,9 @@ enum agx_chip_quirk {
     * the same image, requiring NIR view-bounds robustness predicates. */
    AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES = 1 << 16,
    /* Unlinked vertex shaders write varyings at constant indices relocated at
-    * link time so concurrent contexts do not collide on runtime UVS loads. */
+    * link time, so that no varying is stored at an index loaded at run time:
+    * on G17P such a store can land in the wrong place while another context
+    * renders. The linker knows only the AGX3B encoding of the store. */
    AGX_QUIRK_RELOCATABLE_UVS = 1 << 17,
    /* CDM cache VA-tagging behaviour is unverified; keep cache barriers
     * conservative until measured. */
@@ -307,7 +309,8 @@ enum agx_chip_quirk {
 /* The native chips that are not G17P: G15G, G15S, G15C and G16G. */
 #define AGX_QUIRKS_NATIVE_PRE_G17                                              \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS |               \
-    AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RELOAD_2X_CLEAN)
+    AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RELOAD_2X_CLEAN |              \
+    AGX_QUIRK_RELOCATABLE_UVS)
 
 #define AGX_QUIRKS_G17P                                                        \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_NATIVE_RENDER_CONTEXT |                      \
