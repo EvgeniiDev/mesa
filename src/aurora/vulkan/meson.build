@@ -3005,6 +3005,40 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  # Installed, so that a driver built with its tests brings the program along.
+  hk_vulkan_vertex_output16_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'vert_capture' : ['-S', 'vert', '-DVERT=1', '-DCAPTURE=1'],
+    'vert_integer' : ['-S', 'vert', '-DVERT=1', '-DINTEGER=1'],
+    'vert_integer_capture' : ['-S', 'vert', '-DVERT=1', '-DINTEGER=1',
+                              '-DCAPTURE=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
+    'geom' : ['-S', 'geom', '-DGEOM=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+    'frag_per_vertex' : ['-S', 'frag', '-DFRAG=1', '-DPER_VERTEX=1'],
+    'frag_integer' : ['-S', 'frag', '-DFRAG=1', '-DINTEGER=1'],
+  }
+    hk_vulkan_vertex_output16_spv += custom_target(
+      'hk_vulkan_vertex_output16_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_vertex_output16.glsl',
+      output : 'hk_vulkan_vertex_output16_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_vertex_output16 = executable(
+    'hk-vulkan-vertex-output16',
+    files('tests/hk_vulkan_vertex_output16.c'),
+    hk_vulkan_vertex_output16_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+    install : true,
+  )
+
   hk_vulkan_ray_query_twins = executable(
     'hk-vulkan-ray-query-twins',
     files('tests/hk_vulkan_ray_query_twins.c'),
@@ -3919,6 +3953,20 @@ if with_tests
       '-Wl,--wrap=hk_device_ensure_geometry_heap'])
   foreach chip : ['g13g', 'g14g', 'g15g', 'g16g', 'g17p', 'g17g', 'g18g']
     test('hk_tess_primitive_id_' + chip, hk_tess_primitive_id_test,
+      args : [chip], timeout : 120, suite : ['asahi'])
+  endforeach
+  hk_vertex_output_width_test = executable('hk_vertex_output_width_test',
+    files('tests/test-hk-vertex-output-width.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_compile_shader_nir',
+      '-Wl,--wrap=agx_compile_shader_nir_capture_ex',
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap'])
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g16g', 'g17p', 'g17g', 'g18g']
+    test('hk_vertex_output_width_' + chip, hk_vertex_output_width_test,
       args : [chip], timeout : 120, suite : ['asahi'])
   endforeach
   test('hk_tess_adj_direct_overflow', executable('hk_tess_adj_direct_overflow_test',
