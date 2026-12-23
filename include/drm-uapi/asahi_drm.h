@@ -671,6 +671,13 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES ((1ULL) << 59)
 
+/*
+ * DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS: DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES also
+ * covers layers without any geometry. Without this bit, a render with more than
+ * one layer has to set DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES as well.
+ */
+#define DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS ((1ULL) << 60)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR 3
@@ -1784,8 +1791,9 @@ enum drm_asahi_render_flags {
 	 * @DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES: If the tiler heap runs out and
 	 * the hardware splits the render, the first segment also processes the
 	 * tiles that have no geometry yet: it clears or loads every attachment
-	 * there and stores all of them. A render that isn't split ignores the
-	 * flag. DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES doesn't include it.
+	 * there and stores all of them. In a render that isn't split, the flag
+	 * alone doesn't load or store any tile without geometry.
+	 * DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES doesn't include it.
 	 * Requires DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES.
 	 */
 	DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES = (1U << 27),

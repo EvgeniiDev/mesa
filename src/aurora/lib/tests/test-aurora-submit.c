@@ -790,8 +790,9 @@ test_compute_resources_refusals(void)
    teardown_device_and_queue(&dev);
 }
 
-/* 7. DRM_ASAHI_FEATURE_COMPUTE_RESOURCES, DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM and
- * DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES follow the kernel's feat_compat bits. */
+/* 7. DRM_ASAHI_FEATURE_COMPUTE_RESOURCES, DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM,
+ * DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES and DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS
+ * follow the kernel's feat_compat bits. */
 static void
 test_compute_resources_feature(void)
 {
@@ -807,7 +808,8 @@ test_compute_resources_feature(void)
       m.info.hal_generation = 300;
       m.info.feat_compat = with ? DRM_AURORA_FEAT_COMPUTE_RESOURCES |
                                      DRM_AURORA_FEAT_IDLE_VM_RECLAIM |
-                                     DRM_AURORA_FEAT_SPLIT_EMPTY_TILES
+                                     DRM_AURORA_FEAT_SPLIT_EMPTY_TILES |
+                                     DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS
                                 : 0;
 
       struct drm_asahi_params_global params;
@@ -816,8 +818,16 @@ test_compute_resources_feature(void)
       assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES) == with);
       assert(!!(params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM) == with);
       assert(!!(params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES) == with);
+      assert(!!(params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS) == with);
       assert(!!(dev.aurora_v2->info.feat_compat &
                 DRM_AURORA_FEAT_COMPUTE_RESOURCES) == with);
+
+      /* There are kernels whose flag doesn't cover empty layers. */
+      m.info.feat_compat &= ~DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES) == with);
+      assert(!(params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS));
       teardown_device_and_queue(&dev);
    }
 }

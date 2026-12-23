@@ -370,6 +370,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
    if (info.feat_compat & DRM_AURORA_FEAT_SPLIT_EMPTY_TILES)
       f |= DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES;
+   if (info.feat_compat & DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS)
+      f |= DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS;
    /* HAL400 (G18G) writes ppp_multisamplectl (0x10019) directly without
     * restricting sample positions and forces depth store (bit 19) on partial
     * renders whenever depth_base != 0. Kernels reporting a 128 KiB tile buffer
