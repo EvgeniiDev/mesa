@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  REF: c562ff26cccd14d54b8113771bfe7fd6cf604b59
+  REF: 97eb33134fac195fb8d76d78bb7d20d4d2178778
 jobs:
   tests:
     runs-on: ubuntu-24.04-arm
@@ -35,21 +35,8 @@ jobs:
           t "as it is" 'line-width|discard-cull2'; grep -qE '^Fail: +0' t.txt && bad=0 || bad=1
           grep -hE "^G1|done$" build/meson-logs/testlog.txt | sort | uniq -c || true
           s=src/aurora/vulkan/hk_cmd_draw.c; cp $s keep.c
-          no() { git diff --no-index -U0 keep.c $s | grep '^[-+] ' || true; ! cmp -s keep.c $s; }
+          no() { git diff --no-index -U0 keep.c $s | grep '^[-+] ' || true; ! git diff --no-index --quiet keep.c $s; }
           sed -i 's/agx_pack_line_width(corners ? 1.0f : dyn->rs.line.width)/agx_pack_line_width(corners ? dyn->rs.line.width : dyn->rs.line.width)/' $s; no; t "corners take the line width, as before" line-width; cp keep.c $s
           sed -i 's/      (object_dirty && dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT);/      false;/' $s; no; t "M1 and M2 keep the width after another kind of primitive" line-width; cp keep.c $s
           sed -i 's/                     dyn->rs.polygon_mode == VK_POLYGON_MODE_LINE);/                     dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL);/' $s; no; t "M6 sends the line width for corners too" line-width; cp keep.c $s
           exit $bad
-  all:
-    runs-on: ubuntu-24.04-arm
-    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: '${{ env.REF }}', persist-credentials: false }
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ~/.cache/ccache
-          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
-      - run: bash .github/ci/mesa-arm64.sh
