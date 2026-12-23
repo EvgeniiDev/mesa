@@ -1,0 +1,116 @@
+name: kit for lines and wireframes
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/lineskit.yml']
+permissions:
+  contents: read
+env:
+  BEFORE: d628405c27a4b00b206bc048a5c98604809e6f2a
+  AFTER: 07a86df943ea2705e8ff847fa5d5424027859fe8
+  H4082: 19f083cfb113763b5e79978818af9b66fab32906
+  H4132: f99f4a94ec41c6b45dd21643ca80800f1fb3a8f4
+  KIT: gl-lines-kit
+jobs:
+  programs:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.AFTER }}', path: mesa, persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora/tests }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgl-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
+          t=mesa/src/gallium/drivers/aurora/tests; mkdir -p out/src
+          cp $t/aurora_gl_multisample_off.c out/src/multisample-off.c; cp $t/aurora_gl_polygon_mode.c out/src/polygon-mode.c
+          for p in multisample-off polygon-mode; do gcc -O2 -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -o out/$p out/src/$p.c -lEGL; done
+          echo "=== the whole script with the software renderer: everything must be right"
+          cp -r out try; mkdir -p try/{before,after,lib}; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json try/lib/egl.json; echo 2.30 > try/lib/GLIBC; echo x | tee try/before/COMMIT > try/after/COMMIT
+          sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/' lines/run.sh > try/run.sh; chmod +x try/run.sh
+          try/run.sh | tail -8 && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }; ls -R try/result
+          echo "=== the test must take what the specification allows, and nothing else"
+          mkdir pics
+          for w in nothing "cut 0.4" "cut 1.5" "cut 3" aside missing on width; do
+            python3 lines/spoil.py $w < out/src/multisample-off.c > q.c; gcc -O2 -o q q.c -lEGL
+            echo "--- $w"; for c in "lines, off" "wide lines, off"; do LIBGL_ALWAYS_SOFTWARE=1 ./q "$c" pics | grep -E '^(PASS|FAIL) [24]x' || true; done
+          done; ls pics | head -4; file pics/* | head -2
+      - uses: actions/upload-artifact@v4
+        with: { name: lines-programs, path: out, retention-days: 7 }
+  driver:
+    strategy:
+      matrix:
+        part: [before, after]
+    name: driver ${{ matrix.part }}
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.part == 'before' && env.BEFORE || env.AFTER }}", path: src, persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-overlay-fc44-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: ccache-overlay-fc44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD/src"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD/src"
+          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=2G CCACHE_NAMESPACE=mesa-overlay
+          meson setup build src --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc --buildtype=release \
+            -Db_ndebug=true -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11 >/dev/null
+          t=$SECONDS; meson compile -C build | tail -1; echo "compile: $((SECONDS - t)) s"; ccache -s | head -4
+          DESTDIR="$PWD/stage" meson install -C build --no-rebuild >/dev/null
+          d=dist/${{ matrix.part }}; mkdir -p $d dist/lib; cp -L stage/usr/lib64/{libEGL_mesa.so.0,libgallium-27.0.0-devel.so,libgbm.so.1} $d/
+          git -C src rev-parse HEAD > $d/COMMIT
+          LD_LIBRARY_PATH=$PWD/$d ldd $d/*.so* | awk '$2 == "=>" && $3 ~ /^\/(usr\/)?lib64\// {print $3}' | sort -u | grep -vE '/(ld-linux.*|lib(c|m|dl|rt|pthread|resolv)\.so\..*)$' | xargs -I{} cp -L {} dist/lib/
+          if [ ${{ matrix.part }} = after ]; then
+            meson setup shim src -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+            ninja -C shim src/aurora/drm-shim/libasahi_noop_drm_shim.so | tail -1; mkdir dist/shim; cp shim/src/aurora/drm-shim/libasahi_noop_drm_shim.so dist/shim/
+          fi
+          ls -la dist/*
+      - uses: actions/upload-artifact@v4
+        with: { name: 'lines-driver-${{ matrix.part }}', path: dist/, retention-days: 7 }
+  kit:
+    needs: [programs, driver]
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'lines-*', path: parts }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          k=$KIT; mkdir $k; cp -r parts/lines-programs/* parts/lines-driver-before/{before,lib} $k/; cp -r parts/lines-driver-after/{after,lib} $k/; cp lines/run.sh lines/README.md $k/
+          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > $k/lib/egl.json
+          chmod +x $k/run.sh $k/multisample-off $k/polygon-mode; dnf install -y -q binutils libglvnd-egl zstd systemd >/dev/null 2>&1 || true
+          readelf -V $k/*/*.so* $k/multisample-off $k/polygon-mode | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1 | cut -d_ -f2 > $k/lib/GLIBC; cat $k/lib/GLIBC
+          sed -i "s|@H4082@|$H4082|; s|@H4132@|$H4132|; s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.md
+          ! grep -n '@[A-Z0-9]*@' $k/README.md
+          shim=$PWD/parts/lines-driver-after/shim/libasahi_noop_drm_shim.so
+          for g in g13g g15s g16g g17p g17s g18g; do
+            echo "=== simulated $g: nothing is drawn there, so the pictures mean nothing. Only the refused draws count"
+            rm -rf try; cp -r $k try
+            sed -i "s|env LD_LIBRARY_PATH|env LD_PRELOAD=$shim ASAHI_SHIM_CHIP=$g ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 LD_LIBRARY_PATH|" try/run.sh
+            t=$SECONDS; try/run.sh > out.txt && echo "exit 0" || echo "exit $?"; echo "$((SECONDS - t)) s"; grep -v '^WRONG\|^###' out.txt
+            for d in before after; do for p in 4082 4132; do echo "$d, mesa#$p, refused draws: $(awk -v d="### $d, $p," 'index($0, "###") == 1 {on = index($0, d) == 1} on' try/result/log.txt | grep -c 'exceeds the native\|cannot encode\|dropping work' || true)"; done; done
+            grep -E 'MESA: error|refused|encode' try/result/log.txt | cut -c1-160 | sort | uniq -c | sort -rn | head -4
+          done
+          ls try/result/pictures | wc -l; ls try/result/pictures | head -3; du -sh try/result
+          echo "=== made-up GPU events with everything private in them: it must stop, and nothing of that may be in the result"
+          mkdir bin; n=$(uname -n) u=$(id -un)
+          for after in 0 5 60; do   # in the first draw, in a case of the new driver, and with the old one
+            printf '#!/bin/sh\ncase "$*" in *--show-cursor*) echo 0 > %s/count; echo "-- cursor: x";; *) c=$(($(cat %s/count) + 1)); echo $c > %s/count; [ $c -le %s ] || echo "[1.0] kernel: asahi 0.gpu: GPU fault: only a test, %s@%s /home/%s/kit 02:00:5e:10:00:01 192.0.2.7 2001:db8::17 serial C02TEST12345 fault_info=0x1234 end";; esac\n' "$PWD" "$PWD" "$PWD" "$after" "$u" "$n" "$u" > bin/journalctl; chmod +x bin/journalctl
+            PATH=$PWD/bin:$PATH try/run.sh > stop.txt && rc=0 || rc=$?; echo "exit $rc"; grep -v '^WRONG\|^###' stop.txt | tail -5; [ $rc = 2 ]
+            grep -q STOPPED try/result/RESULT.txt; grep -q 'only a test.*fault_info=0x1234 end' try/result/RESULT.txt
+            for x in "$n" /home/ 02:00:5e 192.0.2 2001:db8 C02TEST; do if grep -rnF -- "$x" try/result stop.txt; then echo "LEAK: $x"; exit 1; fi; done; echo "none of it is in the result"
+          done
+          (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
+          tar -I 'zstd -12 -T0' --owner=0 --group=0 --numeric-owner -cf $k.tar.zst $k; ls -la $k $k/lib; du -sh $k; ls -la $k.tar.zst; sha256sum $k.tar.zst; cat $k/README.md
+      - uses: actions/upload-artifact@v4
+        with: { name: gl-lines-kit, path: gl-lines-kit.tar.zst, compression-level: 0, retention-days: 90 }
