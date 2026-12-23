@@ -27000,6 +27000,9 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
    _mesa_blake3_update(&ctx, &has_sw_vs_source, sizeof(has_sw_vs_source));
    _mesa_blake3_update(&ctx, &per_vertex_slots, sizeof(per_vertex_slots));
    hk_hash_border_source(&ctx, src);
+   /* hk_compile_twin() takes the NIR from there. */
+   if (src == obj->viewport_source && !src->nir)
+      hk_hash_border_source(&ctx, obj->sw_vs_source);
    if (src != obj->minmax_source)
       hk_hash_border_source(&ctx, obj->minmax_source);
    if (src != obj->min_lod_source)
@@ -27163,7 +27166,8 @@ hk_source_twin(struct hk_device *dev, struct hk_api_shader *obj,
    simple_mtx_lock(&src->lock);
    if (!src->twin) {
       const bool use_emulation_cache =
-         (src == obj->border_source && twin_kind == HK_TWIN_BORDER) ||
+         ((src == obj->border_source || src == obj->viewport_source) &&
+          twin_kind == HK_TWIN_BORDER) ||
          (src == obj->minmax_source && twin_kind == HK_TWIN_MINMAX);
       const bool keep_border_emu =
          twin_kind != HK_TWIN_MINMAX || obj->border_emulating ||

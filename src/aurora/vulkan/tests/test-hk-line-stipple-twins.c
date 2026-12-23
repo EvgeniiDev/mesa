@@ -14,11 +14,13 @@
  *  4. The mode survives a serialize/deserialize round trip of the parent.
  *
  * The twin that moves the positions for a viewport which the hardware cannot
- * take (hk_viewport_twin()): only such viewports pay for it.
+ * take (hk_viewport_twin()): only such viewports pay for it, and with a disk
+ * cache only once.
  *
  * Also exercise serialization of fragment and compute optimization twins.
  */
 
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +37,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/blob.h"
+#include "util/disk_cache.h"
 #include "vk_graphics_state.h"
 
 #define CHECK(x)                                                               \
@@ -112,10 +115,31 @@ __wrap_hk_device_ensure_geometry_heap(struct hk_device *dev)
    return VK_SUCCESS;
 }
 
+static unsigned compiles;
+
+bool __real_agx_compile_shader_nir_capture_ex(nir_shader *nir,
+                                              struct agx_shader_key *key,
+                                              struct agx_shader_part *out,
+                                              struct blob *pre_preamble_blob,
+                                              nir_shader **post_opt_nir_out);
+
+bool
+__wrap_agx_compile_shader_nir_capture_ex(nir_shader *nir,
+                                         struct agx_shader_key *key,
+                                         struct agx_shader_part *out,
+                                         struct blob *pre_preamble_blob,
+                                         nir_shader **post_opt_nir_out)
+{
+   ++compiles;
+   return __real_agx_compile_shader_nir_capture_ex(
+      nir, key, out, pre_preamble_blob, post_opt_nir_out);
+}
+
 /* A vertex shader whose position comes from a combined image sampler: the
- * sample takes custom-border emulation, which the device compiles in lazily. */
+ * sample takes custom-border emulation, which the device compiles in lazily.
+ * Those with another uv_scale differ in nothing else. */
 static nir_shader *
-build_sampling_vs(void)
+build_sampling_vs(float uv_scale)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &agx_nir_options, "line stipple twin vs");
@@ -129,7 +153,7 @@ build_sampling_vs(void)
    tex->data.binding = 0;
 
    nir_def *vid = nir_i2f32(&b, nir_load_vertex_id(&b));
-   nir_def *uv = nir_fmul_imm(&b, nir_vec2(&b, vid, vid), 0.0625f);
+   nir_def *uv = nir_fmul_imm(&b, nir_vec2(&b, vid, vid), uv_scale);
    nir_deref_instr *deref = nir_build_deref_var(&b, tex);
    nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
    txl->op = nir_texop_txl;
@@ -237,11 +261,13 @@ fixture_fini(struct fixture *f)
 }
 
 static struct hk_api_shader *
-compile_vs(struct fixture *f, const struct vk_graphics_pipeline_state *state)
+compile_vs_scaled(struct fixture *f,
+                  const struct vk_graphics_pipeline_state *state,
+                  float uv_scale)
 {
    struct vk_shader_compile_info info = {
       .stage = MESA_SHADER_VERTEX,
-      .nir = build_sampling_vs(),
+      .nir = build_sampling_vs(uv_scale),
       .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
       .robustness = &vk_robustness_disabled,
       .set_layout_count = 1,
@@ -253,6 +279,12 @@ compile_vs(struct fixture *f, const struct vk_graphics_pipeline_state *state)
                                     &f->dev->vk.alloc, &shader);
    CHECK(res == VK_SUCCESS && shader != NULL);
    return shader;
+}
+
+static struct hk_api_shader *
+compile_vs(struct fixture *f, const struct vk_graphics_pipeline_state *state)
+{
+   return compile_vs_scaled(f, state, 0.0625f);
 }
 
 static struct hk_api_shader *
@@ -465,6 +497,59 @@ check_viewport(struct fixture *f, bool deserialized)
    destroy(f, plain);
 }
 
+static int
+remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+   return remove(path);
+}
+
+/* The twin for such a viewport is compiled once, not each time the application
+ * starts. */
+static void
+check_viewport_disk_cache(struct fixture *f)
+{
+   char dir[] = "/tmp/hk-viewport-twin-XXXXXX";
+   CHECK(mkdtemp(dir));
+   setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+   struct disk_cache *cache = disk_cache_create("hk-twins", "test", 0);
+   if (cache) {
+      f->pdev->vk.disk_cache = cache;
+      p_atomic_set(&f->pdev->border_emulation, 0);
+
+      struct hk_api_shader *first = compile_vs(f, NULL);
+      struct hk_api_shader *again = round_trip(f, first);
+      compiles = 0;
+      struct hk_api_shader *twin = hk_viewport_twin(f->dev, first);
+      CHECK(twin && compiles > 0);
+      disk_cache_wait_for_idle(cache);
+
+      compiles = 0;
+      struct hk_api_shader *cached = hk_viewport_twin(f->dev, again);
+      CHECK(cached && cached != twin && compiles == 0);
+      CHECK(cached->border_emulating && cached->sw_vs_source &&
+            !cached->viewport_source);
+      CHECK(hw_code_size(cached) == hw_code_size(twin));
+      CHECK(!memcmp(cached->variants[HK_VS_VARIANT_HW].code_ptr,
+                    twin->variants[HK_VS_VARIANT_HW].code_ptr,
+                    hw_code_size(twin)));
+
+      /* Another shader must not get this one, though the two sources of the
+       * viewport twins are the same: their NIR is in sw_vs_source. */
+      struct hk_api_shader *other = compile_vs_scaled(f, NULL, 0.125f);
+      struct hk_api_shader *border = hk_border_twin(f->dev, other);
+      CHECK(border && border->viewport_source && border->sw_vs_source);
+      compiles = 0;
+      CHECK(hk_viewport_twin(f->dev, other) && compiles > 0);
+
+      destroy(f, other);
+      destroy(f, again);
+      destroy(f, first);
+      disk_cache_destroy(cache);
+      f->pdev->vk.disk_cache = NULL;
+   }
+   nftw(dir, remove_entry, 8, FTW_DEPTH | FTW_PHYS);
+}
+
 static void
 check_chip(enum agx_chip chip)
 {
@@ -476,6 +561,7 @@ check_chip(enum agx_chip chip)
       check_static(&f, false, deserialized);
       check_viewport(&f, deserialized);
    }
+   check_viewport_disk_cache(&f);
    fixture_fini(&f);
 }
 
