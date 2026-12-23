@@ -6,45 +6,22 @@ on:
 permissions:
   contents: read
 env:
-  REF: cd3bd53ad8b0b874f0f6d1805c82e313ca165153
+  REF: f7fbbf41e63f15ccc4513c33eb43513e79ac26e0
   BASE: 03217a78071859c6f122890caed553ba15e71820
 jobs:
-  tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: without the repair, before: true }
-          - { name: with the repair, before: false }
-    name: tests ${{ matrix.name }}
-    runs-on: ubuntu-24.04-arm
-    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
-    timeout-minutes: 45
+  x86:
+    name: program for x86
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ env.REF }}', persist-credentials: false }
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ~/.cache/ccache
-          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
-      - shell: bash
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "$PWD"
-          if [ ${{ matrix.before }} = true ]; then
-            git fetch -q --depth 1 origin $BASE
-            git checkout -q FETCH_HEAD -- src/gallium/drivers/aurora/agx_state.c src/gallium/drivers/aurora/agx_state.h src/gallium/drivers/aurora/agx_batch.c src/mesa/state_tracker
-          fi
-          git status --short
-          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
-          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
-          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11 \
-            -Dbuild-tests=true -Dtools=drm-shim >/dev/null
-          t=$SECONDS
-          c=$(for g in g13g g15g g15s g16g g16s g17p g17s g18g; do echo asahi-$g-multisample-off; done)
-          meson test -C build --timeout-multiplier 3 --verbose $c asahi-g17p-reload-elision asahi-g13g-reload-elision asahi-g17s-viewport-edge asahi-g18g-viewport-edge asahi-g17p-viewport-edge || echo "TESTS FAILED"
-          echo "took $((SECONDS - t)) s"
+        with: { ref: '${{ env.REF }}', persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora/tests }
+      - run: |
+          sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libegl-dev libgl-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
+          gcc -O2 -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -o glmsoff src/gallium/drivers/aurora/tests/aurora_gl_multisample_off.c -lEGL
+          LIBGL_ALWAYS_SOFTWARE=1 ./glmsoff || echo "exit $?"
+      - uses: actions/upload-artifact@v4
+        with: { name: glmsoff, path: glmsoff }
   simulated:
     strategy:
       fail-fast: false
@@ -85,11 +62,22 @@ jobs:
           gcc -O2 -Iinclude -o prog src/gallium/drivers/aurora/tests/aurora_gl_multisample_off.c -lEGL
           b=$PWD/build; mkdir lib; cp -L $b/src/egl/libEGL_mesa.so.0.0.0 lib/libEGL_mesa.so.0; cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/; cp -L $b/src/gbm/libgbm.so.1.0.0 lib/libgbm.so.1
           echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
+          run() { # chip, program, output
+            LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json \
+              ASAHI_SHIM_CHIP=$1 ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true ASAHI_MESA_DEBUG=perf \
+              timeout 60 $2 > $3 2>&1 || echo "exit $?"
+          }
+          git fetch -q --depth 1 origin ${{ github.sha }}
+          git show FETCH_HEAD:discard.py > discard.py
+          python3 discard.py < src/gallium/drivers/aurora/tests/aurora_gl_multisample_off.c > more.c
+          gcc -O2 -Iinclude -o more more.c -lEGL
           for g in g18g g17s g17p; do
             echo "=== $g"
-            LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json \
-              ASAHI_SHIM_CHIP=$g ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true ASAHI_MESA_DEBUG=perf \
-              timeout 60 ./prog > out-$g.txt 2>&1 || echo "exit $?"
-            grep -E "PASS|FAIL|failed|SKIP|Mesa" out-$g.txt | head -20 || true
-            echo "--- counted"; grep -vE "PASS|FAIL" out-$g.txt | sed -E 's/0x[0-9a-f]+/X/g; s/[0-9]+x[0-9]+/WxH/g' | sort | uniq -c | sort -rn | head -25 || true
+            run $g ./more out-$g.txt
+            grep -E "PASS|FAIL|failed|SKIP|error|Sample positions" out-$g.txt | cut -c1-170 || true
           done
+          echo "=== refused shader"
+          export AGX_MESA_DEBUG=shaders
+          run g18g ./prog shaders.txt
+          grep -n "cannot encode\|^PASS\|^FAIL" shaders.txt | cut -c1-150
+          n=$(grep -n "cannot encode" shaders.txt | head -1 | cut -d: -f1); [ -z "$n" ] || sed -n "$((n > 260 ? n - 260 : 1)),${n}p" shaders.txt | cut -c1-200
