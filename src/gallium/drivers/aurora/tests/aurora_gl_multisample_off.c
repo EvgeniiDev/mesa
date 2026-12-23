@@ -305,9 +305,9 @@ input_positions(void)
 {
    triangles_with("void main() {\n"
                   "   float at_sample = interpolateAtSample(color, 1).g;\n"
-                  "   float centroid = interpolateAtCentroid(color).g;\n"
+                  "   float middle = interpolateAtCentroid(color).g;\n"
                   "   result.r = 0.5 + 99 * (at_sample - color.g);\n"
-                  "   result.g = 0.5 + 99 * (centroid - color.g);\n"
+                  "   result.g = 0.5 + 99 * (middle - color.g);\n"
                   "   result.ba = vec2(1);\n"
                   "}\n");
 }
