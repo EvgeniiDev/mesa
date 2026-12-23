@@ -1,0 +1,23 @@
+name: polygon mode pictures, software renderer
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/fillpic.yml']
+permissions:
+  contents: read
+jobs:
+  picture:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc clang-format libegl-dev libgl-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
+          gcc -O2 -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -o p fill/aurora_gl_polygon_mode.c -lEGL
+          ./p && echo "exit 0" || echo "exit $?"
+          echo "=== a picture that is always filled must fail"
+          sed 's/gl.PolygonMode(GL_FRONT_AND_BACK, cases\[i\].mode);/;/; s/gl.PolygonMode(GL_FRONT_AND_BACK, GL_LINE);/;/' fill/aurora_gl_polygon_mode.c > q.c; gcc -O2 -o q q.c -lEGL; ./q && echo "exit 0" || echo "exit $?"
+          echo "=== nothing drawn must fail"
+          sed 's/   cases\[i\].draw(plain);/   if (plain) cases[i].draw(plain);/' fill/aurora_gl_polygon_mode.c > r.c; gcc -O2 -o r r.c -lEGL; ./r | tail -3 || true
