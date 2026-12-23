@@ -599,6 +599,7 @@ agx_create_rs_state(struct pipe_context *ctx,
 
    so->polygon_mode = agx_translate_polygon_mode(cso->fill_front);
    so->line_width = agx_pack_line_width(cso->line_width);
+   so->corner_size = agx_pack_line_width(MAX2(cso->point_size, 1.0f));
    so->depth_bias = util_get_offset(cso, cso->fill_front);
 
    return so;
@@ -4492,17 +4493,12 @@ agx_compile_variant(struct agx_device *dev,
        * default of 1.0 (nir_lower_default_point_size, the GLES geometry
        * shader rule); the replacement below then clamps it and substitutes
        * the API point size whenever the size is not per-vertex.
-       *
-       * The same goes for the corners of triangles (GL_POINT). The copy program
-       * has dropped a gl_PointSize that the shader writes for those, so with
-       * GL_PROGRAM_POINT_SIZE they are 1 pixel wide.
        */
-      if (key_->gs.corners ||
-          (agx_chip_hal300_path(dev->chip) && so->gs_mode == MESA_PRIM_POINTS))
+      if (agx_chip_hal300_path(dev->chip) && so->gs_mode == MESA_PRIM_POINTS)
          NIR_PASS(_, gs_copy, nir_lower_default_point_size);
 
       /* Replace the point size write if present, but do not insert a write:
-       * the GS rast program writes point size iff we have points or corners.
+       * the GS rast program writes point size iff we have points.
        */
       NIR_PASS(_, gs_copy, agx_nir_lower_point_size, false);
 
@@ -6600,13 +6596,27 @@ rast_prim(enum mesa_prim mode, unsigned fill_mode)
    return mode;
 }
 
-/* Whether the draw makes lines, or triangles of which only the edges are drawn
- * (GL_LINE). Both take the line width. */
+/* Whether the draw takes a line width: lines do, and triangles of which only the
+ * edges or the corners are drawn (glPolygonMode). */
 static bool
-agx_draws_lines(const struct agx_batch *batch)
+agx_has_line_width(const struct agx_batch *batch)
 {
-   return rast_prim(batch->reduced_prim, batch->ctx->rast->base.fill_front) ==
-          MESA_PRIM_LINES;
+   return batch->reduced_prim == MESA_PRIM_LINES ||
+          (batch->reduced_prim == MESA_PRIM_TRIANGLES &&
+           batch->ctx->rast->polygon_mode != AGX_POLYGON_MODE_FILL);
+}
+
+/* The hardware doesn't look at the point size of the vertices to draw the
+ * corners of triangles. They are as big as the line width in the draw's state.
+ */
+static unsigned
+agx_line_width(const struct agx_batch *batch)
+{
+   const struct agx_rasterizer *rast = batch->ctx->rast;
+   return batch->reduced_prim == MESA_PRIM_TRIANGLES &&
+                rast->polygon_mode == AGX_POLYGON_MODE_POINT
+             ? rast->corner_size
+             : rast->line_width;
 }
 
 static bool
@@ -7498,10 +7508,7 @@ agx_update_gs(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
-   struct asahi_gs_shader_key key = {
-      .corners = u_reduced_prim(gs->gs_mode) == MESA_PRIM_TRIANGLES &&
-                 ctx->rast->base.fill_front == PIPE_POLYGON_MODE_POINT,
-   };
+   struct asahi_gs_shader_key key = {0};
    if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip)) {
       key.link_uvs = true;
       if (fs) {
@@ -16362,7 +16369,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
       .polygon_mode = rast->polygon_mode,
-      .line_width = agx_draws_lines(batch) ? rast->line_width : 0,
+      .line_width = agx_has_line_width(batch) ? agx_line_width(batch) : 0,
       .vertex_varying_components = vs->uvs.user_size,
       .fragment_varying_components =
          !color_varying ? 0
@@ -16552,7 +16559,7 @@ agx_g17p_draw_state(struct agx_batch *batch,
       };
    }
 
-   state->line_width = rast->line_width;
+   state->line_width = agx_line_width(batch);
    state->polygon_mode = rast->polygon_mode;
    state->bresenham_lines = agx_multisample_off(batch);
    state->cull_mode = rast->base.cull_face;
@@ -17583,8 +17590,9 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,
       .polygon_mode = rast->polygon_mode,
-      .line_width_valid = agx_chip_is_agx3d(dev->chip) && agx_draws_lines(batch),
-      .line_width = rast->line_width,
+      .line_width_valid =
+         agx_chip_is_agx3d(dev->chip) && agx_has_line_width(batch),
+      .line_width = agx_line_width(batch),
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
                         ? agx_hal300_point_object_type(rast)
                         : batch->reduced_prim == MESA_PRIM_LINES
@@ -17925,8 +17933,10 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
    bool object_type_dirty =
       IS_DIRTY(PRIM) || (is_points && IS_DIRTY(SPRITE_COORD_MODE));
 
+   /* The size of corners isn't the width of lines. */
    bool fragment_face_dirty =
-      IS_DIRTY(ZS) || IS_DIRTY(STENCIL_REF) || IS_DIRTY(RS);
+      IS_DIRTY(ZS) || IS_DIRTY(STENCIL_REF) || IS_DIRTY(RS) ||
+      (IS_DIRTY(PRIM) && rast->polygon_mode == AGX_POLYGON_MODE_POINT);
 
    enum agx_object_type object_type = is_points  ? agx_point_object_type(rast)
                                       : is_lines ? AGX_OBJECT_TYPE_LINE
@@ -17999,7 +18009,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
    if (dirty.fragment_front_face) {
       agx_ppp_push_merged(&ppp, FRAGMENT_FACE, cfg, ctx->zs->depth) {
          cfg.stencil_reference = ctx->stencil_ref.ref_value[0];
-         cfg.line_width = rast->line_width;
+         cfg.line_width = agx_line_width(batch);
          cfg.polygon_mode = rast->polygon_mode;
       }
    }
@@ -18016,7 +18026,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       agx_ppp_push_merged(&ppp, FRAGMENT_FACE, cfg, ctx->zs->depth) {
          bool twosided = ctx->zs->base.stencil[1].enabled;
          cfg.stencil_reference = ctx->stencil_ref.ref_value[twosided ? 1 : 0];
-         cfg.line_width = rast->line_width;
+         cfg.line_width = agx_line_width(batch);
          cfg.polygon_mode = rast->polygon_mode;
       }
    }
@@ -23303,12 +23313,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    assert(agx_batch_uses_bo(batch, ctx->vs->bo));
    assert(!ctx->linked.vs || agx_batch_uses_bo(batch, ctx->linked.vs->bo));
 
-   /* The copy program stands in for the vertex shader. M1 and M2 get the size
-    * of its output only if it changes. */
-   const struct agx_compiled_shader *old_gs = ctx->gs;
    agx_update_gs(ctx, info, indirect);
-   if (ctx->gs != old_gs)
-      ctx->dirty |= AGX_DIRTY_VS | AGX_DIRTY_VS_PROG;
 
    if (ctx->gs &&
        agx_drop_for_unusable_program(ctx, ctx->gs, true, "geometry"))

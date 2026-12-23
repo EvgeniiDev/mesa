@@ -3,9 +3,10 @@
  */
 
 /* Draw triangles of which only the edges or the corners are visible
- * (glPolygonMode), and check that the draw goes out with that mode, the line
- * width and a point size (run under the no-op DRM shim, one run per chip).
- * Lines and points must go out as well, whatever the mode says. */
+ * (glPolygonMode), and check that the draw goes out with that mode, and with the
+ * line width for edges or the point size for corners. Both use the same field.
+ * Lines and points must go out as well, whatever the mode says (run under the
+ * no-op DRM shim, one run per chip). */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,9 +46,6 @@ struct face {
    unsigned mode, line_width;
 };
 static struct face faces[2];
-static bool has_point_size;
-/* M1 and M2 only */
-static unsigned output_size;
 
 /* M3, M4 and A18 Pro */
 bool __real_agx_hal200_draw_state_pack_bind_group(
@@ -63,7 +61,6 @@ __wrap_agx_hal200_draw_state_pack_bind_group(
    struct agx_hal200_draw_state_packed *out)
 {
    faces[0] = faces[1] = (struct face){state->polygon_mode, state->line_width};
-   has_point_size = state->vertex_output_select & 0x40000;
    return __real_agx_hal200_draw_state_pack_bind_group(chip, state, out);
 }
 
@@ -84,11 +81,9 @@ __wrap_agx_ppp_hal300_graphics_core_pack(
    if (!__real_agx_ppp_hal300_graphics_core_pack(chip, fields, out))
       return false;
 
-   uint32_t output[5], primary[4];
-   memcpy(output, out->bytes + out->offsets[3], sizeof(output));
+   uint32_t primary[4];
    memcpy(primary, out->bytes + out->offsets[4], sizeof(primary));
-   CHECK(output[0] == 0x0c280000 && primary[0] == 0x020000e0);
-   has_point_size = output[1] & 0x40000;
+   CHECK(primary[0] == 0x020000e0);
    for (unsigned i = 0; i < 2; ++i) {
       faces[i].mode = (primary[2 + i] >> 18) & 3;
       faces[i].line_width = (primary[2 + i] >> 8) & 0xff;
@@ -167,27 +162,6 @@ read_records(struct agx_batch *batch, const uint8_t *cur)
                     FRAGMENT_FACE, face);
          faces[1] = (struct face){face.polygon_mode, face.line_width};
       }
-      before.fragment_back_face = header.fragment_back_face;
-      before.fragment_back_face_2 = header.fragment_back_face_2;
-      before.fragment_back_stencil = header.fragment_back_stencil;
-      before.depth_bias_scissor = header.depth_bias_scissor;
-      before.region_clip = header.region_clip;
-      before.viewport = header.viewport;
-      before.viewport_count = header.viewport_count;
-      before.w_clamp = header.w_clamp;
-      if (header.output_select) {
-         agx_unpack(stderr, records + agx_ppp_update_size(&before),
-                    OUTPUT_SELECT, select);
-         has_point_size = select.point_size;
-      }
-      if (header.output_size) {
-         /* The last one */
-         CHECK(!header.varying_word_2);
-         agx_unpack(stderr,
-                    records + state.size_words * 4 - AGX_OUTPUT_SIZE_LENGTH,
-                    OUTPUT_SIZE, size);
-         output_size = size.count;
-      }
    }
    CHECK(any);
 }
@@ -214,7 +188,7 @@ build_vs(void)
    return b.shader;
 }
 
-/* Outputs the triangle that comes in, without a point size */
+/* Outputs the triangle that comes in */
 static nir_shader *
 build_gs(void)
 {
@@ -278,6 +252,11 @@ static const struct {
     AGX_POLYGON_MODE_LINE},
    {"line in mode point", MESA_PRIM_LINES, PIPE_POLYGON_MODE_POINT,
     AGX_POLYGON_MODE_POINT},
+   /* From here on only the kind of primitive changes, not the mode. */
+   {"corners after that line", MESA_PRIM_TRIANGLES, PIPE_POLYGON_MODE_POINT,
+    AGX_POLYGON_MODE_POINT},
+   {"line after those corners", MESA_PRIM_LINES, PIPE_POLYGON_MODE_POINT,
+    AGX_POLYGON_MODE_POINT},
    {"point in mode point", MESA_PRIM_POINTS, PIPE_POLYGON_MODE_POINT,
     AGX_POLYGON_MODE_POINT},
    {"filled after a point", MESA_PRIM_TRIANGLES, PIPE_POLYGON_MODE_FILL,
@@ -327,8 +306,6 @@ check(struct pipe_context *pctx, void *rs[], void *gs)
    for (unsigned i = 0; i < ARRAY_SIZE(draws); ++i) {
       context = draws[i].name;
       pctx->bind_rasterizer_state(pctx, rs[draws[i].fill]);
-      /* Bound once, so that the driver has to notice by itself when it needs
-       * another variant. */
       if (draws[i].geometry_shader != has_gs) {
          has_gs = draws[i].geometry_shader;
          pctx->bind_gs_state(pctx, has_gs ? gs : NULL);
@@ -348,29 +325,24 @@ check(struct pipe_context *pctx, void *rs[], void *gs)
       pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
       CHECK(ctx->batch == batch && batch->draws == before + 1);
       CHECK(!batch->native_rejected && !batch->draws_refused);
-      if (stream) {
+      if (stream)
          read_records(batch, state);
-         /* A point size makes the output larger. */
-         CHECK(output_size ==
-               (ctx->gs ? ctx->gs->gs_copy : ctx->vs)->uvs.size);
-      }
 
       const bool triangles =
          u_reduced_prim(draws[i].prim) == MESA_PRIM_TRIANGLES;
       const bool lines = draws[i].prim == MESA_PRIM_LINES ||
                          (triangles && draws[i].fill == PIPE_POLYGON_MODE_LINE);
-      const bool points =
-         draws[i].prim == MESA_PRIM_POINTS ||
-         (triangles && draws[i].fill == PIPE_POLYGON_MODE_POINT);
+      const bool corners =
+         triangles && draws[i].fill == PIPE_POLYGON_MODE_POINT;
       printf("%ux %-24s", samples, context);
       for (unsigned f = 0; f < 2; ++f) {
          printf(" mode %u width %#x", faces[f].mode, faces[f].line_width);
          CHECK(faces[f].mode == draws[i].mode);
-         /* 3 pixels, in steps of 1/16 */
+         /* 3 and 5 pixels, in steps of 1/16 */
          CHECK(!lines || faces[f].line_width == 0x2f);
+         CHECK(!corners || faces[f].line_width == 0x4f);
       }
-      printf("%s\n", has_point_size ? ", point size" : "");
-      CHECK(!points || has_point_size);
+      puts("");
    }
    pctx->bind_gs_state(pctx, NULL);
 
