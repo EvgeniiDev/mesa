@@ -1,0 +1,88 @@
+name: GL_MULTISAMPLE off with a bit per draw
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/msbit.yml']
+permissions:
+  contents: read
+env:
+  REF: 3c66fb5500d4d55025a59bec4ad3889a42e9d045
+  BASE: 120ef06efaefc768c4b65e8d2528cd996b77f50e
+jobs:
+  picture:
+    name: program, software renderer
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.REF }}', persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora/tests }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgl-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
+          f=src/gallium/drivers/aurora/tests/aurora_gl_multisample_off.c
+          gcc -O2 -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -o p $f -lEGL
+          ./p && echo "exit 0" || echo "exit $?"
+          echo "=== with multisampling on everywhere, the cases must notice"
+          sed 's/(cases\[i\].multisample ? gl.Enable : gl.Disable)(GL_MULTISAMPLE)/gl.Enable(GL_MULTISAMPLE)/; s/(multisample ? gl.Enable : gl.Disable)(GL_MULTISAMPLE)/gl.Enable(GL_MULTISAMPLE)/' $f > q.c; gcc -O2 -o q q.c -lEGL; ./q && echo "exit 0" || echo "exit $?"
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, program]
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.REF }}', persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.BASE }}', path: base, persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 \
+            -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+          if [ ${{ matrix.part }} = tests ]; then
+            ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '/(libasahi_noop_drm_shim\.so|asahi-(multisample-off|msaa-primitives|reload-elision|zero-lod-bias|repeat-draw|m5-mrt-resident|viewport-edge|split-clear|hal200-draw-state|ppp-hal300-graphics-core))$' | tee want.txt
+            t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|undefined" | head -20 || true
+                  meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed 's/.*[:/ ]\(asahi-[a-z0-9-]*\)$/\1/' | grep -E "$2" | sort -u) 2>&1 | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true
+                  grep -hE "test-agx-[a-z0-9-]*.c:[0-9]+:|G17G Gallium draw|cannot encode|Assert" build/meson-logs/testlog.txt | sort | uniq -c | sort -rn | head -12 || true; }
+            t "whole change" 'multisample-off|msaa-primitives|viewport-edge|split-clear|repeat-draw|reload-elision|zero-lod-bias|mrt-resident|draw-state|graphics-core'
+            grep -hE "whole pixels:" build/meson-logs/testlog.txt | sort | uniq -c || true
+            d=src/gallium/drivers/aurora; s=$d/agx_state.c; n=src/aurora/lib/agx_nir_lower_sample_intrinsics.c; cp $s keep.c; cp $d/agx_state.h keep.h; cp $n keepn.c
+            changed() { ! git diff --no-index --quiet $1 $2; }
+            cp base/$s $s; cp base/$d/agx_state.h $d/agx_state.h
+            t "without the change in the driver" multisample-off
+            cp keep.c $s; cp keep.h $d/agx_state.h
+            sed -i -E 's/((primitive_msaa|bresenham_lines) = )agx_multisample_off\(batch\)/\1false/' $s; changed keep.c $s; git diff --no-index -U0 keep.c $s | grep '^[+]' || true
+            t "without the bit" multisample-off
+            cp keep.c $s; sed -i 's/key.multisample_off = agx_fs_multisample_off(batch);/key.multisample_off = false;/' $s; changed keep.c $s
+            t "shaders notice the samples" multisample-off
+            cp keep.c $s; sed -i 's/value = 0x88888888;/return false;/' $n; changed keepn.c $n
+            t "gl_SamplePosition stays" multisample-off
+            cp keepn.c $n; sed -i '/case nir_intrinsic_load_barycentric_centroid:/{N;/at_sample/d}' $n; changed keepn.c $n; git diff --no-index -U0 keepn.c $n | grep '^-' || true
+            t "centroid and interpolateAtSample don't count" multisample-off
+            exit 0
+          fi
+          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)(libasahi_noop_drm_shim\.so|libEGL[^/]*\.so[.0-9]*|libgallium[^/]*\.so|libgbm\.so[.0-9]*|dri_gbm\.so)$' | sort -u > want.txt
+          ninja -C build $(cat want.txt) 2>&1 | tail -1
+          dnf install -y -q libglvnd-devel gcc >/dev/null 2>&1 || true
+          gcc -O2 -Iinclude -o prog src/gallium/drivers/aurora/tests/aurora_gl_multisample_off.c -lEGL
+          b=$PWD/build; mkdir lib; cp -L $b/src/egl/libEGL_mesa.so.0.0.0 lib/libEGL_mesa.so.0; cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/; cp -L $b/src/gbm/libgbm.so.1.0.0 lib/libgbm.so.1
+          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
+          for g in g18g g17s g17p g16s g15g g13g; do echo "=== $g"; ./prog list > list.txt; while read -r c; do
+            LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json \
+              ASAHI_SHIM_CHIP=$g ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true \
+              timeout 100 ./prog "$c" > out.txt 2>&1 < /dev/null && rc=0 || rc=$?
+            echo "$c: exit $rc, refused $(grep -c 'exceeds the native\|cannot encode\|dropping' out.txt || true), $(grep -m1 -E 'Unhandled|cannot encode|exceeds|Assert|dropping' out.txt | cut -c1-150 || true)"
+          done < list.txt; done
