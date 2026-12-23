@@ -32529,9 +32529,14 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
     * the same coverage-aware register-mask lowering for the main program. */
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && key->dev.emit_agx3d &&
        nir->info.stage == MESA_SHADER_FRAGMENT &&
-       (key->fs.nr_samples == 2 || key->fs.nr_samples == 4))
-      NIR_PASS(post_opt_progress, nir, agx_nir_lower_g18_tile_samples,
-               key->fs.nr_samples);
+       (key->fs.nr_samples == 2 || key->fs.nr_samples == 4)) {
+      if (agx_fs_inlines_unrolled_epilog(key))
+         NIR_PASS(post_opt_progress, nir,
+                  agx_nir_lower_g18_unrolled_tile_samples, key->fs.nr_samples);
+      else
+         NIR_PASS(post_opt_progress, nir, agx_nir_lower_g18_tile_samples,
+                  key->fs.nr_samples);
+   }
 
    if (is_agx3 && source_imul64) {
       bool lowered_imul64 = false;

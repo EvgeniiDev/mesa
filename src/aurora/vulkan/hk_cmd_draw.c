@@ -14712,6 +14712,21 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
    }
+   /* The epilog masks its tile accesses with samples that the main exports. If
+    * the main discards a sample by a constant, that mask is only now known to be
+    * empty, and only AGX3B encodes such an access. Drop it, as for a sample that
+    * the API's mask excludes. G18G has to keep it, which the compiler does
+    * (agx_nir_lower_g18_unrolled_tile_samples()). */
+   if (unrolled_samples && !agx_chip_is_agx3d(dev->dev.chip)) {
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, nir, nir_opt_constant_folding);
+         NIR_PASS(progress, nir, nir_opt_algebraic);
+         NIR_PASS(progress, nir, nir_opt_dce);
+      } while (progress);
+      NIR_PASS(_, nir, agx_nir_lower_g17p_tile_samples, ekey->nr_samples);
+   }
    /* On AGX3B the packer ends a complete fragment program with the final
     * pixel release of its last tile operation or depth/stencil transaction
     * (g17p_final_release in agx3_pack_binary.c). A program with neither has
