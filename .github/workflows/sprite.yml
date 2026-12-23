@@ -1,0 +1,52 @@
+name: point sprites, where the analysis stops
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/sprite.yml']
+permissions:
+  contents: read
+env:
+  ALL: f0609ea53bd4abfa88ae3c3280889a129e486242
+  WIP: f84f03801db342d39e6f7297b4ccba018be15cd4
+jobs:
+  tests:
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ghcr.io/aurora-silicon/mesa-ci:fedora44
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.ALL }}', persist-credentials: false, fetch-depth: 8 }
+      - uses: actions/checkout@v4
+        with: { path: kit, persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          (dnf install -y -q gdb libglvnd-devel gcc > dnf.txt 2>&1 || tail -5 dnf.txt)
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+          ninja -C build | tail -1
+          b=$PWD/build
+          echo "=== every OpenGL test of the driver, whole build"
+          meson test -C build --no-rebuild --timeout-multiplier 3 --suite asahi > all.txt 2>&1 || true
+          grep -E 'noop-gl|point-coord| (FAIL|ERROR|TIMEOUT) |^(Ok|Fail|Skipped|Timeout)' all.txt || tail -40 all.txt
+          (cd kit/pointcoord; gcc -O2 -g -o gl gl.c -lEGL)
+          mkdir lib; cp -L $b/src/egl/libEGL_mesa.so.0.0.0 lib/libEGL_mesa.so.0; cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/; cp -L $b/src/gbm/libgbm.so.1.0.0 lib/libgbm.so.1
+          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
+          run() { env LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json ASAHI_SHIM_CHIP=$1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 ASAHI_GL_NOOP_SHIM=1 MESA_SHADER_CACHE_DISABLE=true kit/pointcoord/gl "$2" 2>&1 | grep -vE '^(PASS|FAIL)' | cut -c1-200 | head -5 || true; }
+          echo "=== with the change"; for g in g13g g17p g17s g18g; do echo "-- $g"; run $g 'gl_TexCoord[0].y with GL_COORD_REPLACE'; done
+          git show $WIP:src/compiler/nir/nir_divergence_analysis.c > src/compiler/nir/nir_divergence_analysis.c; git diff --stat | cat
+          ninja -C build $(cd build && ls src/gallium/targets/dri/libgallium-*.so) | tail -1; cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/
+          echo "=== without it"; for g in g13g g17p g17s g18g; do echo "-- $g"; run $g 'gl_TexCoord[0].y with GL_COORD_REPLACE'; done
+          echo "=== where"
+          ulimit -c 0
+          gdb -batch -ex "set exec-wrapper env LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json ASAHI_SHIM_CHIP=g17s ASAHI_GL_NOOP_SHIM=1 MESA_SHADER_CACHE_DISABLE=true" \
+            -ex 'set debuginfod enabled off' -ex run -ex bt -ex 'up 5' -ex 'info locals' --args kit/pointcoord/gl 'gl_TexCoord[0].y with GL_COORD_REPLACE' 2>&1 | tail -70 | cut -c1-260
