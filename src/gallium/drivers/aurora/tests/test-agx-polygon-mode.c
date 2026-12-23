@@ -120,6 +120,11 @@ read_records(struct agx_batch *batch, const uint8_t *cur)
          continue;
       }
       if (word >> 29 == AGX_VDM_BLOCK_TYPE_VDM_STATE_UPDATE) {
+         agx_unpack(stderr, cur, VDM_STATE, state);
+         if (state.restart_index_present) {
+            cur += AGX_VDM_STATE_LENGTH + AGX_VDM_STATE_RESTART_INDEX_LENGTH;
+            continue;
+         }
          /* The vertex shader, filled up to 8 bytes */
          cur += ALIGN_POT(AGX_VDM_STATE_LENGTH +
                              AGX_VDM_STATE_VERTEX_SHADER_WORD_0_LENGTH +
