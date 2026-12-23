@@ -34,24 +34,29 @@ static unsigned samples;
       }                                                                        \
    } while (0)
 
-#define SIZE     64
-#define TARGETS  (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)
+#define SIZE    64
+#define TARGETS (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)
 
 /* What happens to the targets: 'm' draws with multisampling, 's' without it,
- * and 'c' clears. renders: 'm' or 's' for each render that has to come out. If
- * there is one sample, a single one always does. */
+ * and 'c' clears. 'M' and 'S' are draws that don't get as far as the pixels
+ * (GL_RASTERIZER_DISCARD). renders: 'm' or 's' for each render that has to come
+ * out. If there is one sample, a single one always does. */
 static const struct {
    const char *steps, *renders;
 } passes[] = {
-   {"m", "m"},     {"s", "s"},     {"cm", "m"},    {"cs", "s"},
-   {"ss", "s"},    {"scs", "s"},   {"mcm", "m"},   {"ms", "ms"},
-   {"sm", "sm"},   {"msm", "msm"}, {"mmss", "ms"}, {"mcs", "ms"},
-   {"cssmms", "sms"},
+   {"m", "m"},        {"s", "s"},     {"cm", "m"},    {"cs", "s"},
+   {"ss", "s"},       {"scs", "s"},   {"mcm", "m"},   {"ms", "ms"},
+   {"sm", "sm"},      {"msm", "msm"}, {"mmss", "ms"}, {"mcs", "ms"},
+   {"cssmms", "sms"}, {"mSm", "m"},   {"sMs", "s"},   {"Ms", "s"},
 };
 
 static int (*real_submit)(struct agx_device *, struct drm_asahi_submit *,
                           struct agx_submit_virt *);
-static struct drm_asahi_cmd_render renders[8];
+static struct agx_context *drawing;
+static struct {
+   struct drm_asahi_cmd_render cmd;
+   bool stores_color;
+} renders[8];
 static unsigned num_renders;
 
 static int
@@ -68,9 +73,24 @@ capture_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       if (h.cmd_type != DRM_ASAHI_CMD_RENDER)
          continue;
       CHECK(num_renders < ARRAY_SIZE(renders));
-      struct drm_asahi_cmd_render *r = &renders[num_renders++];
+      struct drm_asahi_cmd_render *r = &renders[num_renders].cmd;
       memset(r, 0, sizeof(*r));
       memcpy(r, data + i + sizeof(h), MIN2(h.size, sizeof(*r)));
+
+      const struct agx_batch *batch = NULL;
+      for (unsigned b = 0; b < ARRAY_SIZE(drawing->batches.slots); ++b) {
+         const struct agx_batch *slot = &drawing->batches.slots[b];
+         if (!slot->vdm.bo)
+            continue;
+         /* Some chips read the stream through a second mapping. */
+         const uint64_t stream = slot->vdm.g17p_vdm_alias
+                                    ? slot->vdm.g17p_vdm_alias
+                                    : slot->vdm.bo->va->addr;
+         if (stream == r->vdm_ctrl_stream_base)
+            batch = slot;
+      }
+      CHECK(batch);
+      renders[num_renders++].stores_color = batch->resolve & PIPE_CLEAR_COLOR0;
    }
    return real_submit(dev, submit, virt);
 }
@@ -78,14 +98,14 @@ capture_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 static nir_shader *
 build_vs(void)
 {
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "triangle");
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "triangle");
    nir_def *id = nir_load_vertex_id(&b);
    nir_def *x = nir_u2f32(&b, nir_iand_imm(&b, id, 1));
    nir_def *y = nir_u2f32(&b, nir_ushr_imm(&b, id, 1));
-   nir_def *pos = nir_vec4(&b, nir_fmul_imm(&b, x, 0.7),
-                           nir_fmul_imm(&b, y, 0.6), nir_imm_float(&b, 0.0),
-                           nir_imm_float(&b, 1.0));
+   nir_def *pos =
+      nir_vec4(&b, nir_fmul_imm(&b, x, 0.7), nir_fmul_imm(&b, y, 0.6),
+               nir_imm_float(&b, 0.0), nir_imm_float(&b, 1.0));
    nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
                     .io_semantics.location = VARYING_SLOT_POS);
    b.shader->info.outputs_written = VARYING_BIT_POS;
@@ -120,10 +140,9 @@ create_target(struct pipe_screen *screen, enum pipe_format format)
       .array_size = 1,
       .nr_samples = samples,
       .nr_storage_samples = samples,
-      .bind = PIPE_BIND_SAMPLER_VIEW |
-              (util_format_is_depth_or_stencil(format)
-                  ? PIPE_BIND_DEPTH_STENCIL
-                  : PIPE_BIND_RENDER_TARGET),
+      .bind = PIPE_BIND_SAMPLER_VIEW | (util_format_is_depth_or_stencil(format)
+                                           ? PIPE_BIND_DEPTH_STENCIL
+                                           : PIPE_BIND_RENDER_TARGET),
    };
    struct pipe_resource *image = screen->resource_create(screen, &templ);
    CHECK(image);
@@ -142,13 +161,10 @@ positions(char render, bool can_move)
    return samples == 2 ? 0x44cc : 0xeaa26e26;
 }
 
-static void
-check_pass(struct pipe_context *pctx, const char *steps, const char *want,
-           bool can_move, void *rs[2])
+static struct pipe_framebuffer_state
+bind_targets(struct pipe_context *pctx)
 {
-   struct agx_context *ctx = agx_context(pctx);
-   context = steps;
-   struct pipe_framebuffer_state fb = {
+   const struct pipe_framebuffer_state fb = {
       .width = SIZE,
       .height = SIZE,
       .nr_cbufs = 1,
@@ -156,6 +172,40 @@ check_pass(struct pipe_context *pctx, const char *steps, const char *want,
       .zsbuf = create_target(pctx->screen, PIPE_FORMAT_Z32_FLOAT),
    };
    pctx->set_framebuffer_state(pctx, &fb);
+   return fb;
+}
+
+static void
+release_targets(struct pipe_context *pctx, struct pipe_framebuffer_state *fb)
+{
+   pctx->set_framebuffer_state(pctx, &(struct pipe_framebuffer_state){0});
+   pipe_resource_reference(&fb->cbufs[0].texture, NULL);
+   pipe_resource_reference(&fb->zsbuf.texture, NULL);
+}
+
+static void
+draw(struct pipe_context *pctx)
+{
+   const struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   const struct pipe_draw_start_count_bias draw = {.count = 3};
+   pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+}
+
+/* Rasterizer states: with multisampling, and without any pixels */
+#define RS_MULTISAMPLE 1
+#define RS_DISCARD     2
+#define RS_COUNT       4
+
+static void
+check_pass(struct pipe_context *pctx, const char *steps, const char *want,
+           bool can_move, void *rs[RS_COUNT])
+{
+   struct agx_context *ctx = agx_context(pctx);
+   context = steps;
+   struct pipe_framebuffer_state fb = bind_targets(pctx);
    num_renders = 0;
 
    for (const char *step = steps; *step; ++step) {
@@ -163,13 +213,13 @@ check_pass(struct pipe_context *pctx, const char *steps, const char *want,
          const union pipe_color_union color = {.f = {0.1, 0.2, 0.3, 0.4}};
          pctx->clear(pctx, TARGETS, ~0u, 0xff, NULL, &color, 1.0, 0);
       } else {
-         pctx->bind_rasterizer_state(pctx, rs[*step == 'm']);
-         const struct pipe_draw_info info = {
-            .mode = MESA_PRIM_TRIANGLES,
-            .instance_count = 1,
-         };
-         const struct pipe_draw_start_count_bias draw = {.count = 3};
-         pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+         const bool discard = *step == 'M' || *step == 'S';
+         const bool multisample = *step == 'M' || *step == 'm';
+         pctx->bind_rasterizer_state(
+            pctx, rs[multisample * RS_MULTISAMPLE + discard * RS_DISCARD]);
+         draw(pctx);
+         if (discard)
+            continue;
       }
 
       const struct agx_batch *batch = agx_get_batch(ctx);
@@ -184,17 +234,21 @@ check_pass(struct pipe_context *pctx, const char *steps, const char *want,
    printf("%ux %-6s %u render%s:", samples, steps, num_renders,
           num_renders == 1 ? "" : "s");
    for (unsigned i = 0; i < num_renders; ++i)
-      printf(" %#llx", (unsigned long long)renders[i].ppp_multisamplectl);
+      printf(" %#llx", (unsigned long long)renders[i].cmd.ppp_multisamplectl);
    printf("\n");
    CHECK(num_renders == count);
    for (unsigned i = 0; i < count; ++i) {
-      CHECK(renders[i].samples == samples);
-      CHECK(renders[i].ppp_multisamplectl == positions(want[i], can_move));
+      const struct drm_asahi_cmd_render *r = &renders[i].cmd;
+      CHECK(r->samples == samples);
+      CHECK(r->ppp_multisamplectl == positions(want[i], can_move));
+
+      /* What one render stores, the next one loads. */
+      agx_unpack(NULL, &r->zls_ctrl, ZLS_CONTROL, zls);
+      CHECK(renders[i].stores_color && zls.z_store);
+      CHECK(i == 0 || zls.z_load);
    }
 
-   pctx->set_framebuffer_state(pctx, &(struct pipe_framebuffer_state){0});
-   pipe_resource_reference(&fb.cbufs[0].texture, NULL);
-   pipe_resource_reference(&fb.zsbuf.texture, NULL);
+   release_targets(pctx, &fb);
 }
 
 int
@@ -213,6 +267,7 @@ main(void)
    CHECK(screen);
    struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
    CHECK(pctx);
+   drawing = agx_context(pctx);
    struct agx_device *dev = agx_device(screen);
    real_submit = dev->ops.submit;
    dev->ops.submit = capture_submit;
@@ -224,18 +279,20 @@ main(void)
       pctx, &(struct pipe_shader_state){.type = PIPE_SHADER_IR_NIR,
                                         .ir.nir = build_fs()});
    void *ve = pctx->create_vertex_elements_state(pctx, 0, NULL);
-   void *rs[2];
-   for (unsigned i = 0; i < 2; ++i) {
+   void *rs[RS_COUNT];
+   for (unsigned i = 0; i < RS_COUNT; ++i) {
       rs[i] = pctx->create_rasterizer_state(
          pctx, &(struct pipe_rasterizer_state){
                   .fill_front = PIPE_POLYGON_MODE_FILL,
                   .fill_back = PIPE_POLYGON_MODE_FILL,
                   .cull_face = PIPE_FACE_NONE,
-                  .multisample = i,
+                  .multisample = !!(i & RS_MULTISAMPLE),
+                  .rasterizer_discard = !!(i & RS_DISCARD),
                   .half_pixel_center = true,
                   .depth_clip_near = true,
                   .depth_clip_far = true,
                });
+      CHECK(rs[i]);
    }
    void *blend = pctx->create_blend_state(
       pctx, &(struct pipe_blend_state){.rt[0].colormask = PIPE_MASK_RGBA});
@@ -245,7 +302,7 @@ main(void)
                .depth_writemask = true,
                .depth_func = PIPE_FUNC_LEQUAL,
             });
-   CHECK(vs && fs && ve && rs[0] && rs[1] && blend && zsa);
+   CHECK(vs && fs && ve && blend && zsa);
    pctx->bind_vs_state(pctx, vs);
    pctx->bind_fs_state(pctx, fs);
    pctx->bind_vertex_elements_state(pctx, ve);
@@ -288,8 +345,8 @@ main(void)
    pctx->delete_vs_state(pctx, vs);
    pctx->delete_fs_state(pctx, fs);
    pctx->delete_vertex_elements_state(pctx, ve);
-   pctx->delete_rasterizer_state(pctx, rs[0]);
-   pctx->delete_rasterizer_state(pctx, rs[1]);
+   for (unsigned i = 0; i < RS_COUNT; ++i)
+      pctx->delete_rasterizer_state(pctx, rs[i]);
    pctx->delete_blend_state(pctx, blend);
    pctx->delete_depth_stencil_alpha_state(pctx, zsa);
    pctx->destroy(pctx);

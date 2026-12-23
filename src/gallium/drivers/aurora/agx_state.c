@@ -23020,8 +23020,10 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     */
    agx_check_zs_merge(ctx);
 
-   /* The blitter covers whole pixels, so any sample positions will do. */
-   const bool needs_positions = !ctx->blitter->running;
+   /* The blitter covers whole pixels, and without rasterization there are no
+    * pixels at all. Any sample positions will do then. */
+   const bool needs_positions =
+      !ctx->blitter->running && !ctx->rast->base.rasterizer_discard;
    if (needs_positions)
       agx_split_for_sample_positions(ctx);
 
