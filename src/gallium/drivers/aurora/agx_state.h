@@ -2274,6 +2274,7 @@ void agx_legalize_compression(struct agx_context *ctx,
 struct agx_transfer {
    struct threaded_transfer base;
    void *map;
+   struct agx_bo *write_bo;
    struct {
       struct pipe_resource *rsrc;
       struct pipe_box box;
@@ -2469,6 +2470,8 @@ agx_batch_add_bo(struct agx_batch *batch, struct agx_bo *bo)
    agx_batch_add_bo_internal(batch, bo);
    assert(agx_batch_uses_bo(batch, bo));
 }
+
+void agx_batch_add_bo_written(struct agx_batch *batch, struct agx_bo *bo);
 
 #define AGX_BATCH_FOREACH_BO(batch, entry) \
    util_dynarray_foreach(&(batch)->bo_list.list, struct agx_bo *, entry)

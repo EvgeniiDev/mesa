@@ -1437,6 +1437,16 @@ agx_batch_written_has_bo(const struct agx_batch *batch, const struct agx_bo *bo)
    return false;
 }
 
+void
+agx_batch_add_bo_written(struct agx_batch *batch, struct agx_bo *bo)
+{
+   if (!bo)
+      return;
+   agx_batch_add_bo(batch, bo);
+   if (!agx_batch_written_has_bo(batch, bo))
+      util_dynarray_append(&batch->bo_list.written, bo);
+}
+
 static void
 agx_batch_note_vtx_bo(struct agx_batch *batch, struct agx_bo *bo)
 {
@@ -2812,10 +2822,13 @@ agx_primary_write_covers(const struct agx_primary_write_set *s,
    return false;
 }
 
+#define AGX_WIN_CPU_READ_RANGES 256u
+
 static void
 agx_cpu_read_range_add(struct agx_cpu_read_range *ranges,
                        uint32_t *count, uint32_t cap,
-                       uint64_t start, uint64_t size)
+                       uint64_t start, uint64_t size,
+                       bool *overflow)
 {
    if (!start || !size || size > UINT64_MAX - start)
       return;
@@ -2842,8 +2855,11 @@ agx_cpu_read_range_add(struct agx_cpu_read_range *ranges,
          end = tail;
       last++;
    }
-   if (first == last && *count == cap)
+   if (first == last && *count == cap) {
+      if (overflow)
+         *overflow = true;
       return;
+   }
    memmove(&ranges[first + 1], &ranges[last],
            (size_t)(*count - last) * sizeof(ranges[0]));
    ranges[first] = (struct agx_cpu_read_range){
@@ -2851,7 +2867,7 @@ agx_cpu_read_range_add(struct agx_cpu_read_range *ranges,
       .size = end - start,
       .bo_va = start,
       .bo_end = end,
-      .explicit_sync = false,
+      .explicit_sync = true,
    };
    *count = *count - (last - first) + 1u;
 }
@@ -2870,7 +2886,7 @@ agx_try_add_nonprimary_write(struct agx_primary_write_set *writes,
    if (!allow_unmapped && bo->_map == NULL &&
        !(bo->flags & (AGX_BO_WRITEBACK | AGX_BO_SHARED | AGX_BO_SHAREABLE)))
       return;
-   if (agx_primary_write_covers(writes, bo->va->addr, bo->size))
+   if (writes && agx_primary_write_covers(writes, bo->va->addr, bo->size))
       return;
    /* Keep total primary_write_ranges strictly within the v6 per-vector page cap
     * (AGXW_MAX_PRIMARY_WRITE_PAGES = 16384 pages = 256 MiB) so non-primary
@@ -2891,15 +2907,15 @@ static void
 agx_try_add_cpu_read_bo(struct agx_cpu_read_range *ranges,
                         uint32_t *count, uint32_t cap,
                         const struct agx_primary_write_set *writes,
-                        struct agx_bo *bo)
+                        struct agx_bo *bo, bool *overflow)
 {
    if (!bo || !bo->va || bo->size == 0)
       return;
    if (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP))
       return;
-   if (agx_primary_write_covers(writes, bo->va->addr, bo->size))
+   if (writes && agx_primary_write_covers(writes, bo->va->addr, bo->size))
       return;
-   agx_cpu_read_range_add(ranges, count, cap, bo->va->addr, bo->size);
+   agx_cpu_read_range_add(ranges, count, cap, bo->va->addr, bo->size, overflow);
 }
 
 static void
@@ -3018,21 +3034,16 @@ agx_win_collect_primaries(struct agx_batch *batch, bool has_compute,
 }
 
 static void
-agx_win_collect_shadow_io(struct agx_context *ctx, struct agx_batch *batch,
-                          bool has_compute, bool has_render,
-                          struct agx_primary_write_set *primary_writes,
-                          struct agx_cpu_read_range *cpu_reads,
-                          uint32_t *cpu_read_count, uint32_t cpu_read_cap)
+agx_win_collect_nonprimary_writes(struct agx_context *ctx,
+                                  struct agx_batch *batch,
+                                  bool has_compute, bool has_render,
+                                  struct agx_primary_write_set *primary_writes)
 {
-   struct agx_screen *screen = agx_screen(ctx->base.screen);
-
    /* Under RAM fragmentation on Windows ARM64 (4 KiB pages vs M5 16 KiB UAT
     * pages), private GPU BOs can be backed by 16 KiB UMA shadow slabs in
     * KMD. Declare non-primary GPU-written CPU-readable BOs in primary_writes
     * (strictly within the 20-range cap after mandatory primaries) so KMD
-    * copies shadow -> source on completion, and declare CPU-written BOs read
-    * by this batch in cpu_reads so KMD syncs source -> shadow before GPU
-    * execution. */
+    * copies shadow -> source on completion. */
    if (has_render) {
       const struct pipe_framebuffer_state *fb = &batch->key;
       for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
@@ -3072,35 +3083,69 @@ agx_win_collect_shadow_io(struct agx_context *ctx, struct agx_batch *batch,
       struct agx_bo *bo = *entry;
       if (!bo || !bo->va || bo->size == 0 || (bo->flags & AGX_BO_PRIMARY))
          continue;
-      if (agx_writer_get(ctx, bo->handle) == batch ||
-          (bo->flags & AGX_BO_WRITEBACK)) {
+      if (agx_writer_get(ctx, bo->handle) == batch) {
          agx_try_add_nonprimary_write(
             primary_writes, bo,
             allow_unmapped_writer && bo->size <= 4u * 1024u * 1024u);
       }
    }
+}
 
+static void
+agx_win_collect_cmd_cpu_reads(struct agx_context *ctx, struct agx_batch *batch,
+                              struct agx_cpu_read_range *cpu_reads,
+                              uint32_t *cpu_read_count, uint32_t cpu_read_cap,
+                              bool *cpu_reads_overflow)
+{
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+
+   /* Prioritize control streams, descriptor/shader pools, and sampler heap
+    * ahead of general scene BOs so coalesced batches never crowd out command
+    * buffers when read_ranges is under pressure. */
    agx_try_add_cpu_read_bo(cpu_reads, cpu_read_count, cpu_read_cap,
-                           primary_writes, batch->vdm.bo);
+                           NULL, batch->vdm.bo, cpu_reads_overflow);
    agx_try_add_cpu_read_bo(cpu_reads, cpu_read_count, cpu_read_cap,
-                           primary_writes, batch->cdm.bo);
+                           NULL, batch->cdm.bo, cpu_reads_overflow);
    agx_try_add_cpu_read_bo(cpu_reads, cpu_read_count, cpu_read_cap,
-                           primary_writes, screen->rodata);
+                           NULL, screen->rodata, cpu_reads_overflow);
+   agx_try_add_cpu_read_bo(cpu_reads, cpu_read_count, cpu_read_cap,
+                           NULL, batch->sampler_heap.bo,
+                           cpu_reads_overflow);
    struct agx_pool *cpu_pools[] = {&batch->pool, &batch->pipeline_pool};
    for (unsigned pi = 0; pi < ARRAY_SIZE(cpu_pools); ++pi) {
       util_dynarray_foreach(&cpu_pools[pi]->bos, struct agx_bo *, pbo) {
          agx_try_add_cpu_read_bo(cpu_reads, cpu_read_count, cpu_read_cap,
-                                 primary_writes, *pbo);
+                                 NULL, *pbo, cpu_reads_overflow);
       }
    }
+}
+
+static void
+agx_win_collect_bo_cpu_reads(struct agx_batch *batch,
+                             const struct agx_primary_write_set *primary_writes,
+                             struct agx_cpu_read_range *cpu_reads,
+                             uint32_t *cpu_read_count, uint32_t cpu_read_cap,
+                             bool *cpu_reads_overflow)
+{
+   /* Completed CPU uploads (transfer_unmap, transfer_flush_region,
+    * texture_subdata, queries, shader uploads) record exact 16 KiB sub-ranges
+    * via agx_bo_mark_cpu_written() and drain once in d3dkmt_explicit_dirty_drain().
+    * Only include BOs with active open CPU write maps (e.g. persistently
+    * mapped u_upload_mgr buffers) or externally imported shared BOs here so
+    * already-synced static textures/meshes are never re-copied into UMA shadow
+    * slabs on every submit and GPU-rendered BOs are never overwritten from
+    * stale CPU source pages. Actively CPU-mapped write BOs are never skipped
+    * by primary_writes so direct-WB DC CVAC and shadow copy-in always run. */
    AGX_BATCH_FOREACH_BO(batch, entry) {
       struct agx_bo *bo = *entry;
       if (!bo || !bo->va || bo->size == 0 || (bo->flags & AGX_BO_PRIMARY))
          continue;
-      if (bo->_map != NULL ||
-          (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_WRITEBACK))) {
+      if (p_atomic_read(&bo->cpu_write_maps) > 0) {
          agx_try_add_cpu_read_bo(cpu_reads, cpu_read_count, cpu_read_cap,
-                                 primary_writes, bo);
+                                 NULL, bo, cpu_reads_overflow);
+      } else if ((bo->flags & AGX_BO_SHARED) != 0) {
+         agx_try_add_cpu_read_bo(cpu_reads, cpu_read_count, cpu_read_cap,
+                                 primary_writes, bo, cpu_reads_overflow);
       }
    }
 }
@@ -3221,8 +3266,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       !(dev->debug & (AGX_DBG_TRACE | AGX_DBG_SYNC | AGX_DBG_SCRATCH));
    struct agx_primary_write_set primary_writes = {0};
    struct agx_primary_write_set primary_reads = {0};
-   struct agx_cpu_read_range cpu_reads[128];
+   struct agx_cpu_read_range cpu_reads[AGX_WIN_CPU_READ_RANGES];
    uint32_t cpu_read_count = 0;
+   bool cpu_reads_overflow = false;
    if (dev->primary_write_contract) {
       primary_writes.observed = true;
       primary_reads.observed = true;
@@ -3230,13 +3276,19 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                                 &primary_writes, &primary_reads);
       virt.has_primary_write =
          primary_writes.count > 0 || primary_writes.conservative_primaries;
-      agx_win_collect_shadow_io(ctx, batch, compute != NULL, render != NULL,
-                                &primary_writes, cpu_reads, &cpu_read_count,
-                                ARRAY_SIZE(cpu_reads));
+      agx_win_collect_nonprimary_writes(ctx, batch, compute != NULL,
+                                        render != NULL, &primary_writes);
+      agx_win_collect_cmd_cpu_reads(ctx, batch, cpu_reads,
+                                    &cpu_read_count, ARRAY_SIZE(cpu_reads),
+                                    &cpu_reads_overflow);
+      agx_win_collect_bo_cpu_reads(batch, &primary_writes, cpu_reads,
+                                   &cpu_read_count, ARRAY_SIZE(cpu_reads),
+                                   &cpu_reads_overflow);
       virt.primary_writes = &primary_writes;
       virt.primary_reads = &primary_reads;
       virt.cpu_read_ranges = cpu_read_count ? cpu_reads : NULL;
       virt.cpu_read_count = cpu_read_count;
+      virt.cpu_reads_overflow = cpu_reads_overflow;
    }
 #endif
 
@@ -4381,8 +4433,9 @@ agx_submit_pending(struct agx_context *ctx)
       !(dev->debug & (AGX_DBG_TRACE | AGX_DBG_SYNC | AGX_DBG_SCRATCH));
    struct agx_primary_write_set primary_writes = {0};
    struct agx_primary_write_set primary_reads = {0};
-   struct agx_cpu_read_range cpu_reads[128];
+   struct agx_cpu_read_range cpu_reads[AGX_WIN_CPU_READ_RANGES];
    uint32_t cpu_read_count = 0;
+   bool cpu_reads_overflow = false;
    if (dev->primary_write_contract) {
       primary_writes.observed = true;
       primary_reads.observed = true;
@@ -4394,16 +4447,28 @@ agx_submit_pending(struct agx_context *ctx)
       virt.has_primary_write =
          primary_writes.count > 0 || primary_writes.conservative_primaries;
       for (unsigned k = 0; k < count; ++k) {
-         agx_win_collect_shadow_io(ctx, entries[k].batch,
-                                   entries[k].has_compute,
-                                   entries[k].has_render, &primary_writes,
-                                   cpu_reads, &cpu_read_count,
-                                   ARRAY_SIZE(cpu_reads));
+         agx_win_collect_nonprimary_writes(ctx, entries[k].batch,
+                                           entries[k].has_compute,
+                                           entries[k].has_render,
+                                           &primary_writes);
+      }
+      for (unsigned k = 0; k < count; ++k) {
+         agx_win_collect_cmd_cpu_reads(ctx, entries[k].batch,
+                                       cpu_reads, &cpu_read_count,
+                                       ARRAY_SIZE(cpu_reads),
+                                       &cpu_reads_overflow);
+      }
+      for (unsigned k = 0; k < count; ++k) {
+         agx_win_collect_bo_cpu_reads(entries[k].batch, &primary_writes,
+                                      cpu_reads, &cpu_read_count,
+                                      ARRAY_SIZE(cpu_reads),
+                                      &cpu_reads_overflow);
       }
       virt.primary_writes = &primary_writes;
       virt.primary_reads = &primary_reads;
       virt.cpu_read_ranges = cpu_read_count ? cpu_reads : NULL;
       virt.cpu_read_count = cpu_read_count;
+      virt.cpu_reads_overflow = cpu_reads_overflow;
    }
 #endif
 

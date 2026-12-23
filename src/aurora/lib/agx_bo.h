@@ -235,6 +235,9 @@ struct agx_bo {
    /* Update atomically */
    int32_t refcnt;
 
+   /* Active Gallium direct CPU write transfers on this BO (atomic). */
+   int32_t cpu_write_maps;
+
    /* For debugging */
    const char *label;
 };

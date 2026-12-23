@@ -301,6 +301,16 @@ agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
    ptr[0] = 0;
    if (!is_occlusion(query))
       ptr[1] = query_type == PIPE_QUERY_TIME_ELAPSED ? UINT64_MAX : 0;
+#ifdef _WIN32
+   {
+      struct agx_bo *qbo =
+         is_occlusion(query) ? (agx->oq ? agx->oq->bo : NULL) : query->bo;
+      if (qbo && qbo->va && query->ptr.gpu >= qbo->va->addr) {
+         agx_bo_mark_cpu_written(qbo, query->ptr.gpu - qbo->va->addr,
+                                 sizeof(uint64_t) * 2u);
+      }
+   }
+#endif
 
    if (query_type == PIPE_QUERY_TIMESTAMP)
       agx->uses_timestamp_queries = true;
@@ -558,6 +568,16 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
       /* Timestamp begin in second record, the timestamp end in the first */
       ptr[1] = UINT64_MAX;
    }
+#ifdef _WIN32
+   {
+      struct agx_bo *qbo =
+         is_occlusion(query) ? (ctx->oq ? ctx->oq->bo : NULL) : query->bo;
+      if (qbo && qbo->va && query->ptr.gpu >= qbo->va->addr) {
+         agx_bo_mark_cpu_written(qbo, query->ptr.gpu - qbo->va->addr,
+                                 sizeof(uint64_t) * 2u);
+      }
+   }
+#endif
 
    return true;
 }
@@ -1110,7 +1130,7 @@ agx_add_query_to_batch(struct agx_batch *batch, struct agx_query *query)
    if (!bo)
       return;
 
-   agx_batch_add_bo(batch, bo);
+   agx_batch_add_bo_written(batch, bo);
    batch->barrier_untracked = true;
    query->writer_generation[idx] = batch->ctx->batches.generation[idx];
 }
