@@ -2929,6 +2929,7 @@ if with_tests
     'hk-vulkan-geometry-ray-query',
     files('tests/hk_vulkan_geometry_ray_query.c'),
     hk_vulkan_geometry_ray_query_spv,
+    install : true,
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
