@@ -320,7 +320,8 @@ begin_pass(VkCommandBuffer cmd, const struct test_case *t, VkPipeline pipeline,
    };
 
    vk.CmdBeginRendering(cmd, &rendering);
-   vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   if (pipeline)
+      vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
    vk.CmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(runs),
                        &runs);
    if (t->indexed)
@@ -437,8 +438,9 @@ recorded_primitives(VkCommandBuffer handle)
    return 0;
 }
 
-/* Two equal passes with one direct draw each, never submitted. The driver's
- * geometry shader is bound when the second one starts. With at most four
+/* Two equal passes with one direct draw each, never submitted. The second one
+ * binds no pipeline: a bind, even of the same pipeline, would remove the
+ * geometry shader that the driver added in the first. With at most four
  * primitives the driver sets DRM_ASAHI_RENDER_FEW_PRIMITIVES. */
 static bool
 check_primitives(VkCommandBuffer cmd, const struct test_case *t,
@@ -451,7 +453,8 @@ check_primitives(VkCommandBuffer cmd, const struct test_case *t,
    uint64_t primitives[2];
    VK(vk.BeginCommandBuffer(cmd, &begin));
    for (unsigned i = 0; i < ARRAY_SIZE(primitives); ++i) {
-      begin_pass(cmd, t, pipeline, buffer_address + RUNS_AT);
+      begin_pass(cmd, t, i ? VK_NULL_HANDLE : pipeline,
+                 buffer_address + RUNS_AT);
       if (t->indexed) {
          vk.CmdDrawIndexed(cmd, t->restart ? RESTART_COUNT : 6, 1,
                            t->restart ? RESTART_FIRST : 0, 0, 0);
