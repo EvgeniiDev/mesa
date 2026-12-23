@@ -20363,6 +20363,12 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.reads_storage_images = hk_shader_reads_storage_images(nir);
    meta.may_kill = hk_fs_may_kill(nir);
 
+   /* As in the program this one stands in for (hk_compile_nir_impl()): a
+    * passthrough geometry shader leaves what is read per vertex out of the
+    * varyings. */
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_lower_fs_per_vertex_input,
+            nir_metadata_control_flow, NULL);
+
    if (agx_chip_uses_indexed_sampler_path(dev->dev.chip)) {
       const bool native_agx3 = agx_chip_native_agx3(dev->dev.chip);
       nir_shader *candidate =
