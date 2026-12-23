@@ -26,6 +26,7 @@
 #include "hk_pack.h"
 #include "hk_shader.h"
 #include "nir_builder.h"
+#include "vk_common_entrypoints.h"
 
 static bool force_next_chunk_switch;
 static uint8_t alt_chunk[0x4000];
@@ -2300,6 +2301,72 @@ test_g18g_inpass_and_render_pack_barriers(void)
       assert(!f.cmd.render_pack.tail_open);
       assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_END);
       assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_END);
+      fixture_fini(&f);
+   }
+}
+
+/* vkCmdSetEvent2() may not name the host as a destination, so the wait has to
+ * ask for the flush that the host needs: vkCmdWaitEvents() in a render pass,
+ * and vkCmdWaitEvents2() with the asymmetric flag. */
+static void
+test_wait_events_host_flush(void)
+{
+   const struct {
+      enum agx_chip chip;
+      unsigned gen;
+      bool host_flush;
+   } chips[] = {
+      {AGX_CHIP_G17P, 16, true},
+      {AGX_CHIP_G17S, 17, true},
+      {AGX_CHIP_G18G, 18, true},
+      {AGX_CHIP_G16G, 16, false},
+   };
+   const VkMemoryBarrier host_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+   };
+   const VkMemoryBarrier2 host_mb2 = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkDependencyInfo host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .dependencyFlags = VK_DEPENDENCY_ASYMMETRIC_EVENT_BIT_KHR,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &host_mb2,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      struct fixture f;
+      fixture_init(&f, chips[i].chip, chips[i].gen, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      list_inithead(&f.cmd.control_streams);
+      f.cmd.current_cs.cs = NULL;
+      f.dev.vk.dispatch_table.CmdWaitEvents2 = hk_CmdWaitEvents2;
+      f.dev.vk.dispatch_table.CmdPipelineBarrier = vk_common_CmdPipelineBarrier;
+      f.dev.vk.dispatch_table.CmdPipelineBarrier2 = hk_CmdPipelineBarrier2;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      struct hk_event event = {.addr = 0x100000};
+      vk_object_base_init(&f.dev.vk, &event.base, VK_OBJECT_TYPE_EVENT);
+      const VkEvent handle = hk_event_to_handle(&event);
+      const uint16_t kinds = chips[i].host_flush ? HK_SYNC_COMPUTE : 0;
+
+      f.cmd.sync.in_pass = true;
+      hk_CmdWaitEvents(cb, 1, &handle, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_HOST_BIT, 1, &host_mb, 0, NULL, 0,
+                       NULL);
+      f.cmd.sync.in_pass = false;
+      assert(f.cmd.sync.host_flush_kinds == kinds);
+
+      f.cmd.sync.host_flush_kinds = 0;
+      hk_CmdWaitEvents2(cb, 1, &handle, &host_dep);
+      assert(f.cmd.sync.host_flush_kinds == kinds);
+
       fixture_fini(&f);
    }
 }
@@ -6694,6 +6761,7 @@ main(void)
    test_g18g_merge_control_streams_preserves_barrier_splits();
    test_g18g_timestamp_query_copy_split();
    test_g18g_inpass_and_render_pack_barriers();
+   test_wait_events_host_flush();
    test_g18g_app_dispatch_barrier_elision_guards();
    test_g18g_cdm_barrier_alias_scope_upgrade();
    test_g17p_query_reset_skips_alias_site();
