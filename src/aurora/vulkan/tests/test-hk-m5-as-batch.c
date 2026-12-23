@@ -6,7 +6,6 @@
  * deep-copy isolation, conservative VA hazard detection, and drain points.
  */
 
-#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -18,6 +17,10 @@
 #include "hk_physical_device.h"
 #include "hk_query_pool.h"
 #include "vk_acceleration_structure.h"
+
+/* Every check in this test is an assert(); keep them in NDEBUG builds. */
+#undef NDEBUG
+#include <assert.h>
 
 struct recorded_batch {
    uint32_t info_count;
@@ -49,6 +52,7 @@ struct recorded_batch {
    VkAccessFlags2 pre_src_access;
    VkPipelineStageFlags2 pre_dst_stages;
    VkAccessFlags2 pre_dst_access;
+   uint64_t box_offsets;
 };
 
 static struct recorded_batch g_batches[32];
@@ -199,6 +203,7 @@ __wrap_vk_cmd_build_acceleration_structures_indirect(
    memset(b, 0, sizeof(*b));
 
    record_event(73); /* I */
+   b->box_offsets = cmd->state.isim_box_offsets;
    b->info_count = info_count;
    b->type = pInfos[0].type;
    const uint32_t rec_count = MIN2(info_count, (uint32_t)ARRAY_SIZE(b->dst));
@@ -2153,6 +2158,98 @@ test_second_address(bool gen1)
    }
 }
 
+/* hk_acceleration_structure.c */
+VkResult isim_cmd_build_boxes(
+   VkCommandBuffer commandBuffer,
+   const VkAccelerationStructureBuildGeometryInfoKHR *info,
+   const VkAccelerationStructureBuildRangeInfoKHR *ranges,
+   const uint32_t *offsets);
+
+/* The table offsets of a box build hold for its call alone. The build has to
+ * be recorded while they are set, and no other build may see them. */
+static void
+test_isim_box_offsets(bool gen1)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   g_flush_passthrough = true;
+   if (gen1) {
+      f.dev.dev.chip = AGX_CHIP_G15S;
+      f.dev.m5_native_as = false;
+      f.dev.g17p_native_as = true;
+   }
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+   const VkDependencyInfo drain_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+   };
+
+   /* Where the call puts the offsets for the GPU. */
+   uint32_t upload[64] = {0};
+   f.cmd.uploader.main.map = (uint8_t *)upload;
+   f.cmd.uploader.main.base = 0xc000000ULL;
+   f.cmd.uploader.main.capacity = sizeof(upload);
+
+   VkAccelerationStructureGeometryKHR boxes[2];
+   for (unsigned g = 0; g < 2; ++g) {
+      boxes[g] = (VkAccelerationStructureGeometryKHR){
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         .geometryType = VK_GEOMETRY_TYPE_AABBS_KHR,
+         .geometry.aabbs = {
+            .sType =
+               VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+            .data.deviceAddress = 0x5a0000ULL + g * 0x1000ULL,
+            .stride = 24,
+         },
+      };
+   }
+   const VkAccelerationStructureBuildRangeInfoKHR ranges[2] = {
+      {.primitiveCount = 2},
+      {.primitiveCount = 3},
+   };
+   const VkAccelerationStructureBuildRangeInfoKHR *range_ptr = ranges;
+
+   struct vk_acceleration_structure as[3];
+   VkAccelerationStructureBuildGeometryInfoKHR infos[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      init_as(&as[i], 0x300000ULL + i * 0x10000ULL, 0x8000ULL);
+      infos[i] = make_blas_info(
+         &as[i], NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+         0x2000000ULL + i * 0x100000ULL, boxes, NULL);
+      infos[i].geometryCount = 2;
+   }
+
+   /* An ordinary build that is still queued when the call comes. */
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &infos[0], &range_ptr);
+   assert(g_batch_count == 0);
+
+   const uint32_t offsets[2] = {2, 1};
+   VkResult result = isim_cmd_build_boxes(cb, &infos[1], ranges, offsets);
+   assert(result == VK_SUCCESS);
+
+   /* Both are recorded when it returns: the first without offsets, the
+    * second by itself and with its own. */
+   assert(g_batch_count == 2);
+   assert(g_batches[0].info_count == 1);
+   assert(g_batches[0].dst[0] == vk_acceleration_structure_to_handle(&as[0]));
+   assert(g_batches[0].box_offsets == 0);
+   assert(g_batches[1].info_count == 1);
+   assert(g_batches[1].dst[0] == vk_acceleration_structure_to_handle(&as[1]));
+   assert(g_batches[1].geom_count[0] == 2);
+   assert(g_batches[1].box_offsets == 0xc000000ULL);
+   assert(!memcmp(upload, offsets, sizeof(offsets)));
+   assert(f.cmd.as_build_pending.infos.size == 0);
+   assert(f.cmd.state.isim_box_offsets == 0);
+
+   /* A later build is queued as ever and has none. */
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &infos[2], &range_ptr);
+   assert(g_batch_count == 2);
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 3);
+   assert(g_batches[2].box_offsets == 0);
+
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -2173,6 +2270,8 @@ main(void)
    test_second_address(false);
    test_second_address(true);
    test_input_interval_fastpath_and_qcopy_hazard();
+   test_isim_box_offsets(false);
+   test_isim_box_offsets(true);
    printf("hk_m5_as_batch: all checks passed\n");
    return 0;
 }

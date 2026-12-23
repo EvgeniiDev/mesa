@@ -73,12 +73,14 @@ bool agx_nir_fold_d3d_float_to_int(struct nir_shader *shader);
 bool agx_nir_opt_u8_absdiff(struct nir_shader *shader);
 bool agx_nir_opt_m5_narrow_to_float(struct nir_shader *shader);
 bool agx_nir_opt_popcount_idiom(struct nir_shader *shader);
+bool agx_nir_opt_clamped_words(struct nir_shader *shader);
 bool agx_nir_fold_pixel_coord(struct nir_shader *shader);
 bool agx_nir_fold_extract16_bfe(struct nir_shader *shader);
 bool agx_nir_opt_half_bitfield_extract(struct nir_shader *shader);
 bool agx_nir_opt_bypass_packed_byte_extract(struct nir_shader *shader);
 bool agx_nir_opt_narrow_signed_half(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
+bool agx_nir_cleanup_pack(struct nir_shader *shader);
 bool agx_nir_fuse_lea(struct nir_shader *shader);
 bool agx_nir_lower_lea(struct nir_shader *shader);
 bool agx_nir_fuse_selects(struct nir_shader *shader);
@@ -90,8 +92,11 @@ bool agx_nir_pair_record_loads(struct nir_shader *shader);
 bool agx_nir_fold_coord_mode(struct nir_shader *shader);
 bool agx_nir_unswitch_wrapped_coords(struct nir_shader *shader);
 bool agx_nir_unswitch_uniform_mode(struct nir_shader *shader);
-bool agx_nir_fuse_sum_addend(struct nir_shader *shader);
+bool agx_nir_fuse_sum_addend(struct nir_shader *shader, bool agx3b);
 bool agx_nir_share_linear_sums(struct nir_shader *shader);
+bool agx_nir_opt_factor_sums(struct nir_shader *shader);
+bool agx_nir_opt_finite_checks(struct nir_shader *shader);
+bool agx_nir_opt_conditional_sums(struct nir_shader *shader);
 bool agx_nir_fold_pixel_center(struct nir_shader *shader);
 bool agx_nir_pipeline_link_reads(struct nir_shader *shader);
 bool agx_nir_opt_narrow_subword_loads(struct nir_shader *shader);
@@ -130,6 +135,8 @@ bool agx_nir_opt_hoist_loop_samples(struct nir_shader *shader);
 bool agx_nir_opt_pair_cond_tex(struct nir_shader *shader);
 bool agx_nir_opt_factor_const_mul(struct nir_shader *shader);
 bool agx_nir_opt_hoist_fanin_alu(struct nir_shader *shader);
+bool agx_nir_has_phi_load_candidate(struct nir_shader *shader);
+bool agx_nir_opt_phi_loads(struct nir_shader *shader);
 bool agx_nir_fold_u16_layer(struct nir_shader *shader);
 bool agx_nir_fuse_algebraic_late(struct nir_shader *shader);
 bool agx_nir_fuse_doubled_add(struct nir_shader *shader);
@@ -321,6 +328,11 @@ bool agx_nir_needs_texture_crawl(struct nir_instr *instr);
  * agx_preprocess_nir(); smaller ones become csel ladders. */
 #define AGX_SCRATCH_ARRAY_THRESHOLD_B 256
 
+/* The step of agx_preprocess_nir() that does so, for passes that add such
+ * arrays after it: the backend cannot take a variable with an indirect index.
+ * AGX3 needs scratch_words. */
+bool agx_nir_lower_indexed_temps(struct nir_shader *nir, bool scratch_words);
+
 /* Existing reserved software tail, relative to a Gen9 sampled texture. */
 #define AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET 68
 /* G17P appends one native texture-heap index after the 64-byte texture/PBE
@@ -430,17 +442,6 @@ struct agx_g17p_sampled_storage_binding {
    uint8_t pbe_set;
 };
 
-/* Indexed texture/sampler heaps occupy native slots 0/0; a formatted storage
- * destination shares that ABI by occupying PBE state 1. */
-struct agx_g17p_indexed_storage_binding {
-   uint32_t pbe_offset_B;
-   uint8_t pbe_set;
-};
-
-bool agx_nir_lower_g17p_indexed_storage(
-   struct nir_shader *s,
-   struct agx_g17p_indexed_storage_binding *binding);
-
 /* Turn one statically indexed set-0 Gen9 combined image/sampler used by the
  * initial G17P graphics or compute path into texture-state 0 / sampler-state
  * 0. The caller must place the corresponding native states in those CProg
@@ -455,10 +456,6 @@ bool agx_nir_lower_g17p_combined_sampler(
    struct nir_shader *s, struct agx_g17p_combined_sampler_binding *binding,
    bool g17p);
 
-/* Gen10 shares the 32-byte texture/eight-byte sampler descriptor layout.
- * Initially admit only a single 2D float sample at explicit level zero. */
-bool agx_nir_lower_g17g_combined_sampler(
-   struct nir_shader *s, struct agx_g17p_combined_sampler_binding *binding);
 bool agx_nir_lower_g17g_indexed_reads(struct nir_shader *s);
 
 /* Turn the one statically indexed set-0 Gen9 texture used by the initial
@@ -567,6 +564,7 @@ bool agx_nir_lower_texture_early_with_2d_robustness(struct nir_shader *s,
                                                     bool lower_2d_robustness);
 
 bool agx_nir_opt_shared_tree_reduce(struct nir_shader *shader);
+bool agx_nir_opt_shared_flat_reduce(struct nir_shader *shader);
 bool agx_nir_opt_sink_single_lane_select(struct nir_shader *shader);
 
 bool agx_nir_opt_nonneg_idiv(struct nir_shader *shader);
@@ -577,7 +575,6 @@ bool agx_nir_lower_integer_division(struct nir_shader *nir,
 bool agx_nir_has_loop(const struct nir_shader *nir);
 bool agx_nir_limit_heavy_branch_unroll(struct nir_shader *nir);
 bool agx_nir_opt_u8x4_hsum(struct nir_shader *shader);
-bool agx_nir_uniform_unit_global_id(struct nir_shader *nir);
 bool agx_nir_opt_uniform_stride_chains(struct nir_shader *shader,
                                        bool no_textures);
 bool agx_nir_opt_unswitch_affine_bounds(struct nir_shader *shader);

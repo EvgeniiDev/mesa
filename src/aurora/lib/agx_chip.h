@@ -170,7 +170,6 @@ enum agx_chip_record {
    AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY = 1 << 16,
    AGX_RECORD_CDM_SUBSTREAM_BARRIER = 1 << 17,
    AGX_RECORD_CDM_SECONDARY_BARRIER = 1 << 18,
-   AGX_RECORD_IOTO_PROFILE_CONTROL = 1 << 19,
    /* agx_chip_hal300_records */
    AGX_RECORD_HAL300_NATIVE_CAPTURE = 1 << 20,
    AGX_RECORD_PPP_VIEWPORT = 1 << 21,
@@ -208,8 +207,7 @@ enum agx_chip_record {
     AGX_RECORD_CDM_LAUNCH | AGX_RECORD_CDM_INDIRECT_LAUNCH |                   \
     AGX_RECORD_CDM_INDIRECT_LAUNCH_36 | AGX_RECORD_CDM_STREAM_LINK |           \
     AGX_RECORD_CDM_LINK_PADDING | AGX_RECORD_CDM_BARRIER |                     \
-    AGX_RECORD_CDM_SUBSTREAM_BARRIER | AGX_RECORD_CDM_STANDALONE_FLUSH |       \
-    AGX_RECORD_IOTO_PROFILE_CONTROL)
+    AGX_RECORD_CDM_SUBSTREAM_BARRIER | AGX_RECORD_CDM_STANDALONE_FLUSH)
 
 /* What the M5 parts add to them. */
 #define AGX_RECORDS_M5                                                         \
@@ -272,10 +270,11 @@ enum agx_chip_quirk {
    /* Unlinked vertex shaders write varyings at constant indices relocated at
     * link time so concurrent contexts do not collide on runtime UVS loads. */
    AGX_QUIRK_RELOCATABLE_UVS = 1 << 17,
+   /* The memory-scoped CDM flush of a later compute command also writes back
+    * what the shaders of a render stored. */
+   AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES = 1 << 18,
    /* Firmware requires periodic compute kicks to prevent starvation. */
    AGX_QUIRK_COMPUTE_KICK_PREEMPT = 1 << 20,
-   /* Queue recovers from stalled event-wait polls. */
-   AGX_QUIRK_EVENT_WAIT_POLLS = 1 << 21,
    /* GEN1 ray-tracing and mesh paths are enabled without separate classic
     * kernel feature gating. Only for G17P: on 27.2 firmware the A18 Pro takes
     * the M5 command set, for which the kernel does not report
@@ -295,7 +294,9 @@ enum agx_chip_quirk {
    AGX_QUIRK_RA_PREFER_HIGH_BANK = 1u << 30,
 };
 
-#define AGX_QUIRKS_AGX2 AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK
+#define AGX_QUIRKS_AGX2                                                        \
+   (AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK |                                 \
+    AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES)
 
 /* What the five native AGX3 chips share. */
 #define AGX_QUIRKS_NATIVE (AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT)
@@ -303,7 +304,8 @@ enum agx_chip_quirk {
 /* The native chips that are not G17P: G15G, G15S, G15C and G16G. */
 #define AGX_QUIRKS_NATIVE_PRE_G17                                              \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS |               \
-    AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RELOAD_2X_CLEAN)
+    AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RELOAD_2X_CLEAN |              \
+    AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES)
 
 #define AGX_QUIRKS_G17P                                                        \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_NATIVE_RENDER_CONTEXT |                      \
@@ -312,7 +314,7 @@ enum agx_chip_quirk {
     AGX_QUIRK_UNORDERED_START_STAMPS | AGX_QUIRK_SPARSE_UNMAPPED_ALIAS |       \
     AGX_QUIRK_ALWAYS_SPARSE_MAP | AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK |   \
     AGX_QUIRK_VA_TAGGED_CACHES | AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES |         \
-    AGX_QUIRK_RELOCATABLE_UVS | AGX_QUIRK_EVENT_WAIT_POLLS |                   \
+    AGX_QUIRK_RELOCATABLE_UVS |                                                \
     AGX_QUIRK_GEN1_IMPLICIT_RT_MESH | AGX_QUIRK_RELOAD_2X_DESKTOP_ID |         \
     AGX_QUIRK_RA_PREFER_HIGH_BANK)
 
@@ -1206,12 +1208,6 @@ agx_chip_needs_compute_kick(enum agx_chip chip)
 }
 
 static inline bool
-agx_chip_event_wait_polls(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_EVENT_WAIT_POLLS;
-}
-
-static inline bool
 agx_chip_gen1_implicit_rt_mesh(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_GEN1_IMPLICIT_RT_MESH;
@@ -1296,6 +1292,30 @@ static inline bool
 agx_chip_has_va_tagged_caches(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_VA_TAGGED_CACHES;
+}
+
+/*
+ * Whether a memory-scoped CDM flush in a compute command after a render writes
+ * back what the render's shaders stored, so that memory with a second GPU
+ * address can be used through that one next (hk_flush_render_stores()).
+ *
+ * Measured with a render that stores through one address, a barrier, a small
+ * dispatch, a barrier, and a dispatch that writes through the other:
+ *   - M1 (G13G) and M4 (G16G): the later write stays, in every round. M2 and
+ *     M3 have the same caches and flush records and are not measured.
+ *   - A18 Pro (G17P) and M5 Max (G17C): the render's stores land on top of the
+ *     later write, in every round, though the flush is recorded. On the A18 Pro
+ *     a compute command, a render or a submission in between does not help
+ *     either. A read of all the bytes through the first address does, and so
+ *     did a long dispatch in between, but a driver can use neither: it does not
+ *     know the bytes, nor how long is enough.
+ * The M4 Pro and M4 Max are G17P. The M6 is not measured.
+ */
+static inline bool
+agx_chip_cdm_flush_reaches_render_stores(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks &
+          AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES;
 }
 
 /*
@@ -1771,20 +1791,12 @@ agx_chip_native_imageblock(enum agx_chip chip)
 /*
  * Whether colour images are losslessly compressed in the Gen9 form shared by
  * Gen9 descriptor parts (M3, M4, A18 Pro). The image is GPU-tiled, and 8 bytes
- * of metadata per 16x16 tile follow it in the same allocation.
+ * of metadata per 16x16 tile follow it in the same allocation. 2x/4x
+ * attachments, mip chains, layered, cube and 3D images and 16-byte texels are
+ * covered too.
  */
 static inline bool
 agx_chip_gen9_color_compression(enum agx_chip chip)
-{
-   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_9;
-}
-
-/*
- * Whether extended Gen9 compressed shapes (2x/4x attachments, layered/cube/3D,
- * 16-byte texels) are enabled: shared across all Gen9 descriptor parts.
- */
-static inline bool
-agx_chip_gen9_extended_compression(enum agx_chip chip)
 {
    return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_9;
 }
@@ -2007,15 +2019,6 @@ agx_chip_has_memory_budget(enum agx_chip chip)
    return agx_chip_is_admitted(chip);
 }
 
-/* Hardware ray-query opcodes (intersect_ray, continue_ray, inc_stk) share one
- * instruction encoding per AGX3B / AGX3C ISA family; AGX3D (G18G) and AGX2
- * parts do not use these packers. */
-static inline bool
-agx_chip_has_agx3_ray_opcodes(enum agx_chip chip)
-{
-   return agx_isa_is_agx3(agx_chip_isa_encoding(chip));
-}
-
 /* Whether Borealis exposes VK_KHR_unified_image_layouts (unifiedImageLayouts).
  * Borealis does not act on VkImageLayout transitions and treats
  * VK_IMAGE_LAYOUT_GENERAL as equivalent to every other layout. Enabled on
@@ -2235,8 +2238,7 @@ agx_chip_zclear_depth_load(enum agx_chip chip)
 }
 
 /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
- * interpolation and explicit per-vertex flat bindings) is enabled across all
- * admitted AGX2 and AGX3 path chips. */
+ * interpolation) is enabled across all admitted AGX2 and AGX3 path chips. */
 static inline bool
 agx_chip_has_fragment_shader_barycentric(enum agx_chip chip)
 {

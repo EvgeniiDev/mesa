@@ -445,20 +445,23 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
 
    const VkPipelineStageFlags2 compute_src_stage =
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
       (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0);
    const VkPipelineStageFlags2 compute_dst_stage =
       compute_src_stage |
       (allow_draw_indirect_dst ? VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT : 0);
-   /* Admitted alongside COMPUTE_SHADER_BIT / ACCELERATION_STRUCTURE_BUILD_BIT
-    * when no graphics stream or transfer is open (!gfx_open &&
-    * !cdm_stream_has_images && !xfer_blocks_weak && !copy_pending &&
-    * !imm_writes). AS build/update dispatches run as pure-SSBO compute shaders
-    * in the CDM stream; any subsequent image/sampler/texel-buffer, indirect,
-    * transfer/meta, or ray-traversal dispatch triggers the deferred
-    * pending_ssbo_image_flush via hk_agx3_prepare_cdm_dispatch_ex(), and
-    * stream end flushes via hk_cdm_end_stream_flush() before any graphics or
-    * ray-tracing consumer runs. ALL_COMMANDS_BIT excludes HOST_BIT (Vulkan 1.4
+   /* Admitted alongside COMPUTE_SHADER_BIT / RAY_TRACING_SHADER_BIT /
+    * ACCELERATION_STRUCTURE_BUILD_BIT when no graphics stream or transfer is
+    * open (!gfx_open && !cdm_stream_has_images && !xfer_blocks_weak &&
+    * !copy_pending && !imm_writes). Ray-tracing pipelines and AS build/update
+    * dispatches run as compute shaders in the CDM stream. A raygen kernel that
+    * writes images sets cdm_stream_has_images; any subsequent
+    * image/sampler/texel-buffer, indirect or transfer/meta dispatch, and ray
+    * traversal after an AS build (cdm_stream_has_as_build), triggers the
+    * deferred pending_ssbo_image_flush via hk_agx3_prepare_cdm_dispatch_ex(),
+    * and stream end flushes via hk_cdm_end_stream_flush() before any consumer
+    * outside the stream runs. ALL_COMMANDS_BIT excludes HOST_BIT (Vulkan 1.4
     * Table 4). TOP_OF_PIPE (src) and BOTTOM_OF_PIPE (dst) are empty endpoint
     * stages; their opposites (BOTTOM_OF_PIPE in src, TOP_OF_PIPE in dst) stay
     * rejected. */
@@ -870,4 +873,71 @@ hk_dependency_is_coherent_xfer_barrier(const VkDependencyInfo *dep)
    }
 
    return has_xfer_src;
+}
+
+static bool
+makes_render_stores_available(VkPipelineStageFlags2 src,
+                              VkAccessFlags2 src_access)
+{
+   const VkPipelineStageFlags2 stages =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+      VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
+      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+   return (src & stages) &&
+          (src_access & (shader_writes | VK_ACCESS_2_MEMORY_WRITE_BIT));
+}
+
+static bool
+names_device_access(VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access)
+{
+   const VkPipelineStageFlags2 no_access =
+      VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+   const VkAccessFlags2 host =
+      VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+
+   return (dst & ~no_access) && (dst_access & ~host);
+}
+
+bool
+hk_dependency_exposes_render_stores(const VkDependencyInfo *dep,
+                                    uint8_t *stores)
+{
+   const bool before = *stores & HK_RENDER_STORES_AVAILABLE;
+   bool available = false, exposed = false;
+
+   if (!*stores)
+      return false;
+
+#define BARRIER(b, transition)                                                 \
+   do {                                                                        \
+      const bool here =                                                        \
+         makes_render_stores_available((b)->srcStageMask, (b)->srcAccessMask); \
+      available |= here;                                                       \
+      exposed |= (before || here) &&                                           \
+                 ((transition) ||                                              \
+                  names_device_access((b)->dstStageMask, (b)->dstAccessMask)); \
+   } while (0)
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i)
+      BARRIER(&dep->pMemoryBarriers[i], false);
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i)
+      BARRIER(&dep->pBufferMemoryBarriers[i], false);
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      BARRIER(b, b->oldLayout != b->newLayout);
+   }
+#undef BARRIER
+
+   if (available)
+      *stores |= HK_RENDER_STORES_AVAILABLE;
+   return exposed;
 }

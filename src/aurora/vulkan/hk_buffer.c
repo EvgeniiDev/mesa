@@ -243,17 +243,15 @@ hk_get_buffer_alignment(const struct hk_physical_device *pdev,
    return alignment;
 }
 
-/* Alignment of the address range of a buffer with its own VA. D3D12 heaps and
- * tiles sit on 64 KiB boundaries, and vkd3d-proton backs its heaps with
- * sparse-capable buffers. Memory still binds in 16 KiB pages, which is what
- * hk_get_buffer_alignment() reports. */
+/* Alignment of the address of a buffer with a VA range of its own. Sparse
+ * memory binds in 16 KiB pages, but D3D12 applications rely on 64 KiB aligned
+ * addresses of reserved buffers. */
 static uint32_t
 hk_get_buffer_va_alignment(const struct hk_physical_device *pdev,
                            VkBufferUsageFlags2KHR usage_flags,
                            VkBufferCreateFlags create_flags)
 {
-   uint32_t alignment =
-      hk_get_buffer_alignment(pdev, usage_flags, create_flags);
+   uint32_t alignment = hk_get_buffer_alignment(pdev, usage_flags, create_flags);
 
    if (create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
       alignment = MAX2(alignment, 64 * 1024);
@@ -488,7 +486,10 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       const uint32_t alignment = hk_get_buffer_va_alignment(
          hk_device_physical(dev), buffer->vk.usage, buffer->vk.create_flags);
       assert(alignment >= 16384);
-      uint64_t vma_size_B = align64(buffer->vk.size, alignment);
+
+      /* Only the address has the larger alignment. The zero guard page follows
+       * the range, so it has to end where the memory does. */
+      const uint64_t vma_size_B = align64(buffer->vk.size, AIL_PAGESIZE);
 
       /* A buffer with its own VA replays it for descriptor buffers too. */
       const bool desc_capture_replay =

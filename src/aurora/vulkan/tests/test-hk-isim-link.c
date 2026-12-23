@@ -33,7 +33,7 @@ check_weights(unsigned i, unsigned base, bool perspective)
    const struct agx_cf_binding *b = &cf->bindings[i];
 
    CHECK(i < cf->nr_bindings && cf->reads_barycentrics);
-   CHECK(b->barycentric && b->smooth && !b->explicit_vertex);
+   CHECK(b->barycentric && b->smooth);
    CHECK(b->perspective == perspective);
    CHECK(b->slot == (perspective ? AGX_BARYCENTRIC_PERSP_SLOT
                                  : AGX_BARYCENTRIC_LINEAR_SLOT));

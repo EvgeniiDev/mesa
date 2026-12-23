@@ -32,6 +32,7 @@
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "hk_gen1_rt_indirect_contract.h"
 #include "aurora/lib/agx3b_grid_helper_core.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
 #include "aurora/libagx/gen1_as.h"
 #include "util/u_debug.h"
@@ -93,7 +94,11 @@ struct hk_vertex_table_layout {
 struct hk_vertex_table_args {
    uint64_t leaves, table;
    uint32_t leaf_count, geometry_count, vertices_offset, leaf_stride;
+   uint64_t header;
+   uint32_t dense, pad;
 };
+static_assert(offsetof(struct vk_ir_header, active_leaf_count) == 24,
+              "vertex_table.comp reads the active leaf count");
 
 static const uint32_t agx3_node_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf.spv.h"
@@ -1906,6 +1911,9 @@ hk_cmd_refit_soft(VkCommandBuffer commandBuffer, struct vk_device *device,
                      state->build_info->dstAccelerationStructure);
 
       if (src != dst) {
+         /* The structure is laid out for the primitives it has, and this
+          * update has the same: neither the size of the copy nor of the
+          * destination depends on what the build could have had. */
          const VkDeviceSize size = hk_as_size(
             vk_get_as_geometry_type(state->build_info), state->leaf_node_count,
             hk_soft_as_updateable(state));
@@ -2156,8 +2164,20 @@ hk_vertex_table_of(const struct hk_device *dev,
                    const struct vk_acceleration_structure_build_state *state,
                    bool updates, struct hk_vertex_table_layout *table)
 {
-   return (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE) == updates &&
-          hk_vertex_table_layout(dev, state, table);
+   if ((state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE) != updates ||
+       !hk_vertex_table_layout(dev, state, table))
+      return false;
+
+   /* The retained jobs of a structure updated in place are where its build put
+    * them. With smaller counts than those of the build, the table would be on
+    * top of them: put it at the end instead, where the build has its own. */
+   VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                  state->build_info->dstAccelerationStructure);
+   if (updates && state->build_info->srcAccelerationStructure ==
+                     state->build_info->dstAccelerationStructure &&
+       table->offset + table->bytes <= dst->size)
+      table->offset = ROUND_DOWN_TO(dst->size - table->bytes, UINT64_C(16));
+   return true;
 }
 
 /* Fill the vertex tables of every non-indirect state of a batch straight from
@@ -2316,6 +2336,9 @@ hk_vertex_tables_build(VkCommandBuffer commandBuffer,
          .geometry_count = table.geometry_count,
          .vertices_offset = table.vertices_offset,
          .leaf_stride = sizeof(struct vk_ir_triangle_node),
+         .header = state->build_info->scratchData.deviceAddress +
+                   state->scratch.header_offset,
+         .dense = vk_dense_indirect_leaf_count(state) != 0,
       };
       /* Publishes in between are write dispatches with their own pipeline. */
       vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -3386,7 +3409,6 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                      .triangles = tri_addr,
                      .geometry = vk_fill_geometry_data(info->type, first, j,
                         info->pGeometries ? &info->pGeometries[j] : info->ppGeometries[j], range),
-                     .leaf_bound = state->leaf_node_count,
                      .primitive_count = range->primitiveCount,
                   };
                   cursor += DIV_ROUND_UP(range->primitiveCount, 64u);
@@ -3418,7 +3440,6 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                struct hk_agx3_refit_leaf_args leaf_args = {
                   .metadata = items[i].src_meta,
                   .triangles = scratch + state->scratch.ir_offset,
-                  .leaf_bound = state->leaf_node_count,
                };
                uint32_t first = 0;
                for (uint32_t j = 0; j < info->geometryCount; ++j) {
@@ -3556,7 +3577,6 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             .intermediate_bvh = scratch + state->scratch.ir_offset,
             .output_bvh = hk_as_native_va(dst), .status = encode + layout.node_status,
             .slot_bias = items[i].slot_bias,
-            .leaf_bound = state->leaf_node_count,
             .triangles = items[i].skips_leaves ? scratch + state->scratch.ir_offset : 0,
          };
          cursor += hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count) /
@@ -3636,7 +3656,6 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             .intermediate_bvh = scratch + state->scratch.ir_offset,
             .output_bvh = hk_as_native_va(dst), .status = encode + layout.node_status,
             .slot_bias = items[i].slot_bias,
-            .leaf_bound = state->leaf_node_count,
             .triangles = items[i].skips_leaves ? scratch + state->scratch.ir_offset : 0,
             .box_offsets = cmd->state.isim_box_offsets,
          };
@@ -3867,8 +3886,12 @@ hk_agx3b_native_build_config(VkDevice device,
       state->config.uniform_morton =
          state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    }
+   state->config.hploc_merge_credit =
+      state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+   /* agx3_envelope.comp refuses infinite bounds. */
+   state->config.finite_instance_bounds = true;
 }
 
 static VkDeviceSize
@@ -3933,8 +3956,8 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
                              uint32_t build_count, uint32_t build_flags)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   static_assert(sizeof(struct hk_gen1_leaf_task) == 88, "leaf task shader ABI");
-   static_assert(offsetof(struct hk_gen1_leaf_task, first) == 80, "leaf task first ABI");
+   static_assert(sizeof(struct hk_gen1_leaf_task) == 96, "leaf task shader ABI");
+   static_assert(offsetof(struct hk_gen1_leaf_task, first) == 88, "leaf task first ABI");
    static_assert(sizeof(struct hk_gen1_leaf_batch_consts) == 16, "leaf batch consts ABI");
    assert(args->subgroup_size == 32);
 
@@ -3999,6 +4022,8 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
          .bvh = scratch + states[i].scratch.ir_offset,
          .header = scratch + states[i].scratch.header_offset,
          .ids = scratch + states[i].scratch.sort_buffer_offset[0],
+         .leaf_count = vk_dense_indirect_leaf_count(&states[i]),
+         .indirect_stride = states[i].indirect_stride,
       };
       for (unsigned j = 0; j < info->geometryCount; ++j) {
          const VkAccelerationStructureBuildRangeInfoKHR *range = &states[i].build_range_infos[j];
@@ -4059,6 +4084,7 @@ static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops =
    .encode = hk_encode,
    .build_leaves = hk_gen1_build_leaves_batched,
    .allow_fused_leaf_morton = true,
+   .dense_indirect_leaves = true,
    .leaf_morton_spirv_override = agx3_gen1_leaf_morton_spv,
    .leaf_morton_spirv_override_size = sizeof(agx3_gen1_leaf_morton_spv),
 };
@@ -4099,6 +4125,7 @@ static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
    .get_update_scratch_size = hk_soft_update_scratch_size,
    .init_update_scratch = hk_soft_init_update_scratch,
    .encode = hk_encode,
+   .dense_indirect_leaves = true,
 };
 
 /* ---------------------------------------------------------------- */
@@ -4184,8 +4211,8 @@ hk_gen1_rq_finish(struct hk_device *dev)
    dev->gen1_rq_state = NULL;
    agx_bo_unreference(&dev->dev, dev->gen1_rq_compact_state);
    dev->gen1_rq_compact_state = NULL;
-   free(dev->gen1_rq_maps);free(dev->gen1_rq_user_image);
-   dev->gen1_rq_maps=NULL;dev->gen1_rq_user_image=NULL;
+   free(dev->gen1_rq_maps);
+   dev->gen1_rq_maps=NULL;
    dev->gen1_rq_code=NULL;dev->gen1_rq_ift=NULL;
    dev->gen1_rq_code_alias=NULL;dev->gen1_rq_bound_maps=0;
    dev->gen1_native_rq=false;
@@ -4207,7 +4234,6 @@ hk_gen1_rq_finish(struct hk_device *dev)
    }
    dev->gen1_as_metadata = NULL;
    dev->gen1_as_addresses = NULL;
-   dev->gen1_rq_instances=false;
 }
 
 static bool
@@ -4236,19 +4262,19 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    const uint8_t *table;
    size_t body_length, entry_length, table_length;
    dev->gen1_rq_maps = calloc(AGX3_RT_GEN1_RUNTIME_MAP_ROWS, 3 * sizeof(uint64_t));
-   dev->gen1_rq_user_image = malloc(0x60000);
    uint64_t (*rows)[3] = (uint64_t (*)[3])dev->gen1_rq_maps;
-   if (!body || !dev->gen1_rq_maps || !dev->gen1_rq_user_image ||
-       !agx3_rt_gen1_runtime_code_map(rows) ||
-       !agx3_rt_gen1_runtime_user_image(hk_gen1_ray_query_scs_layout(dev),
-                                        dev->gen1_rq_user_image, 0x60000))
+   if (!body || !dev->gen1_rq_maps || !agx3_rt_gen1_runtime_code_map(rows))
       goto fail;
    agx3_rt_gen1_runtime_uniforms(dev->gen1_rq_uniforms);
    dev->gen1_rq_code_alias = agx_va_alloc(&dev->dev, 0x1a224000, 0x4000,
       AGX_VA_USC | AGX_VA_FIXED, UINT64_C(0x10010000000));
    if (!dev->gen1_rq_code_alias) goto fail;
+   /* Nothing writes the programs after this function, so like the shader heaps
+    * they are GPU-cached on drm/aurora. The fixed binds below alias this BO's
+    * own mapping and must have the same memory attribute. */
    dev->gen1_rq_code = agx_bo_create(&dev->dev, 11108352, 0x4000,
-      AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK, "Gen1 ray query programs");
+      AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP | AGX_BO_WRITEBACK,
+      "Gen1 ray query programs");
    dev->gen1_rq_ift = agx_bo_create(&dev->dev, 2 * AGX3_RT_GEN1_IFT_BYTES, 0x4000,
       AGX_BO_WRITEBACK, "Gen1 intersection table");
    if (!dev->gen1_rq_code || !dev->gen1_rq_ift) goto fail;
@@ -4380,10 +4406,13 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
       util_flush_range(code, 11108352);
       util_flush_range(ift, 2 * AGX3_RT_GEN1_IFT_BYTES);
    }
+   const uint32_t code_bind_flags =
+      DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+      agx_aurora_bind_cache_flags(&dev->dev, dev->gen1_rq_code);
    for (unsigned i = 0; i < AGX3_RT_GEN1_RUNTIME_MAP_ROWS; i++) {
       uint64_t *r = dev->gen1_rq_maps + 3 * i;
       if (agx_bo_bind(&dev->dev, dev->gen1_rq_code, r[2], r[1], r[0],
-                      DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE))
+                      code_bind_flags))
          goto fail;
       dev->gen1_rq_bound_maps++;
    }
@@ -4415,7 +4444,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
 
    /* The native state below is large and lives as long as the device: the
     * ray query program image with its fixed binds, the AS tables, and, through
-    * gen1_native_graphics_rq/fragment_rq, a render SCS reservation in every
+    * gen1_native_rq, a render SCS reservation in every
     * queue's kernel context that sizes that context's render free list. A
     * device enabling no ray-tracing feature cannot reach any of it, so it
     * keeps the state every device without native ray tracing has. Shader
@@ -4430,10 +4459,6 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
                          hk_rt_features_enabled(&dev->vk.enabled_features);
    if (native_rq && !hk_gen1_rq_init_generated(dev))
       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
-   dev->gen1_rq_instances = dev->gen1_native_rq;
-   dev->gen1_rq_candidates = dev->gen1_rq_instances;
-   dev->gen1_native_fragment_rq = dev->gen1_rq_candidates;
-   dev->gen1_native_graphics_rq = dev->gen1_native_fragment_rq;
    if (dev->gen1_native_rq) {
       /* Finalize immutable user images for both the candidate (304 B/thread)
        * and compact (88 B/thread) profiles. Neither the generated intersectors
@@ -4443,7 +4468,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
       struct agx_bo **targets[2] = {
          &dev->gen1_rq_state,
-         dev->gen1_rq_instances ? &dev->gen1_rq_compact_state : NULL,
+         &dev->gen1_rq_compact_state,
       };
       const bool want_candidates[2] = { true, false };
       const char *labels[2] = {
@@ -4451,11 +4476,10 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
          "Gen1 compact ray query user image",
       };
       for (unsigned p = 0; p < 2; ++p) {
-         if (!targets[p])
-            continue;
+         const uint64_t packed =
+            hk_gen1_ray_query_scs_layout_for(want_candidates[p]);
          struct agx_scs_layout_gen2 scs;
-         ASSERTED bool valid = agx_scs_layout_gen1_init(
-            hk_gen1_ray_query_scs_layout_for(dev, want_candidates[p]), &scs);
+         ASSERTED bool valid = agx_scs_layout_gen1_init(packed, &scs);
          assert(valid);
          const uint64_t size = MAX2(UINT64_C(0x60000),
                                    ALIGN_POT((uint64_t)scs.end[12], 0x4000));
@@ -4471,10 +4495,10 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
             hk_gen1_rq_finish(dev);
             return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
          }
-         memcpy(state, dev->gen1_rq_user_image, 0x60000);
+         valid = agx3_rt_gen1_runtime_user_image(packed, state, 0x60000);
+         assert(valid);
          if (size > 0x60000)
             memset(state + 0x60000, 0, size - 0x60000);
-         agx_scs_layout_gen1_parameters(&scs, state + 0x4000);
          if (cached)
             util_flush_range(state, size);
       }
@@ -4813,8 +4837,13 @@ isim_cmd_build_boxes(VkCommandBuffer commandBuffer,
       hk_pool_upload(cmd, offsets, sizeof(*offsets) * info->geometryCount, 4);
    if (!array)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   /* Builds are queued and recorded later (hk_as_build_pending), but the
+    * offsets hold for this call alone. Record what is queued before they are
+    * set, since those builds have none, and this build before they go. */
+   hk_copy_pending_drain(cmd);
    cmd->state.isim_box_offsets = array;
    hk_CmdBuildAccelerationStructuresKHR(commandBuffer, 1, info, &ranges);
+   hk_as_build_pending_drain(cmd);
    cmd->state.isim_box_offsets = 0;
    return cmd->vk.record_result;
 }
@@ -4862,7 +4891,7 @@ isim_cmd_build_marked_instances(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool m5 = dev->m5_native_as && agx_chip_g17_m5(dev->dev.chip);
-   if ((!dev->gen1_rq_instances && !m5) || !info || !range || !range->primitiveCount ||
+   if ((!dev->gen1_native_rq && !m5) || !info || !range || !range->primitiveCount ||
        info->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ||
        info->geometryCount != 1 || !info->pGeometries ||
        info->pGeometries->geometryType != VK_GEOMETRY_TYPE_INSTANCES_KHR ||
@@ -5009,7 +5038,8 @@ hk_soft_as_dispatch(VkCommandBuffer commandBuffer,
    vk_common_CmdPushConstants(commandBuffer, layout,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*args),
                               args);
-   hk_cmd_dispatch_unaligned(commandBuffer, MAX2(threads, 1), 1, 1);
+   /* The shader strides by the invocations of whole workgroups. */
+   hk_cmd_dispatch_unaligned(commandBuffer, ALIGN_POT(MAX2(threads, 1), 64), 1, 1);
 }
 
 /* One copy in the application's command buffer: its compute state survives. */
@@ -5099,12 +5129,22 @@ hk_GetDeviceAccelerationStructureCompatibilityKHR(
                         : VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
 }
 
-/*
- * Host-side builds and the copy/serialize family are unimplemented and, in
- * the case of the host builds, unadvertised: accelerationStructureHostCommands
- * stays false, so a conformant application never reaches them.  They fail
- * loudly rather than silently returning success on an untouched structure.
- */
+/* What a launch of a copy ends in when a later launch of the same copy reads
+ * what it wrote. All of them load and store memory through one address, which
+ * needs no cache flush where dependencies between storage buffers take none
+ * (hk_CmdPipelineBarrier2()): the ordering record is enough. The last launch
+ * keeps the flush that consumers of the copy rely on. */
+static enum agx_barrier
+hk_gen1_as_chain_barrier(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+                !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER)
+             ? AGX_BARRIER_NONE
+             : AGX_BARRIER_ALL;
+}
+
 /* Moves the image at image (serialized: inside a serialized blob) by delta
  * slots relative to its traversal base, then restores the instance-record
  * slots the node scan cannot tell apart from nodes, from source. bytes bounds
@@ -5117,7 +5157,8 @@ hk_gen1_as_rebase(struct hk_cmd_buffer *cmd, uint64_t image, bool serialized,
    if (!delta)
       return;
    libagx_gen1_as_rebase(cmd, agx_1d(DIV_ROUND_UP(bytes, LIBAGX_GEN1_AS_SLOT_BYTES)),
-                         AGX_BARRIER_ALL, image, serialized, delta);
+                         hk_gen1_as_chain_barrier(cmd), image, serialized,
+                         delta);
    libagx_gen1_as_restore_records(cmd, agx_1d(MAX2(bytes / 128, 1)),
                                   AGX_BARRIER_ALL, image, serialized, source,
                                   source_serialized, metadata);
@@ -5169,13 +5210,15 @@ hk_CmdCopyAccelerationStructureKHR(
    if (!hk_vertex_table_entry(cmd, dst, &dst_entry) ||
        !hk_vertex_table_entry(cmd, src, &src_entry))
       return;
+   const uint32_t delta =
+      hk_gen1_as_slot_bias(dev, dst) - hk_gen1_as_slot_bias(dev, src);
    libagx_gen1_as_copy(cmd, agx_1d(DIV_ROUND_UP(src->size, 16)),
-                      AGX_BARRIER_ALL, hk_as_native_va(dst),
+                      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
+                      hk_as_native_va(dst),
                       hk_as_native_va(src), dst_metadata, src_metadata, dst_id,
                       info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
                       dst_entry, src_entry, dst->size, src->size);
-   hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size,
-                     hk_gen1_as_slot_bias(dev, dst) - hk_gen1_as_slot_bias(dev, src),
+   hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size, delta,
                      hk_as_native_va(src), false, src_metadata);
 }
 
@@ -5746,16 +5789,14 @@ hk_WriteAccelerationStructuresPropertiesKHR(
 }
 
 uint64_t
-hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates)
+hk_gen1_ray_query_scs_layout_for(bool candidates)
 {
-   if (candidates && dev->gen1_rq_candidates)
-      return UINT64_C(0x0130000060010070);
-   return dev->gen1_rq_instances ? UINT64_C(0x0058000060010070) :
-                                  UINT64_C(0x0028000060000070);
+   return candidates ? UINT64_C(0x0130000060010070) :
+                       UINT64_C(0x0058000060010070);
 }
 
 uint64_t
-hk_gen1_ray_query_scs_layout(const struct hk_device *dev)
+hk_gen1_ray_query_scs_layout(void)
 {
-   return hk_gen1_ray_query_scs_layout_for(dev, dev->gen1_rq_candidates);
+   return hk_gen1_ray_query_scs_layout_for(true);
 }

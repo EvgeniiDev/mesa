@@ -162,9 +162,12 @@ __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
                               unsigned flags, uint32_t *first_signaled)
 {
    (void)fd;
-   (void)timeout_nsec;
-   (void)flags;
    (void)first_signaled;
+   /* A probe for the fence of an external wait, which always exists here. */
+   if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) {
+      CHECK(timeout_nsec == 0);
+      return 0;
+   }
    for (unsigned i = 0; i < num_handles; i++) {
       CHECK(recorded_wait_count < ARRAY_SIZE(recorded_waits));
       recorded_waits[recorded_wait_count++] = (struct recorded_wait){
@@ -596,7 +599,7 @@ test_pending_empty_wait_and_coexistence_with_own_wait(void)
    fixture_init(&f, AGX_CHIP_G17P,
                 DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                    DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
-   f.dev.gen1_native_fragment_rq = true;
+   f.dev.gen1_native_rq = true;
 
    struct vk_drm_syncobj ext;
    init_timeline_sync(&ext, 200);

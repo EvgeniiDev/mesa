@@ -38,6 +38,7 @@
 #include "hk_drm_render_core.h"
 #include "hk_drm_prior_core.h"
 #include "hk_drm_own_wait.h"
+#include "hk_event.h"
 #include "hk_execution_allowance.h"
 #include "hk_pack.h"
 #include "hk_queue_flush.h"
@@ -532,6 +533,28 @@ hk_submit_waits_host_or_gpu_internal(struct hk_device *dev,
    return true;
 }
 
+/* True iff the kernel already has a fence for this wait, signalled or not.
+ * The work behind the fence is then submitted, and nothing the host does from
+ * now on can hold it back, except vkSetEvent() (pending_host_wait_point). An
+ * error counts as no.
+ *
+ * DRM_IOCTL_SYNCOBJ_WAIT rejects WAIT_AVAILABLE, so binary syncobjs also use
+ * the timeline ioctl, at point 0: any fence they hold satisfies it. */
+static bool
+hk_wait_is_materialized(struct hk_device *dev, const struct vk_sync_wait *wait)
+{
+   struct vk_sync *sync = wait->sync;
+   if (!sync || !vk_sync_type_is_drm_syncobj(sync->type))
+      return false;
+
+   uint32_t handle = vk_sync_as_drm_syncobj(sync)->syncobj;
+   uint64_t point =
+      (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) ? wait->wait_value : 0;
+   return drmSyncobjTimelineWait(dev->dev.fd, &handle, &point, 1, 0,
+                                 DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                 NULL) == 0;
+}
+
 bool
 hk_queue_track_external_waits(struct hk_device *dev, struct hk_queue *queue,
                               const struct vk_queue_submit *submit,
@@ -778,7 +801,7 @@ hk_gen1_render_ray_query_stages(struct hk_device *dev, const struct hk_cs *cs,
       if (!(stage ? cs->gen1_native_fragment_rq : cs->gen1_native_vertex_rq))
          continue;
       struct drm_asahi_render_ray_query_stage *rt = &rq[stage];
-      rt->scs_layout = hk_gen1_ray_query_scs_layout(dev);
+      rt->scs_layout = hk_gen1_ray_query_scs_layout();
       rt->intersection_pool = dev->gen1_rq_ift->va->addr;
       rt->intersection_pool_bytes = 0x4000;
       rt->intersection_first = 1;
@@ -799,8 +822,7 @@ hk_queue_compute_resources(const struct hk_device *dev)
 static bool
 hk_queue_legacy_render_rq(const struct hk_device *dev)
 {
-   return (dev->gen1_native_graphics_rq || dev->gen1_native_fragment_rq) &&
-          !hk_gen1_rq_resources(&dev->dev);
+   return dev->gen1_native_rq && !hk_gen1_rq_resources(&dev->dev);
 }
 
 /* One scratch and intersection binding per active render stage. */
@@ -1205,7 +1227,16 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
 
    c->isp_oclqry_base = dev->occlusion_queries.bo->va->addr;
 
-   if (cs->cr.process_empty_tiles)
+   const bool split_empty_tiles =
+      cs->cr.split_empty_tiles &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+   if (split_empty_tiles)
+      c->flags |= DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
+
+   /* That flag alone doesn't reach a layer that is still completely empty at the
+    * split (measured on G17P and G17S), so a pass with layers asks for both. */
+   if (cs->cr.process_empty_tiles ||
+       (split_empty_tiles && cs->cr.layers > 1))
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
    /* Only a render that is its whole API pass with a complete, untruncated
@@ -2377,16 +2408,13 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
 
    /* VM_BIND and residency metadata updates execute on the CPU. The common
     * queue runtime only waits for input fences to be submitted; passing those
-    * fences to a later GPU submit cannot order these host updates. On M5, G16G,
-    * G15S, and G15G, wait for completion before changing any mapping: no GPU work there
-    * waits on the host (event waits don't poll, see hk_event_wait_polls), so
-    * inputs that are already submitted complete without host action. Where the
-    * GPU polls for a host vkSetEvent (G17P), this wait could block the thread
-    * that would set it. Bound each wait so device loss can cancel it even
+    * fences to a later GPU submit cannot order these host updates. On AGX3
+    * path chips, wait for completion before changing any mapping: no GPU work
+    * waits on the host, so inputs that are already submitted complete without
+    * host action. Bound each wait so device loss can cancel it even
     * when a semaphore will never become signalled.
     */
-   while (agx_chip_agx3_path(device->dev.chip) &&
-          !hk_chip_event_wait_polls(device->dev.chip)) {
+   while (agx_chip_agx3_path(device->dev.chip)) {
       VkResult result = vk_device_check_status(&device->vk);
       if (result != VK_SUCCESS)
          return result;
@@ -2480,11 +2508,7 @@ static void hk_queue_restart_sync(struct hk_queue *queue);
 static unsigned
 hk_queue_supported_render_rq(const struct hk_device *dev, unsigned render_rq)
 {
-   if (!dev->gen1_native_graphics_rq)
-      render_rq &= ~HK_RENDER_RQ_VERTEX;
-   if (!dev->gen1_native_fragment_rq)
-      render_rq &= ~HK_RENDER_RQ_FRAGMENT;
-   return render_rq;
+   return dev->gen1_native_rq ? render_rq : 0;
 }
 
 static bool
@@ -2535,8 +2559,8 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
     * in the serialized driver callback. Host-only synchronization does not
     * need a kernel scheduling context. */
    const uint64_t layouts[2] = {
-      (render_rq & HK_RENDER_RQ_VERTEX) ? hk_gen1_ray_query_scs_layout(dev) : 0,
-      (render_rq & HK_RENDER_RQ_FRAGMENT) ? hk_gen1_ray_query_scs_layout(dev) : 0};
+      (render_rq & HK_RENDER_RQ_VERTEX) ? hk_gen1_ray_query_scs_layout() : 0,
+      (render_rq & HK_RENDER_RQ_FRAGMENT) ? hk_gen1_ray_query_scs_layout() : 0};
    bool async_submit = false;
    const uint32_t id = agx_create_async_command_queue_with_render_scs(
       &dev->dev, (enum drm_asahi_priority)(queue->drm.virt_ring_idx - 1),
@@ -4954,57 +4978,30 @@ hk_host_qcopy_job_create(struct hk_device *dev,
    return job;
 }
 
+/* Copy the ops into the job, with references on their BOs. */
 static bool
 hk_host_qcopy_job_set_ts_aliases(struct hk_host_qcopy_job *job,
-                                 struct hk_cmd_buffer *const *cmds,
-                                 unsigned count, const bool *strip_mask,
-                                 unsigned stream_count, unsigned ts_alias_count)
+                                 const struct hk_host_ts_alias_op *ops,
+                                 unsigned op_count)
 {
-   if (!ts_alias_count)
+   if (!op_count)
       return true;
-   if (ts_alias_count <= HK_HOST_TS_ALIAS_INLINE_OPS) {
+   if (op_count <= HK_HOST_TS_ALIAS_INLINE_OPS) {
       job->ts_aliases = job->inline_ts_aliases;
    } else {
-      job->ts_aliases = malloc((size_t)ts_alias_count * sizeof(*job->ts_aliases));
+      job->ts_aliases = malloc((size_t)op_count * sizeof(*job->ts_aliases));
       if (!job->ts_aliases)
          return false;
    }
 
-   unsigned dst_idx = 0;
-   unsigned s_idx = 0;
-   for (unsigned i = 0; i < count; ++i) {
-      struct hk_cmd_buffer *cmd = cmds[i];
-      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-         const unsigned cur = s_idx++;
-         assert(cur < stream_count);
-         if (strip_mask && strip_mask[cur])
-            continue;
-         const unsigned n = hk_cs_end_alias_count(cs);
-         if (!n)
-            continue;
-         const struct agx_timestamp_req *src = &cs->timestamp.end;
-         assert(hk_timestamp_req_host_aliasable(src));
-         for (unsigned a = 0; a < n; ++a) {
-            const struct agx_timestamp_req *dst = hk_cs_end_alias_get(cs, a);
-            assert(hk_timestamp_req_host_aliasable(dst));
-            assert(dst_idx < ts_alias_count);
-            job->ts_aliases[dst_idx++] = (struct hk_host_ts_alias_op){
-               .src_bo = src->pool_bo,
-               .src_map = src->pool_map,
-               .src_handle = src->handle,
-               .src_offset_B = src->offset_B,
-               .dst_bo = dst->pool_bo,
-               .dst_map = dst->pool_map,
-               .dst_handle = dst->handle,
-               .dst_offset_B = dst->offset_B,
-            };
-            agx_bo_reference(src->pool_bo);
-            agx_bo_reference(dst->pool_bo);
-         }
-      }
+   for (unsigned i = 0; i < op_count; ++i) {
+      job->ts_aliases[i] = ops[i];
+      if (ops[i].src_bo)
+         agx_bo_reference(ops[i].src_bo);
+      if (ops[i].dst_bo)
+         agx_bo_reference(ops[i].dst_bo);
    }
-   assert(dst_idx == ts_alias_count);
-   job->ts_alias_count = dst_idx;
+   job->ts_alias_count = op_count;
    return true;
 }
 
@@ -5194,24 +5191,9 @@ hk_host_qcopy_enqueue_ts_alias_direct(struct hk_device *dev,
    if (!job)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   if (op_count > 0) {
-      if (op_count <= HK_HOST_TS_ALIAS_INLINE_OPS) {
-         job->ts_aliases = job->inline_ts_aliases;
-      } else {
-         job->ts_aliases = malloc((size_t)op_count * sizeof(*job->ts_aliases));
-         if (!job->ts_aliases) {
-            free(job);
-            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-         }
-      }
-      for (unsigned i = 0; i < op_count; ++i) {
-         job->ts_aliases[i] = ops[i];
-         if (ops[i].src_bo)
-            agx_bo_reference(ops[i].src_bo);
-         if (ops[i].dst_bo)
-            agx_bo_reference(ops[i].dst_bo);
-      }
-      job->ts_alias_count = op_count;
+   if (!hk_host_qcopy_job_set_ts_aliases(job, ops, op_count)) {
+      free(job);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
    if (!hk_host_qcopy_job_set_signals(dev, job, signal_count, signals)) {
@@ -5888,35 +5870,171 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
    return VK_SUCCESS;
 }
 
-static inline bool
-hk_cs_ts_aliases_conflict_with_later(const struct hk_cs *cs_i,
-                                     const struct hk_cs *cs_j)
-{
-   const unsigned n = hk_cs_end_alias_count(cs_i);
-   if (!n)
-      return false;
+/* How the value of an end-timestamp alias gets from the timestamp its command
+ * publishes (src) to its own query (dst). */
+enum hk_ts_alias_route {
+   /* The queue's host worker copies it after the submission retired. */
+   HK_TS_ALIAS_HOST,
+   /* A vkCmdCopyQueryPoolResults of the submission reads src instead of dst
+    * (struct hk_stamp_redirect) and stores the value in dst as well. */
+   HK_TS_ALIAS_COPY,
+   /* A timestamp-only command of its own writes dst. */
+   HK_TS_ALIAS_CARRIER,
+};
 
-   const struct agx_timestamp_req *src = &cs_i->timestamp.end;
-   struct hk_host_ts_alias_op stack_ops[16];
-   struct hk_host_ts_alias_op *ops = stack_ops;
-   if (unlikely(n > ARRAY_SIZE(stack_ops))) {
-      ops = malloc(n * sizeof(*ops));
-      if (!ops)
-         return true;
+/* Pick the route of the alias dst of stream idx. The host worker runs too late
+ * for any command of the submission that accesses dst, and must not run after
+ * one that writes src or dst.
+ *
+ * The first such command may copy both queries. Then it can read src for dst:
+ * nothing wrote either query since stream idx, and the command reads src
+ * anyway, so it already runs after stream idx and is held until the kernel has
+ * published src (hk_query_stamps_conflict()). It must also wait for
+ * availability, or it could miss a value that nothing would write later. Every
+ * command after the copy finds the value in dst. A copy the host worker took
+ * over (strip_mask) reads dst after the whole submission; if it goes back to
+ * the GPU, the aliases must be routed again. */
+static enum hk_ts_alias_route
+hk_ts_alias_pick_route(struct hk_cs *const *streams, unsigned stream_count,
+                       const bool *strip_mask, unsigned idx,
+                       const struct agx_timestamp_req *dst,
+                       struct hk_cs **copy_out)
+{
+   const struct agx_timestamp_req *src = &streams[idx]->timestamp.end;
+   const struct hk_host_ts_alias_op op = {
+      .src_handle = src->handle,
+      .src_offset_B = src->offset_B,
+      .dst_handle = dst->handle,
+      .dst_offset_B = dst->offset_B,
+   };
+
+   for (unsigned j = idx + 1; j < stream_count; ++j) {
+      struct hk_cs *cs = streams[j];
+      if (strip_mask && strip_mask[j])
+         continue;
+
+      const uint32_t conflicts = hk_host_ts_alias_cs_conflicts(&op, 1, cs);
+      if (!conflicts)
+         continue;
+
+      if (conflicts != HK_HOST_QCOPY_CONFLICT_WAR_QA || !src->addr ||
+          src->event || dst->event)
+         return HK_TS_ALIAS_CARRIER;
+
+      const enum hk_query_word_use src_use =
+         hk_cs_query_word_use(cs, src->handle, src->offset_B);
+      const enum hk_query_word_use dst_use =
+         hk_cs_query_word_use(cs, dst->handle, dst->offset_B);
+      if (src_use == HK_QUERY_WORD_OTHER || dst_use == HK_QUERY_WORD_OTHER)
+         return HK_TS_ALIAS_CARRIER;
+      if (dst_use == HK_QUERY_WORD_UNUSED)
+         continue;
+      if (src_use == HK_QUERY_WORD_UNUSED)
+         return HK_TS_ALIAS_CARRIER;
+
+      util_dynarray_foreach(&cs->stamp_redirects, struct hk_stamp_redirect, r) {
+         if (!r->wait &&
+             hk_stamp_redirect_entry(r, dst->handle, dst->offset_B))
+            return HK_TS_ALIAS_CARRIER;
+      }
+
+      *copy_out = cs;
+      return HK_TS_ALIAS_COPY;
    }
-   for (unsigned a = 0; a < n; ++a) {
-      const struct agx_timestamp_req *dst = hk_cs_end_alias_get(cs_i, a);
-      ops[a] = (struct hk_host_ts_alias_op){
-         .src_handle = src->handle,
-         .src_offset_B = src->offset_B,
-         .dst_handle = dst->handle,
-         .dst_offset_B = dst->offset_B,
-      };
+   return HK_TS_ALIAS_HOST;
+}
+
+/* Route every end-timestamp alias of the submission's streams (see
+ * enum hk_ts_alias_route). Collects the host worker's copies in
+ * queue->ts_mat.host_ops and patches the tables of the query copies, which the
+ * caller must flush if *copy_count is set. Streams with an alias that needs a
+ * command of its own are flagged in mat_mask for
+ * hk_queue_materialize_ts_aliases(), with none of their aliases routed. Returns
+ * whether there are any. */
+bool
+hk_queue_route_ts_aliases(struct hk_queue *queue, struct hk_cs *const *streams,
+                          unsigned stream_count, const bool *strip_mask,
+                          bool host_ok, bool *mat_mask, unsigned *copy_count)
+{
+   struct util_dynarray *host_ops = &queue->ts_mat.host_ops;
+   struct util_dynarray *patches = &queue->ts_mat.patches;
+   bool need_materialize = false;
+
+   util_dynarray_clear(host_ops);
+   util_dynarray_clear(patches);
+
+   for (unsigned i = 0; i < stream_count; ++i) {
+      if (strip_mask && strip_mask[i])
+         continue;
+      const struct hk_cs *cs = streams[i];
+      const struct agx_timestamp_req *src = &cs->timestamp.end;
+      const unsigned n = hk_cs_end_alias_count(cs);
+      const unsigned host_size = host_ops->size;
+      const unsigned patch_size = patches->size;
+
+      for (unsigned a = 0; a < n; ++a) {
+         const struct agx_timestamp_req *dst = hk_cs_end_alias_get(cs, a);
+         struct hk_cs *copy = NULL;
+         bool routed = false;
+
+         switch (hk_ts_alias_pick_route(streams, stream_count, strip_mask, i,
+                                        dst, &copy)) {
+         case HK_TS_ALIAS_HOST: {
+            if (!host_ok || !hk_timestamp_req_host_aliasable(src) ||
+                !hk_timestamp_req_host_aliasable(dst))
+               break;
+            struct hk_host_ts_alias_op *op =
+               util_dynarray_grow(host_ops, struct hk_host_ts_alias_op, 1);
+            if (!op)
+               break;
+            *op = (struct hk_host_ts_alias_op){
+               .src_bo = src->pool_bo,
+               .src_map = src->pool_map,
+               .src_handle = src->handle,
+               .src_offset_B = src->offset_B,
+               .dst_bo = dst->pool_bo,
+               .dst_map = dst->pool_map,
+               .dst_handle = dst->handle,
+               .dst_offset_B = dst->offset_B,
+            };
+            routed = true;
+            break;
+         }
+         case HK_TS_ALIAS_COPY:
+            routed = true;
+            util_dynarray_foreach(&copy->stamp_redirects,
+                                  struct hk_stamp_redirect, r) {
+               uint64_t *entry =
+                  hk_stamp_redirect_entry(r, dst->handle, dst->offset_B);
+               if (!entry)
+                  continue;
+               struct hk_ts_alias_patch *patch =
+                  util_dynarray_grow(patches, struct hk_ts_alias_patch, 1);
+               if (!patch) {
+                  routed = false;
+                  break;
+               }
+               *patch = (struct hk_ts_alias_patch){entry, src->addr};
+            }
+            break;
+         case HK_TS_ALIAS_CARRIER:
+            break;
+         }
+
+         if (!routed) {
+            host_ops->size = host_size;
+            patches->size = patch_size;
+            mat_mask[i] = true;
+            need_materialize = true;
+            break;
+         }
+      }
    }
-   const bool conflict = hk_host_ts_alias_cs_conflicts(ops, n, cs_j) != 0;
-   if (unlikely(ops != stack_ops))
-      free(ops);
-   return conflict;
+
+   util_dynarray_foreach(patches, struct hk_ts_alias_patch, patch)
+      *patch->entry = patch->addr;
+   *copy_count = util_dynarray_num_elements(patches, struct hk_ts_alias_patch);
+   return need_materialize;
 }
 
 static struct hk_cs *
@@ -6775,6 +6893,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    struct hk_cs *const orig_uts_cs = uts_cs;
    struct vk_queue_submit mat_submit;
    unsigned host_ts_alias_count = 0;
+   unsigned copy_ts_alias_count = 0;
    bool ts_aliases_checked = false;
 check_ts_aliases:
    submit = orig_submit;
@@ -6786,6 +6905,12 @@ check_ts_aliases:
    sq_count[HK_SYNC_CDM] = recorded_sq_count[HK_SYNC_CDM];
    stream_count = sq_count[HK_SYNC_VDM] + sq_count[HK_SYNC_CDM];
    host_ts_alias_count = 0;
+   if (unlikely(copy_ts_alias_count)) {
+      hk_sync_write_stamp_redirects(
+         (struct hk_cmd_buffer *const *)original->command_buffers,
+         original->command_buffer_count, true);
+      copy_ts_alias_count = 0;
+   }
    if (has_ts_alias_candidates && stream_count > 0 && !ts_aliases_checked) {
       ts_aliases_checked = true;
       bool signals_drm_ok = true;
@@ -6830,33 +6955,16 @@ check_ts_aliases:
       }
       assert(idx == stream_count);
 
-      bool need_materialize = false;
-      for (unsigned i = 0; i < stream_count; ++i) {
-         if (stripped_qcopy > 0 && strip_mask[i])
-            continue;
-         const struct hk_cs *cs_i = ts_streams[i];
-         const unsigned n_al = hk_cs_end_alias_count(cs_i);
-         if (!n_al)
-            continue;
-
-         bool can_host = host_ts_alias_ok &&
-                         hk_timestamp_req_host_aliasable(&cs_i->timestamp.end);
-         for (unsigned a = 0; can_host && a < n_al; ++a) {
-            if (!hk_timestamp_req_host_aliasable(hk_cs_end_alias_get(cs_i, a)))
-               can_host = false;
-         }
-         for (unsigned j = i + 1; can_host && j < stream_count; ++j) {
-            if (stripped_qcopy > 0 && strip_mask[j])
-               continue;
-            if (hk_cs_ts_aliases_conflict_with_later(cs_i, ts_streams[j]))
-               can_host = false;
-         }
-         if (can_host) {
-            host_ts_alias_count += n_al;
-         } else {
-            mat_mask[i] = true;
-            need_materialize = true;
-         }
+      const bool need_materialize = hk_queue_route_ts_aliases(
+         queue, ts_streams, stream_count,
+         stripped_qcopy > 0 ? strip_mask : NULL, host_ts_alias_ok, mat_mask,
+         &copy_ts_alias_count);
+      host_ts_alias_count = util_dynarray_num_elements(
+         &queue->ts_mat.host_ops, struct hk_host_ts_alias_op);
+      if (copy_ts_alias_count) {
+         hk_sync_write_stamp_redirects(
+            (struct hk_cmd_buffer *const *)original->command_buffers,
+            original->command_buffer_count, false);
       }
 
       if (need_materialize) {
@@ -7186,7 +7294,7 @@ check_ts_aliases:
       host_op_count = 0;
       if (fb_reasons)
          memset(fb_reasons, 0, stream_count);
-      if (host_ts_alias_count > 0) {
+      if (host_ts_alias_count > 0 || copy_ts_alias_count > 0) {
          stripped_qreset = 0;
          qreset_op_count = 0;
          stripped_total = 0;
@@ -7257,9 +7365,7 @@ check_ts_aliases:
          host_alias_gen, stripped_qcopy);
       bool ok = host_job != NULL &&
                 hk_host_qcopy_job_set_ts_aliases(
-                   host_job,
-                   (struct hk_cmd_buffer *const *)submit->command_buffers,
-                   submit->command_buffer_count, strip_mask, stream_count,
+                   host_job, queue->ts_mat.host_ops.data,
                    host_ts_alias_count) &&
                 hk_host_qcopy_job_set_signals(dev, host_job,
                                               submit->signal_count,
@@ -7280,7 +7386,7 @@ check_ts_aliases:
          host_op_count = 0;
          if (fb_reasons)
             memset(fb_reasons, 0, stream_count);
-         if (host_ts_alias_count > 0) {
+         if (host_ts_alias_count > 0 || copy_ts_alias_count > 0) {
             stripped_qreset = 0;
             qreset_op_count = 0;
             stripped_total = 0;
@@ -7322,9 +7428,7 @@ check_ts_aliases:
          take_signals ? submit->signals : NULL);
       if (!host_job ||
           !hk_host_qcopy_job_set_ts_aliases(
-             host_job, (struct hk_cmd_buffer *const *)submit->command_buffers,
-             submit->command_buffer_count, NULL, stream_count,
-             host_ts_alias_count)) {
+             host_job, queue->ts_mat.host_ops.data, host_ts_alias_count)) {
          hk_host_qcopy_job_destroy_unref(dev, host_job);
          free(strip_mask_heap);
          *untouched = !bound;
@@ -7722,11 +7826,22 @@ check_ts_aliases:
       }
    }
 
+   /* All work from here on follows the renders behind a wait that became a
+    * floor. The floor itself is of this submission alone. */
+   if (wait_floor[HK_SYNC_VDM]) {
+      queue->drm.wait_floor_render_point =
+         queue->drm.last_sq_point[HK_SYNC_VDM];
+   }
+
    /* An in-flight vkCmdWaitEvents may synchronize with a host vkSetEvent after
     * host vkGetQueryPoolResults: block host timestamp-reset elision across
     * the device until this submission retires. */
-   if (unlikely(any_uses_events))
+   if (unlikely(any_uses_events)) {
       hk_query_stamps_note_untracked_access(dev, queue, queue->drm.timeline_value);
+      hk_event_note_submit(dev, queue, original->command_buffers,
+                           original->command_buffer_count,
+                           queue->drm.timeline_value);
+   }
 
    /* Opt-in frame anatomy profiler (HK_FRAME_ANATOMY): NULL unless enabled
     * and this submit is sampled, so the hooks below cost one NULL test. */
@@ -7881,7 +7996,9 @@ check_ts_aliases:
          .compute_ts_copies =
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES) != 0,
-         .allow_aliased_carriers = host_ts_alias_count > 0 && host_job != NULL,
+         .allow_aliased_carriers = host_ts_alias_count > 0
+                                      ? host_job != NULL
+                                      : copy_ts_alias_count > 0,
          .multi_channel_cdm =
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) != 0,
@@ -8320,7 +8437,7 @@ check_ts_aliases:
             if (cs->gen1_native_rq && dev->gen1_native_rq) {
                header.size=sizeof(cmd);
                cmd.scs_layout = hk_gen1_ray_query_scs_layout_for(
-                  dev, !cs->gen1_native_rq_compact);
+                  !cs->gen1_native_rq_compact);
                cmd.intersection_pool = dev->gen1_rq_ift->va->addr +
                   (cs->gen1_apple_rq ? AGX3_RT_GEN1_IFT_BYTES : 0);
                if (cs->gen1_apple_ift) {
@@ -8587,9 +8704,22 @@ check_ts_aliases:
              * kicks already covers what it names. Otherwise, when the vertex
              * half still depends on an earlier render than the fragment half,
              * send the narrower tiling prefix via a staged render instead of
-             * stalling tiling on the whole prefix. A staged render never takes
-             * FRAGMENT_BARRIERS, and its tiling kick still waits on `vertex`,
-             * raising ta_cover through `vertex` for later tiling kicks. */
+             * stalling tiling on the whole prefix, where that lets tiling
+             * start earlier (hk_drm_g17p_stage_render_prefix()). A staged
+             * render never takes FRAGMENT_BARRIERS, and its tiling kick still
+             * waits on `vertex`, raising ta_cover through `vertex` for later
+             * tiling kicks. One that is staged for its compute prefix names no
+             * render for its tiling when that order covers `vertex`. */
+            /* A staged render drops a covered tiling render prefix only when
+             * it has a small known primitive bound and cannot overflow the
+             * tiler heap into a partial render whose fragment work could run
+             * before frag_prior. FRAGMENT_BARRIERS via ta_cover is for renders
+             * of any size. */
+            const bool g17p_no_overflow =
+               cs->g17p_pass_begins && cs->g17p_pass_ends &&
+               !cs->g17p_mesh_output &&
+               cs->g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES;
+            uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
             if (agx_chip_native_agx3(dev->dev.chip) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
@@ -8602,7 +8732,17 @@ check_ts_aliases:
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
                if (g17p_staged) {
-                  hk_drm_g17p_tiling_cover_staged(vertex, &queue->sync.ta_cover);
+                  if (g17p_no_overflow &&
+                      hk_drm_g17p_tiling_drop_covered(
+                         base, nr_vdm, whole, vertex, &ta_vdm_barrier,
+                         &ta_command_prior[HK_SYNC_VDM],
+                         &queue->sync.ta_cover)) {
+                     perf_debug_dev(&dev->dev,
+                                    "HAL200 staged render, tiling covered");
+                  } else if (!g17p_no_overflow) {
+                     hk_drm_g17p_tiling_cover_staged(vertex,
+                                                     &queue->sync.ta_cover);
+                  }
                } else {
                   uint64_t next_cover = queue->sync.ta_cover;
                   if (hk_drm_g17p_tiling_ordered(
@@ -8611,9 +8751,9 @@ check_ts_aliases:
                          &next_cover)) {
                      cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
                      queue->sync.ta_cover = next_cover;
-                  } else if ((dev->dev.params.features &
-                              DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-                             sync->ta_split && vertex < whole) {
+                  } else if (hk_drm_g17p_stage_render_prefix(
+                                dev->dev.params.features, sync->ta_split,
+                                whole, vertex)) {
                      g17p_staged = true;
                      hk_drm_g17p_tiling_cover_staged(vertex,
                                                      &queue->sync.ta_cover);
@@ -8715,7 +8855,7 @@ check_ts_aliases:
                   .stage_prefixes = {
                      .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
                      .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
-                     .ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM],
+                     .ta_vdm_barrier = ta_vdm_barrier,
                      .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
                   },
                };
@@ -8945,6 +9085,9 @@ check_ts_aliases:
                   (struct hk_cmd_buffer *)original->command_buffers[i], queue,
                   first_chunk_point + point_count - 1);
             }
+            hk_event_forget_submit(queue, original->command_buffers,
+                                   original->command_buffer_count,
+                                   first_chunk_point + point_count - 1);
             hk_cmd_pending_untried(pending);
             if (host_job)
                hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -9166,6 +9309,9 @@ check_ts_aliases:
                (struct hk_cmd_buffer *)original->command_buffers[i], queue,
                first_chunk_point + point_count - 1);
          }
+         hk_event_forget_submit(queue, original->command_buffers,
+                                original->command_buffer_count,
+                                first_chunk_point + point_count - 1);
          /* Timestamps noted for it stay pending (hk_query_stamps_note_cs()):
           * a stale entry only keeps later commands conservative about query
           * access until its point completes. */
@@ -14850,7 +14996,16 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       bool run_post_heap_only =
          !first_post || hk_render_pack_post_is_heap_reset(first_post);
       uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS] = {0};
+      /* The barriers of the run, which its next member may chain to, and the
+       * kinds of the streams in it (hk_sync_note_tails()). */
+      struct hk_sync_tails run_barriers = {0};
+      uint16_t run_kinds[HK_SYNC_NUM_SQ] = {
+         [HK_SYNC_VDM] = first ? first->sync.kind : 0,
+         [HK_SYNC_CDM] = (first_pre ? first_pre->sync.kind : 0) |
+                         (first_post ? first_post->sync.kind : 0),
+      };
       if (first) {
+         hk_sync_note_tails(&run_barriers, cmds[i]);
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
             if (cmds[i]->sync.req[k][HK_SYNC_VDM].cut == first)
                run_vdm_tail_req[k] |= first->sync.kind;
@@ -14965,6 +15120,35 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          memcpy(tmp_post_tail_req, run_post_tail_req,
                 sizeof(tmp_post_tail_req));
          const char *why = NULL;
+         struct hk_sync_tails tmp_barriers = run_barriers;
+         for (unsigned t = next; t < b; ++t)
+            hk_sync_note_tails(&tmp_barriers, cmds[t]);
+         /* The packed render takes over what a member's render chains to before
+          * the run (hk_render_pack_add_ex()), and hk_render_pack_boundary()
+          * orders the members. That leaves the streams in front of the first
+          * member in its own command buffer, which the packet does not know,
+          * and post-graphics work, which moves behind the packed render. A
+          * layout transition has chains of its own. The packed render waits for
+          * every hoisted compute stream, and so for all compute work before
+          * it. */
+         const unsigned all_sqs = BITFIELD_MASK(HK_SYNC_NUM_SQ);
+         unsigned render_sqs = 0;
+         if (run.first_multi || bs->sync.brl_transition)
+            render_sqs = all_sqs;
+         else if (run_post)
+            render_sqs = BITFIELD_BIT(HK_SYNC_CDM);
+         if (run_pre || bs_pre)
+            render_sqs &= ~BITFIELD_BIT(HK_SYNC_CDM);
+         if (hk_sync_stream_chains(&tmp_barriers, run_kinds, bs, render_sqs) ||
+             (bs_pre && hk_sync_stream_chains(&tmp_barriers, run_kinds, bs_pre,
+                                              all_sqs)) ||
+             (bs_post && hk_sync_stream_chains(&tmp_barriers, run_kinds,
+                                               bs_post, all_sqs)))
+            why = "barrier chain";
+         /* The barriers of a command buffer that goes on after its first
+          * render stay with the rest of it. */
+         if (!bs_multi)
+            hk_sync_note_tails(&tmp_barriers, cmds[b]);
          if (skipped_ts_cbs) {
             hk_render_pack_run_note_tail(&tmp_state, cmds[prev]);
             for (unsigned t = next; t < b && !why; ++t) {
@@ -15090,6 +15274,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          memcpy(run_vdm_tail_req, tmp_vdm_tail_req, sizeof(run_vdm_tail_req));
          memcpy(run_post_tail_req, tmp_post_tail_req,
                 sizeof(run_post_tail_req));
+         run_barriers = tmp_barriers;
+         run_kinds[HK_SYNC_VDM] |= bs->sync.kind;
+         run_kinds[HK_SYNC_CDM] |= (bs_pre ? bs_pre->sync.kind : 0) |
+                                   (bs_post ? bs_post->sync.kind : 0);
          targets[prev] = target;
          run.scissor = tmp_scissor;
          run.zbias = tmp_zbias;
@@ -15397,6 +15585,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       uint16_t preceding = 0;
       unsigned added = 0;
       struct hk_cs *last_cdm[HK_SYNC_NUM_KINDS] = {0};
+      /* What the members so far make each class of a hoisted compute stream
+       * wait for, with the chains between them (hk_render_pack_add_ex()). */
       uint16_t carried_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {0};
       unsigned n_pre = 0, n_post = 0, n_stamps = 0;
       struct agx_timestamp_req overflow_reqs[HK_RENDER_PACK_MAX_STAMPS];
@@ -15436,7 +15626,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-                  carried_req[k][sq] |= source->sync.req[k][sq].prior;
+                  carried_req[k][sq] |= p->cmd.sync.req[k][sq].prior;
             }
             continue;
          }
@@ -15471,7 +15661,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-                  carried_req[k][sq] |= source->sync.req[k][sq].prior;
+                  carried_req[k][sq] |= p->cmd.sync.req[k][sq].prior;
             }
             continue;
          }
@@ -15682,7 +15872,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                   const struct hk_sync_dep *req = &source->sync.req[k][sq];
-                  carried_req[k][sq] |= req->prior;
+                  carried_req[k][sq] |= p->cmd.sync.req[k][sq].prior;
                   if (m == 0 && run->first_after_head && req->cut) {
                      if (req->cut == shared_head_vdm ||
                          req->cut == shared_head_pre) {
@@ -17066,16 +17256,36 @@ hk_single_queue_has_pending_host_wait(struct hk_device *dev,
       dev, queue, &queue->drm.pending_host_wait_point);
 }
 
-static bool
-hk_single_queue_has_pending_external_wait_atomic(struct hk_device *dev,
-                                                 struct hk_queue *queue)
+/* Mark a wait of the submission about to be made as pending, and return the
+ * point it replaces. This comes before the kernel can publish a fence of the
+ * submission: a submission on another queue may find that fence, take its own
+ * wait for materialized and look for this mark, all before queue_submit()
+ * returns here. No queue reaches point UINT64_MAX, so the mark stays until
+ * hk_queue_end_pending_wait(). */
+static uint64_t
+hk_queue_begin_pending_wait(uint64_t *point_field)
 {
-   if (hk_single_queue_timeline_point_pending(
-          dev, queue, &queue->drm.pending_external_wait_point))
+   return p_atomic_xchg(point_field, UINT64_MAX);
+}
+
+/* Replace the mark with the submission's point. If it took none (0), the
+ * replaced point comes back. */
+static void
+hk_queue_end_pending_wait(uint64_t *point_field, uint64_t prev, uint64_t point)
+{
+   p_atomic_set(point_field, MAX2(prev, point));
+}
+
+static bool
+hk_single_queue_wait_points_pending(struct hk_device *dev,
+                                    struct hk_queue *queue,
+                                    uint64_t *point_field,
+                                    uint64_t *empty_point_field)
+{
+   if (hk_single_queue_timeline_point_pending(dev, queue, point_field))
       return true;
 
-   const uint64_t ept =
-      p_atomic_read(&queue->drm.pending_empty_external_wait_point);
+   const uint64_t ept = p_atomic_read(empty_point_field);
    if (likely(!ept))
       return false;
    uint64_t done = 0;
@@ -17084,13 +17294,30 @@ hk_single_queue_has_pending_external_wait_atomic(struct hk_device *dev,
                        1) == 0 &&
        done >= ept) {
       uint64_t expected = ept;
-      if (__atomic_compare_exchange_n(
-             &queue->drm.pending_empty_external_wait_point, &expected, 0, false,
-             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      if (__atomic_compare_exchange_n(empty_point_field, &expected, 0, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
          return false;
       return expected != 0;
    }
    return true;
+}
+
+static bool
+hk_single_queue_has_pending_external_wait_atomic(struct hk_device *dev,
+                                                 struct hk_queue *queue)
+{
+   return hk_single_queue_wait_points_pending(
+      dev, queue, &queue->drm.pending_external_wait_point,
+      &queue->drm.pending_empty_external_wait_point);
+}
+
+static bool
+hk_single_queue_has_unsignalled_wait(struct hk_device *dev,
+                                     struct hk_queue *queue)
+{
+   return hk_single_queue_wait_points_pending(
+      dev, queue, &queue->drm.unsignalled_wait_point,
+      &queue->drm.unsignalled_empty_wait_point);
 }
 
 bool
@@ -17125,6 +17352,28 @@ hk_device_has_pending_external_wait(struct hk_device *dev,
    return false;
 }
 
+/* Whether a submission on any queue still has an unsignalled external wait,
+ * materialized or not. */
+static bool
+hk_device_has_unsignalled_wait(struct hk_device *dev, struct hk_queue *queue)
+{
+   if (hk_single_queue_has_unsignalled_wait(dev, queue))
+      return true;
+   if (dev->vk.queues.next) {
+      list_for_each_entry(struct vk_queue, vk_q, &dev->vk.queues, link) {
+         struct hk_queue *other = container_of(vk_q, struct hk_queue, vk);
+         if (other != queue && hk_single_queue_has_unsignalled_wait(dev, other))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Whether a wait is unsignalled and not proven to be for this device's own GPU
+ * work. The wait may be materialized: something else can still write memory
+ * before it signals, so host query resets, the purity of this submission's
+ * signals and draw-input proofs need this, not
+ * hk_submit_has_unmaterialized_wait(). */
 bool
 hk_submit_has_external_wait(struct hk_device *dev,
                             const struct vk_queue_submit *submit)
@@ -17133,13 +17382,34 @@ hk_submit_has_external_wait(struct hk_device *dev,
           !hk_submit_waits_host_or_gpu_internal(dev, submit);
 }
 
+/* Whether the signal of a wait may still be up to the host: the kernel has no
+ * fence for it. */
+static bool
+hk_submit_has_unmaterialized_wait(struct hk_device *dev,
+                                  const struct vk_queue_submit *submit)
+{
+   for (unsigned i = 0; i < submit->wait_count; ++i) {
+      if (!hk_wait_is_materialized(dev, &submit->waits[i]) &&
+          !hk_wait_host_or_gpu_internal(dev, &submit->waits[i]))
+         return true;
+   }
+   return false;
+}
+
+/* Whether the host may still create a custom-border sampler, a minLod > base
+ * image view or a long texel buffer view, and write its descriptor, before
+ * this submission executes. That takes a dependency on the host that is
+ * unresolved now: a VkEvent it has yet to set, or a semaphore whose signal is
+ * not submitted, here or in an earlier submission on any queue. A wait for
+ * work that is already submitted is no such dependency. */
 static bool
 hk_submit_forces_full_lazy_twins_flags(struct hk_device *dev,
                                        struct hk_queue *queue,
                                        const struct vk_queue_submit *submit,
                                        uint32_t submit_flags,
                                        bool *submit_has_host_wait_out,
-                                       bool *submit_has_external_wait_out)
+                                       bool *submit_has_external_wait_out,
+                                       bool *submit_has_unmaterialized_wait_out)
 {
    bool submit_has_host_wait = false;
    if (submit &&
@@ -17154,13 +17424,20 @@ hk_submit_forces_full_lazy_twins_flags(struct hk_device *dev,
          }
       }
    }
+   /* Probe the waits before reading the pending points below: a wait that is
+    * materialized by a submission with such a point then finds it. */
    const bool submit_has_external_wait =
       hk_submit_has_external_wait(dev, submit);
+   const bool submit_has_unmaterialized_wait =
+      submit_has_external_wait &&
+      hk_submit_has_unmaterialized_wait(dev, submit);
    if (submit_has_host_wait_out)
       *submit_has_host_wait_out = submit_has_host_wait;
    if (submit_has_external_wait_out)
       *submit_has_external_wait_out = submit_has_external_wait;
-   if (submit_has_host_wait || submit_has_external_wait)
+   if (submit_has_unmaterialized_wait_out)
+      *submit_has_unmaterialized_wait_out = submit_has_unmaterialized_wait;
+   if (submit_has_host_wait || submit_has_unmaterialized_wait)
       return true;
    if (queue && (hk_single_queue_has_pending_host_wait(dev, queue) ||
                  hk_single_queue_has_pending_external_wait_atomic(dev, queue)))
@@ -17185,7 +17462,7 @@ hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
 {
    return hk_submit_forces_full_lazy_twins_flags(
       dev, queue, submit, 0, submit_has_host_wait_out,
-      submit_has_external_wait_out);
+      submit_has_external_wait_out, NULL);
 }
 
 /* Single-pass entry scan over submit->command_buffers[]: detects any failed
@@ -17275,16 +17552,16 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * image view existed on a late-descriptor layout carry the fast twin at
     * their patch sites; switch those sites to the emulating twin before the
     * streams are packed or submitted. If this submit carries a host-set
-    * VkEvent wait or an unsignalled timeline/external wait, or an earlier
-    * host/external wait is still pending on any device queue, force full
-    * emulation so a sampler/view created before vkSetEvent() or
-    * vkSignalSemaphore() cannot execute against an unpatched CB queued behind
-    * it. */
+    * VkEvent wait or a wait whose signal is not submitted yet, or an earlier
+    * one is still pending on any device queue, force full emulation so a
+    * sampler/view created before vkSetEvent() or vkSignalSemaphore() cannot
+    * execute against an unpatched CB queued behind it. */
    bool submit_has_host_wait = false;
    bool submit_has_external_wait = false;
+   bool submit_has_unmaterialized_wait = false;
    const bool force_full_lazy_twins = hk_submit_forces_full_lazy_twins_flags(
       dev, queue, submit, submit_flags, &submit_has_host_wait,
-      &submit_has_external_wait);
+      &submit_has_external_wait, &submit_has_unmaterialized_wait);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||
@@ -17317,10 +17594,6 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       ((effective_submit_flags & HK_CMD_SUBMIT_FLAGS_VALID)
           ? ((effective_submit_flags & HK_CMD_SUBMIT_HAS_COMPUTE) != 0)
           : hk_submit_has_compute(effective_submit));
-   if (unlikely(effective_submit != submit ||
-                (effective_submit_flags & HK_CMD_SUBMIT_HAS_HEAP_LEASED)))
-      hk_submit_count_heap_slots(dev, effective_submit->command_buffers,
-                                 effective_submit->command_buffer_count);
 
    const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;
@@ -17328,11 +17601,16 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       (effective_submit == submit) && !submit_has_external_wait;
    queue->waits_known_internal_waits = submit->waits;
    queue->waits_known_internal_wait_count = submit->wait_count;
-   /* The same host-event and semaphore checks that protect lazy twins
-    * exclude late host writes to draw inputs. Keep the original LOAD if
-    * this submission (including any segment) could wait for such a write.
+   /* The host-event and semaphore checks that protect lazy twins exclude late
+    * host writes to draw inputs. The proof also reads those inputs now, so
+    * unlike the twins it cannot run ahead of any external wait that has yet
+    * to signal, even a materialized one. Keep the original LOAD if this
+    * submission (including any segment) could wait for such a write.
     * Never patch the recording: simultaneous submissions share it. */
-   queue->cover_inputs_ready = !force_full_lazy_twins && effective_submit == submit;
+   queue->cover_inputs_ready = effective_submit == submit &&
+                               !force_full_lazy_twins &&
+                               !submit_has_external_wait &&
+                               !hk_device_has_unsignalled_wait(dev, queue);
    struct hk_cover_shadow *pending_copies = NULL;
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
@@ -17341,6 +17619,15 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    }
    queue->cover_submit = submit;
    queue->cover_pending = pending_copies;
+   uint64_t prev_host_wait = 0, prev_external_wait = 0;
+   if (unlikely(submit_has_host_wait)) {
+      prev_host_wait =
+         hk_queue_begin_pending_wait(&queue->drm.pending_host_wait_point);
+   }
+   if (unlikely(submit_has_unmaterialized_wait)) {
+      prev_external_wait =
+         hk_queue_begin_pending_wait(&queue->drm.pending_external_wait_point);
+   }
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
    queue->cover_pending = NULL;
@@ -17352,20 +17639,30 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->waits_known_internal_wait_count = 0;
    hk_g17p_storage_submit_retire(dev, queue, &storage_prep_ctx, result,
                                  queue->drm.timeline_value);
+   if (unlikely(submit_has_host_wait)) {
+      hk_queue_end_pending_wait(
+         &queue->drm.pending_host_wait_point, prev_host_wait,
+         result == VK_SUCCESS ? queue->drm.timeline_value : 0);
+   }
+   if (unlikely(submit_has_external_wait)) {
+      const uint64_t point =
+         result == VK_SUCCESS && queue->drm.timeline_value > prev_timeline
+            ? queue->drm.timeline_value : 0;
+      const uint64_t empty_point =
+         result == VK_SUCCESS ? queue->drm.empty_wait_external_point : 0;
+      hk_atomic_max_u64(&queue->drm.unsignalled_wait_point, point);
+      hk_atomic_max_u64(&queue->drm.unsignalled_empty_wait_point, empty_point);
+      if (submit_has_unmaterialized_wait) {
+         /* The mark goes last: its readers check the empty point after it. */
+         hk_atomic_max_u64(&queue->drm.pending_empty_external_wait_point,
+                           empty_point);
+         hk_queue_end_pending_wait(&queue->drm.pending_external_wait_point,
+                                   prev_external_wait, point);
+      }
+   }
    if (result != VK_SUCCESS && !untouched)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
    else if (result == VK_SUCCESS) {
-      if (unlikely(submit_has_host_wait && queue->drm.timeline_value > 0))
-         hk_atomic_max_u64(&queue->drm.pending_host_wait_point,
-                           queue->drm.timeline_value);
-      if (unlikely(submit_has_external_wait)) {
-         if (queue->drm.timeline_value > prev_timeline)
-            hk_atomic_max_u64(&queue->drm.pending_external_wait_point,
-                              queue->drm.timeline_value);
-         if (queue->drm.empty_wait_external_point > 0)
-            hk_atomic_max_u64(&queue->drm.pending_empty_external_wait_point,
-                              queue->drm.empty_wait_external_point);
-      }
       if (has_compute && queue->drm.timeline_value > prev_timeline)
          hk_compute_kick_note(dev, queue);
    }
@@ -18010,6 +18307,8 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    util_dynarray_fini(&queue->ts_mat.cbs);
    util_dynarray_fini(&queue->ts_mat.cs_buf);
    util_dynarray_fini(&queue->ts_mat.pass_recs);
+   util_dynarray_fini(&queue->ts_mat.host_ops);
+   util_dynarray_fini(&queue->ts_mat.patches);
    util_dynarray_fini(&queue->pack.members);
    util_dynarray_fini(&queue->pack.runs);
    util_dynarray_fini(&queue->pack.commands);

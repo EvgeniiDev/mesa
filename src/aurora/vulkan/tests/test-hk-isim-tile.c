@@ -258,6 +258,47 @@ test_multisampled_functions(void)
    }
 }
 
+/* The viewport of a multisampled dispatch: never one that has the GPU move a
+ * corner of the clipped triangle, and no pixel of the grid on a cut. */
+static void
+test_multisampled_viewports(void)
+{
+   static const struct {
+      unsigned w, h, vw, vh; /* 0, 0: refused */
+   } sizes[] = {
+      {1, 1, 2, 2},           {64, 48, 128, 96},
+      {2048, 1536, 4096, 3072}, {8192, 8192, 16384, 16384},
+      {8224, 64, 16384, 256}, {16384, 64, 16384, 256},
+      {64, 16384, 256, 16384}, {10240, 10240, 16384, 16384},
+      {16384, 4096, 16384, 16384}, {4096, 16384, 16384, 16384},
+      {16384, 4097, 0, 0},    {4097, 16384, 0, 0},
+      {16384, 4112, 0, 0},    {12800, 12800, 0, 0},
+      {16384, 16384, 0, 0},
+   };
+   uint32_t vw, vh;
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+      const bool ok = isim_tile_viewport(sizes[i].w, sizes[i].h, &vw, &vh);
+      CHECK(ok == !!sizes[i].vw);
+      if (ok)
+         CHECK(vw == sizes[i].vw && vh == sizes[i].vh);
+   }
+   for (unsigned w = 16; w <= 16384; w += 16) {
+      for (unsigned h = 16; h <= 16384; h += 16) {
+         const bool ok = isim_tile_viewport(w, h, &vw, &vh);
+         /* The refusal's text in isim_tile_dispatch_check() says so. */
+         CHECK(ok == (w + h <= 20480));
+         if (!ok)
+            continue;
+         CHECK(vw >= w && vh >= h);
+         /* The viewport begins at 0, so no corner is below that. */
+         CHECK(1.25 * vw <= 20480 && 1.25 * vh <= 20480);
+         /* The furthest sample lies 1/16 of a pixel inside the grid's corner. */
+         const double x = (w - 0.0625) / vw, y = (h - 0.0625) / vh;
+         CHECK(x + y < 1.25 && 0.4 * x + y < 1.25);
+      }
+   }
+}
+
 /* DISPATCH v2: a tile function copies tile memory out without storing any, or
  * stores it, the word included; a helper (flag 2) does one of the two with an
  * explicit imageblock, whose attachments it sees as colours, so it may store
@@ -688,6 +729,7 @@ main(void)
    test_every_dispatch_record();
    test_pixels_and_the_imageblock_word();
    test_multisampled_functions();
+   test_multisampled_viewports();
    test_helpers();
    test_vertex_writes();
    test_early_tests_of_an_owned_fragment();

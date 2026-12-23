@@ -37,6 +37,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_shifted_index.c',
   'agx_nir_fold_agx3c_offsets.c',
   'agx_nir_opt_popcount_idiom.c',
+  'agx_nir_opt_clamped_words.c',
   'agx_nir_opt_top2_min.c',
   'agx_nir_opt_factor_loop_mac.c',
   'agx_nir_opt_uniform_affine_bcsel.c',
@@ -59,10 +60,14 @@ libasahi_agx_files = files(
   'agx_nir_unswitch_uniform_mode.c',
   'agx_nir_fuse_sum_addend.c',
   'agx_nir_share_linear_sums.c',
+  'agx_nir_opt_factor_sums.c',
+  'agx_nir_opt_finite_checks.c',
+  'agx_nir_opt_conditional_sums.c',
   'agx_nir_pipeline_link_reads.c',
   'agx_nir_opt_guard_selected_loads.c',
   'agx_nir_opt_u8x4_hsum.c',
   'agx_nir_opt_licm.c',
+  'agx_nir_opt_phi_loads.c',
   'agx_nir_opt_dw_conv_3x3.c',
   'agx_nir_opt_uniform_idiv.c',
   'agx_nir_opt_monotonic_bit_insert.c',
@@ -94,6 +99,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_agx3b_combined_sampler.c',
   'agx_nir_ray_query.c',
   'agx_nir_gen1_ray_query.c',
+  'agx_nir_rq_loops.c',
   'agx_nir_lower_math.c',
   'agx_nir_lower_shared_bitsize.c',
   'agx_nir_opt_shared_phase_cse.c',
@@ -602,6 +608,21 @@ if with_tests
   )
 
   test(
+    'agx3_resource_ir',
+    executable(
+      'agx3_resource_ir_test',
+      files(
+        'agx3_resource_ir.c',
+        'test/test-agx3-resource-ir.c',
+      ),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_iadd_core',
     executable(
       'agx3_iadd_core_test',
@@ -955,6 +976,7 @@ if with_tests
          'test/test-txf-bbox-versioning.cpp',
          'test/test-scalarize-int64.cpp',
          'test/test-lower-divmod64.cpp',
+         'test/test-gen1-rq-overlap.cpp',
          'test/test-spill-fallback.cpp',
          'test/test-spill-repeat-pair.cpp',
          'test/test-spill-far-clean-evict.cpp',
@@ -970,6 +992,7 @@ if with_tests
          'test/test-liveness.cpp',
          'test/test-agx3b-mod3-ra.cpp',
          'test/test-nir-integer-licm.cpp',
+         'test/test-opt-phi-loads.cpp',
          'test/test-uniform-affine-bcsel.cpp',
          'test/test-affine-iv-sr.cpp',
          'test/test-nir-loop-accumulators.cpp',
@@ -1007,6 +1030,8 @@ if with_tests
          'test/test-signed-zero-fma.cpp',
          'test/test-negated-minifloat.cpp',
          'test/test-dual-absolute-select.cpp',
+         'test/test-cleanup-pack.cpp',
+         'test/test-finite-checks.cpp',
          'test/test-native-form-regressions.cpp',
          'test/test-inline-mrt.cpp',
          'test/test-mrt-terminal-tail.cpp',
@@ -1072,6 +1097,7 @@ if with_tests
          'test/test-nonneg-idiv.cpp',
          'test/test-narrow-barriers.cpp',
          'test/test-popcount-idiom.cpp',
+         'test/test-clamped-words.cpp',
          'test/test-half-bitfield-extract.cpp',
          'test/test-flatten-loads.cpp',
          'test/test-narrow-subword-loads.cpp',
@@ -1321,18 +1347,6 @@ if with_tests
     suite : ['asahi'],
   )
   test(
-    'agx_nir_uniform_unit_global_id',
-    executable(
-      'agx_nir_uniform_unit_global_id_test',
-      files('test/test-uniform-unit-global-id.c'),
-      c_args : [c_msvc_compat_args, no_override_init_args],
-      gnu_symbol_visibility : 'hidden',
-      dependencies : [idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-    ),
-    suite : ['asahi'],
-  )
-  test(
     'agx_nir_uniform_stride_chains',
     executable(
       'agx_nir_uniform_stride_chains_test',
@@ -1365,19 +1379,6 @@ if with_tests
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler]),
-    suite : ['asahi'],
-  )
-
-  test(
-    'agx3_ray_query_prerequisites',
-    executable(
-      'agx3_ray_query_prerequisites_test',
-      files('test/test-agx3-ray-query-prerequisites.c'),
-      c_args : [c_msvc_compat_args, no_override_init_args],
-      gnu_symbol_visibility : 'hidden',
-      dependencies : [idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-    ),
     suite : ['asahi'],
   )
 

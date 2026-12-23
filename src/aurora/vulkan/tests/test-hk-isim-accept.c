@@ -15,8 +15,9 @@
 
 const char *isim_recipe_accept(void);
 
-/* What the worker looks for, in the order of the driver's text. A form that
- * the driver gains or loses is added or removed here as well.
+/* What the worker looks for, and the runtime (TDA), in the order of the
+ * driver's text. A form that the driver gains or loses is added or removed here
+ * as well.
  * Not here, as the worker also asks for them but does without: MSH2 (it
  * rewrites mesh functions that cull single primitives), TG1 and TG2 (test
  * drivers only, TC took their place). */
@@ -28,7 +29,7 @@ static const char *const names[] = {
    "L2", "FZ", "FW", "FD", "RC", "UL", "LD", "VA", "PO", "SW", "TA", "MCP",
    "TQ", "IH", "TC", "TR", "IB", "IBC", "OT1", "TQ3", "BC", "VW", "OE", "IMT",
    "OBS", "OGS", "MZ", "MPS", "MCD", "MLV", "MP512", "MC5", "PC1", "FTZ",
-   "CSP", "TMS", "TLA", "CO",
+   "CSP", "TMS", "TLA", "CO", "TM1", "TDA",
    /* kernels */
    "ISC1", "CH", "CB", "CS", "CA", "CR", "RT", "CF", "CI", "CU", "CT", "TS",
    "CL", "BW", "T1", "LS", "HD", "CP", "RI92", "RQ3", "IF3", "IB3", "IF3H",

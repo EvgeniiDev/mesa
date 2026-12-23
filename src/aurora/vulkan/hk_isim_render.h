@@ -557,7 +557,10 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * passes.
  * TR: a tile function that only reads tile memory, or writes the private
  * imageblock word.
- * TMS: DISPATCH v1 with 2, 4 or 8 samples a pixel.
+ * TMS: DISPATCH v1 with 2, 4 or 8 samples a pixel. TM1: that draw runs the
+ * function once for each pixel, wherever the hardware cuts its triangle.
+ * TDA: struct isim_tile_dispatch_area, a dispatch over the tiles of the pass's
+ * area and not of its attachments (hk_isim_tile.h).
  * TLA: DISPATCH flag 4, an instance of the draw for each layer of the pass.
  * IB: record 15 of any size up to 64 bytes, fragments that only read it or use
  * raster order groups, and helpers that see its attachments as colours.
@@ -585,7 +588,7 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
    "ISR1 ISR2 01 03 10 11 12 13 14 15 20 21 30 31 32 38 39 L2 "                \
    "FZ FW FD RC UL LD VA PO SW TA MCP TQ IH TC TR IB IBC OT1 "                 \
    "TQ3 BC VW OE IMT OBS OGS MZ MPS MCD MLV MP512 MC5 PC1 FTZ "                \
-   "CSP TMS TLA CO"
+   "CSP TMS TLA CO TM1 TDA"
 static const char isim_recipe_accept_text[] =
    "isim-accept " ISIM_RECIPE_ACCEPT " " ISIM_COMPUTE_ACCEPT;
 

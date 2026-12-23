@@ -422,13 +422,12 @@ agx_nir_lower_uvs(nir_shader *s, struct agx_unlinked_uvs_layout *layout,
    return progress;
 }
 
-void
-agx_assign_uvs(struct agx_varyings_vs *varyings,
-               const struct agx_unlinked_uvs_layout *layout,
-               uint64_t flat_mask, uint64_t linear_mask)
+/* The written slots in the ranges that agx_assign_uvs() places one after the
+ * other, each in slot order: smooth, flat, linear. */
+static void
+uvs_ranges(const struct agx_unlinked_uvs_layout *layout, uint64_t flat_mask,
+           uint64_t linear_mask, uint64_t range[3])
 {
-   *varyings = (struct agx_varyings_vs){0};
-
    /* Layer, viewport and primitive ID are always flat-shaded. Of the others,
     * only the legacy GL ones can be: glShadeModel(GL_FLAT) makes the
     * colours flat (the state tracker lowers it to flat COL0/COL1 inputs),
@@ -455,6 +454,21 @@ agx_assign_uvs(struct agx_varyings_vs *varyings,
 
    assert(!(flat_mask & linear_mask & layout->written));
 
+   range[0] = layout->written & ~flat_mask & ~linear_mask;
+   range[1] = layout->written & flat_mask;
+   range[2] = layout->written & linear_mask;
+}
+
+void
+agx_assign_uvs(struct agx_varyings_vs *varyings,
+               const struct agx_unlinked_uvs_layout *layout,
+               uint64_t flat_mask, uint64_t linear_mask)
+{
+   *varyings = (struct agx_varyings_vs){0};
+
+   uint64_t range[3];
+   uvs_ranges(layout, flat_mask, linear_mask, range);
+
    /* The 32-bit groups take one UVS word per component. The 16-bit groups
     * follow in the same order, each packed in pairs and padded to a word,
     * and VARYING_COUNTS counts their components. Their coefficient slots
@@ -462,16 +476,14 @@ agx_assign_uvs(struct agx_varyings_vs *varyings,
     * to a 16-bit slot continues the 32-bit numbering for
     * agx_link_varyings_vs_fs() rather than naming a UVS word.
     */
-   const uint64_t masks[] = {~flat_mask & ~linear_mask, flat_mask, linear_mask};
-   const uint64_t written[] = {layout->written & ~layout->written_16,
-                               layout->written & layout->written_16};
-   unsigned num[2][ARRAY_SIZE(masks)] = {0};
+   const uint64_t sizes[] = {~layout->written_16, layout->written_16};
+   unsigned num[ARRAY_SIZE(sizes)][ARRAY_SIZE(range)] = {0};
 
    unsigned base = layout->group_offs[UVS_VARYINGS];
 
-   for (unsigned bits = 0; bits < ARRAY_SIZE(written); ++bits) {
-      for (unsigned p = 0; p < ARRAY_SIZE(masks); ++p) {
-         u_foreach_bit64(loc, masks[p] & written[bits]) {
+   for (unsigned bits = 0; bits < ARRAY_SIZE(sizes); ++bits) {
+      for (unsigned p = 0; p < ARRAY_SIZE(range); ++p) {
+         u_foreach_bit64(loc, range[p] & sizes[bits]) {
             assert(loc < ARRAY_SIZE(varyings->slots));
             varyings->slots[loc] = base;
 
@@ -495,6 +507,47 @@ agx_assign_uvs(struct agx_varyings_vs *varyings,
       cfg.flat = num[1][1];
       cfg.linear = num[1][2];
    }
+}
+
+/* Move the first slots of a range to the end of the one before it, up to the
+ * first that is not allowed there, if that leaves the order as it is. */
+static void
+uvs_extend_range(uint64_t *range, uint64_t *next, uint64_t allowed)
+{
+   /* A range is in slot order, so all of its slots must come before those. */
+   if (*range >= (*next & -*next))
+      return;
+
+   const uint64_t stop = *next & ~allowed;
+   const uint64_t moved = *next & ((stop & -stop) - 1);
+   *range |= moved;
+   *next &= ~moved;
+}
+
+void
+agx_uvs_placement_masks(const struct agx_unlinked_uvs_layout *layout,
+                        uint64_t *flat_mask, uint64_t *linear_mask)
+{
+   uint64_t range[3], none[3], all_flat[3];
+
+   /* 16-bit slots come after all others. Only precompiled programs have them,
+    * and those are not relocatable. */
+   assert(!layout->written_16);
+
+   uvs_ranges(layout, *flat_mask, *linear_mask, range);
+   uvs_ranges(layout, 0, 0, none);
+   uvs_ranges(layout, UINT64_MAX, 0, all_flat);
+
+   /* Of all the masks that give this order, take those with the most smooth
+    * slots, and of these the ones with the most flat slots. */
+   uvs_extend_range(&range[0], &range[1], none[0]);
+   if (!range[1])
+      uvs_extend_range(&range[0], &range[2], none[0]);
+   uvs_extend_range(&range[1], &range[2], all_flat[1]);
+
+   /* Some slots are flat or linear whatever the masks say. */
+   *flat_mask = range[1] & ~none[1];
+   *linear_mask = range[2] & ~none[2];
 }
 
 static_assert(AGX3_UVS_RELOC_MAP_SIZE == 256, "agx_uvs.h");
@@ -575,20 +628,12 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
          if (b.smooth) {
             cfg.shade_model = b.perspective ? AGX_SHADE_MODEL_PERSPECTIVE
                                             : AGX_SHADE_MODEL_LINEAR;
-         } else if (b.explicit_vertex) {
-            assert(b.vertex <= 2);
-            /* Only first-provoking triangle fans (provoking == 1) rotate the
-             * Vulkan PerVertexKHR vertex order relative to hardware (0,1,2). */
-            unsigned hw_vertex =
-               provoking_vertex == 1 ? (b.vertex + 1) % 3 : b.vertex;
-            cfg.shade_model = translate_flat_shade_model(hw_vertex);
          } else {
             cfg.shade_model = translate_flat_shade_model(provoking_vertex);
          }
 
          if (b.barycentric) {
-            assert(b.offset == 0 && b.count == 2 && b.smooth &&
-                   !b.explicit_vertex);
+            assert(b.offset == 0 && b.count == 2 && b.smooth);
             /* The rasterizer adds b0 and b1 to each vertex when
              * OUTPUT_SELECT asks for them, and clipping interpolates them
              * like any varying. */

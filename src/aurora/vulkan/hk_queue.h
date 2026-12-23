@@ -228,6 +228,10 @@ struct hk_queue {
        * carrier whenever the other subqueue still has incomplete work. */
       uint64_t last_sq_point[HK_SYNC_NUM_SQ];
 
+      /* The point that completes the renders ahead of the latest same-queue
+       * semaphore wait that became a prior floor (hk_gpu_waits.h). */
+      uint64_t wait_floor_render_point;
+
       /* Latest timeline point of a submission carrying a GPU query reset
        * (vkCmdResetQueryPool), cleared to 0 once observed complete. A submit
        * that ends with compute after a reset clears the queue tail, yet its
@@ -257,15 +261,22 @@ struct hk_queue {
        * image view before calling vkSetEvent(). */
       uint64_t pending_host_wait_point;
 
-      /* Latest timeline / empty-wait points of a submission carrying an
-       * unsignalled timeline/external wait (not proven pure device-internal
-       * GPU work), cleared atomically to 0 once observed complete. While live,
-       * subsequent CBs submitted on any device queue eagerly patch their
-       * late-descriptor lazy-twin sites to full emulation because the host may
-       * create a custom-border sampler or minLod > base image view and update
-       * late descriptors before signalling the semaphore. */
+      /* Latest timeline / empty-wait points of a submission carrying a wait
+       * the kernel had no fence for, cleared atomically to 0 once observed
+       * complete. While live, subsequent CBs submitted on any device queue
+       * eagerly patch their late-descriptor lazy-twin sites to full emulation
+       * because the host may create a custom-border sampler or minLod > base
+       * image view and update late descriptors before signalling the
+       * semaphore. This point and pending_host_wait_point are UINT64_MAX while
+       * such a submission is being made. */
       uint64_t pending_external_wait_point;
       uint64_t pending_empty_external_wait_point;
+
+      /* The same for any unsignalled wait not proven pure device-internal GPU
+       * work, whether or not the kernel had its fence. While live,
+       * cover_inputs_ready stays off on every device queue. */
+      uint64_t unsignalled_wait_point;
+      uint64_t unsignalled_empty_wait_point;
    } drm;
 
    /* Host-CPU async query copy worker state for this queue. */
@@ -405,6 +416,10 @@ struct hk_queue {
       struct util_dynarray cbs;
       struct util_dynarray cs_buf;
       struct util_dynarray pass_recs;
+      /* Aliases left to the host worker, struct hk_host_ts_alias_op. */
+      struct util_dynarray host_ops;
+      /* Redirect table entries to set, struct hk_ts_alias_patch. */
+      struct util_dynarray patches;
    } ts_mat;
 
    /* Compute kick (hk_compute_kick.c). watched is set at device creation
@@ -882,6 +897,17 @@ bool hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 bool hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
                               const struct vk_queue_submit *submit,
                               struct vk_queue_submit *effective);
+
+struct hk_ts_alias_patch {
+   uint64_t *entry;
+   uint64_t addr;
+};
+
+bool hk_queue_route_ts_aliases(struct hk_queue *queue,
+                               struct hk_cs *const *streams,
+                               unsigned stream_count, const bool *strip_mask,
+                               bool host_ok, bool *mat_mask,
+                               unsigned *copy_count);
 
 VkResult hk_queue_materialize_ts_aliases(
    struct hk_device *dev, struct hk_queue *queue,

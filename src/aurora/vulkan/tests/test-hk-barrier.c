@@ -644,25 +644,25 @@ test_local_read(void)
          kept_local_read_barrier, 1);
    check("deferred split: draw without input attachments keeps pass",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                false, false),
+                                                false, false, false),
          0);
    check("deferred split: on-chip local_read draw keeps pass",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, true),
+                                                false, true, true),
          0);
    check("deferred split: meta draw keeps pass",
-         hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, true,
-                                                true, false),
+         hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
+                                                true, true, false),
          0);
    check("deferred split: texture-path input-attachment draw splits",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, false),
+                                                false, true, false),
          1);
    /* Ending graphics clears kept_local_read_barrier. */
    kept_local_read_barrier = false;
    check("deferred split: after split, subsequent fallback draw does not split",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, false),
+                                                false, true, false),
          0);
 
    /* Unrelated kept barrier with INPUT_ATTACHMENT_READ does not arm a split. */
@@ -672,8 +672,44 @@ test_local_read(void)
       kept_local_read_barrier = true;
    check("deferred split: unrelated barrier does not arm split",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, false),
+                                                false, true, false),
          0);
+
+   /* What the pass cleared at its start needs no barrier. */
+   check("tile clear: texture-path input-attachment draw splits",
+         hk_barrier_local_read_draw_needs_split(false, true, false, true,
+                                                false),
+         1);
+   check("tile clear: on-chip local_read draw keeps pass",
+         hk_barrier_local_read_draw_needs_split(false, true, false, true, true),
+         0);
+   check("tile clear: meta draw keeps pass",
+         hk_barrier_local_read_draw_needs_split(false, true, true, true, false),
+         0);
+}
+
+/* Which attachments of the pass a fragment shader may read. */
+static void
+test_input_attachment_may_read(void)
+{
+   check("input read: mapped index the shader reads",
+         hk_input_attachment_may_read(true, 1, 0x2), 1);
+   check("input read: mapped index the shader does not read",
+         hk_input_attachment_may_read(true, 0, 0x2), 0);
+   check("input read: index beyond the mask",
+         hk_input_attachment_may_read(true, 0xfe, 0x2), 0);
+   check("input read: reads not known",
+         hk_input_attachment_may_read(true, 3, 0), 1);
+   check("input read: not mapped",
+         hk_input_attachment_may_read(false, 0xff, 0), 0);
+
+   check("input reads: all of them in the map",
+         hk_input_attachment_known_reads(0x3, 0x7), 0x3);
+   /* An attachment that is listed as 1 and 2 is only in the map as 2. */
+   check("input reads: one that isn't in the map",
+         hk_input_attachment_known_reads(0x2, 0x5), 0);
+   check("input reads: not known",
+         hk_input_attachment_known_reads(0, 0x7), 0);
 }
 
 /* Which draws read their own depth/stencil attachment through the
@@ -1176,6 +1212,29 @@ test_compute_stream_ssbo(void)
    check("compute_stream_ssbo: missing COMPUTE_SHADER rejected",
          hk_dependency_is_compute_stream_ssbo(&dep), 0);
 
+   /* Ray-tracing pipelines run in the compute stream as well. */
+   const VkPipelineStageFlags2 rt =
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+   mb.srcStageMask = rt;
+   mb.dstStageMask = cs;
+   check("compute_stream_ssbo: RAY_TRACING -> COMPUTE admitted",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
+   mb.srcStageMask = cs;
+   mb.dstStageMask = rt;
+   check("compute_stream_ssbo: COMPUTE -> RAY_TRACING admitted",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
+   mb.srcStageMask = rt;
+   check("compute_stream_ssbo: RAY_TRACING -> RAY_TRACING admitted",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
+   mb.dstAccessMask |= VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR;
+   check("compute_stream_ssbo: SHADER_BINDING_TABLE_READ rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   check("compute_stream_ssbo: RAY_TRACING -> FRAGMENT rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+   mb.srcStageMask = cs_gfx;
+
    VkImageMemoryBarrier2 ib = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
       .srcStageMask = cs,
@@ -1521,6 +1580,136 @@ test_deferrable_xfer_visibility(void)
          hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
 }
 
+/* When a dependency lets later work use what the shaders of a render stored
+ * (hk_dependency_exposes_render_stores()), one or two dependencies long. */
+static void
+test_render_stores(void)
+{
+   const VkPipelineStageFlags2 compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 host = VK_PIPELINE_STAGE_2_HOST_BIT;
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkAccessFlags2 host_read = VK_ACCESS_2_HOST_READ_BIT;
+   const VkAccessFlags2 write = VK_ACCESS_2_MEMORY_WRITE_BIT;
+   const uint8_t pending = HK_RENDER_STORES_PENDING;
+   const uint8_t available = pending | HK_RENDER_STORES_AVAILABLE;
+
+   const struct {
+      const char *name;
+      uint8_t before;
+      VkPipelineStageFlags2 src, dst;
+      VkAccessFlags2 src_access, dst_access;
+      bool exposes;
+      uint8_t after;
+   } cases[] = {
+      {"nothing stored", 0, FRAG, compute, SW, SW, false, 0},
+      {"fragment stores", pending, FRAG, compute, SW, SW, true, available},
+      {"vertex stores", pending, VERT, compute, SW, SW, true, available},
+      {"a later read", pending, FRAG, FRAG, SW, SR, true, available},
+      {"SHADER_WRITE", pending, FRAG, compute, VK_ACCESS_2_SHADER_WRITE_BIT, SW,
+       true, available},
+      {"MEMORY_WRITE of all commands", pending, all, all, write, write, true,
+       available},
+      {"all graphics", pending, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, compute,
+       SW, SW, true, available},
+      {"mesh stores", pending, VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT, compute,
+       SW, SW, true, available},
+      {"transform feedback", pending,
+       VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT, compute,
+       VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT, SR, true, available},
+
+      /* The second scope names no device access: the next one may. */
+      {"aliasing barrier", pending, FRAG, all, SW, 0, false, available},
+      {"host only", pending, FRAG, host, SW, host_read, false, available},
+      {"MEMORY_READ of the host", pending, FRAG, host, SW,
+       VK_ACCESS_2_MEMORY_READ_BIT, false, available},
+      {"host and compute", pending, FRAG, host | compute, SW, host_read | SW,
+       true, available},
+      {"access after an aliasing barrier", available, all, compute, 0, SW, true,
+       available},
+      {"other work after an aliasing barrier", available, compute, compute, SW,
+       SW, true, available},
+      {"no access after an aliasing barrier", available, all, all, 0, 0, false,
+       available},
+
+      /* The first scope does not hold the stores. */
+      {"compute stores", pending, compute, compute, SW, SW, false, pending},
+      {"attachment writes", pending, COLOR, compute, CW, SR, false, pending},
+      {"no writes", pending, FRAG, compute, SR, SW, false, pending},
+      {"execution only", pending, FRAG, compute, 0, 0, false, pending},
+   };
+
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      const VkMemoryBarrier2 m = memory(cases[i].src, cases[i].src_access,
+                                        cases[i].dst, cases[i].dst_access);
+      const VkBufferMemoryBarrier2 b = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = m.srcStageMask,
+         .srcAccessMask = m.srcAccessMask,
+         .dstStageMask = m.dstStageMask,
+         .dstAccessMask = m.dstAccessMask,
+      };
+      VkImageMemoryBarrier2 t = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = m.srcStageMask,
+         .srcAccessMask = m.srcAccessMask,
+         .dstStageMask = m.dstStageMask,
+         .dstAccessMask = m.dstAccessMask,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &m,
+      };
+      uint8_t stores = cases[i].before;
+      check(cases[i].name, hk_dependency_exposes_render_stores(&info, &stores),
+            cases[i].exposes);
+      check(cases[i].name, stores, cases[i].after);
+
+      info.memoryBarrierCount = 0;
+      info.bufferMemoryBarrierCount = 1;
+      info.pBufferMemoryBarriers = &b;
+      stores = cases[i].before;
+      check(cases[i].name, hk_dependency_exposes_render_stores(&info, &stores),
+            cases[i].exposes);
+      check(cases[i].name, stores, cases[i].after);
+
+      info.bufferMemoryBarrierCount = 0;
+      info.imageMemoryBarrierCount = 1;
+      info.pImageMemoryBarriers = &t;
+      stores = cases[i].before;
+      check(cases[i].name, hk_dependency_exposes_render_stores(&info, &stores),
+            cases[i].exposes);
+      check(cases[i].name, stores, cases[i].after);
+
+      /* A layout transition uses the memory whatever comes after it. */
+      t.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      stores = cases[i].before;
+      check(cases[i].name, hk_dependency_exposes_render_stores(&info, &stores),
+            cases[i].after == available);
+      check(cases[i].name, stores, cases[i].after);
+   }
+
+   /* Barriers of one dependency do not chain, whatever their order. */
+   for (unsigned first = 0; first < 2; first++) {
+      VkMemoryBarrier2 m[2];
+      m[first] = memory(FRAG, SW, all, 0);
+      m[!first] = memory(compute, SW, compute, SW);
+      const VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 2,
+         .pMemoryBarriers = m,
+      };
+      uint8_t stores = pending;
+      check("two barriers, first time",
+            hk_dependency_exposes_render_stores(&info, &stores), false);
+      check("two barriers, state", stores, available);
+      check("two barriers, second time",
+            hk_dependency_exposes_render_stores(&info, &stores), true);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1553,10 +1742,12 @@ main(int argc, char **argv)
    test_read_only_attachments();
    test_resources_and_fallbacks();
    test_local_read();
+   test_input_attachment_may_read();
    test_local_read_zs_loop();
    test_pure_compute_ssbo();
    test_compute_stream_ssbo();
    test_deferrable_xfer_visibility();
+   test_render_stores();
    check_reason_name_oob();
    check_external_access();
    check_external_queue_family();

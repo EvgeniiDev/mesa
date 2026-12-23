@@ -451,6 +451,24 @@ static const struct row {
     {{-1e20f, -1e20f, -1e20f}, {1e20f, 1e20f, 1e20f}}, FITS},
    {"+-1e-20 on every axis",
     {{-1e-20f, -1e-20f, -1e-20f}, {1e-20f, 1e-20f, 1e-20f}}, FITS},
+   /* Planes, which the Gen1 envelope pads: to FLT_MAX at 0x1.fffdfep127, and
+    * downwards from there on. */
+   {"plane at x 0x1.fffcp127", {{0x1.fffcp127f, 0, 0}, {0x1.fffcp127f, 1, 1}}, FITS},
+   {"plane at x 0x1.fffdfep127",
+    {{0x1.fffdfep127f, 0, 0}, {0x1.fffdfep127f, 1, 1}}, FITS},
+   {"plane at x 0x1.fffep127", {{0x1.fffep127f, 0, 0}, {0x1.fffep127f, 1, 1}}, FITS},
+   {"plane at x FLT_MAX", {{FLT_MAX, 0, 0}, {FLT_MAX, 1, 1}}, FITS},
+   {"plane at y FLT_MAX", {{0, FLT_MAX, 0}, {1, FLT_MAX, 1}}, FITS},
+   {"plane at z FLT_MAX", {{0, 0, FLT_MAX}, {1, 1, FLT_MAX}}, FITS},
+   {"point at FLT_MAX on every axis",
+    {{FLT_MAX, FLT_MAX, FLT_MAX}, {FLT_MAX, FLT_MAX, FLT_MAX}}, FITS},
+   {"plane at x INFINITY", {{INFINITY, 0, 0}, {INFINITY, 1, 1}}, WIDE},
+   /* No origin is lower than -0x1.fep127. */
+   {"plane at x -0x1.fep127", {{-0x1.fep127f, 0, 0}, {-0x1.fep127f, 1, 1}}, FITS},
+   {"plane at x -0x1.fe0002p127",
+    {{-0x1.fe0002p127f, 0, 0}, {-0x1.fe0002p127f, 1, 1}}, WIDE},
+   {"plane at x -FLT_MAX", {{-FLT_MAX, 0, 0}, {-FLT_MAX, 1, 1}}, WIDE},
+   {"plane at x -INFINITY", {{-INFINITY, 0, 0}, {-INFINITY, 1, 1}}, WIDE},
 };
 
 static const struct vk_aabb unit = {{-1, -1, -1}, {1, 1, 1}};
@@ -535,8 +553,13 @@ check_as(struct context *ctx, const struct as *as, enum fit fit)
       float lo, hi;
       memcpy(&lo, &box[a], sizeof(lo));
       memcpy(&hi, &box[3 + a], sizeof(hi));
-      if (gen1 && hi - lo == 0) /* its envelope pads flat axes */
-         box[3 + a] = bits(lo + fmaxf(fabsf(lo), 1) * 0x1p-16f);
+      if (gen1 && hi - lo == 0) { /* its envelope pads flat axes */
+         const float pad = fmaxf(fabsf(lo), 1) * 0x1p-16f, above = lo + pad;
+         if (isinf(above))
+            box[a] = bits(lo - pad);
+         else
+            box[3 + a] = bits(above);
+      }
    }
    if (!live) {
       for (unsigned i = 0; i < 6; ++i)
@@ -902,7 +925,7 @@ refit_gen1(struct context *ctx, struct as *as, const struct vk_aabb *boxes,
    const struct hk_agx3_refit_encode_args encode = {
       .refit = va(ctx, refit), .bounds = va(ctx, bounds),
       .intermediate_bvh = va(ctx, ir), .output_bvh = va(ctx, as->image),
-      .status = va(ctx, status), .leaf_bound = as->leaf_bound,
+      .status = va(ctx, status),
    };
    const struct hk_agx3_refit_top_args top = {
       .refit = va(ctx, refit), .counters = va(ctx, counters),
@@ -977,7 +1000,8 @@ create_gen1_refit(struct context *ctx, uint32_t clusters)
    }
    *as.metadata = (struct libagx_gen1_as_metadata){
       .native_base = va(ctx, as.image), .retained_offset = as.retained_offset,
-      .retained_bytes = as.retained_bytes, .version = LIBAGX_GEN1_AS_METADATA_VERSION,
+      .retained_bytes = as.retained_bytes, .leaf_bound = as.leaf_bound,
+      .node_bound = as.jobs, .version = LIBAGX_GEN1_AS_METADATA_VERSION,
    };
    return as;
 }
@@ -1080,6 +1104,7 @@ test_gen1_prepare_writes(struct context *ctx, bool fused)
    const struct hk_agx3_refit_state state = {
       .dispatch = {1, 1, 1}, .job_count = as.jobs,
       .retained = va(ctx, as.image) + as.retained_offset, .end_slot = as.end_slot,
+      .leaf_bound = as.leaf_bound,
    };
    memcpy(expect + HEADER_BYTES + layout.state, &state, sizeof(state));
    if (!fused) {
@@ -1199,7 +1224,8 @@ create_m5_refit(struct context *ctx, uint32_t clusters, struct m5_refit *refit)
       .envelope_status = va(ctx, refit->envelope_status),
       .geometries = va(ctx, geometry), .geometry_count = 1,
       .retained_offset = as.retained_offset, .retained_bytes = as.retained_bytes,
-      .root_offset = root_offset, .leaf_bound = clusters, .node_bound = node_bound,
+      .node_bound = node_bound, .retained_root_offset = root_offset,
+      .root_offset = root_offset,
       .resource_id = ID, .max_groups = 1,
    };
    refit->ranges[0].work_count = clusters | HK_M5_DIRECT_REFIT_LEAF_INDEX_BIT;

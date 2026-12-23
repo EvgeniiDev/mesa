@@ -471,6 +471,10 @@ test_streams_match(void)
    T("load-then-clear empty-tiles mismatch refuses",
      hk_render_pack_streams_match(a, b));
    b->cr.process_empty_tiles = false;
+   b->cr.split_empty_tiles = true;
+   T("empty tiles only if the hardware splits the render don't refuse",
+     !hk_render_pack_streams_match(a, b));
+   b->cr.split_empty_tiles = false;
    agx_pack(&a->cr.zls_control, ZLS_CONTROL, cfg) {
       cfg.z_load = true;
       cfg.z_store = true;
@@ -1106,6 +1110,7 @@ test_cdm_tail_cuts(void)
    const unsigned gfx = util_logbase2(HK_SYNC_GFX);
    const unsigned gfx_frag = util_logbase2(HK_SYNC_GFX_FRAG);
    const unsigned gfx_img = util_logbase2(HK_SYNC_GFX_IMG);
+   const unsigned vtx_mem = util_logbase2(HK_SYNC_GFX_VTX_MEM);
    struct hk_cmd_buffer *a = split(2), *b = split(3);
    struct hk_cs *a_render = first_cs(a), *b_render = first_cs(b);
    struct hk_cs *a_pre = add_stream(a, true), *a_post = add_stream(a, true);
@@ -1121,6 +1126,7 @@ test_cdm_tail_cuts(void)
    b->sync.req[gfx][HK_SYNC_CDM].prior = HK_SYNC_GFX;
    b->sync.req[xfer][HK_SYNC_CDM].cut = b_pre;
    b->sync.req[gfx_img][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+   b->sync.req[vtx_mem][HK_SYNC_CDM].prior = HK_SYNC_STAMP;
 
    struct hk_cmd_buffer *members[] = {a, b};
    struct hk_cmd_buffer *packet = new_cmd();
@@ -1158,9 +1164,12 @@ test_cdm_tail_cuts(void)
      packet->sync.req[xfer][HK_SYNC_CDM].cut == post0);
    T("a prior kind names the earlier matching post without including the current post",
      packet->sync.req[gfx][HK_SYNC_CDM].cut == post0);
-   T("a prior kind with no packed producer is left for the submit resolver",
-     !packet->sync.req[gfx_img][HK_SYNC_CDM].cut &&
-     packet->sync.req[gfx_img][HK_SYNC_CDM].prior == HK_SYNC_XFER);
+   T("a prior kind with no packed producer chains to what it waits for",
+     packet->sync.req[gfx_img][HK_SYNC_CDM].cut == post0 &&
+        packet->sync.req[gfx_img][HK_SYNC_CDM].prior == HK_SYNC_XFER);
+   T("one that starts no chain is left for the submit resolver",
+     !packet->sync.req[vtx_mem][HK_SYNC_CDM].cut &&
+        packet->sync.req[vtx_mem][HK_SYNC_CDM].prior == HK_SYNC_STAMP);
 
    struct hk_cs *later_pre = test_alloc(sizeof(*later_pre));
    later_pre->sync.kind = HK_SYNC_COMPUTE;
@@ -1306,6 +1315,17 @@ test_fold(bool exact)
         cs->fragment_attachments.count == 2 &&
         cs->fragment_attachments.list[1].pointer == 0x20000 &&
         cs->fragment_attachments.complete);
+
+   /* A clear that a member doesn't store has to survive a hardware split of
+    * the packed render, whichever member it is. */
+   for (unsigned i = 0; i < 4; ++i) {
+      struct hk_cmd_buffer *members[] = {split(4), split(6)};
+      first_cs(members[0])->cr.split_empty_tiles = i & 1;
+      first_cs(members[1])->cr.split_empty_tiles = i & 2;
+      packet = pack(members, 2, &cs);
+      T(N("a member that needs empty tiles after a hardware split keeps them"),
+        cs->cr.split_empty_tiles == (i != 0) && !cs->cr.process_empty_tiles);
+   }
 
    /* A leading top-of-pipe stamp on the first member's vertex end and an
     * end stamp on the last member's fragment end ride on the packet. */
@@ -1551,10 +1571,47 @@ test_pregfx_and_union_elision(void)
    T("later member with depth_covered-elided z_load packs after z_load head",
      hk_render_pack_streams_match(&z_head, &z_tail) == NULL);
 
+   /* A later member that does not load a stencil plane that a layout transition
+    * discarded packs after a head that loads one, and its clear values do not
+    * reach the tiles. */
+   agx_pack(&z_head.cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.s_load = true;
+      cfg.s_store = true;
+      cfg.s_load_tiling = AGX_ZLS_TILING_TWIDDLED;
+      cfg.s_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+   }
+   agx_pack(&z_tail.cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.s_load = false;
+      cfg.s_store = true;
+      cfg.s_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+   }
+   z_head.cr.depth.buffer = z_tail.cr.depth.buffer = 0;
+   z_head.cr.stencil.buffer = z_tail.cr.stencil.buffer = 0x10000;
+   z_tail.render_pack_zls_elided_load = 0;
+   T("later member that clears stencil after s_load head is refused",
+     hk_render_pack_streams_match(&z_head, &z_tail) != NULL);
+   z_tail.render_pack_zls_elided_load = VK_IMAGE_ASPECT_DEPTH_BIT;
+   T("later member with only z_load elided after s_load head is refused",
+     hk_render_pack_streams_match(&z_head, &z_tail) != NULL);
+   z_tail.render_pack_zls_elided_load = VK_IMAGE_ASPECT_STENCIL_BIT;
+   T("later member with elided s_load packs after s_load head",
+     hk_render_pack_streams_match(&z_head, &z_tail) == NULL);
+   z_tail.cr.isp_bgobjvals = z_head.cr.isp_bgobjvals ^ 1;
+   T("clear values of a member with elided s_load do not matter",
+     hk_render_pack_streams_match(&z_head, &z_tail) == NULL);
+   z_head.cr.zls_control = z_tail.cr.zls_control;
+   z_tail.render_pack_zls_elided_load = 0;
+   T("clear values of a member that clears stencil do",
+     hk_render_pack_streams_match(&z_head, &z_tail) != NULL);
+
    pre->stats.calls = 1;
    pre->sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX | HK_SYNC_GFX_MEM;
    T("API compute dispatch before VDM is admitted",
      hk_render_pack_member(c) == vdm);
+   pre->sync.kind |= HK_SYNC_GFX_INDIRECT;
+   T("API indirect dispatch before VDM is admitted",
+     hk_render_pack_member(c) == vdm);
+   pre->sync.kind &= ~HK_SYNC_GFX_INDIRECT;
    pre->render_pack_compute_internal = true;
    T("meta/internal compute dispatch before VDM is refused on later member",
      hk_render_pack_member(c) == NULL);
@@ -1596,6 +1653,16 @@ test_pregfx_and_union_elision(void)
    T("clean API pre_cs hoists when run_post == 0",
      hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
                                    tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_INDIRECT)] = HK_SYNC_GFX;
+   T("a direct dispatch hoists past a render that indirect ones wait for",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
+                                   tail_req, post_tail_req) == NULL);
+   pre->sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT;
+   T("an indirect dispatch does not",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
+                                   tail_req, post_tail_req) != NULL);
+   pre->sync.kind = HK_SYNC_COMPUTE;
+   tail_req[util_logbase2(HK_SYNC_GFX_INDIRECT)] = 0;
    T("API pre_cs refused when earlier member has pure heap post_cs",
      hk_render_pack_pre_cs_refusal(&hoist, pre, 1, slot1_mask, true,
                                    HK_SYNC_GFX, tail_req,
@@ -4595,6 +4662,7 @@ test_gs_draw_primitive_bound(void)
    gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
       .mode = MESA_PRIM_TRIANGLE_STRIP,
       .max_indices = 4,
+      .shape = POLY_GS_SHAPE_STATIC_PER_PRIM,
    };
    struct agx_draw small_fog = {.b = agx_3d(3, 64, 1)};
    T("small bounded GS layered quad draw returns exact 128-tri bound",
@@ -4619,6 +4687,7 @@ test_gs_draw_primitive_bound(void)
    gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
       .mode = MESA_PRIM_TRIANGLE_STRIP,
       .max_indices = 6,
+      .shape = POLY_GS_SHAPE_STATIC_PER_PRIM,
    };
    struct agx_draw large_gs = {.b = agx_3d(30000, 1, 1)};
    T("large bounded GS draw returns exact 40000-tri bound (> 12288)",
@@ -4661,10 +4730,35 @@ test_gs_draw_primitive_bound(void)
    gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
       .mode = MESA_PRIM_LINE_STRIP,
       .max_indices = 5,
+      .shape = POLY_GS_SHAPE_STATIC_PER_PRIM,
    };
    struct agx_draw adj_gs = {.b = agx_3d(18, 2, 1)};
    T("adjacency GS with line-strip output returns 3*2*4 = 24",
      hk_draw_primitive_bound(&cmd, &adj_gs) == 24);
+
+   /* 7. A dynamic topology also counts the restart index behind the last strip,
+    * which makes no primitive. From 64 indices on the larger bound stays. */
+   static const struct {
+      enum mesa_prim mode;
+      unsigned max_indices, primitives;
+   } dynamic[] = {
+      {MESA_PRIM_POINTS, 1, 1},          {MESA_PRIM_LINE_STRIP, 0, 0},
+      {MESA_PRIM_LINE_STRIP, 1, 0},      {MESA_PRIM_LINE_STRIP, 3, 1},
+      {MESA_PRIM_LINE_STRIP, 63, 61},    {MESA_PRIM_LINE_STRIP, 64, 63},
+      {MESA_PRIM_TRIANGLE_STRIP, 0, 0},  {MESA_PRIM_TRIANGLE_STRIP, 2, 0},
+      {MESA_PRIM_TRIANGLE_STRIP, 4, 1},  {MESA_PRIM_TRIANGLE_STRIP, 63, 60},
+      {MESA_PRIM_TRIANGLE_STRIP, 64, 62},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(dynamic); ++i) {
+      gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+         .mode = dynamic[i].mode,
+         .max_indices = dynamic[i].max_indices,
+         .shape = POLY_GS_SHAPE_DYNAMIC_INDEXED,
+      };
+      T("dynamic GS topology does not count the last restart index",
+        hk_draw_primitive_bound(&cmd, &adj_gs) ==
+           3 * 2 * dynamic[i].primitives);
+   }
 
    free(tes);
    free(gs);

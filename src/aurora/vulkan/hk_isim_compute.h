@@ -876,10 +876,9 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
                 isim_target(chip), (unsigned)c->rt_driver_bytes);
       goto unsupported;
    } else if (rt &&
-       (!agx_compute_ray_query(&dev->dev) || !dev->gen1_native_rq || !dev->gen1_rq_instances ||
-        (compact ? !dev->gen1_rq_compact_state :
-                   (!dev->gen1_rq_candidates || !dev->gen1_rq_state)) ||
-        (hk_gen1_ray_query_scs_layout_for(dev, !compact) >> 48) < c->rt_driver_bytes)) {
+       (!agx_compute_ray_query(&dev->dev) || !dev->gen1_native_rq ||
+        !(compact ? dev->gen1_rq_compact_state : dev->gen1_rq_state) ||
+        (hk_gen1_ray_query_scs_layout_for(!compact) >> 48) < c->rt_driver_bytes)) {
       mesa_loge("isim: ray-tracing kernel refused: kernel compute ray query %d, native ray "
                 "query %d (kernel ray-query features %d, resources %d), %s state %d, "
                 "%u SCS driver bytes",
@@ -1095,6 +1094,8 @@ isim_cmd_dispatch_threads(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
+   /* As vkCmdDispatchBase() does: queued copies, uploads and builds go first. */
+   hk_copy_pending_drain(cmd);
    cmd->state.cs.isim_threads[0] = x;
    cmd->state.cs.isim_threads[1] = y;
    cmd->state.cs.isim_threads[2] = z;

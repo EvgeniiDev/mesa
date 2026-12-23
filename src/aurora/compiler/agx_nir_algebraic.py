@@ -620,6 +620,19 @@ fold_u16_layer = [
     for pack in ('unpack_32_2x16_split_x', 'u2u16')
 ]
 
+fold_u16_layer += [
+    # Wider layers need the clamp but not the round trip: the conversion is
+    # exact up to the bound and monotonic above it.
+    (('f2u32', ('fmin_agx', ('u2f32', 'a@32'), 0x477fff00)),
+     ('umin', a, 0xffff)),
+
+    # Shaders that pick a cube face themselves select it among floats and then
+    # convert it. Select among the integers instead.
+    (('f2u32', ('bcsel(is_used_once)', a, 'b(agx_is_unsigned_select)',
+                'c(agx_is_unsigned_select)')),
+     ('bcsel', a, ('f2u32', b), ('f2u32', c))),
+]
+
 fold_selected_f2i32 = [
     (('bcsel@32(agx_selected_f2i32_controls_match)', 'a@1',
       ('f2i32(is_used_once)', 'b@32'), ('f2i32(is_used_once)', 'c@32')),
@@ -781,6 +794,26 @@ fold_ubyte_to_float = [
      ('u2f32', ('u2u8', ('unpack_32_2x16_split_x', a)))),
     (('u2f32', ('ubitfield_extract', 'a@32', 16, 8)),
      ('u2f32', ('u2u8', ('unpack_32_2x16_split_y', a)))),
+]
+
+# lower_pack builds words out of halves, often where the shader takes the halves
+# apart again, or merges them itself: D3D's f32tof16(x) | (f32tof16(y) << 16)
+# is two packs with a zero half and an or. Nothing folded these, because
+# nir_opt_algebraic does not run after the late lowering.
+cleanup_pack = [
+    (('unpack_32_2x16_split_x', ('pack_32_2x16_split', 'a@16', 'b@16')), a),
+    (('unpack_32_2x16_split_y', ('pack_32_2x16_split', 'a@16', 'b@16')), b),
+    (('unpack_32_2x16_split_x', ('u2u32', 'a@16')), a),
+    (('unpack_32_2x16_split_y', ('u2u32', 'a@16')), 0),
+
+    (('ior', ('pack_32_2x16_split', 'a@16', 0), ('pack_32_2x16_split', 0, 'b@16')),
+     ('pack_32_2x16_split', a, b)),
+    (('ior', ('u2u32', 'a@16'), ('pack_32_2x16_split', 0, 'b@16')),
+     ('pack_32_2x16_split', a, b)),
+    (('ior', ('iand(is_used_once)', 'a@32', '#c(agx_is_u16)'),
+      ('pack_32_2x16_split', 0, 'b@16')),
+     ('pack_32_2x16_split',
+      ('iand', ('unpack_32_2x16_split_x', a), ('u2u16', c)), b)),
 ]
 
 # |a - b| of two unsigned bytes: their 16-bit differences a - b and b - a are
@@ -946,6 +979,37 @@ agx_is_not_fusable_cmp(UNUSED const nir_search_state *state,
 }
 
 static bool
+agx_is_unsigned_select_impl(nir_scalar s, unsigned depth)
+{
+   if (nir_scalar_is_const(s)) {
+      /* NIR folds what does not fit differently than the hardware converts */
+      const double value = nir_scalar_as_float(s);
+      return value >= 0 && value <= 4294967040.0;
+   }
+
+   return depth && nir_scalar_is_alu(s) &&
+          nir_scalar_alu_op(s) == nir_op_bcsel &&
+          list_is_singular(&s.def->uses) &&
+          agx_is_unsigned_select_impl(nir_scalar_chase_alu_src(s, 1),
+                                      depth - 1) &&
+          agx_is_unsigned_select_impl(nir_scalar_chase_alu_src(s, 2),
+                                      depth - 1);
+}
+
+/* A constant that converts to a 32-bit unsigned integer, or a tree of selects
+ * among them that nothing else reads.
+ */
+static bool
+agx_is_unsigned_select(UNUSED const nir_search_state *state,
+                       const nir_alu_instr *instr, unsigned src,
+                       unsigned num_components, const uint8_t *swizzle)
+{
+   return num_components == 1 &&
+          agx_is_unsigned_select_impl(
+             nir_get_scalar(instr->src[src].src.ssa, swizzle[0]), 4);
+}
+
+static bool
 agx_selected_f2i32_controls_match(const nir_alu_instr *instr)
 {
    if (instr->op != nir_op_bcsel || instr->def.bit_size != 32 ||
@@ -1095,6 +1159,8 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_algebraic_late",
                                       lower_sm5_shift + lower_pack +
                                       lower_selects).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_cleanup_pack",
+                                      cleanup_pack).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_f2f16_rtz",
                                       lower_f2f16_rtz).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_f2bf_rtne",

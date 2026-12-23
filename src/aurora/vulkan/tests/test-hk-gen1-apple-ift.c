@@ -60,8 +60,9 @@ check_triangle(unsigned block, unsigned slot, bool primitive, bool compact)
       pc += n;
    }
    assert(origin == 1 && token == 1);
-   assert(loads == (compact ? 1 : 2) && stores == 2);
-   assert(instance == (primitive ? 0 : 8));
+   /* Triangles A and B share one hit path, so what it writes is there once. */
+   assert(loads == (compact ? 1 : 2) && stores == 1);
+   assert(instance == (primitive ? 0 : 4));
    assert(queue == (compact ? 0 : 6));
 }
 
