@@ -206,6 +206,9 @@ struct hk_render_pack_edges {
    bool head_ended;
    /* The head render pass has a pre-graphics or leading compute CDM stream. */
    bool head_has_pregfx;
+   /* The head render pass resumes a suspended one, and a barrier that ends a
+    * render came before its first draw (hk_split_pass_at_barrier()). */
+   bool head_split;
    const struct hk_cs *head_stream;
    uint32_t head_seq;
 
@@ -221,6 +224,9 @@ struct hk_render_pack_edges {
    bool tail_att_available;
    bool tail_att_not_visible;
    uint8_t tail_dep;
+   /* The attachments that the passes in tail_stream cleared or drew, a mask of
+    * HK_RENDER_PACK_SLOTS. */
+   uint16_t tail_written_atts;
    uint32_t tail_epoch, tail_next_seq, tail_seq;
    VkPipelineStageFlags2 tail_att_local_avail_stages;
    const struct hk_cs *tail_stream;
@@ -454,6 +460,9 @@ struct hk_render_pack_run_state {
    /* The work that comes after graphics work of the run (HK_SYNC_GFX,
     * HK_SYNC_COMPUTE, HK_SYNC_XFER; struct hk_render_pack_order). */
    uint8_t after;
+   /* A member resumed a suspended pass and had a barrier that ends a render
+    * before its first draw (hk_render_pack_edges::head_split). */
+   bool split;
    /* A member's shaders write memory other than its attachments. */
    bool writes_memory;
    /* A member draws with a stage that runs ahead of the tile pass
@@ -467,6 +476,9 @@ struct hk_render_pack_run_state {
    /* An earlier member stored a compressed g17p_storage_decomp colour
     * attachment (forbids packing with a later storage shader or pre_gfx). */
    bool has_g17p_storage_dirty;
+   /* The attachments that the members cleared or drew, a mask of
+    * HK_RENDER_PACK_SLOTS. The packed render stores them at its end. */
+   uint16_t written_atts;
 };
 
 /* The run of one member, `cmd` (stream `cs`). */

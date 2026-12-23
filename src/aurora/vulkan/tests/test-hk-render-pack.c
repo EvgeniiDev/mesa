@@ -802,6 +802,34 @@ test_boundary(void)
    T("three-member chain: B->C packs once layout_proof holds",
      !hk_render_pack_boundary(&chain, m1, m2, first_cs(m2), first_cs(m0)));
 
+   /* A draw that reads an attachment from memory as an input attachment. */
+   struct hk_cmd_buffer *w0 = split(1), *w1 = split(2), *w2 = split(3);
+   const uint16_t color = BITFIELD_BIT(1);
+   const uint16_t other = BITFIELD_BIT(HK_RENDER_PACK_DEPTH);
+   w0->render_pack.tail_written_atts = color;
+   T("what A wrote packs if B doesn't read it from memory", !boundary(w0, w1));
+   first_cs(w1)->memory_input_atts = other;
+   T("what A didn't write packs if B reads it from memory", !boundary(w0, w1));
+   first_cs(w1)->memory_input_atts = color | other;
+   T("what A wrote doesn't pack if B reads it from memory",
+     !strcmp(boundary(w0, w1) ?: "", "input attachment read from memory"));
+   first_cs(w1)->memory_input_atts = 0;
+   w1->render_pack.tail_written_atts = other;
+   first_cs(w2)->memory_input_atts = color;
+   T("what only A wrote packs B and C", !boundary(w1, w2));
+   hk_render_pack_run_start(&chain, w0, first_cs(w0));
+   T("a run remembers what its members wrote: A and B pack",
+     !hk_render_pack_boundary(&chain, w0, w1, first_cs(w1), first_cs(w0)));
+   hk_render_pack_run_join(&chain, w0, w1, first_cs(w1));
+   T("a run remembers what its members wrote: C stays apart",
+     !strcmp(hk_render_pack_boundary(&chain, w1, w2, first_cs(w2),
+                                     first_cs(w0)) ?: "",
+             "input attachment read from memory"));
+   w1->render_pack.tail_written_atts = color;
+   first_cs(w1)->memory_input_atts = color;
+   w0->render_pack.tail_written_atts = 0;
+   T("B's own writes don't keep it away from A", !boundary(w0, w1));
+
    b->render_pack.head_pass.layout_proof = true;
    b->render_pack.head_att_not_visible = false;
    b->m5_pushed_images = NULL;
@@ -815,6 +843,33 @@ test_boundary(void)
      boundary(a, b));
    as->m5_ordered = false;
    as->m5_shader_writes_memory = bs->m5_shader_writes_memory = false;
+
+   /* A barrier in a resumed pass, before its first draw. */
+   const char *const split_why = "barrier in a resumed pass, writes memory";
+   b->render_pack.head_split = true;
+   T("a barrier in B's resumed pass packs if no shader writes memory",
+     !boundary(a, b));
+   as->m5_shader_writes_memory = true;
+   T("not when A's shaders write memory before it",
+     !strcmp(boundary(a, b) ?: "", split_why));
+   as->m5_shader_writes_memory = false;
+   bs->m5_shader_writes_memory = true;
+   T("not when B's shaders write memory after it",
+     !strcmp(boundary(a, b) ?: "", split_why));
+   bs->m5_shader_writes_memory = false;
+   b->render_pack.head_split = false;
+
+   struct hk_cmd_buffer *s0 = split(1), *s1 = split(2), *s2 = split(3);
+   s1->render_pack.head_split = true;
+   first_cs(s2)->m5_shader_writes_memory = true;
+   hk_render_pack_run_start(&chain, s0, first_cs(s0));
+   T("a run remembers a barrier in a resumed pass: A and B pack",
+     !hk_render_pack_boundary(&chain, s0, s1, first_cs(s1), first_cs(s0)));
+   hk_render_pack_run_join(&chain, s0, s1, first_cs(s1));
+   T("a run remembers a barrier in a resumed pass: C, which writes, does not",
+     !strcmp(hk_render_pack_boundary(&chain, s1, s2, first_cs(s2),
+                                     first_cs(s0)) ?: "",
+             split_why));
 
    bs->render_pack_elided = 1;
    T("streams programming another tile pass refuse",
