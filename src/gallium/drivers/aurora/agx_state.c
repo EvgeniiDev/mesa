@@ -16851,10 +16851,11 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       per_pixel_mask &&
       (fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_FULL) &&
       !(fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_OTHER);
-   /* Masked-off resident MRTs are preserved by the epilog's tile loads,
-    * making the linked program translucent even when the API main reads no
-    * TIB. Native454 grounds this per-sample read/modify/write transaction;
-    * the compiler still proves complete sample/partition lifetimes. */
+   /* The epilog keeps masked-off resident MRTs: it stores what it loaded, or
+    * leaves them alone beside a plain store. Either way the linked program is
+    * translucent even when the API main reads no TIB. Native454 grounds the
+    * per-sample read/modify/write transaction; the compiler still proves
+    * complete sample/partition lifetimes. */
    const bool resident_mrt_preserve =
       fs &&
       util_bitcount(agx_g18g_ms_mrt_mask(&batch->tilebuffer_layout)) == 3 &&
@@ -23033,7 +23034,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * The small budget is for the output of a tessellation stage, where the
     * timeouts were seen, on the GPU or on the CPU (agx_swtnl.c). A render of
     * plain draws takes AGX_G17G_RENDER_PRIMS_PLAIN: every render started for
-    * the budget loads and stores the whole framebuffer again. */
+    * the budget loads and stores the whole framebuffer again.
+    *
+    * Look at the batch from agx_get_batch(). A change of the framebuffer clears
+    * ctx->batch, but not the render, which goes on if the framebuffer is bound
+    * again. The batch may still be flushed here, before this draw adds to it. */
    const bool g17g_budget =
       agx_chip_g17_m5(agx_device(pctx->screen)->chip) && !indirect;
    const bool g17g_small = info->mode == MESA_PRIM_PATCHES || ctx->swtnl_inner;
@@ -23046,14 +23051,15 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          : (uint64_t)u_decomposed_prims_for_vertices(info->mode,
                                                      draws->count) *
               info->instance_count;
-   if (g17g_budget && ctx->batch && ctx->batch->g17g_prims &&
-       ctx->batch->g17g_prims + prims >
-          (g17g_small || ctx->batch->g17g_small_budget
-              ? AGX_G17G_RENDER_PRIMS
-              : AGX_G17G_RENDER_PRIMS_PLAIN))
-      agx_flush_batch_for_reason(ctx, ctx->batch, "G17G primitive budget");
-
    struct agx_batch *batch = agx_get_batch(ctx);
+   if (g17g_budget && batch && batch->g17g_prims &&
+       batch->g17g_prims + prims >
+          (g17g_small || batch->g17g_small_budget
+              ? AGX_G17G_RENDER_PRIMS
+              : AGX_G17G_RENDER_PRIMS_PLAIN)) {
+      agx_flush_batch_for_reason(ctx, batch, "G17G primitive budget");
+      batch = agx_get_batch(ctx);
+   }
    if (unlikely(!batch))
       return;
 
