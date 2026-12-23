@@ -62,7 +62,10 @@
  * On chips that need it, the driver asks the kernel for this with
  * DRM_AURORA_RENDER_SPLIT_EMPTY_TILES. The first lines say whether the kernel
  * has that flag. Without it some passes can be wrong when the hardware splits
- * them. It is a plain Vulkan program: no window, and nothing stays installed.
+ * them. They also say whether the flag covers layers without any geometry. If it
+ * doesn't, the driver has to ask for empty tiles in passes with layers.
+ *
+ * It is a plain Vulkan program: no window, and nothing stays installed.
  *
  * It can be built without the rest of Mesa:
  *   gcc -Iinclude -o hk-vulkan-hardware-split \
@@ -1325,7 +1328,7 @@ has_extension(const char *name)
    return found;
 }
 
-/* Says whether the kernel takes the flag that this is about. */
+/* Says whether the kernel takes the flag that this is about, and what it covers. */
 static void
 print_kernel_feature(void)
 {
@@ -1350,6 +1353,10 @@ print_kernel_feature(void)
           !known                                                ? "unknown"
           : info.feat_compat & DRM_AURORA_FEAT_SPLIT_EMPTY_TILES ? "yes"
                                                                  : "no");
+   printf("kernel has DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS: %s\n",
+          !known                                                 ? "unknown"
+          : info.feat_compat & DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS ? "yes"
+                                                                  : "no");
    if (fd >= 0)
       close(fd);
 }
