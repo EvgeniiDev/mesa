@@ -860,7 +860,7 @@ static_assert(HK_AGX3_GEN1_NODE_GROUP_LANES == 8 * HK_AGX3_NODE_JOBS_PER_GROUP,
 static_assert(sizeof(struct hk_agx3_refit_args) == 152 &&
               sizeof(struct hk_agx3_refit_args) % 8 == 0,
               "GEN1 refit task ABI");
-static_assert(sizeof(struct hk_agx3_refit_encode_args) == 56 &&
+static_assert(sizeof(struct hk_agx3_refit_encode_args) == 64 &&
               sizeof(struct hk_agx3_refit_encode_args) % 8 == 0,
               "GEN1 refit encode task ABI");
 static_assert(sizeof(struct hk_agx3_refit_top_args) == 104 &&
@@ -1422,6 +1422,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                .jobs = args->jobs, .status = items[i].node_status,
                .job_count = args->node_bound, .slot_bias = items[i].slot_bias,
                .counts = args->state, .leaf_bound = args->leaf_bound,
+               .box_offsets = cmd->state.isim_box_offsets,
             };
             vk_common_CmdPushConstants(command_buffer, layout[stage],
                                        VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -3384,6 +3385,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
          .slot_bias = items[i].slot_bias,
          .leaf_bound = state->leaf_node_count,
          .triangles = items[i].skips_leaves ? scratch + state->scratch.ir_offset : 0,
+         .box_offsets = cmd->state.isim_box_offsets,
       };
       if (bound_encode != p) {
          vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, single_encode[p]);
@@ -4488,8 +4490,7 @@ hk_CmdBuildAccelerationStructuresKHR(
 
 /* A build or update of a bounding-box structure with a Metal intersection
  * function table offset for each geometry. Vulkan has no such offset, so the
- * M5 encoder reads them from this call's array into the leaf records. The
- * other chips' records have no known place for one. */
+ * native encoders read them from this call's array into the leaf records. */
 PUBLIC VkResult
 isim_cmd_build_boxes(VkCommandBuffer commandBuffer,
                      const VkAccelerationStructureBuildGeometryInfoKHR *info,
@@ -4504,7 +4505,7 @@ isim_cmd_build_boxes(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!dev->m5_native_as || !info || !ranges ||
+   if ((!dev->m5_native_as && !dev->g17p_native_as) || !info || !ranges ||
        !offsets || !info->geometryCount || !info->pGeometries ||
        info->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
       return VK_ERROR_FEATURE_NOT_PRESENT;

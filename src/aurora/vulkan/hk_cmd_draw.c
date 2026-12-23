@@ -17020,6 +17020,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
             fs->b.info.early_fragment_tests, fs->info.fs.writes_memory);
       fields.fragment_reads_depth = cf->reads_z;
       fields.fragment_reads_reciprocal_w = reads_rhw;
+      fields.fragment_reads_barycentrics = cf->reads_barycentrics;
       fields.depth_active = depth_active;
       fields.depth_compare = depth_active ? depth_compare : 0;
       fields.depth_write = depth_active && dyn->ds.depth.write_enable;

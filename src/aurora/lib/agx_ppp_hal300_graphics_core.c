@@ -335,6 +335,7 @@ agx_ppp_hal300_graphics_core_pack(
          ((fields->vertex_varying_components || fields->cf_binding_count)
              ? 0x10000 : 0) |
          (fields->fragment_reads_depth ? 0x200000 : 0) |
+         (fields->fragment_reads_barycentrics ? 0x400000 : 0) |
          ((UINT32_C(1) << fields->clip_distance_words) - 1);
       if (fields->vertex_varying_components > max_user_words ||
           fields->fragment_varying_components >
@@ -362,7 +363,8 @@ agx_ppp_hal300_graphics_core_pack(
              fields->clip_distance_words + fields->vertex_varying_components >
              max_uvs_words ||
           fields->fragment_varying_components >
-             fields->vertex_varying_components || fields->needs_primitive_id)
+             fields->vertex_varying_components || fields->needs_primitive_id ||
+          fields->fragment_reads_barycentrics)
          return false;
 
       if (fields->fragment_varying_components || fields->fragment_reads_depth ||

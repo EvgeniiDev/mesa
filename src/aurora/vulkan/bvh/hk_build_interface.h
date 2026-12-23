@@ -482,6 +482,8 @@ struct hk_agx3_refit_encode_args {
     * instead of generating IR leaves: triangle leaf jobs read their children
     * from these hk_agx3_refit_triangles at their child offsets' indices. */
    VOID_REF triangles;
+   /* As hk_agx3_leaf_args::box_offsets. */
+   REF(uint32_t) box_offsets;
 };
 
 #ifdef VULKAN
@@ -725,7 +727,7 @@ struct hk_agx3_leaf_args {
     * instead of reading them back from the envelope header. */
    uint32_t leaf_bound;
    uint32_t padding;
-   /* M5: a Metal intersection function table offset for each bounding-box
+   /* A Metal intersection function table offset for each bounding-box
     * geometry, or zero for a Vulkan build, whose offsets are all zero. */
    REF(uint32_t) box_offsets;
 };

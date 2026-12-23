@@ -351,6 +351,16 @@ if with_tests
   )
 
   test(
+    'hk_isim_target',
+    executable(
+      'hk_isim_target_test',
+      files('tests/test-hk-isim-target.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_nir_headers, idep_mesautil],
+    ),
+    suite : ['asahi'],
+  )
+  test(
     'hk_isim_linked_rt',
     executable(
       'hk_isim_linked_rt_test',
@@ -1766,6 +1776,12 @@ if with_tests and ld_args_gc_sections.length() > 0
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_isim_object', executable('hk_isim_object_test',
+    files('tests/test-hk-isim-object.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_part_cache', executable('hk_part_cache_test',
     files('tests/test-hk-part-cache.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -2833,6 +2849,14 @@ if with_tests
       '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_bo_unreference',
       '-Wl,--wrap=agx_bo_bind']),
+    timeout : 30, suite : ['asahi'])
+  test('hk_isim_link', executable('hk_isim_link_test',
+    files('tests/test-hk-isim-link.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
   test('hk_agx3b_launch_cache', executable('hk_agx3b_launch_cache_test',
     files('tests/test-hk-agx3b-launch-cache.c'),

@@ -14,6 +14,7 @@
 #include "hk_acceleration_structure.h"
 #endif
 #include "hk_isim_compute_abi.h"
+#include "hk_isim_target.h"
 #include "util/log.h"
 #include <stddef.h>
 
@@ -146,14 +147,13 @@ isim_decode_functions(enum agx_chip chip, struct isim_cs_reader *r, struct isim_
       leaf->triangles = p[14];
       /* The SCS driver bytes of the shapes whose leaves Apple's compiler and
        * runtime agree on: one or two bounding-box functions of a primitive
-       * structure, one triangle function of an instance structure and, on
-       * G17S, a few bounding-box functions of an instance structure. */
+       * structure, one triangle function of an instance structure and a few
+       * bounding-box functions of an instance structure. */
       const bool m5 = agx_chip_g17_m5(chip);
-      const bool behind = m5 && !leaf->triangles &&
-                          c->rt_driver_bytes == ISIM_CS_RT_M5_DRIVER_BYTES;
-      const unsigned driver = leaf->triangles || behind
-         ? (m5 ? ISIM_CS_RT_M5_DRIVER_BYTES : ISIM_CS_RT_INSTANCE_BYTES)
-         : (m5 ? ISIM_CS_RT_M5_COMPACT_BYTES : ISIM_CS_RT_PRIMITIVE_BYTES);
+      const unsigned instance = m5 ? ISIM_CS_RT_M5_DRIVER_BYTES : ISIM_CS_RT_INSTANCE_BYTES;
+      const bool behind = !leaf->triangles && c->rt_driver_bytes == instance;
+      const unsigned driver = leaf->triangles || behind ? instance :
+         (m5 ? ISIM_CS_RT_M5_COMPACT_BYTES : ISIM_CS_RT_PRIMITIVE_BYTES);
       /* A sole box function is launched itself. A triangle function has a
        * private launch program that accepts opaque triangles, two box
        * functions one that selects by geometry, and box functions behind an
@@ -262,10 +262,7 @@ static bool
 isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
                     struct isim_compute *c)
 {
-   const char *name = chip == AGX_CHIP_G15S ? "g15s" :
-                      chip == AGX_CHIP_G16G ? "g16g" :
-                      chip == AGX_CHIP_G17P ? "g17p" :
-                      chip == AGX_CHIP_G17S ? "g17s" : NULL;
+   const char *name = isim_target(chip);
    struct isim_cs_reader r = {blob, len};
    const uint8_t *h = isim_cs_take(&r, 94);
    if (!name || !h || memcmp(h, "ISC1", 4) || memcmp(h + 4, name, 4))
@@ -309,10 +306,10 @@ isim_decode_compute(enum agx_chip chip, const uint8_t *blob, size_t len,
    const bool rt_m5 = agx_chip_g17_m5(chip);
    const bool query_m5 = rt_m5 && c->rt_driver_bytes == ISIM_CS_RT_M5_QUERY_BYTES;
    /* Linked intersection functions run as the command's own hit programs, with
-    * the registers and uniforms Apple's ray-tracing runtime expects. That
-    * launch is known for RIA1 (G15) and RIA3 (M5). HAL200 kernels link RIA2,
-    * whose launch is not, and a query launches no such program. */
-   const bool linked_rt = !query_m5 && !agx_chip_native_hal200(chip);
+    * the registers and uniforms Apple's ray-tracing runtime expects. HAL200
+    * kernels link another version of that runtime than G15's, whose launch has
+    * the same instructions (IF3H). A query launches no such program. */
+   const bool linked_rt = !query_m5;
    if (rt != !!c->rt_driver_bytes || (rt && linked && !linked_rt) ||
        (rt && rt_m5 && !query_m5 && c->rt_driver_bytes != ISIM_CS_RT_M5_COMPACT_BYTES &&
         c->rt_driver_bytes != ISIM_CS_RT_M5_DRIVER_BYTES) ||
@@ -775,7 +772,7 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
    if (c->imageblock && !hk_isim_compute_imageblock(dev)) {
       mesa_loge("isim: imageblock kernel refused on %s: the HAL300 compute launch "
                 "does not keep a kernel's imageblock (%u-byte samples)",
-                chip == AGX_CHIP_G17S ? "g17s" : "this GPU", (unsigned)c->imageblock);
+                isim_target(chip), (unsigned)c->imageblock);
       goto unsupported;
    }
    /* The tile the kernel's imageblock is laid out in. A block-slice store
@@ -789,7 +786,7 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
           !agx_ioto_compute_imageblock_tile_px(tile[0], tile[1])) {
          mesa_loge("isim: imageblock kernel refused on %s: the compute launch has no "
                    "%ux%u imageblock tile%s",
-                   chip == AGX_CHIP_G17S ? "g17s" : "this GPU", tile[0], tile[1],
+                   isim_target(chip), tile[0], tile[1],
                    c->imageblock ? "" : " (the kernel has no imageblock)");
          goto unsupported;
       }
@@ -825,8 +822,7 @@ isim_create_compute_impl(VkDevice device, const uint8_t *recipe, size_t recipe_s
               c->rt_driver_bytes != ISIM_CS_RT_QUERY_BYTES) {
       mesa_loge("isim: ray-tracing kernel refused on %s: triangle-leaf hit protocol unverified "
                 "(rt_layout.md), %u SCS driver bytes",
-                chip == AGX_CHIP_G15S ? "g15s" : chip == AGX_CHIP_G16G ? "g16g" : "g17p",
-                (unsigned)c->rt_driver_bytes);
+                isim_target(chip), (unsigned)c->rt_driver_bytes);
       goto unsupported;
    } else if (rt &&
        (!agx_compute_ray_query(&dev->dev) || !dev->gen1_native_rq || !dev->gen1_rq_instances ||

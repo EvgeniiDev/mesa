@@ -604,7 +604,14 @@ main()
        * Bit31 of the geometry word is opacity; each root child uses64B. */
       uint64_t geometry = children + uint64_t(lane) * 64ul;
       uvec3 lo_bits = floatBitsToUint(my_lo), hi_bits = floatBitsToUint(my_hi);
-      store128(geometry, uvec4(24u, lo_bits));
+      uint header = 24u;
+#ifndef HK_AGX3_REFIT_DIRECT
+      /* Metal's intersection function table offset lies above the marker. */
+      if (uint64_t(args.box_offsets) != 0ul)
+         header |= DEREF(INDEX(uint32_t, args.box_offsets,
+                               my_geometry_id & 0x3fffffffu)) << 8;
+#endif
+      store128(geometry, uvec4(header, lo_bits));
       store128(geometry + 16ul, uvec4(hi_bits, my_geometry_id));
       store128(geometry + 32ul, uvec4(my_primitive, 0u, 0u, 0u));
       store128(geometry + 48ul, uvec4(0u));

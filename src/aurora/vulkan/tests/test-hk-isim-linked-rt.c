@@ -57,10 +57,17 @@ struct shape {
 };
 
 #define ENTRY 64u
+#define GEN1_SHAPES(name, chip) \
+   {name, chip, ISIM_CS_RT_PRIMITIVE_BYTES, 1, false}, \
+   {name, chip, ISIM_CS_RT_PRIMITIVE_BYTES, 2, false}, \
+   {name, chip, ISIM_CS_RT_INSTANCE_BYTES, 1, true}, \
+   {name, chip, ISIM_CS_RT_INSTANCE_BYTES, 1, false}, \
+   {name, chip, ISIM_CS_RT_INSTANCE_BYTES, 2, false}, \
+   {name, chip, ISIM_CS_RT_INSTANCE_BYTES, 4, false}
 static const struct shape shapes[] = {
-   {"g15s", AGX_CHIP_G15S, ISIM_CS_RT_PRIMITIVE_BYTES, 1, false},
-   {"g15s", AGX_CHIP_G15S, ISIM_CS_RT_PRIMITIVE_BYTES, 2, false},
-   {"g15s", AGX_CHIP_G15S, ISIM_CS_RT_INSTANCE_BYTES, 1, true},
+   GEN1_SHAPES("g15s", AGX_CHIP_G15S),
+   GEN1_SHAPES("g16g", AGX_CHIP_G16G),
+   GEN1_SHAPES("g17p", AGX_CHIP_G17P),
    {"g17s", AGX_CHIP_G17S, ISIM_CS_RT_M5_COMPACT_BYTES, 1, false},
    {"g17s", AGX_CHIP_G17S, ISIM_CS_RT_M5_COMPACT_BYTES, 2, false},
    {"g17s", AGX_CHIP_G17S, ISIM_CS_RT_M5_DRIVER_BYTES, 1, true},
@@ -69,12 +76,35 @@ static const struct shape shapes[] = {
    {"g17s", AGX_CHIP_G17S, ISIM_CS_RT_M5_DRIVER_BYTES, 4, false},
 };
 
+/* The driver bytes of a chip's primitive and instance kernels. 72 bytes are
+ * the first on GEN1 and the second on G17S. */
+static unsigned
+primitive_bytes(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G17S ? ISIM_CS_RT_M5_COMPACT_BYTES : ISIM_CS_RT_PRIMITIVE_BYTES;
+}
+
+static unsigned
+instance_bytes(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G17S ? ISIM_CS_RT_M5_DRIVER_BYTES : ISIM_CS_RT_INSTANCE_BYTES;
+}
+
+/* What a driver takes: a triangle function of an instance structure, one or
+ * two box functions of a primitive one, up to four of an instance one. */
+static bool
+supported(const struct shape *s)
+{
+   if (s->driver == instance_bytes(s->chip))
+      return s->functions <= (s->triangles ? 1 : 4);
+   return s->driver == primitive_bytes(s->chip) && !s->triangles && s->functions <= 2;
+}
+
 /* Box functions behind an instance. */
 static bool
 behind(const struct shape *s)
 {
-   return !s->triangles && s->driver == ISIM_CS_RT_M5_DRIVER_BYTES &&
-          s->chip == AGX_CHIP_G17S;
+   return !s->triangles && s->driver == instance_bytes(s->chip);
 }
 
 static bool
@@ -203,7 +233,7 @@ test_every_supported_shape_decodes(void)
       const struct shape *s = &shapes[i];
       const struct record r = record(s);
       struct isim_compute c;
-      CHECK(decode(s, &r, &c));
+      CHECK(supported(s) && decode(s, &r, &c));
       CHECK(c.ntables == 1 && c.tables[0] == 1 && c.nfunc == s->functions);
       CHECK(c.leaf.size == 128 && c.leaf.gprs == 100 && c.leaf.nbuf == 3);
       CHECK(c.leaf.triangles == s->triangles && c.leaf.literal_bytes == 72);
@@ -350,8 +380,8 @@ test_malformed_records_are_refused(void)
       REFUSED(r.magic[3] = '2');
       REFUSED(r.magic[3] = '4');
       REFUSED(r.triangles = 2);
-      /* M5 has both classes behind an instance: one function's record can be either. */
-      if (s->driver != ISIM_CS_RT_M5_DRIVER_BYTES || s->chip != AGX_CHIP_G17S || s->functions != 1)
+      /* Both classes run behind an instance: one function's record can be either. */
+      if (s->driver != instance_bytes(s->chip) || s->functions != 1)
          REFUSED(r.triangles = !r.triangles);
       REFUSED(r.zero = 1);
       REFUSED(r.size = 0);
@@ -387,45 +417,49 @@ test_malformed_records_are_refused(void)
       static const uint16_t drivers[] = {0, 40, 72, 88, 92, 244, 276, 304};
       for (unsigned d = 0; d < ARRAY_SIZE(drivers); d++) {
          /* Two box functions with a launch after them are a shape of each. */
-         struct shape other = *s;
-         other.driver = drivers[d];
-         if (drivers[d] != s->driver && !(s->functions == 2 && has_launch(s) && s->chip == AGX_CHIP_G17S &&
-                                          (behind(&other) || drivers[d] == ISIM_CS_RT_M5_COMPACT_BYTES)))
+         const bool each = s->functions == 2 && (drivers[d] == primitive_bytes(s->chip) ||
+                                                 drivers[d] == instance_bytes(s->chip));
+         if (drivers[d] != s->driver && !each)
             REFUSED(r.driver = drivers[d]);
       }
 #undef REFUSED
-      /* No other chip has a proven launch state. */
+      /* The same bytes under every chip's name, with a launch where that chip
+       * wants one: the GEN1 chips take each other's shapes, and G17S has only
+       * the 72 bytes in common with them, for another kind of kernel. */
       static const struct { const char *name; enum agx_chip chip; } others[] = {
-         {"g16g", AGX_CHIP_G16G}, {"g17p", AGX_CHIP_G17P},
+         {"g15s", AGX_CHIP_G15S}, {"g16g", AGX_CHIP_G16G},
+         {"g17p", AGX_CHIP_G17P}, {"g17s", AGX_CHIP_G17S},
       };
       for (unsigned k = 0; k < ARRAY_SIZE(others); k++) {
          struct shape o = *s;
          o.name = others[k].name;
          o.chip = others[k].chip;
          const struct record r = record(&o);
-         CHECK(!decode(&o, &r, &c));
+         const bool same = (o.chip == AGX_CHIP_G17S) == (s->chip == AGX_CHIP_G17S);
+         CHECK(!same || supported(&o));
+         CHECK(decode(&o, &r, &c) == supported(&o));
       }
    }
-   /* Two triangle functions need a selection no one described. */
-   struct shape two = shapes[2];
-   two.functions = 2;
-   struct record r = record(&two);
-   struct isim_compute c;
-   CHECK(!decode(&two, &r, &c));
-   /* Only the launch behind an instance takes more than two box functions, and only four. */
-   struct shape many = {"g17s", AGX_CHIP_G17S, ISIM_CS_RT_M5_DRIVER_BYTES, 5, false};
-   r = record(&many);
-   CHECK(!decode(&many, &r, &c));
-   many.functions = 3;
-   r = record(&many);
-   CHECK(decode(&many, &r, &c));
-   r.driver = ISIM_CS_RT_M5_COMPACT_BYTES;
-   CHECK(!decode(&many, &r, &c));
-   /* GEN1's instance kernels have no launch of box functions. */
-   const struct shape gen1 = {"g15s", AGX_CHIP_G15S, ISIM_CS_RT_INSTANCE_BYTES, 1, false};
-   r = record(&gen1);
-   r.body += 128;
-   CHECK(!decode(&gen1, &r, &c));
+   static const struct { const char *name; enum agx_chip chip; } chips[] = {
+      {"g15s", AGX_CHIP_G15S}, {"g16g", AGX_CHIP_G16G},
+      {"g17p", AGX_CHIP_G17P}, {"g17s", AGX_CHIP_G17S},
+   };
+   for (unsigned k = 0; k < ARRAY_SIZE(chips); k++) {
+      struct isim_compute c;
+      /* Two triangle functions need a selection no one described. */
+      const struct shape two = {chips[k].name, chips[k].chip, instance_bytes(chips[k].chip), 2, true};
+      struct record r = record(&two);
+      CHECK(!decode(&two, &r, &c));
+      /* Only the launch behind an instance takes more than two box functions, and only four. */
+      struct shape many = {chips[k].name, chips[k].chip, instance_bytes(chips[k].chip), 5, false};
+      r = record(&many);
+      CHECK(!decode(&many, &r, &c));
+      many.functions = 3;
+      r = record(&many);
+      CHECK(decode(&many, &r, &c));
+      r.driver = primitive_bytes(chips[k].chip);
+      CHECK(!decode(&many, &r, &c));
+   }
 }
 
 static void
@@ -591,7 +625,9 @@ test_the_gen1_program_loads_every_uniform(void)
 static int
 decode_files(int argc, char **argv)
 {
-   const enum agx_chip chip = !strcmp(argv[1], "g15s") ? AGX_CHIP_G15S : AGX_CHIP_G17S;
+   const enum agx_chip chip = !strcmp(argv[1], "g15s") ? AGX_CHIP_G15S :
+                              !strcmp(argv[1], "g16g") ? AGX_CHIP_G16G :
+                              !strcmp(argv[1], "g17p") ? AGX_CHIP_G17P : AGX_CHIP_G17S;
    int bad = 0;
    for (int i = 2; i < argc; i++) {
       static uint8_t data[1 << 20];
@@ -618,7 +654,7 @@ decode_files(int argc, char **argv)
          printf(" leaf %s size %u gprs %u buffers %u literals %u functions %u entry %zu",
                 c.leaf.triangles ? "triangles" : "boxes", c.leaf.size, c.leaf.gprs, c.leaf.nbuf,
                 c.leaf.literal_bytes, c.nfunc, length);
-         if (entry && chip == AGX_CHIP_G15S)
+         if (entry && chip != AGX_CHIP_G17S)
             check_entry(&c.leaf);
       }
       printf("\n");

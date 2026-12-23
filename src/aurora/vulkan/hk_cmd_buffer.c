@@ -4613,9 +4613,13 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
           * the same fragment shader for a triangle draw, where Vulkan leaves
           * gl_PointCoord undefined. Refusing there would turn a legal draw
           * into VK_ERROR_FEATURE_NOT_PRESENT for no conformance gain. */
+         /* The rasterizer makes the barycentric weights whether or not 1/W
+          * is bound. Our compiler always reads 1/W with the ones over w;
+          * Apple's does not in a fragment that needs it for nothing else
+          * (iSim). */
          if (b->barycentric) {
             if (b->offset != 0 || b->count != 2 || !b->smooth ||
-                b->explicit_vertex || (b->perspective && !has_rhw))
+                b->explicit_vertex)
                return false;
             ++user_bindings;
             next_cf += b->count;

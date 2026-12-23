@@ -51,12 +51,13 @@
  * Keep the candidate state and SCS capacity checks at pipeline creation.
  * RQ3 names the 244-byte candidate queue of an intersection_query on G17S.
  * IF3 names kernels that call linked intersection functions (the IFT3 record
- * after the ISF1 trailer).
- * IB3 names linked bounding-box functions behind an instance, a form of G17S's
- * ray-tracing runtime alone: the driver writes the table offsets their
- * launch adds up (isim_cmd_build_boxes(), isim_cmd_build_instances()).
+ * after the ISF1 trailer) on G15S and G17S, IF3H the same on HAL200 (G16G and
+ * G17P), whose kernels link another version of the ray-tracing runtime.
+ * IB3 names linked bounding-box functions behind an instance on G17S, IB3G the
+ * same on the GEN1 chips: the driver writes the table offsets their launch
+ * adds up (isim_cmd_build_boxes(), isim_cmd_build_instances()).
  */
-#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CA CR RT CF CI CU CT TS CL BW T1 LS HD CP RI92 RQ3 IF3 IB3"
+#define ISIM_COMPUTE_ACCEPT "ISC1 CH CB CS CA CR RT CF CI CU CT TS CL BW T1 LS HD CP RI92 RQ3 IF3 IB3 IF3H IB3G"
 
 /* Pointer-table sources the driver fills, besides Metal buffer slots 0..30. */
 enum isim_compute_source {

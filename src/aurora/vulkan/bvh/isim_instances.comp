@@ -39,10 +39,9 @@ main()
       // Keep even zero-mask instances in the topology. The second pass
       // publishes the real mask before any traversal can see the image.
       uint64_t blas = 0ul;
-      // Only the M5 record has a known place for the table offset, whose 24
-      // Vulkan bits a ray query reads (its SBT record offset) as well.
-      uint ift_end = args.m5_blas_ids != 0ul ? 1u << 24 : 1u;
-      if (index < args.blas_count && ift < ift_end && (options & ~15u) == 0u &&
+      // The table offset has 24 bits in Vulkan's instance, where a ray query
+      // reads it as its SBT record offset.
+      if (index < args.blas_count && ift < 1u << 24 && (options & ~15u) == 0u &&
           (options & 12u) != 12u) {
          blas = DEREF(INDEX(uint64_t, args.blases, index));
          uint kinds = uint(blas) & 3u;
@@ -113,10 +112,9 @@ main()
    uint user_id = 0u;
    if (args.user_id != 0u)
       user_id = DEREF(REF(uint32_t)(src + 64ul));
-   // Apple's M5 leaves add the offset above the four options to the
-   // geometry's, above the marker of its record (agx3c_legacy_leaf.comp).
-   if (args.m5_blas_ids != 0ul)
-      DEREF(REF(uint32_t)(record + 8ul)) = (options & 15u) | (ift << 4);
+   // Apple's leaves add the offset above the four options to the geometry's,
+   // above the marker of its record (agx3_leaf.comp, agx3c_legacy_leaf.comp).
+   DEREF(REF(uint32_t)(record + 8ul)) = (options & 15u) | (ift << 4);
    DEREF(REF(uint32_t)(record + 12ul)) = mask;
    DEREF(REF(uint32_t)(record + 96ul)) = i;
    DEREF(REF(uint32_t)(record + 100ul)) = user_id;

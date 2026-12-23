@@ -40,6 +40,7 @@
 #pragma once
 
 #include "hk_isim.h"
+#include "hk_isim_object.h"
 
 #define ISIM_MESH_MAGIC "MSH1"
 #define ISIM_OBJECT_MAGIC "OBJ1"
@@ -199,7 +200,7 @@ isim_mesh_stage(struct hk_device *dev, struct hk_api_shader *obj, unsigned id,
                                                       : ALIGN_POT(m->total, 64),
       .workgroup_size = {threads[0], threads[1], threads[2]},
    };
-   if (!isim_stage_preamble(r, p, false, i))
+   if (!isim_stage_preamble(dev, r, p, false, i))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    const struct isim_extra *row = &isim_extra_rows[id - ISIM_DYNAMIC_FIRST];
    if (!isim_mesh_link(s, false, row->link, row->len) || s->info.uvs.size != m->words)
@@ -350,6 +351,18 @@ isim_object_stage(struct hk_device *dev, struct hk_api_shader *obj, unsigned id,
                                     : VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 }
 
+/* The most payload bytes of an object function on this device, or why it runs
+ * none (hk_isim_object.h). Known before any shader is imported. */
+PUBLIC int32_t
+isim_object_payload_limit(VkDevice device);
+
+PUBLIC int32_t
+isim_object_payload_limit(VkDevice device)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   return isim_object_payload_max(dev->dev.chip, dev->dev.params.features);
+}
+
 /* An object pipeline: out[0] is the task (object) stage, out[1] the mesh and
  * out[2] the fragment stage, for isim_create_graphics_pipeline(). threads are
  * threadsPerMeshThreadgroup, object_threads threadsPerObjectThreadgroup: both
@@ -372,10 +385,19 @@ isim_import_object_mesh(VkDevice device, const void *ms, size_t ms_size,
    size_t row_len, rest;
    if (!out || !object_threads ||
        !isim_object_section(data, len, &o, &row, &row_len, &image, &rest) ||
-       dev->vk.shader_ops != &hk_device_shader_ops ||
-       !agx_chip_g17_m5(dev->dev.chip) ||
-       !hk_m5_task_record(dev->dev.params.features))
+       dev->vk.shader_ops != &hk_device_shader_ops)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   const int32_t payload =
+      isim_object_payload_max(dev->dev.chip, dev->dev.params.features);
+   if (payload < 0) {
+      mesa_loge("isim: object function refused on %s: %s",
+                isim_target(dev->dev.chip) ?: "this chip",
+                payload == ISIM_OBJECT_UNSUPPORTED
+                   ? "imported object functions run on M5 only"
+                   : "the kernel binds no task mesh storage "
+                     "(DRM_ASAHI_FEATURE_TASK_MESH_STORAGE)");
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   }
    const unsigned id = isim_register_extra(dev->dev.chip, row, row_len);
    const struct isim_recipe *r = isim_recipe_for(id);
    if (!id || !r || r->classes)

@@ -28,6 +28,7 @@ isim_linkage(struct hk_shader *s, unsigned id, bool fs)
 #include "hk_isim_dynamic_link.h"
 #include "hk_isim_compute_abi.h"
 #include "hk_isim_halves.h"
+#include "hk_isim_target.h"
 #include "hk_isim_tiles.h"
 #include "util/format/u_format.h"
 #include "util/log.h"
@@ -53,25 +54,12 @@ static struct isim_extra isim_extra_rows[1024];
 static unsigned isim_extra_count;
 static simple_mtx_t isim_extra_lock = SIMPLE_MTX_INITIALIZER;
 
-/* The compiler target that produced a response, as its blob names it. */
-static const char *
-isim_chip_name(enum agx_chip chip)
-{
-   switch (chip) {
-   case AGX_CHIP_G15S: return "g15s";
-   case AGX_CHIP_G16G: return "g16g";
-   case AGX_CHIP_G17P: return "g17p";
-   case AGX_CHIP_G17S: return "g17s";
-   default: return NULL;
-   }
-}
-
 /* Compiler responses carry their own target, so any device of a supported
  * chip can import them. Only the static rows are bound to ISIM_CHIP. */
 static unsigned
 isim_register_extra(enum agx_chip device_chip, const uint8_t *data, size_t len)
 {
-   const char *chip = isim_chip_name(device_chip);
+   const char *chip = isim_target(device_chip);
    if (!chip || !data || len < 13)
       return 0;
    uint32_t n;
@@ -256,14 +244,23 @@ isim_link_tiles(const struct hk_shader *s, const struct agx_fs_epilog_key *key,
  * at entry), as the preamble its loader runs: the uniform inputs it reads
  * from half 64 on (record PREAMBLE, and for a linked fragment its record
  * FUNCTIONS), stored in its thread-private frame. False for a constant
- * program outside the native protocol. Shared by the vertex and fragment
- * stages and the mesh stage (isim_mesh_stage()). */
+ * program outside the native protocol, and for any on a device that forms
+ * none of its own: G15 whose kernel does not report the 27.2 firmware's
+ * launch, as isim_create_compute() refuses there too. Shared by the vertex and
+ * fragment stages and the mesh stage (isim_mesh_stage()). */
 static bool
-isim_stage_preamble(const struct isim_recipe *r, const struct isim_stage *p,
-                    bool fs, struct agx_shader_info *i)
+isim_stage_preamble(const struct hk_device *dev, const struct isim_recipe *r,
+                    const struct isim_stage *p, bool fs,
+                    struct agx_shader_info *i)
 {
    if (!p->pre_size)
       return true;
+   if (!agx_chip_g17_m5(dev->dev.chip) &&
+       !agx_dev_native_graphics_preamble(&dev->dev)) {
+      mesa_loge("isim: shader refused: the GPU's firmware does not take its "
+                "constant program (%u bytes)", (unsigned)p->pre_size);
+      return false;
+   }
    static_assert(ARRAY_SIZE(p->live_high) + 1 == AGX3_CPROG_INPUT_WORDS, "preamble input words");
    uint64_t inputs[AGX3_CPROG_INPUT_WORDS] = {p->live};
    for (unsigned w = 1; w < AGX3_CPROG_INPUT_WORDS; w++)
@@ -363,7 +360,7 @@ isim_compiled_stage_linked(struct hk_device *dev, struct hk_shader *s,
       .agx3_staging_known = true, .agx3_staging_halfs = p->staging,
       .agx3_root_uniform_usage_valid = true, .push_count = p->uniforms,
    };
-   if (!isim_stage_preamble(r, p, fs, i))
+   if (!isim_stage_preamble(dev, r, p, fs, i))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    if (id >= ISIM_DYNAMIC_FIRST) {
       const struct isim_extra *row = &isim_extra_rows[id - ISIM_DYNAMIC_FIRST];
@@ -540,10 +537,11 @@ isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
  * imageblock word.
  * IB: record 15 of any size up to 64 bytes, fragments that only read it or use
  * raster order groups, and helpers that see its attachments as colours.
- * OT1: object threadgroups of one and two threads (isim_object_stage()). */
+ * OT1: object threadgroups of one and two threads (isim_object_stage()).
+ * BC: the barycentric codes of a version 2 linkage blob. */
 #define ISIM_RECIPE_ACCEPT                                                     \
    "ISR1 ISR2 01 03 10 11 12 13 14 15 20 21 30 31 32 38 39 L2 "                \
-   "FZ FW FD RC UL LD VA PO SW TA MCP TQ IH TC TR IB IBC OT1 TQ3"
+   "FZ FW FD RC UL LD VA PO SW TA MCP TQ IH TC TR IB IBC OT1 TQ3 BC"
 static const char isim_recipe_accept_text[] =
    "isim-accept " ISIM_RECIPE_ACCEPT " " ISIM_COMPUTE_ACCEPT;
 

@@ -93,7 +93,7 @@ struct agx_varyings_fs {
 
    /* Whether the barycentric coordinates are read. Linked, whether they are
     * read from the two words the clipper adds after W and Z: agx_fast_link()
-    * clears it where agx_chip_clipped_barycentrics() is false. */
+    * clears it where agx_chip_output_select_barycentrics() is false. */
    bool reads_barycentrics;
 
    /* Coefficient register bindings */

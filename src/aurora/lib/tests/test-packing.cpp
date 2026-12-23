@@ -355,6 +355,26 @@ TEST(Packing, LinkVaryingsBarycentric)
    }
 }
 
+/* Where the clipper carries the weights: a linked fragment keeps its two
+ * slots there and OUTPUT_SELECT bit 22 asks for them. */
+TEST(Packing, OutputSelectBarycentrics)
+{
+   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G13G));
+   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G15G));
+   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G16G));
+   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G17P));
+   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G17G));
+   EXPECT_TRUE(agx_chip_output_select_barycentrics(AGX_CHIP_G17S));
+   EXPECT_FALSE(agx_chip_output_select_barycentrics(AGX_CHIP_G18G));
+
+   struct AGX_OUTPUT_SELECT cfg = {};
+   cfg.varyings = true;
+   cfg.barycentric_coordinates = true;
+   struct agx_output_select_packed osel = {};
+   AGX_OUTPUT_SELECT_pack((uint32_t *)&osel, &cfg);
+   EXPECT_EQ(osel.opaque[0], 0x410000u);
+}
+
 /* Without agx_chip_clipped_barycentrics(): the rasterizer's barycentric
  * planes and explicit-vertex flat bindings. */
 TEST(Packing, LinkVaryingsBarycentricAndExplicitVertex)

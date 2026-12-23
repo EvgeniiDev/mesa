@@ -9,13 +9,17 @@
 
 #include "hk_shader.h"
 
+#define ISIM_MESH_LINK_BARY        0xfeu
+#define ISIM_MESH_LINK_BARY_LINEAR 0xfdu
+
 /* Version 2 link blob (mesh.py mesh_varyings()): version, flags (2 W, 8 Z),
  * UVS words, CF registers, binding count, then bindings in CF order after W
  * and Z as (physical slot or 0xFF for the rasterizer-generated primitive
  * coefficient, mode * 4 + width - 1). With the PPP mesh primitive address
  * that coefficient is the primitive's record word offset in its storage page
  * (agx_nir_gen1_mesh.c load_primitive_record()). The primitive address word
- * is an ordinary flat user word at its Apple UVS offset. */
+ * is an ordinary flat user word at its Apple UVS offset. Slots 0xFE and 0xFD
+ * are the barycentric weights of vertices 0 and 1, over w and linear. */
 static bool
 isim_mesh_link(struct hk_shader *s, bool fs, const uint8_t *blob, size_t size)
 {
@@ -23,16 +27,22 @@ isim_mesh_link(struct hk_shader *s, bool fs, const uint8_t *blob, size_t size)
       return false;
    const bool w = blob[1] & 2, z = blob[1] & 8;
    const unsigned words = blob[2], nr_cf = blob[3], count = blob[4];
-   if (count > 33 || size != 5 + 2 * count || words > 128 ||
+   if (count > 35 || size != 5 + 2 * count || words > 128 ||
        count + w + z > AGX_MAX_CF_BINDINGS)
       return false;
    const uint8_t *bindings = blob + 5;
    uint64_t seen = 0;
-   unsigned user = 0, slots = 0, primitive = 0;
+   unsigned user = 0, slots = 0, primitive = 0, bary[2] = {0};
    for (unsigned i = 0; i < count; ++i) {
       const unsigned slot = bindings[2 * i], spec = bindings[2 * i + 1];
       if (slot == 0xff) {
          if (spec != 4 || primitive++)
+            return false;
+         continue;
+      }
+      if (slot == ISIM_MESH_LINK_BARY || slot == ISIM_MESH_LINK_BARY_LINEAR) {
+         const bool linear = slot == ISIM_MESH_LINK_BARY_LINEAR;
+         if (spec != (linear ? 9 : 1) || bary[linear]++)
             return false;
          continue;
       }
@@ -44,7 +54,7 @@ isim_mesh_link(struct hk_shader *s, bool fs, const uint8_t *blob, size_t size)
       ++slots;
    }
    if (seen != BITFIELD64_MASK(slots) || words != 4 + user ||
-       nr_cf != w + z + primitive + user)
+       nr_cf != w + z + primitive + 2 * (bary[0] + bary[1]) + user)
       return false;
 
    if (fs) {
@@ -76,6 +86,18 @@ isim_mesh_link(struct hk_shader *s, bool fs, const uint8_t *blob, size_t size)
             base++;
             continue;
          }
+         if (bindings[2 * i] >= ISIM_MESH_LINK_BARY_LINEAR) {
+            const bool persp = bindings[2 * i] == ISIM_MESH_LINK_BARY;
+            cf->bindings[n++] = (struct agx_cf_binding){
+               .slot = persp ? AGX_BARYCENTRIC_PERSP_SLOT
+                             : AGX_BARYCENTRIC_LINEAR_SLOT,
+               .cf_base = base, .count = 2, .smooth = true,
+               .perspective = persp, .barycentric = 1,
+            };
+            cf->reads_barycentrics = true;
+            base += 2;
+            continue;
+         }
          const unsigned slot = VARYING_SLOT_VAR0 + bindings[2 * i];
          cf->bindings[n++] = (struct agx_cf_binding){
             .slot = slot, .cf_base = base, .count = width,
@@ -96,7 +118,7 @@ isim_mesh_link(struct hk_shader *s, bool fs, const uint8_t *blob, size_t size)
       *uvs = (struct agx_unlinked_uvs_layout){0};
       uvs->components[VARYING_SLOT_POS] = 4;
       for (unsigned i = 0; i < count; ++i) {
-         if (bindings[2 * i] == 0xff)
+         if (bindings[2 * i] >= ISIM_MESH_LINK_BARY_LINEAR)
             continue;
          const unsigned slot = VARYING_SLOT_VAR0 + bindings[2 * i];
          uvs->components[slot] = (bindings[2 * i + 1] & 3) + 1;

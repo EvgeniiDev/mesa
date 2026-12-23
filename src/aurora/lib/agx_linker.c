@@ -917,7 +917,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       }
 
       linked->cf.reads_barycentrics &=
-         agx_chip_clipped_barycentrics(dev->chip);
+         agx_chip_output_select_barycentrics(dev->chip);
 
       agx_pack(&linked->osel, OUTPUT_SELECT, cfg) {
          cfg.varyings = linked->cf.nr_bindings > 0;
