@@ -17175,9 +17175,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
-   if ((agx3b || m5) && !g18_scans) {
+   if (agx3b || m5) {
       bool affine_sel = false;
-      NIR_PASS(affine_sel, nir, agx_nir_opt_uniform_affine_bcsel);
+      /* The coefficients it selects are free only in a constant program, and
+       * G18G compiles without one. */
+      if (!g18_scans)
+         NIR_PASS(affine_sel, nir, agx_nir_opt_uniform_affine_bcsel);
       if (affine_sel) {
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_constant_folding);
