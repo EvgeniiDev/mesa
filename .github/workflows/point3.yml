@@ -6,8 +6,8 @@ on:
 permissions:
   contents: read
 env:
-  ALL: f0609ea53bd4abfa88ae3c3280889a129e486242
-  B: 828141887359d6f1843df036bb66bd895eb8d69b
+  ALL: 3f2b2da37648411ccb323004cffd6c3e00588308
+  B: d895294dc4d8d52c18a76835523cba58ce64b652
   WIP: f84f03801db342d39e6f7297b4ccba018be15cd4
 jobs:
   tests:
