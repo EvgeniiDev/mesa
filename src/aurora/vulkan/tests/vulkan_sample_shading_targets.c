@@ -35,6 +35,7 @@
 
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define SIZE          64
+#define LAYERS        3
 #define MAX_TARGETS   8
 
 enum {
@@ -66,6 +67,20 @@ enum {
    LAST_X = 1 << 16,
    LAST_XY = 1 << 17,
    LAST_XYZ = 1 << 18,
+   /* A buffer write ahead of the discard, and one behind it. */
+   WRITES = 1 << 19,
+   /* The colours, and so the depth, come from a loop. */
+   LOOP = 1 << 20,
+   LAYERED = 1 << 21,
+   EARLY_TESTS = 1 << 22,
+   MASK_OUTPUT = 1 << 23,
+   ALPHA_TO_COVERAGE = 1 << 24,
+   /* Behind the buffer writes. */
+   BARRIER = 1 << 25,
+   INTERLOCK = 1 << 26,
+   /* Colours of coordinates, with two components in the last two targets of
+    * eight. Its payloads and image coordinates compete for registers. */
+   COORDS = 1 << 27,
 };
 
 static const struct {
@@ -104,24 +119,68 @@ static const struct {
    {"last one x, blend, depth", LAST_X | BLEND | DEPTH},
    {"last one xy, blend, sample mask", LAST_XY | BLEND | SAMPLE_MASK},
    {"last one xyz, blend, sample mask", LAST_XYZ | BLEND | SAMPLE_MASK},
+   {"coordinates", COORDS},
+   /* Side effects, depth and loops in the shader, between the start of the
+    * program and its colours. */
+   {"writes", WRITES},
+   {"writes, discard", WRITES | KILL},
+   {"writes, depth", WRITES | DEPTH},
+   {"writes, sample mask output", WRITES | MASK_OUTPUT},
+   {"writes, early tests", WRITES | EARLY_TESTS},
+   {"writes, alpha to coverage", WRITES | ALPHA_TO_COVERAGE},
+   {"writes, barrier", WRITES | BARRIER},
+   {"interlock", INTERLOCK},
+   {"interlock, blend", INTERLOCK | BLEND},
+   {"discard, early tests", KILL | EARLY_TESTS},
+   {"writes, discard, blend, sample mask",
+    WRITES | KILL | BLEND | SAMPLE_MASK},
+   {"loop", LOOP},
+   {"loop, sample mask output", LOOP | MASK_OUTPUT},
+   {"loop, depth, layers", LOOP | DEPTH | LAYERED},
+   {"loop, writes, discard, depth, layers",
+    LOOP | WRITES | KILL | DEPTH | LAYERED},
+   {"writes, last one x", LAST_X | WRITES},
+   {"writes, discard, last one x", LAST_X | WRITES | KILL},
+   {"writes, depth, last one x", LAST_X | WRITES | DEPTH},
+   {"writes, sample mask output, last one x", LAST_X | WRITES | MASK_OUTPUT},
+   {"writes, barrier, last one x", LAST_X | WRITES | BARRIER},
+   {"interlock, last one x", LAST_X | INTERLOCK},
+   {"discard, early tests, last one x", LAST_X | KILL | EARLY_TESTS},
+   {"loop, depth, layers, last one x", LAST_X | LOOP | DEPTH | LAYERED},
 };
 
 static const struct {
    const char *name;
    VkFormat format;
+   /* The last two of eight targets, if not the same. */
+   VkFormat last;
+   VkImageUsageFlags usage;
 } formats[] = {
    {"RGBA32F", VK_FORMAT_R32G32B32A32_SFLOAT},
    {"RGBA16F", VK_FORMAT_R16G16B16A16_SFLOAT},
    {"RGBA8", VK_FORMAT_R8G8B8A8_UNORM},
+   /* Storage images are not compressed. The driver does not keep them in the
+    * tile, as it would compressed ones, but the first targets that fit. */
+   {"RGBA32F and RG32F", VK_FORMAT_R32G32B32A32_SFLOAT,
+    VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT},
 };
+
+static VkFormat
+target_format(unsigned f, uint32_t target)
+{
+   return formats[f].last != VK_FORMAT_UNDEFINED && target >= MAX_TARGETS - 2
+             ? formats[f].last
+             : formats[f].format;
+}
 
 static VkPhysicalDevice pdev;
 static VkDevice dev;
 static VkCommandPool pool;
 static VkPipelineLayout layout;
 static VkDescriptorSet set;
-static VkShaderModule vs, vs_cull, fs, fs_depth;
-static VkImageView depth_view;
+static VkShaderModule vs, vs_cull, vs_layered;
+static VkShaderModule fs, fs_depth, fs_early, fs_mask, fs_interlock;
+static VkImageView depth_view, layered_depth_view;
 static VkQueryPool queries;
 static VkSampleCountFlagBits samples;
 static PFN_vkCmdSetRasterizationSamplesEXT set_samples;
@@ -161,11 +220,10 @@ begin(void)
    return cb;
 }
 
-/* An image, and a view of each of its layers. */
 static void
 create_image(VkFormat format, VkSampleCountFlagBits count, uint32_t layers,
              VkImageUsageFlags usage, VkImageAspectFlags aspect,
-             VkImageView *views)
+             VkImageView *view)
 {
    VkImage image;
    CHECK(vkCreateImage(dev,
@@ -192,18 +250,43 @@ create_image(VkFormat format, VkSampleCountFlagBits count, uint32_t layers,
                           },
                           NULL, &mem));
    CHECK(vkBindImageMemory(dev, image, mem, 0));
-   for (uint32_t i = 0; i < layers; i++) {
-      CHECK(vkCreateImageView(
-         dev,
-         &(VkImageViewCreateInfo){
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .image = image,
-            .viewType = VK_IMAGE_VIEW_TYPE_2D,
-            .format = format,
-            .subresourceRange = {aspect, 0, 1, i, 1},
-         },
-         NULL, &views[i]));
-   }
+   CHECK(vkCreateImageView(
+      dev,
+      &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = image,
+         .viewType =
+            layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+         .format = format,
+         .subresourceRange = {aspect, 0, 1, 0, layers},
+      },
+      NULL, view));
+}
+
+/* Two words for each sample of a row of pixels. */
+static VkBuffer
+create_buffer(void)
+{
+   VkBuffer buffer;
+   CHECK(vkCreateBuffer(dev,
+                        &(VkBufferCreateInfo){
+                           .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                           .size = SIZE * 8 * 2 * sizeof(uint32_t),
+                           .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        },
+                        NULL, &buffer));
+   VkMemoryRequirements mr;
+   vkGetBufferMemoryRequirements(dev, buffer, &mr);
+   VkDeviceMemory mem;
+   CHECK(vkAllocateMemory(dev,
+                          &(VkMemoryAllocateInfo){
+                             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                             .allocationSize = mr.size,
+                             .memoryTypeIndex = memory_type(mr.memoryTypeBits),
+                          },
+                          NULL, &mem));
+   CHECK(vkBindBufferMemory(dev, buffer, mem, 0));
+   return buffer;
 }
 
 static VkShaderModule
@@ -254,6 +337,18 @@ create_device(void)
                      .sType =
                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
                      .extendedDynamicState3RasterizationSamples = VK_TRUE,
+                     .pNext =
+                        &(VkPhysicalDeviceVulkan12Features){
+                           .sType =
+                              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                           .shaderOutputLayer = VK_TRUE,
+                           .pNext =
+                              &(VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT){
+                                 .sType =
+                                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT,
+                                 .fragmentShaderSampleInterlock = VK_TRUE,
+                              },
+                        },
                   },
             },
          .pEnabledFeatures =
@@ -263,10 +358,12 @@ create_device(void)
                .logicOp = VK_TRUE,
                .pipelineStatisticsQuery = VK_TRUE,
                .shaderCullDistance = VK_TRUE,
+               .fragmentStoresAndAtomics = VK_TRUE,
             },
-         .enabledExtensionCount = 1,
+         .enabledExtensionCount = 2,
          .ppEnabledExtensionNames =
-            (const char *[]){VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME},
+            (const char *[]){VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
+                             VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME},
          .queueCreateInfoCount = 1,
          .pQueueCreateInfos =
             &(VkDeviceQueueCreateInfo){
@@ -294,12 +391,21 @@ create_objects(void)
       dev,
       &(VkDescriptorSetLayoutCreateInfo){
          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-         .bindingCount = 1,
+         .bindingCount = 2,
          .pBindings =
-            &(VkDescriptorSetLayoutBinding){
-               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-               .descriptorCount = 1,
-               .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+            (VkDescriptorSetLayoutBinding[]){
+               {
+                  .binding = 0,
+                  .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                  .descriptorCount = 1,
+                  .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+               },
+               {
+                  .binding = 1,
+                  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                  .descriptorCount = 1,
+                  .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+               },
             },
       },
       NULL, &set_layout));
@@ -321,10 +427,12 @@ create_objects(void)
       &(VkDescriptorPoolCreateInfo){
          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
          .maxSets = 1,
-         .poolSizeCount = 1,
+         .poolSizeCount = 2,
          .pPoolSizes =
-            &(VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                    1},
+            (VkDescriptorPoolSize[]){
+               {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+               {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+            },
       },
       NULL, &descriptors));
    CHECK(vkAllocateDescriptorSets(
@@ -348,29 +456,52 @@ create_objects(void)
    create_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, 1,
                 VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &view);
    vkUpdateDescriptorSets(
-      dev, 1,
-      &(VkWriteDescriptorSet){
-         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-         .dstSet = set,
-         .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-         .pImageInfo =
-            &(VkDescriptorImageInfo){sampler, view,
-                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      dev, 2,
+      (VkWriteDescriptorSet[]){
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set,
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo =
+               &(VkDescriptorImageInfo){
+                  sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set,
+            .dstBinding = 1,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo =
+               &(VkDescriptorBufferInfo){create_buffer(), 0, VK_WHOLE_SIZE},
+         },
       },
       0, NULL);
    create_image(VK_FORMAT_D32_SFLOAT, samples, 1,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                 VK_IMAGE_ASPECT_DEPTH_BIT, &depth_view);
+   create_image(VK_FORMAT_D32_SFLOAT, samples, LAYERS,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                VK_IMAGE_ASPECT_DEPTH_BIT, &layered_depth_view);
 
    vs = create_module(sample_shading_targets_vert,
                       sizeof(sample_shading_targets_vert));
    vs_cull = create_module(sample_shading_targets_cull_vert,
                            sizeof(sample_shading_targets_cull_vert));
+   vs_layered = create_module(sample_shading_targets_layered_vert,
+                              sizeof(sample_shading_targets_layered_vert));
    fs = create_module(sample_shading_targets_frag,
                       sizeof(sample_shading_targets_frag));
    fs_depth = create_module(sample_shading_targets_depth_frag,
                             sizeof(sample_shading_targets_depth_frag));
+   fs_early = create_module(sample_shading_targets_early_frag,
+                            sizeof(sample_shading_targets_early_frag));
+   fs_mask = create_module(sample_shading_targets_mask_frag,
+                           sizeof(sample_shading_targets_mask_frag));
+   fs_interlock = create_module(sample_shading_targets_interlock_frag,
+                                sizeof(sample_shading_targets_interlock_frag));
 
    CHECK(vkCreateQueryPool(
       dev,
@@ -385,14 +516,15 @@ create_objects(void)
 }
 
 static VkResult
-create_pipeline(VkFormat format, uint32_t targets, uint32_t flags,
+create_pipeline(unsigned f, uint32_t targets, uint32_t flags,
                 VkPipeline *pipeline)
 {
    VkFormat attachment_formats[MAX_TARGETS];
    VkPipelineColorBlendAttachmentState blend[MAX_TARGETS];
    for (uint32_t i = 0; i < targets; i++) {
       attachment_formats[i] =
-         i == 3 && (flags & UNBOUND) ? VK_FORMAT_UNDEFINED : format;
+         i == 3 && (flags & UNBOUND) ? VK_FORMAT_UNDEFINED
+                                     : target_format(f, i);
       blend[i] = (VkPipelineColorBlendAttachmentState){
          .blendEnable = (flags & BLEND) != 0,
          .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
@@ -416,6 +548,7 @@ create_pipeline(VkFormat format, uint32_t targets, uint32_t flags,
       uint32_t targets;
       VkBool32 kill, sampled, chain;
       uint32_t last_comps;
+      VkBool32 writes, loop, barrier, coords;
    } constants = {targets,
                   (flags & KILL) != 0,
                   (flags & SAMPLED) != 0,
@@ -423,12 +556,17 @@ create_pipeline(VkFormat format, uint32_t targets, uint32_t flags,
                   flags & LAST_X     ? 1
                   : flags & LAST_XY  ? 2
                   : flags & LAST_XYZ ? 3
-                                     : 4};
+                                     : 4,
+                  (flags & WRITES) != 0,
+                  (flags & LOOP) != 0,
+                  (flags & BARRIER) != 0,
+                  (flags & COORDS) != 0};
    const VkSpecializationInfo specialization = {
-      .mapEntryCount = 5,
+      .mapEntryCount = 9,
       .pMapEntries =
          (VkSpecializationMapEntry[]){
-            {0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}},
+            {0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4},
+            {5, 20, 4}, {6, 24, 4}, {7, 28, 4}, {8, 32, 4}},
       .dataSize = sizeof(constants),
       .pData = &constants,
    };
@@ -450,13 +588,19 @@ create_pipeline(VkFormat format, uint32_t targets, uint32_t flags,
                {
                   .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                   .stage = VK_SHADER_STAGE_VERTEX_BIT,
-                  .module = flags & CULL ? vs_cull : vs,
+                  .module = flags & CULL      ? vs_cull
+                            : flags & LAYERED ? vs_layered
+                                              : vs,
                   .pName = "main",
                },
                {
                   .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                   .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                  .module = flags & DEPTH ? fs_depth : fs,
+                  .module = flags & DEPTH         ? fs_depth
+                            : flags & EARLY_TESTS ? fs_early
+                            : flags & MASK_OUTPUT ? fs_mask
+                            : flags & INTERLOCK   ? fs_interlock
+                                                  : fs,
                   .pName = "main",
                   .pSpecializationInfo = &specialization,
                },
@@ -495,6 +639,7 @@ create_pipeline(VkFormat format, uint32_t targets, uint32_t flags,
                .sampleShadingEnable = VK_TRUE,
                .minSampleShading = 1,
                .pSampleMask = flags & SAMPLE_MASK ? &(VkSampleMask){0x5} : NULL,
+               .alphaToCoverageEnable = (flags & ALPHA_TO_COVERAGE) != 0,
             },
          .pDepthStencilState =
             &(VkPipelineDepthStencilStateCreateInfo){
@@ -551,14 +696,15 @@ draw(VkPipeline pipeline, const VkImageView *views, uint32_t targets,
       cb, &(VkRenderingInfo){
              .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
              .renderArea = {{0, 0}, {SIZE, SIZE}},
-             .layerCount = 1,
+             .layerCount = flags & LAYERED ? LAYERS : 1,
              .colorAttachmentCount = flags & NO_TARGETS ? 0 : targets,
              .pColorAttachments = attachments,
              .pDepthAttachment =
                 flags & DEPTH
                    ? &(VkRenderingAttachmentInfo){
                         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                        .imageView = depth_view,
+                        .imageView =
+                           flags & LAYERED ? layered_depth_view : depth_view,
                         .imageLayout =
                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
@@ -574,7 +720,7 @@ draw(VkPipeline pipeline, const VkImageView *views, uint32_t targets,
                            &set, 0, NULL);
    vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16,
                       (float[]){0.5, 0.25, 2, 1});
-   vkCmdDraw(cb, 3, 1, 0, 0);
+   vkCmdDraw(cb, 3, flags & LAYERED ? LAYERS : 1, 0, 0);
    vkCmdEndRendering(cb);
    if (flags & STATISTICS)
       vkCmdEndQuery(cb, queries, 0);
@@ -596,32 +742,45 @@ main(int argc, char **argv)
 
    unsigned failed = 0, passed = 0;
    for (unsigned f = 0; f < ARRAY_SIZE(formats); f++) {
-      VkImageFormatProperties props;
-      CHECK(vkGetPhysicalDeviceImageFormatProperties(
-         pdev, formats[f].format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &props));
-      if (!(props.sampleCounts & samples)) {
-         fprintf(stderr, "no %s targets with %u samples\n", formats[f].name,
-                 samples);
-         return 2;
-      }
-      VkFormatProperties format_props;
-      vkGetPhysicalDeviceFormatProperties(pdev, formats[f].format,
-                                          &format_props);
-      const bool blendable = format_props.optimalTilingFeatures &
-                             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+      const VkImageUsageFlags usage =
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | formats[f].usage;
+      const bool mixed = formats[f].last != VK_FORMAT_UNDEFINED;
+      VkImageView views[MAX_TARGETS], layered_views[MAX_TARGETS];
+      bool blendable = true;
 
-      VkImageView views[MAX_TARGETS];
-      create_image(formats[f].format, samples, MAX_TARGETS,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                   VK_IMAGE_ASPECT_COLOR_BIT, views);
+      for (uint32_t t = 0; t < MAX_TARGETS; t++) {
+         const VkFormat format = target_format(f, t);
+         VkImageFormatProperties props;
+         CHECK(vkGetPhysicalDeviceImageFormatProperties(
+            pdev, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0,
+            &props));
+         if (!(props.sampleCounts & samples)) {
+            fprintf(stderr, "no %s targets with %u samples\n",
+                    formats[f].name, samples);
+            return 2;
+         }
+         VkFormatProperties format_props;
+         vkGetPhysicalDeviceFormatProperties(pdev, format, &format_props);
+         blendable &= (format_props.optimalTilingFeatures &
+                       VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+
+         create_image(format, samples, 1, usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                      &views[t]);
+         create_image(format, samples, LAYERS, usage,
+                      VK_IMAGE_ASPECT_COLOR_BIT, &layered_views[t]);
+      }
 
       for (uint32_t targets = 5; targets <= MAX_TARGETS; targets++) {
          for (unsigned v = 0; v < ARRAY_SIZE(variants); v++) {
             const uint32_t flags = variants[v].flags;
             if (((flags & (BLEND | CONSTANTS)) && !blendable) ||
-                /* Smaller targets than RGBA32F need all variants only once. */
-                ((flags & ~DYNAMIC_COUNT) && targets != MAX_TARGETS && f > 0))
+                /* Smaller targets than RGBA32F need the other variants only
+                 * once. Side effects, early tests and loops compile
+                 * differently if all targets fit in the tile. */
+                ((flags & ~DYNAMIC_COUNT) &&
+                 !(flags & (WRITES | INTERLOCK | EARLY_TESTS | LOOP)) &&
+                 targets != MAX_TARGETS && f > 0) ||
+                (mixed && targets != MAX_TARGETS))
                continue;
 
             char name[96];
@@ -635,10 +794,11 @@ main(int argc, char **argv)
             VkPipeline pipeline = VK_NULL_HANDLE;
             const char *call = "vkCreateGraphicsPipelines";
             VkResult result =
-               create_pipeline(formats[f].format, targets, flags, &pipeline);
+               create_pipeline(f, targets, flags, &pipeline);
             if (result == VK_SUCCESS) {
                call = "vkEndCommandBuffer";
-               result = draw(pipeline, views, targets, flags);
+               result = draw(pipeline, flags & LAYERED ? layered_views : views,
+                             targets, flags);
             }
             if (result == VK_SUCCESS) {
                passed++;

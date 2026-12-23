@@ -216,18 +216,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   # the registers between it and its epilog has only one program: every draw
   # must get it.
   # G18G has no scratch memory for multisampled draws, so it cannot take all.
-  foreach row : [
-    ['g15s', ['4']], ['g16g', ['4']], ['g17p', ['4']], ['g17s', ['4']],
-    ['g17s', ['8']], ['g18g', ['4', '8 RGBA32F targets, last one']],
+  sample_shading_targets = [
+    ['g18g', '4', '8 RGBA32F targets, last one'],
   ]
+  foreach row : [
+    ['g15s', '4'], ['g16g', '4'], ['g17p', '4'], ['g17s', '4'], ['g17s', '8'],
+  ]
+    foreach format : ['RGBA32F', 'RGBA16F', 'RGBA8', 'RGBA32F and RG32F']
+      sample_shading_targets += [row + [format + ' targets']]
+    endforeach
+  endforeach
+  foreach row : sample_shading_targets
     test(
-      'hk-' + row[0] + '-sample-shading-targets-' + row[1][0] + 'x',
+      'hk-@0@-sample-shading-@1@x-@2@'.format(
+        row[0], row[1], row[2].replace(',', '').replace(' ', '-')),
       prog_python,
       args : [
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         vulkan_sample_shading_targets,
-      ] + row[1],
+        row[1],
+        row[2],
+      ],
       env : [
         'ASAHI_SHIM_CHIP=' + row[0],
         'MESA_SHADER_CACHE_DISABLE=true',
@@ -235,7 +245,7 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       ],
       depends : [_dev_icd, libvulkan_aurora],
       suite : ['asahi'],
-      timeout : 120,
+      timeout : 300,
     )
   endforeach
 

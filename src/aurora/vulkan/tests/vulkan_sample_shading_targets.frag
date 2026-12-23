@@ -1,4 +1,8 @@
 #version 450
+#ifdef INTERLOCK
+#extension GL_ARB_fragment_shader_interlock : require
+layout(sample_interlock_ordered) in;
+#endif
 /* Up to eight targets with a colour of their own for every sample. Only target
  * 3 reads the second varying and the texture. */
 layout(constant_id = 0) const int TARGETS = 8;
@@ -6,8 +10,16 @@ layout(constant_id = 1) const bool KILL = false;
 layout(constant_id = 2) const bool SAMPLED = false;
 layout(constant_id = 3) const bool CHAIN = false;
 layout(constant_id = 4) const int LAST_COMPS = 4;
+layout(constant_id = 5) const bool WRITES = false;
+layout(constant_id = 6) const bool LOOP = false;
+layout(constant_id = 7) const bool BARRIER = false;
+layout(constant_id = 8) const bool COORDS = false;
+#ifdef EARLY
+layout(early_fragment_tests) in;
+#endif
 layout(push_constant) uniform Push { vec4 scale; } push;
 layout(set = 0, binding = 0) uniform sampler2D image;
+layout(set = 0, binding = 1) buffer Seen { uint seen[]; };
 layout(location = 0) in vec4 a;
 layout(location = 1) in vec2 b;
 layout(location = 0) out vec4 o0;
@@ -32,6 +44,15 @@ layout(location = 7) out vec4 o7;
          o##n.x = (value).x;                                                   \
    }
 
+/* Colours that share most of their components. */
+#define COMMON(n)                                                              \
+   if (TARGETS > n)                                                            \
+      o##n = vec4(float(gl_SampleID), vec2(px), float(n));
+#define TWO(n)                                                                 \
+   if (TARGETS > n)                                                            \
+      o##n.xy = vec2(float(gl_SampleID + 8 * n + 128 * px.x + 8192 * px.y),    \
+                     float(px.y) + 0.25 * float(gl_SampleID));
+
 /* Not worth computing twice, so it stays in registers or is spilled. */
 vec4 next(vec4 x)
 {
@@ -43,8 +64,24 @@ vec4 next(vec4 x)
 void main()
 {
    vec4 v = a * push.scale + float(gl_SampleID);
+   int slot = 2 * (4 * int(gl_FragCoord.x) + gl_SampleID);
+   if (LOOP) {
+      for (int i = 0; i < int(a.x * 8.0); i++)
+         v = fract(v * 1.5 + 0.1);
+   }
+   if (WRITES)
+      seen[slot] = 1;
    if (KILL && (int(gl_FragCoord.x) + gl_SampleID) % 3 == 0)
       discard;
+   if (WRITES)
+      seen[slot + 1] = 1;
+#ifdef INTERLOCK
+   beginInvocationInterlockARB();
+   seen[slot]++;
+   endInvocationInterlockARB();
+#endif
+   if (BARRIER)
+      memoryBarrierBuffer();
    OUT(0, v)
    OUT(1, v.yzwx)
    OUT(2, v * v)
@@ -77,7 +114,21 @@ void main()
       if (TARGETS > 7)
          o7 += last;
    }
+   if (COORDS) {
+      ivec2 px = ivec2(gl_FragCoord.xy);
+      COMMON(0)
+      COMMON(1)
+      COMMON(2)
+      COMMON(3)
+      COMMON(4)
+      COMMON(5)
+      TWO(6)
+      TWO(7)
+   }
 #ifdef DEPTH
    gl_FragDepth = v.x * 0.125;
+#endif
+#ifdef MASK
+   gl_SampleMask[0] = int(b.x * 16.0);
 #endif
 }
