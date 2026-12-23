@@ -30,6 +30,8 @@ jobs:
             echo "fault $1 rc=$r (1 expected): $(tail -1 out/$1.txt); wrong pictures: $(grep -c 'picture WRONG' out/$1.txt) ($3 expected)"; }
           timeout 400 ./layertime 5 > out/right.txt 2>&1; echo "right rc=$?"; cat out/right.txt
           VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation timeout 400 ./layertime 1 > out/validation.txt 2>&1; echo "validation rc=$?; messages: $(grep -ciE 'VUID|Validation (Error|Warning)' out/validation.txt)"; grep -iE 'VUID|Validation' out/validation.txt | sort -u | cut -c1-600 | head -12
+          sed '0,/VK_IMAGE_USAGE_TRANSFER_SRC_BIT |/s///' probe/layertime.c > faults/usage.c; cmp -s probe/layertime.c faults/usage.c && echo "usage: NOTHING CHANGED"; gcc $F -Iprobe -o faults/usage faults/usage.c -lvulkan
+          VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation timeout 400 faults/usage 1 > out/validation-usage.txt 2>&1; echo "validation of a forbidden use rc=$?; messages: $(grep -ciE 'VUID|Validation (Error|Warning)' out/validation-usage.txt) (some expected)"; grep -oE 'VUID-[A-Za-z0-9-]+' out/validation-usage.txt | sort | uniq -c | head -5
           fault depth_loaded 's/VK_ATTACHMENT_LOAD_OP_CLEAR/VK_ATTACHMENT_LOAD_OP_LOAD/' 12
           fault color_cleared '0,/VK_ATTACHMENT_LOAD_OP_LOAD/s//VK_ATTACHMENT_LOAD_OP_CLEAR/' 12
           fault every_layer 's/s->drawn, 0, 0)/s->layers, 0, 0)/' 6
