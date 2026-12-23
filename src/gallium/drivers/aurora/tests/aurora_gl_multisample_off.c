@@ -504,23 +504,25 @@ same(const uint8_t a[4], const uint8_t b[4])
    return true;
 }
 
-/* Whether the color is that of a pixel next to this one, and all of those are
- * covered. So this is where the triangles cross, and not at their edges. */
+/* Whether a sample shows what a pixel next to it does, and neither the sample
+ * nor its own pixel is empty. So this is where the triangles cross, and not at
+ * their edges. The crossing ends at an edge, so a pixel next to it may be
+ * empty. */
 static bool
 at_crossing(picture want, unsigned x, unsigned y, const uint8_t color[4])
 {
    static const uint8_t empty[4] = {0, 0, 0, 255};
-   bool found = false;
    if (!x || !y || x == SIZE - 1 || y == SIZE - 1)
+      return false;
+   if (same(want[y][x], empty) || same(color, empty))
       return false;
    for (unsigned j = y - 1; j <= y + 1; ++j) {
       for (unsigned i = x - 1; i <= x + 1; ++i) {
-         if (!memcmp(want[j][i], empty, 4))
-            return false;
-         found |= same(want[j][i], color);
+         if (same(want[j][i], color))
+            return true;
       }
    }
-   return found;
+   return false;
 }
 
 static void
