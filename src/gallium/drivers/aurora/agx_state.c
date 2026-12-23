@@ -16262,6 +16262,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                      : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
+      .point_coord_from_bottom =
+         agx_point_object_type(ctx->rast) == AGX_OBJECT_TYPE_POINT_SPRITE_UV10,
       .line_width = batch->reduced_prim == MESA_PRIM_LINES ? rast->line_width : 0,
       .vertex_varying_components = vs->uvs.user_size,
       .fragment_varying_components =
@@ -17507,6 +17509,8 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
                         : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
+      .point_coord_from_bottom =
+         agx_point_object_type(ctx->rast) == AGX_OBJECT_TYPE_POINT_SPRITE_UV10,
       .vertex_varying_components = vs->uvs.user_size,
       .fragment_varying_components = color_varying ? vs->uvs.user_size : 0,
       .interpolation = !color_varying || color->perspective

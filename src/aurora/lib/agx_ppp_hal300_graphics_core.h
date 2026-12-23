@@ -71,6 +71,9 @@ struct agx_ppp_hal300_graphics_fields {
       AGX_PPP_HAL300_POINTS = 1,
       AGX_PPP_HAL300_LINES = 2,
    } object_type;
+   /* For points: y of the point coordinate grows from the bottom to the top of
+    * the image, not from the top down. */
+   bool point_coord_from_bottom;
 
    /* G18G's J873 "lines" render (sessions 20260925-a/b) against its colour
     * render in the same session moves exactly the words points move, except

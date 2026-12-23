@@ -61,6 +61,17 @@ agx_ppp_hal300_counts_32(const struct agx_ppp_hal300_graphics_fields *fields)
 }
 
 /* The j873 G18G packer, unchanged; chip is AGX_CHIP_G18G. */
+/* The object type field of FRAGMENT_FACE_2. Points have two, for the direction
+ * of the point coordinate: 4 counts y from the top, 2 from the bottom. */
+static uint32_t
+agx_ppp_hal300_object_type(const struct agx_ppp_hal300_graphics_fields *fields)
+{
+   if (fields->object_type == AGX_PPP_HAL300_POINTS)
+      return fields->point_coord_from_bottom ? 0x20000000 : 0x40000000;
+
+   return fields->object_type == AGX_PPP_HAL300_LINES ? 0x10000000 : 0;
+}
+
 static bool
 agx_ppp_hal300_graphics_core_pack_g18g(
    enum agx_chip chip, const struct agx_ppp_hal300_graphics_fields *fields,
@@ -209,7 +220,7 @@ agx_ppp_hal300_graphics_core_pack_g18g(
     * these bits. See fragment_writes_depth in the header. */
    const uint32_t early_test =
       (fields->fragment_writes_depth ? 0x07200000 : 0x07e00000) |
-      (points ? 0x40000000 : 0) | (lines ? 0x10000000 : 0);
+      agx_ppp_hal300_object_type(fields);
 
    struct agx_vdm_state_vertex_pipeline_pair program;
    if (!agx_vdm_state_vertex_pipeline_pair_pack(
@@ -438,7 +449,7 @@ agx_ppp_hal300_graphics_core_pack(
    const uint32_t early_test =
       0x07200000 |
       ((fields->rasterizer_discard ? 3 : fields->fragment_depth_mode) << 22) |
-      (points ? 0x40000000 : 0) | (lines ? 0x10000000 : 0);
+      agx_ppp_hal300_object_type(fields);
 
    struct agx_vdm_state_vertex_pipeline_pair program;
 

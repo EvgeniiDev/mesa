@@ -5,7 +5,8 @@
 /* gl_PointCoord, and the texture coordinates that it replaces in point sprites,
  * come from the rasterizer. No vertex shader writes them. Draw with fragment
  * shaders that read them alone and with other inputs. Check that the driver
- * sends the draws, and where each input comes from. */
+ * sends the draws, where each input comes from, and that y of the point
+ * coordinate grows in the direction that the state asks for. */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +19,8 @@
 #include "util/driconf.h"
 #include "util/u_inlines.h"
 #include "util/xmlconfig.h"
+#include "aurora/lib/agx_vdm_ppp_state_core.h"
+#include "aurora/lib/agx_vdm_state_update_core.h"
 #include "agx_public.h"
 #include "agx_state.h"
 
@@ -35,15 +38,16 @@
 #define COLOR VARYING_BIT_VAR(0)
 
 /* reads: the inputs of the fragment shader. mode: how COLOR interpolates.
- * replace: whether point sprites replace TEX0. */
+ * replace: whether point sprites replace TEX0. from_bottom: where y is 0. */
 static const struct {
    const char *name;
    enum mesa_prim prim;
    uint64_t writes, reads;
    enum glsl_interp_mode mode;
-   bool reads_z, replace;
+   bool reads_z, replace, from_bottom;
 } cases[] = {
    {"alone", MESA_PRIM_POINTS, 0, PNTC},
+   {"from the bottom", MESA_PRIM_POINTS, 0, PNTC, .from_bottom = true},
    {"beside an unread output", MESA_PRIM_POINTS, COLOR, PNTC},
    {"and depth", MESA_PRIM_POINTS, 0, PNTC, .reads_z = true},
    {"and a smooth input", MESA_PRIM_POINTS, COLOR, PNTC | COLOR,
@@ -60,6 +64,8 @@ static const struct {
    {"in a sprite", MESA_PRIM_POINTS, 0, TEX0, .replace = true},
    {"in a sprite with a color", MESA_PRIM_POINTS, COLOR, TEX0 | COLOR,
     INTERP_MODE_SMOOTH, .replace = true},
+   {"in a sprite from the bottom", MESA_PRIM_POINTS, COLOR, TEX0 | COLOR,
+    INTERP_MODE_SMOOTH, .replace = true, .from_bottom = true},
    {"in place of a written coordinate", MESA_PRIM_POINTS, TEX0 | COLOR,
     TEX0 | COLOR, INTERP_MODE_SMOOTH, .replace = true},
    {"not in a triangle's texture", MESA_PRIM_TRIANGLES, TEX0 | COLOR,
@@ -128,19 +134,49 @@ build_fs(unsigned c)
    return b.shader;
 }
 
-/* The table that links the draw's inputs, for the hardware */
-static const struct agx_cf_binding_packed *
-linked_bindings(struct agx_batch *batch)
+static const void *
+pool_data(const struct agx_pool *pool, uint64_t address)
 {
-   util_dynarray_foreach(&batch->pipeline_pool.bos, struct agx_bo *, bo) {
+   util_dynarray_foreach(&pool->bos, struct agx_bo *, bo) {
       const uint64_t start = (*bo)->va->addr;
-      if (batch->varyings >= start && batch->varyings < start + (*bo)->size) {
-         return (void *)((uint8_t *)agx_bo_map(*bo) +
-                         (batch->varyings - start) +
-                         AGX_CF_BINDING_HEADER_LENGTH);
-      }
+      if (address >= start && address < start + (*bo)->size)
+         return (uint8_t *)agx_bo_map(*bo) + (address - start);
    }
    return NULL;
+}
+
+/* The object type in the last record of the fragment faces since "from", or
+ * ~0. Only for M5 and M6, which have a record of its own for them. */
+static unsigned
+object_type(struct agx_batch *batch, const uint8_t *from)
+{
+   const enum agx_chip chip = agx_device(batch->ctx->base.screen)->chip;
+   const uint8_t *end = batch->vdm.current;
+   unsigned type = ~0;
+
+   while (from + AGX_VDM_STATE_UPDATE_LENGTH <= end &&
+          *(const uint32_t *)from != AGX_VDM_STATE_UPDATE_HEADER)
+      from += 4;
+   from += AGX_VDM_STATE_UPDATE_LENGTH;
+
+   for (; from + AGX_VDM_PPP_STATE_CORE_LENGTH <= end;
+        from += AGX_VDM_PPP_STATE_CORE_LENGTH) {
+      uint64_t address;
+      uint32_t words;
+      if (!agx_vdm_ppp_state_core_unpack(chip, from,
+                                         AGX_VDM_PPP_STATE_CORE_LENGTH,
+                                         &address, &words))
+         break;
+
+      const uint32_t *record =
+         pool_data(&batch->pool, AGX_M5_DRIVER_BASE + address);
+      CHECK(record);
+      if (record[0] == 0x02000062) {
+         CHECK(words == 5 && record[2] >> 28 == record[3] >> 28);
+         type = record[2] >> 28;
+      }
+   }
+   return type;
 }
 
 static bool
@@ -159,6 +195,9 @@ draw(struct pipe_context *pctx, unsigned c)
                .depth_clip_far = true,
                .point_quad_rasterization = true,
                .sprite_coord_enable = cases[c].replace,
+               .sprite_coord_mode = cases[c].from_bottom
+                                       ? PIPE_SPRITE_COORD_LOWER_LEFT
+                                       : PIPE_SPRITE_COORD_UPPER_LEFT,
                .point_size = 4,
                .line_width = 1,
             });
@@ -167,22 +206,26 @@ draw(struct pipe_context *pctx, unsigned c)
    pctx->bind_fs_state(pctx, fs);
    pctx->bind_rasterizer_state(pctx, rs);
 
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   const uint8_t *start = batch->vdm.current;
    const struct pipe_draw_info info = {.mode = cases[c].prim,
                                        .instance_count = 1};
    const struct pipe_draw_start_count_bias range = {.count = 3};
    pctx->draw_vbo(pctx, &info, 0, NULL, &range, 1);
+   CHECK(ctx->batch == batch);
 
-   struct agx_context *ctx = agx_context(pctx);
-   struct agx_batch *batch = agx_get_batch(ctx);
    bool ok = batch->draws && !batch->draws_refused && !batch->native_rejected;
    if (!ok)
       printf("not drawn: %s\n", cases[c].name);
 
    if (ok) {
-      const struct agx_cf_binding_packed *linked = linked_bindings(batch);
+      const uint8_t *table = pool_data(&batch->pipeline_pool, batch->varyings);
       const struct agx_varyings_fs *cf = &ctx->linked.fs->cf;
       uint64_t seen = 0;
-      CHECK(linked);
+      CHECK(table);
+      const struct agx_cf_binding_packed *linked =
+         (const void *)(table + AGX_CF_BINDING_HEADER_LENGTH);
       for (unsigned i = 0; i < cf->nr_bindings; ++i) {
          const gl_varying_slot slot = cf->bindings[i].slot;
          if (slot == VARYING_SLOT_POS)
@@ -202,6 +245,18 @@ draw(struct pipe_context *pctx, unsigned c)
          seen |= BITFIELD64_BIT(slot);
       }
       CHECK(seen == cases[c].reads);
+
+      const unsigned want =
+         cases[c].prim != MESA_PRIM_POINTS ? AGX_OBJECT_TYPE_TRIANGLE
+         : cases[c].from_bottom            ? AGX_OBJECT_TYPE_POINT_SPRITE_UV10
+                                           : AGX_OBJECT_TYPE_POINT_SPRITE_UV01;
+      if (agx_chip_hal300_path(agx_device(pctx->screen)->chip)) {
+         const unsigned type = object_type(batch, start);
+         if (type != want) {
+            printf("object type %u, not %u: %s\n", type, want, cases[c].name);
+            ok = false;
+         }
+      }
    }
 
    pctx->flush(pctx, NULL, 0);
