@@ -17,7 +17,7 @@ jobs:
         with: {ref: '5c3e8bc2f18e939d5667db075a4c82310d02615b', fetch-depth: 1, persist-credentials: false, path: mesa}
       - uses: actions/checkout@v4
         with: {repository: omacom/omarchy-pkgs, ref: '8f6b9c51f042e97375c05f72d4d85f30e46536e9', fetch-depth: 1, persist-credentials: false, path: recipes}
-      - name: Build the package and run the recipe's tests
+      - name: Build the package
         run: |
           set -euo pipefail
           df -h . ; nproc
@@ -46,7 +46,6 @@ jobs:
           cd /w
           su b -c 'export MAKEPKG_CONF=/tmp/makepkg-aarch64.conf OMARCHY_BUILD_JOBS=$(nproc); makepkg -d --noconfirm --skippgpcheck'
           cp /w/*.pkg.tar.* /out/
-          su b -c 'bash /w/test.sh'
           S
           docker run --rm --user 0 --entrypoint bash -v "$PWD/mesa:/mesa:ro" -v "$PWD/w:/w" -v "$PWD/out:/out" \
             -v "$PWD/run.sh:/run.sh:ro" "$IMAGE" /run.sh
@@ -54,3 +53,9 @@ jobs:
           tar -cf mesa-aurora-fex-guest.tar -C out .
       - uses: actions/upload-artifact@v4
         with: {name: omarchy-mesa-aurora-fex-guest, path: mesa-aurora-fex-guest.tar, retention-days: 7, compression-level: 0}
+      - name: Run the recipe's tests in the repo layout
+        run: |
+          set -euo pipefail
+          d=recipes/pkgbuilds/mesa-aurora-fex-guest
+          sudo cp w/PKGBUILD w/check-fex-guest-payload.py w/README.md $d/; sudo cp w/tests/*.py $d/tests/; sudo chown -R "$USER" recipes
+          bash $d/test.sh
