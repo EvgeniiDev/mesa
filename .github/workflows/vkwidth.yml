@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 0e877a494a8174acf653e879f250db0cef8bcbeb, fetch-depth: 2, persist-credentials: false }
+        with: { ref: 04439b0d915018025421f4dee12a8e2b31329a54, fetch-depth: 2, persist-credentials: false }
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache
@@ -33,4 +33,7 @@ jobs:
           t "whole change" 'line-width|viewport-edge'
           git show HEAD~1:src/aurora/vulkan/hk_cmd_draw.c > src/aurora/vulkan/hk_cmd_draw.c
           t "without the change in the driver" line-width
-# again: 1798061849
+          git checkout -q HEAD -- src/aurora/vulkan/hk_cmd_draw.c
+          git show HEAD~1:src/aurora/lib/agx_ppp_hal300_graphics_core.c > src/aurora/lib/agx_ppp_hal300_graphics_core.c
+          t "the packer takes a width only for lines" line-width
+# again: 1798070001
