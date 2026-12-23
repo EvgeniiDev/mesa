@@ -66,9 +66,11 @@ static unsigned failed, tails;
 
 static const VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
 
-static const VkViewport fits = {0, 0, SIZE, SIZE, 0, 1};
-/* Only x differs, so that nothing else makes the driver build all its state. */
-static const VkViewport reaches_out = {-20000, 0, 24000, SIZE, 0, 1};
+/* Only x differs, so that nothing else makes the driver build all its state.
+ * They cover half of the target, because it switches the scissor off for one
+ * that covers all of it, which is such a change. */
+static const VkViewport fits = {0, 0, SIZE, SIZE / 2, 0, 1};
+static const VkViewport reaches_out = {-20000, 0, 24000, SIZE / 2, 0, 1};
 
 static VkPipeline
 create_pipeline(const uint32_t *vert, size_t vert_size)
@@ -164,7 +166,8 @@ bind(VkPipeline pipeline)
    return hk_cmd_buffer_from_handle(cmd)->state.gfx.shaders[MESA_SHADER_VERTEX];
 }
 
-/* Whether the viewports of the last complete state have this scale. */
+/* Whether the viewport of the last complete state has this scale. In y it is
+ * SIZE / 4 for all of them, so another value is the one in x. */
 static bool
 tail_has_scale(const struct hk_graphics_state *gfx, float scale)
 {
