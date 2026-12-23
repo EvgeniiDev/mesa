@@ -19467,6 +19467,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              I->op == AGX_OPCODE_SIGNAL_PIX) {
             /* The first colour wait opens the interlock's bracket. Later
              * waits find the classes held, and releases wait for STOP. */
+            /* Probe only: today's reload background without its two colour
+             * waits, which leaves the order of a reload before #1210. */
+            if (enc == AGX_ISA_ENCODING_AGX3B && I->writeout == 12 &&
+                ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
+                ctx->key->fs.ignore_tib_dependencies &&
+                getenv("AURORA_PROBE_LOAD_BARE")) {
+               if (!agx3_retire_slots_noop(emission, enc, wait))
+                  AGX3_REFUSE(I);
+               continue;
+            }
             if (interlock_bracket && I->writeout != 1) {
                uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len = 0;
                if (!g17p_colour_open) {

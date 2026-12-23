@@ -34,7 +34,7 @@ jobs:
           git rev-parse HEAD > out/COMMIT; ls -la out; ccache -s | head -5
           S=$(find $PWD/build -name 'libasahi_noop_drm_shim.so' | head -1); J=$(find $PWD/build -name 'aurora_devenv_icd*.json' | head -1); T=$PWD/out/vulkan-msaa-mrt
           mkdir dump; bash .github/probe/dump.sh new "$S" "$J" "$T" "$PWD/dump"
-          mkdir dump/swap; AURORA_PROBE_CLEAR_HOLD=1 AURORA_PROBE_LOAD_NO_HOLD=1 bash .github/probe/dump.sh swap "$S" "$J" "$T" "$PWD/dump/swap"
+          mkdir dump/swap; AURORA_PROBE_CLEAR_HOLD=1 AURORA_PROBE_LOAD_BARE=1 bash .github/probe/dump.sh swap "$S" "$J" "$T" "$PWD/dump/swap"
       - uses: actions/upload-artifact@v4
         with: {name: driver, path: out, retention-days: 7}
       - uses: actions/upload-artifact@v4
