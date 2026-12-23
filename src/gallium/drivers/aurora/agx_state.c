@@ -6553,6 +6553,15 @@ rast_prim(enum mesa_prim mode, unsigned fill_mode)
    return mode;
 }
 
+/* Whether the draw makes lines, or triangles of which only the edges are drawn
+ * (GL_LINE). Both take the line width. */
+static bool
+agx_draws_lines(const struct agx_batch *batch)
+{
+   return rast_prim(batch->reduced_prim, batch->ctx->rast->base.fill_front) ==
+          MESA_PRIM_LINES;
+}
+
 static bool
 lower_fs_prolog_abi(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
 {
@@ -16023,9 +16032,6 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                       batch->tilebuffer_layout.nr_samples != 2 &&
                       batch->tilebuffer_layout.nr_samples != 4,
                    "multisampled");
-   M5_DRAW_OUTSIDE(rast->base.fill_front != PIPE_POLYGON_MODE_FILL ||
-                      rast->base.fill_back != PIPE_POLYGON_MODE_FILL,
-                   "polygon fill mode");
    M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
    M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
                    "depth clip disabled");
@@ -16238,7 +16244,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                      : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
-      .line_width = batch->reduced_prim == MESA_PRIM_LINES ? rast->line_width : 0,
+      .polygon_mode = rast->polygon_mode,
+      .line_width = agx_draws_lines(batch) ? rast->line_width : 0,
       .vertex_varying_components = vs->uvs.user_size,
       .fragment_varying_components =
          !color_varying ? 0
@@ -17296,9 +17303,6 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    /* Grounded on G18G only: the VDM variant and the cull-2 word below. */
    M5_DRAW_OUTSIDE(rast->base.rasterizer_discard && !agx_chip_is_agx3d(dev->chip),
                    "rasterizer discard");
-   M5_DRAW_OUTSIDE(rast->base.fill_front != PIPE_POLYGON_MODE_FILL ||
-                      rast->base.fill_back != PIPE_POLYGON_MODE_FILL,
-                   "polygon fill mode");
    M5_DRAW_OUTSIDE(!no_bias && !agx_chip_is_agx3d(dev->chip), "depth bias");
    M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
    M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
@@ -17475,8 +17479,8 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .cull_mode = rast->base.cull_face,
       .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,
-      .line_width_valid = agx_chip_is_agx3d(dev->chip) &&
-                          batch->reduced_prim == MESA_PRIM_LINES,
+      .polygon_mode = rast->polygon_mode,
+      .line_width_valid = agx_chip_is_agx3d(dev->chip) && agx_draws_lines(batch),
       .line_width = rast->line_width,
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
                         ? agx_hal300_point_object_type(rast)
