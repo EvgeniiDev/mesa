@@ -945,7 +945,7 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
-  foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g17p', 't6041']
+  foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g17p', 't6041', 'g17s', 'g18g']
     test(
       'asahi-' + chip + '-gallium-interchange-shared-bo',
       prog_python,
@@ -957,6 +957,7 @@ if with_tests and with_tools.contains('drm-shim')
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'AGX_TEST_INTERCHANGE_SHARED_BO=1',
+        'ASAHI_SHIM_G18_COMPUTE_RESOURCES=1', 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
       ],
       suite : ['asahi'],
     )
@@ -1094,7 +1095,7 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
-  foreach chip : ['g13g', 'g17p']
+  foreach chip : ['g13g', 'g17p', 'g17s']
     test(
       'asahi-' + chip + '-reload-elision',
       prog_python,
@@ -1160,6 +1161,36 @@ if with_tests and with_tools.contains('drm-shim')
       args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_viewport_edge_test],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'] +
             (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # What a pass clears survives if the hardware splits the pass.
+  asahi_split_clear_test = executable(
+    'asahi-split-clear',
+    files('tests/test-agx-split-clear.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'asahi-' + chip + '-split-clear',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_split_clear_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
       suite : ['asahi'],
     )
   endforeach

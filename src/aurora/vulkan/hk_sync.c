@@ -638,6 +638,7 @@ pass_footprints_commit(struct hk_cmd_buffer *cmd)
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
    st->pass_tile_wait_frag = NULL;
    st->pass_att_wait = NULL;
+   st->pass_pre_gfx_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
 }
 
@@ -670,6 +671,10 @@ records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
       if (cmd->sync.pass_tile_wait[sq] == from)
          cmd->sync.pass_tile_wait[sq] = to;
    }
+   if (cmd->sync.pass_pre_gfx_wait == from)
+      cmd->sync.pass_pre_gfx_wait = to;
+   if (cmd->sync.suspended_pre_gfx_wait == from)
+      cmd->sync.suspended_pre_gfx_wait = to;
    /* A render replaced by compute is no longer a render: wait on it whole. */
    if (cmd->sync.pass_tile_wait_frag == from) {
       cmd->sync.pass_tile_wait_frag = NULL;
@@ -5270,6 +5275,11 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             stream_wait_frag(cs, cdep);
          }
       }
+      if (st->in_pass && st->pass_pre_gfx_wait) {
+         const struct hk_sync_dep pre[HK_SYNC_NUM_SQ] = {
+            {0}, {.cut = st->pass_pre_gfx_wait}};
+         hk_sync_stream_wait(cs, pre);
+      }
       if (st->in_pass && (st->pass_tile_last || st->resume_pending)) {
          struct hk_sync_dep cont[HK_SYNC_NUM_SQ] = {0};
          if (st->pass_tile_last) {
@@ -6242,6 +6252,16 @@ xfer_replace_stream(struct hk_sync_state *st, struct hk_cs *from,
 
 /* Every reference to cs moves to its predecessor on the subqueue: a prefix
  * that ended at cs now ends just before it. */
+void
+hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   if (!cs || !st->in_pass)
+      return;
+   assert(cs->type == HK_CS_CDM);
+   st->pass_pre_gfx_wait = hk_sync_later(st->pass_pre_gfx_wait, cs);
+}
+
 void
 hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -8238,6 +8258,8 @@ hk_sync_begin_rendering(struct hk_cmd_buffer *cmd, bool resuming)
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
    st->pass_tile_wait_frag = NULL;
    st->pass_att_wait = NULL;
+   st->pass_pre_gfx_wait = resuming ? st->suspended_pre_gfx_wait : NULL;
+   st->suspended_pre_gfx_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
 
    /* A resuming instance is the same render pass instance as the suspended
@@ -8278,6 +8300,7 @@ hk_sync_end_rendering(struct hk_cmd_buffer *cmd, bool suspending)
    flush_pass_heap_slot(st);
    st->epoch++;
    st->suspended_last = suspending ? st->pass_tile_last : NULL;
+   st->suspended_pre_gfx_wait = suspending ? st->pass_pre_gfx_wait : NULL;
    const bool single_render =
       !suspending && !st->heap_pass && st->lead_ts_vdm &&
       st->pass_vdm == st->lead_ts_vdm &&
@@ -8422,6 +8445,8 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
    st->pass_tile_wait_frag = NULL;
    st->pass_att_wait = NULL;
+   st->pass_pre_gfx_wait = NULL;
+   st->suspended_pre_gfx_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = cs;
    st->suspended_last = NULL;
 }
@@ -8443,6 +8468,7 @@ hk_sync_undo_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
    st->pass_tile_wait_frag = NULL;
    st->pass_att_wait = NULL;
+   st->pass_pre_gfx_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
    if (unlikely(st->pass_req_mask)) {
       memset(st->pass_req, 0, sizeof(st->pass_req));
@@ -11512,33 +11538,6 @@ sync_cs_stamps_slot(const struct hk_cs *cs, const struct agx_timestamp_req *slot
                            slot->offset_B);
 }
 
-static bool
-sync_ranges_touch_slot(const struct util_dynarray *ranges,
-                       const struct agx_timestamp_req *slot)
-{
-   util_dynarray_foreach(ranges, struct hk_query_access_range, r) {
-      if (r->handle == slot->handle && r->start_B < slot->offset_B + UINT64_C(8) &&
-          r->end_B > slot->offset_B)
-         return true;
-   }
-   return false;
-}
-
-/* Whether every query access of cs is a copy that reads through a table, so
- * nothing in cs writes a query or reads one past the tables. */
-static bool
-sync_cs_only_copies_queries(const struct hk_cs *cs)
-{
-   const unsigned copies =
-      util_dynarray_num_elements(&cs->stamp_redirects, struct hk_stamp_redirect);
-   return cs->type == HK_CS_CDM && copies &&
-          cs->stats.query_copy_dispatches == copies &&
-          util_dynarray_num_elements(&cs->query_access_ranges,
-                                     struct hk_query_access_range) == copies &&
-          !cs->query_access_untracked && !cs->imm_write_query_untracked &&
-          !cs->imm_write_query_ranges.size && !cs->query_reset_pending;
-}
-
 /* Give the query of a carrier about to be dropped the value of src, the end
  * timestamp of the command at stream prev_idx, by patching the copies of that
  * query. Succeeds only if the first stream of the submission after prev that
@@ -11577,22 +11576,19 @@ sync_redirect_stamp(struct hk_cmd_buffer *const *cmdbufs, unsigned cmdbuf_count,
          ++idx;
          if (idx == carrier_idx || absorbed_mask[idx])
             continue;
-         if (sync_cs_stamps_slot(cs, src) || sync_cs_stamps_slot(cs, dst) ||
-             cs->query_access_untracked || cs->imm_write_query_untracked ||
-             sync_ranges_touch_slot(&cs->imm_write_query_ranges, src) ||
-             sync_ranges_touch_slot(&cs->imm_write_query_ranges, dst))
+         if (sync_cs_stamps_slot(cs, src) || sync_cs_stamps_slot(cs, dst))
             return false;
 
-         const bool reads_src =
-            sync_ranges_touch_slot(&cs->query_access_ranges, src);
-         if (!sync_ranges_touch_slot(&cs->query_access_ranges, dst)) {
-            if (reads_src && !sync_cs_only_copies_queries(cs))
-               return false;
+         const enum hk_query_word_use src_use =
+            hk_cs_query_word_use(cs, src->handle, src->offset_B);
+         const enum hk_query_word_use dst_use =
+            hk_cs_query_word_use(cs, dst->handle, dst->offset_B);
+         if (src_use == HK_QUERY_WORD_OTHER || dst_use == HK_QUERY_WORD_OTHER)
+            return false;
+         if (dst_use == HK_QUERY_WORD_UNUSED)
             continue;
-         }
 
-         if (!reads_src || !sync_cs_only_copies_queries(cs) ||
-             (skip_mask && skip_mask[idx]) ||
+         if (src_use == HK_QUERY_WORD_UNUSED || (skip_mask && skip_mask[idx]) ||
              sync_cdm_dep_off(resolved[idx].barrier[HK_SYNC_CDM],
                               resolved[idx].prior[HK_SYNC_CDM], prior_base_cdm,
                               cdm_total) < resolved[carrier_idx].index)

@@ -952,6 +952,24 @@ hk_cdm_forget_fs2cs_passes(struct hk_cs *cs)
    cs->pending_att_read_order = false;
 }
 
+/* The flush that empties the shader cores' caches of what the host has
+ * overwritten since they were filled, 0 where none is needed. */
+uint32_t
+hk_cdm_host_write_flush_word(const struct hk_device *dev)
+{
+   uint8_t packed[AGX3_CDM_BARRIER_SIZE];
+   switch (agx_chip_host_write_flush(dev->dev.chip)) {
+   case AGX_HOST_WRITE_FLUSH_OTHER_KERNEL_QUEUE:
+      return dev->cdm_barrier_default_mask |
+             (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+   case AGX_HOST_WRITE_FLUSH_ANY_QUEUE:
+      return hk_cdm_pack_visibility_flush(dev, true, packed)
+                ? agx3_cmdstream_load_le32(packed) : 0;
+   default:
+      return 0;
+   }
+}
+
 static void
 hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
                   bool pure_ssbo)
@@ -5007,7 +5025,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_gen1_ray_query_scs_layout_for(!rq_compact);
       struct hk_gen1_rt_indirect_contract contract;
       if (agx_is_indirect(grid) &&
-          (s->info.stage == MESA_SHADER_TESS_CTRL ||
+          (s->info.stage == MESA_SHADER_VERTEX ||
+           s->info.stage == MESA_SHADER_TESS_CTRL ||
            s->info.stage == MESA_SHADER_TESS_EVAL ||
            s->info.stage == MESA_SHADER_GEOMETRY)) {
          /* Poly's kernels for these stages have a grid that the driver wrote
@@ -5018,8 +5037,10 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * launch, and SCS slots are addressed by resident warp/lane,
           * independent of the grid.
           *
-          * A vertex shader ahead of them stays refused below: its queries can
-          * be lowered for the context of a render. */
+          * The vertex kernel runs ahead of the others, on a grid of vertices
+          * by instances. Both launches use the same variant, whose queries are
+          * lowered for a kernel (agx_nir_gen1_ray_query_for_kernel()) and not
+          * for the render that the hardware variant runs in. */
          const unsigned threads = s->info.stage == MESA_SHADER_TESS_CTRL
                                      ? s->info.tess.tcs_output_patch_size
                                      : 64;

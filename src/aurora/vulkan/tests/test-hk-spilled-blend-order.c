@@ -55,6 +55,7 @@
 #include "compiler/nir/nir_builder.h"
 
 #define PAIR0         12u
+#define ALL_PAIRS     252u
 #define READ_CLASSES  0xa8u /* the read class of each pair */
 #define FINAL_RELEASE 0x200u
 #define ENTRY_GATE    0x200u
@@ -1080,12 +1081,15 @@ test_inline_epilogs(enum agx_chip chip, const char *chip_name)
       const char *name;
       enum pipe_format format;
       unsigned count;
+      uint8_t skipped; /* targets that the shader does not write */
    } targets[] = {
       {"1 RGBA8", PIPE_FORMAT_R8G8B8A8_UNORM, 1},
       {"3 RGBA8", PIPE_FORMAT_R8G8B8A8_UNORM, 3},
       {"8 RGBA8", PIPE_FORMAT_R8G8B8A8_UNORM, 8},
       {"4 RGBA16F", PIPE_FORMAT_R16G16B16A16_FLOAT, 4},
       {"8 RGBA32F", PIPE_FORMAT_R32G32B32A32_FLOAT, 8},
+      /* Two class pairs with a gap. */
+      {"8 RGBA8 but target 1", PIPE_FORMAT_R8G8B8A8_UNORM, 8, 0x2},
    };
    static const char *const shapes[] = {
       "straight",           "branch",
@@ -1103,10 +1107,15 @@ test_inline_epilogs(enum agx_chip chip, const char *chip_name)
             rts[rt] = targets[t].format;
          const struct agx_tilebuffer_layout tib =
             layout_for(chip, rts, ARRAY_SIZE(rts), samples, false);
-         unsigned resident = 0, pairs = 0;
+         unsigned in_tile = 0, resident = 0, pairs = 0;
          for (unsigned rt = 0; rt < targets[t].count; ++rt) {
-            if (!tib.spilled[rt]) {
-               pairs |= BITFIELD_BIT(resident < 3 ? resident : 0);
+            assert(!targets[t].skipped || !tib.spilled[rt]);
+            if (tib.spilled[rt])
+               continue;
+            const unsigned pair = in_tile < 3 ? in_tile : 0;
+            in_tile++;
+            if (!(targets[t].skipped & BITFIELD_BIT(rt))) {
+               pairs |= BITFIELD_BIT(pair);
                resident++;
             }
          }
@@ -1120,7 +1129,7 @@ test_inline_epilogs(enum agx_chip chip, const char *chip_name)
             struct draw d = {
                .name = name,
                .samples = samples,
-               .written = BITFIELD_MASK(targets[t].count),
+               .written = BITFIELD_MASK(targets[t].count) & ~targets[t].skipped,
                .blend = i & 1,
                .write_z = i & 2,
                .sample_shading = true,
@@ -1153,10 +1162,14 @@ test_inline_epilogs(enum agx_chip chip, const char *chip_name)
             const bool writes_image =
                shape == MAIN_IMAGE_WRITE || shape == MAIN_LAST_BLOCK;
             const bool holds_all = resident > 1 || !d.blend || interlock;
+            /* Together with depth, M3, M4 and A18 Pro wait for all three pairs
+             * if two have a gap. The draw does not name the third, so the
+             * loader releases it, but does not access its target either. */
+            const bool waits_for_all = targets[t].skipped && d.write_z && !m5;
             const struct order o =
                check_part(chip_name, name, chip, &part,
                           (struct expect){
-                             .kept = kept,
+                             .kept = waits_for_all ? 7 : kept,
                              .load_classes = holds_all ? classes : 0,
                              .tile_classes = holds_all ? classes : 0,
                              .application = interlock,
@@ -1164,14 +1177,19 @@ test_inline_epilogs(enum agx_chip chip, const char *chip_name)
                           });
             if (o.ok && o.tile_ops < resident * samples * (1 + d.blend))
                fail(chip_name, name, "lost tile accesses");
-            if (o.ok && interlock && (o.first_wait & ~1u) != classes)
+            /* Without control flow, one wait takes the classes of interlock and
+             * depth. */
+            const unsigned first_classes = o.first_wait & ~1u;
+            if (o.ok && interlock && first_classes != classes &&
+                !(waits_for_all && first_classes == ALL_PAIRS))
                fail(chip_name, name, "begins its interlock with other classes");
             /* Interleaved with depth, the final release names no class. */
             if (o.ok && interlock && (m5 || !d.write_z) &&
                 o.last_release != (classes | FINAL_RELEASE))
                fail(chip_name, name, "ends with another release");
 
-            if (o.ok && shape >= MAIN_FENCES && resident == targets[t].count) {
+            if (o.ok && shape >= MAIN_FENCES &&
+                (targets[t].skipped || resident == targets[t].count)) {
                const bool all = shape == MAIN_LAST_BLOCK;
                const unsigned buffer =
                   all ? 2 : shape == MAIN_STORE || shape == MAIN_ATOMIC;

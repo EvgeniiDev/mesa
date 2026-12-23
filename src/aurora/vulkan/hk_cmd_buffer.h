@@ -1355,6 +1355,9 @@ struct hk_render_registers {
    /* The render area is every attachment's full extent: the tile stores
     * write no pixel outside it. */
    bool whole_attachments;
+   /* If the tiler heap runs out and the hardware splits the render, the first
+    * segment processes empty tiles: see hk_split_pass_keeps_clears(). */
+   bool split_empty_tiles;
    enum u_tristate dbias_is_int;
 
    struct hk_render_depth_state depth;
@@ -1486,9 +1489,10 @@ struct hk_rendering_state {
    bool color_tib_touched;
 
    /* Aspects of attachments that the background program or the depth hardware
-    * clears, but that the end of the pass doesn't store. Tiles without geometry
-    * miss that clear, which only matters if the pass is split: see
-    * hk_split_pass_keeps_clears(). */
+    * clears, and those of them that the end of the pass doesn't store. Tiles
+    * without geometry miss the clear of the latter, which only matters if the
+    * pass is split: see hk_split_pass_keeps_clears(). */
+   uint8_t tile_clears;
    uint8_t unstored_clears;
 
    /* G17P: the pass's first draw was seen, and the colour/depth attachments it
@@ -3172,7 +3176,8 @@ struct hk_cs {
     * stream is canonical on its own; but concatenating it after a stream that
     * already ends in a barrier leaves two adjacent barriers with no launch
     * between them, which Apple never emits. hk_cs_merge_cdm() uses this to
-    * fold the leading record into the destination's trailing one. */
+    * fold the leading record into the destination's trailing one, and
+    * hk_queue_flush_host_writes() to put no flush in front of the same one. */
    void *leading_barrier_end;
 
    /* AGX3 CDM: weak_barrier_end when that barrier ends an application
@@ -3185,6 +3190,10 @@ struct hk_cs {
     * launches (such as batched query resets) to overlap. */
    void *overlap_precomp_end;
 
+   /* The word in front of start is a flush (hk_device::cdm_host_write_flush).
+    * A submission that may need it starts the stream there instead of at addr
+    * (hk_queue_flush_host_writes()); nothing else sees it. */
+   bool host_write_flush;
    /* Whether there is more than just the root chunk */
    bool stream_linked;
    /* Whether stream_linked came exclusively from hk_ensure_cs_has_space()
@@ -3338,6 +3347,9 @@ struct hk_cs {
     * descriptor sets bound for graphics need not end an ordered continuation
     * (hk_m5_attachments_exclude_descriptors()). */
    bool m5_layout_proof;
+   /* M5: a barrier between continued instances moved a resident attachment
+    * (or an aliasing image) to a layout that descriptors may name. */
+   bool m5_att_descriptor_reachable;
    /* Attachment plane-VA bloom (or UINT64_MAX if any resident/added attachment
     * is aliasable or unhashed) checked against non-UAB graphics descriptor sets
     * during an ordered continuation when !m5_layout_proof. */
@@ -3349,6 +3361,11 @@ struct hk_cs {
     * this render pass (excludes VkBufferView texel buffers). */
    uint64_t m5_read_img_view_bloom;
    uint32_t m5_read_img_view_desc_gen;
+   /* Whether any graphics shader recorded into this depth-only / lazy-clear
+    * render pass may read external memory (buffers or images). Used when a
+    * later pass adds an untracked non-swapchain image (linear/external) whose
+    * memory aliasing with buffers or non-attachment images is unknown. */
+   bool m5_shader_reads_external;
 
    /* Whether descriptor set/buffer binds or attachment push descriptors while
     * this ordered continuation is open must split the stream (true when
@@ -3453,6 +3470,16 @@ struct hk_cs {
     * (vkCmdEndRendering without SUSPENDING) its render pass: it is the whole
     * pass, not a part split off or continued. */
    bool g17p_pass_begins, g17p_pass_ends;
+
+   /* Attachments (a mask of HK_RENDER_PACK_SLOTS) whose memory is older than
+    * what the current pass loads: those that it clears, and those that an
+    * earlier pass in this stream cleared or drew. No barrier in the pass tells
+    * of a draw that reads one of them (hk_fs_reads_stale_atts()). */
+   uint16_t stale_atts;
+   /* Attachments that a draw in this stream may read from memory as input
+    * attachments. Submit-time render packing keeps such a stream away from one
+    * that writes them. */
+   uint16_t memory_input_atts;
 
    /* Partial-MRT HSR per-stream tracking:
     * - bg_live_mask: bound colour attachments whose stream BG shader (bg.main
@@ -3853,10 +3880,14 @@ struct hk_stamp_redirect {
    uint32_t count;
    uint64_t offset_B;
    uint64_t stride_B;
+   /* The copy polls until its queries are available
+    * (VK_QUERY_RESULT_WAIT_BIT). */
+   bool wait;
 };
 
-/* Largest copy that gets a table: profilers resolve a few queries at once. */
-#define HK_STAMP_REDIRECT_MAX_QUERIES 64u
+/* Largest copy that gets a table. D3D12 titles resolve a frame's whole range
+ * of a query heap with one copy; 8 KiB of table covers a heap of 1024. */
+#define HK_STAMP_REDIRECT_MAX_QUERIES 1024u
 
 /* The table entry of the query at (handle, offset_B), or NULL. */
 static inline uint64_t *
@@ -5442,6 +5473,10 @@ struct hk_cmd_buffer {
       /* A recorded image barrier between this instance and the next performed
        * a layout transition or queue-family ownership transfer. */
       bool any_image_transition;
+      /* A recorded image barrier between this instance and the next moved a
+       * resident attachment (or an aliasing image) to a layout that
+       * descriptors may name. */
+      bool att_descriptor_reachable;
       /* A recorded barrier between this instance and the next had a first
        * scope covering colour-attachment output (or ALL_GRAPHICS/ALL_COMMANDS/
        * BOTTOM_OF_PIPE). */
@@ -5742,6 +5777,7 @@ struct hk_cmd_buffer {
       struct hk_pass_merge_chain saved_m5_chain;
       struct hk_pass_merge_order saved_m5_order;
       bool saved_m5_layout_proof;
+      bool saved_m5_att_descriptor_reachable;
       uint64_t saved_m5_ordered_att_bloom;
       uint64_t saved_m5_ordered_alias_gen;
       uint8_t saved_m5_ordered_att_img_count;
@@ -6821,7 +6857,10 @@ hk_uses_blend_constant(const struct vk_color_blend_state *cb)
 
 /* Upper bound on rasterized output primitives emitted per input primitive by a
  * geometry shader, or UINT64_MAX if unbounded (multistream or unknown mode).
- * poly_nir_lower_gs() already folds gs.invocations into gsi->max_indices. */
+ * poly_nir_lower_gs() already folds gs.invocations into gsi->max_indices.
+ *
+ * A dynamic topology also counts the restart index behind the last strip,
+ * which makes no primitive. Long lists keep the larger bound. */
 static inline uint64_t
 hk_gs_max_output_primitives(const struct poly_gs_info *gsi)
 {
@@ -6829,17 +6868,21 @@ hk_gs_max_output_primitives(const struct poly_gs_info *gsi)
       return UINT64_MAX;
 
    const uint64_t idx = gsi->max_indices;
+   const uint64_t last_restart = gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED &&
+                                 idx < ARRAY_SIZE(gsi->topology);
+   /* One long strip makes the most primitives. */
+   const uint64_t strip = idx - MIN2(idx, last_restart);
    switch (gsi->mode) {
    case MESA_PRIM_POINTS:
       return idx;
    case MESA_PRIM_LINES:
       return idx / 2;
    case MESA_PRIM_LINE_STRIP:
-      return idx >= 1 ? idx - 1 : 0;
+      return strip >= 1 ? strip - 1 : 0;
    case MESA_PRIM_TRIANGLES:
       return idx / 3;
    case MESA_PRIM_TRIANGLE_STRIP:
-      return idx >= 2 ? idx - 2 : 0;
+      return strip >= 2 ? strip - 2 : 0;
    default:
       return UINT64_MAX;
    }
@@ -7385,6 +7428,22 @@ hk_cs_record_dbias_scissor_site(struct hk_cs *cs, uint32_t *word,
    util_dynarray_append(&cs->dbias_scissor_sites, site);
 }
 
+/* Puts the flush that a submission may start with at the start of an empty
+ * compute stream, and the stream behind it. */
+static inline void
+hk_cs_put_host_write_flush(const struct hk_device *dev, struct hk_cs *cs)
+{
+   if (!dev->cdm_host_write_flush)
+      return;
+
+   assert(cs->current == cs->start);
+   agx3_cmdstream_store_le32(cs->start, dev->cdm_host_write_flush);
+   cs->start = cs->current = (uint8_t *)cs->start + HK_HOST_WRITE_FLUSH_SIZE;
+   cs->addr += HK_HOST_WRITE_FLUSH_SIZE;
+   cs->root_size -= HK_HOST_WRITE_FLUSH_SIZE;
+   cs->host_write_flush = true;
+}
+
 static inline struct hk_cs *
 hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
 {
@@ -7464,6 +7523,8 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
    cs->chunk = root;
    cs->current = root.cpu;
    cs->end = root.cpu + initial_size;
+   if (compute)
+      hk_cs_put_host_write_flush(dev, cs);
    list_inithead(&cs->node);
    /* Only known meta destinations are collected so far. */
    cs->compute_attachments.count = 0;
@@ -8170,6 +8231,52 @@ struct hk_query_access_range {
    uint64_t start_B;
    uint64_t end_B;
 };
+
+/* The number of ranges that touch one 64-bit query word. */
+static inline unsigned
+hk_query_ranges_on_word(const struct util_dynarray *ranges, uint32_t handle,
+                        uint64_t offset_B)
+{
+   unsigned count = 0;
+   util_dynarray_foreach(ranges, struct hk_query_access_range, r) {
+      count += r->handle == handle &&
+               r->start_B < offset_B + sizeof(uint64_t) && r->end_B > offset_B;
+   }
+   return count;
+}
+
+/* What the launches of a stream do with one 64-bit query word. */
+enum hk_query_word_use {
+   HK_QUERY_WORD_UNUSED,
+   /* Only copies that read it through a table (struct hk_stamp_redirect). */
+   HK_QUERY_WORD_COPIED,
+   /* Anything else, or unknown. */
+   HK_QUERY_WORD_OTHER,
+};
+
+/* Streams are joined when they are recorded, so next to such a copy there may
+ * be launches that use other queries, like copies of occlusion queries and the
+ * stores of their availability. They do not matter here. Every copy records
+ * one range, and a descriptor if it has a table: with as many descriptors as
+ * ranges on the word, nothing else uses it. */
+static inline enum hk_query_word_use
+hk_cs_query_word_use(const struct hk_cs *cs, uint32_t handle, uint64_t offset_B)
+{
+   if (cs->query_access_untracked || cs->imm_write_query_untracked ||
+       hk_query_ranges_on_word(&cs->imm_write_query_ranges, handle, offset_B))
+      return HK_QUERY_WORD_OTHER;
+
+   const unsigned uses =
+      hk_query_ranges_on_word(&cs->query_access_ranges, handle, offset_B);
+   if (!uses)
+      return HK_QUERY_WORD_UNUSED;
+
+   unsigned copies = 0;
+   util_dynarray_foreach(&cs->stamp_redirects, struct hk_stamp_redirect, r)
+      copies += hk_stamp_redirect_entry(r, handle, offset_B) != NULL;
+   return cs->type == HK_CS_CDM && copies == uses ? HK_QUERY_WORD_COPIED
+                                                  : HK_QUERY_WORD_OTHER;
+}
 
 /* Record a bound query-pool byte range in ranges. Handle 0 (no kernel
  * timestamp binding) and empty ranges have nothing the kernel publishes and
@@ -9296,6 +9403,17 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
       }
    }
+   if (cmd->state.gfx.render.color_att_count == 0 ||
+       cmd->state.gfx.render.lazy_clears.count > 0) {
+      if (!cs->m5_shader_reads_external &&
+          (pre_raster_complex ||
+           (hw_vs && (hw_vs->info.reads_external_memory ||
+                      hw_vs->info.reads_ubo || hw_vs->info.reads_images ||
+                      hw_vs->info.reads_texel_buffers)) ||
+           (fs && (fs->info.reads_external_memory || fs->info.reads_ubo ||
+                   fs->info.reads_images || fs->info.reads_texel_buffers))))
+         cs->m5_shader_reads_external = true;
+   }
    if ((cmd->state.gfx.render.color_att_count == 0 ||
         cmd->state.gfx.render.lazy_clears.count > 0) &&
        cs->m5_read_img_view_bloom != UINT64_MAX &&
@@ -9631,6 +9749,9 @@ hk_cdm_publish_flush(struct hk_device *dev, struct hk_cs *cs)
  * where the chip has no grounded encoding. */
 bool hk_cdm_pack_visibility_flush(const struct hk_device *dev, bool memory,
                                   uint8_t packed[AGX3_CDM_BARRIER_SIZE]);
+
+/* hk_device::cdm_host_write_flush. */
+uint32_t hk_cdm_host_write_flush_word(const struct hk_device *dev);
 
 /* Whether hk_cdm_visibility_flush(dev, cs, memory) would record anything. */
 bool hk_cdm_visibility_flush_needed(const struct hk_device *dev,
