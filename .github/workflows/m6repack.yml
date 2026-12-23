@@ -28,7 +28,7 @@ jobs:
           ! grep -n '@[A-Z0-9]*@' $k/README.md
           cp m6/run.sh $k/run.sh; chmod +x $k/run.sh
           (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
-          echo "=== files that changed"; diff was $k/SHA256SUMS | awk '/^>/ {print $3}'
+          echo "=== files that changed"; { diff was $k/SHA256SUMS || true; } | awk '/^>/ {print $3}'
           tar -I 'zstd -12 -T0' --owner=0 --group=0 --numeric-owner -cf $k.tar.zst $k; ls -la $k.tar.zst; sha256sum $k.tar.zst
           echo "=== the whole script with the software renderer: everything must be right"
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri >/dev/null
