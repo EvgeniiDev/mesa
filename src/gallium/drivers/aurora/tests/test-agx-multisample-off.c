@@ -81,7 +81,13 @@ capture_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       const struct agx_batch *batch = NULL;
       for (unsigned b = 0; b < ARRAY_SIZE(drawing->batches.slots); ++b) {
          const struct agx_batch *slot = &drawing->batches.slots[b];
-         if (slot->vdm.bo && slot->vdm.bo->va->addr == r->vdm_ctrl_stream_base)
+         if (!slot->vdm.bo)
+            continue;
+         /* Some chips read the stream through a second mapping. */
+         const uint64_t stream = slot->vdm.g17p_vdm_alias
+                                    ? slot->vdm.g17p_vdm_alias
+                                    : slot->vdm.bo->va->addr;
+         if (stream == r->vdm_ctrl_stream_base)
             batch = slot;
       }
       CHECK(batch);
@@ -367,8 +373,8 @@ main(void)
                   .fill_front = PIPE_POLYGON_MODE_FILL,
                   .fill_back = PIPE_POLYGON_MODE_FILL,
                   .cull_face = PIPE_FACE_NONE,
-                  .multisample = i & RS_MULTISAMPLE,
-                  .rasterizer_discard = i & RS_DISCARD,
+                  .multisample = !!(i & RS_MULTISAMPLE),
+                  .rasterizer_discard = !!(i & RS_DISCARD),
                   .half_pixel_center = true,
                   .depth_clip_near = true,
                   .depth_clip_far = true,
