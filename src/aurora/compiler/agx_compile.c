@@ -17532,10 +17532,10 @@ pre_preamble:
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
       NIR_PASS(late_progress, nir, agx_nir_clamp_unorm16_unit_z);
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
-   if (agx3b || (m5 && !g18_scans)) {
+   if (agx3b || m5) {
       bool opt_tex16 = false;
       NIR_PASS(opt_tex16, nir, agx_nir_opt_16bit_tex_returns, agx3b,
-               m5 && !g18_scans);
+               m5 && !g18_scans, g18_scans);
       if (opt_tex16) {
          late_progress = true;
          NIR_PASS(_, nir, nir_opt_copy_prop);
