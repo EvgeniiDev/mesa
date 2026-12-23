@@ -1,0 +1,39 @@
+name: more shaders in the test of points and lines on M6
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/prims2.yml']
+permissions:
+  contents: read
+env:
+  REF: 10ca31c652107bf21c06b79c618c4005a5d0389f
+jobs:
+  tests:
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.REF }}', persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '/(libasahi_noop_drm_shim\.so|asahi-msaa-primitives)$' | sort -u > want.txt; cat want.txt
+          t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|undefined" | head -20 || true
+                meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed 's/.*[:/ ]\(asahi-[a-z0-9-]*\)$/\1/' | grep msaa-primitives | sort -u) 2>&1 | tee t.txt | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true
+                grep -hE "^lost:|test-agx-[a-z0-9-]*.c:[0-9]+:|Assert" build/meson-logs/testlog.txt | sort | uniq -c | sort -rn | head -14 || true; }
+          t "as it is"; grep -qE '^Fail: +0' t.txt && bad=0 || bad=1
+          s=src/gallium/drivers/aurora/agx_state.c; cp $s keep.c
+          back() { cp keep.c $s; perl -0pi -e "s/(const bool $1 =\n(?:.*\n)*?)(      batch->key\.nr_cbufs == 1 &&)/\$1      batch->reduced_prim == MESA_PRIM_TRIANGLES &&\n\$2/" $s; git diff --no-index -U1 keep.c $s | tail -4 || true; }
+          back unrolled_colour_sample_discard; t "discard per sample only for triangles, as before #4093"
+          back g18_fbfetch_unrolled; t "advanced blending only for triangles, as before #4093"
+          exit $bad
