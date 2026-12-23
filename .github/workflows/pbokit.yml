@@ -1,0 +1,53 @@
+name: kit for textures from a buffer object
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/pbokit.yml']
+permissions:
+  contents: read
+  actions: read
+env:
+  BEFORE_RUN: 51449547839
+  AFTER_RUN: 51451679306
+  RGB32: e8d61446d7aaafd7e8e1202fb9d90a3de998f2e4
+  KIT: gl-pbo-kit
+jobs:
+  kit:
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { name: deqp-gles-arm64, run-id: 51405067987, github-token: '${{ github.token }}', path: deqp }
+      - uses: actions/download-artifact@v4
+        with: { name: lines-driver-before, run-id: '${{ env.BEFORE_RUN }}', github-token: '${{ github.token }}', path: drivers/lines-driver-before }
+      - uses: actions/download-artifact@v4
+        with: { name: lines-driver-after, run-id: '${{ env.AFTER_RUN }}', github-token: '${{ github.token }}', path: drivers/lines-driver-after }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          dnf install -y -q mesa-dri-drivers mesa-libEGL libglvnd-egl libglvnd-gles procps-ng zstd libpng binutils >/dev/null 2>&1 || true
+          k=$KIT; mkdir -p $k/{old,new,lib,parts/01}; tar -C deqp -I zstd -xf deqp/deqp-gles-arm64.tar.zst
+          cp -r deqp/modules deqp/deqp-runner $k/; chmod +x $k/deqp-runner $k/modules/*/deqp-gles*
+          b=$(cat drivers/lines-driver-before/before/COMMIT) a=$(cat drivers/lines-driver-after/after/COMMIT); echo "before $b, after $a"
+          cp drivers/lines-driver-before/before/*.so* $k/old/; cp drivers/lines-driver-after/after/*.so* $k/new/; cp drivers/lines-driver-after/lib/* $k/lib/; cp -L /usr/lib64/libpng16.so.16 $k/lib/
+          echo "git-${b:0:10}" > $k/old/IS; echo "git-${a:0:10}" > $k/new/IS; grep -c "$(cat $k/old/IS)" $k/old/libgallium*.so; grep -c "$(cat $k/new/IS)" $k/new/libgallium*.so
+          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > $k/lib/egl.json
+          for s in gles3 gles31; do zstd -dcf deqp/mustpass/$s-main.txt.zst | grep -E '\.functional\.texture\.(specification\.[a-z0-9_]*pbo[a-z0-9_]*|texture_buffer)\.' > $k/parts/01/$s.txt; echo "$s: $(wc -l < $k/parts/01/$s.txt), rgb32: $(grep -c rgb32 $k/parts/01/$s.txt)"; done
+          sed -E 's/\.[^.]*$//' $k/parts/01/*.txt | sort | uniq -c
+          # the script of the earlier kit, with another title and without GLES 2 cases
+          sed -e '2s/.*/# Textures from a buffer object (mesa#4144): dEQP-GLES 3 and 3.1 with two OpenGL drivers. What differs?/' \
+            -e 's/^      for s in gles2 gles3 gles31; do$/      for s in gles3 gles31; do/' deqp-run.sh > $k/run.sh; chmod +x $k/run.sh; diff deqp-run.sh $k/run.sh || true
+          sed -i "s|@BEFORE@|$b|; s|@AFTER@|$a|; s|@RGB32@|$RGB32|; s|@COUNT@|$(cat $k/parts/01/*.txt | wc -l)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" pbo/README.txt; cp pbo/README.txt $k/; ! grep -n '@[A-Z0-9]*@' $k/README.txt
+          echo "=== the whole script with the software renderer: nothing may differ"
+          cp -r $k try; for d in old new; do rm try/$d/*.so*; cp /usr/lib64/libEGL_mesa.so.0 try/$d/; echo llvmpipe > try/$d/IS; done; : > klog
+          KLOG=$PWD/klog try/run.sh both 8 && echo "exit 0" || echo "exit $?"
+          echo "=== one result made worse and one better by hand"
+          sed -i '0,/,Pass/s//,Fail/' try/out-deqp/*/new/01.csv; c=$(grep -m3 rgb32 try/out-deqp/*/old/01.csv | tail -1 | cut -d, -f1); sed -i "s/^$c,Pass/$c,Fail/" try/out-deqp/*/old/01.csv
+          KLOG=$PWD/klog try/run.sh compare && echo "exit 0" || echo "exit $?"
+          (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
+          tar -I 'zstd -12 -T0' --owner=0 --group=0 --numeric-owner -cf $k.tar.zst $k; du -sh $k; ls $k $k/lib; ls -la $k.tar.zst; sha256sum $k.tar.zst; cat $k/README.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: gl-pbo-kit, path: gl-pbo-kit.tar.zst, compression-level: 0, retention-days: 90 }

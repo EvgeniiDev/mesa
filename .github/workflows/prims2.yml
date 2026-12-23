@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  REF: 43ee089f8452146ed58f4580bf3d21b08a28c517
+  REF: c0237beae23d6116bd1a3e71fe1f3577c78343d6
 jobs:
   tests:
     runs-on: ubuntu-24.04-arm
