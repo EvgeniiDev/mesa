@@ -103,7 +103,7 @@ struct agx_hal200_draw_state {
    bool front_face_ccw;
    bool depth_clip;
    bool rasterizer_discard;
-   /* Driver policy: Gallium never sets the Bresenham line bit. */
+   /* Lines choose whole pixels as with one sample, not single samples. */
    bool bresenham_lines;
    /* Driver policy: Gallium always scissors, Borealis elides a scissor
     * that covers the whole frame. */
