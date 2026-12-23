@@ -2563,6 +2563,22 @@ hk_sync_note_pass_query(struct hk_cmd_buffer *cmd)
    cmd->sync.epoch++;
 }
 
+/* A draw reads an image that earlier renders may have had as an attachment, and
+ * that isn't an attachment of this one: take the wait that was deferred to
+ * renders whose attachments overlap. */
+void
+hk_sync_note_input_only_read(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!cs->sync.att_barrier_fallback)
+      return;
+   /* The read goes through the texture cache, as in hk_sync_frag_images(). */
+   hk_sync_restore_usc_inval(cmd, cs);
+   att_barrier_stream_wait(cmd, cs, cs->sync.att_barrier_fallback);
+   cs->sync.att_barrier_fallback = NULL;
+   usc_inval_update_coverage(cs);
+   cmd->sync.epoch++;
+}
+
 void
 hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -4735,6 +4751,38 @@ hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx)
    }
    clamp_dep_before(cmd, pre_gfx, dep, true);
    hk_sync_stream_wait(pre_gfx, dep);
+}
+
+void
+hk_sync_pre_gfx_unbarriered_write(struct hk_cmd_buffer *cmd,
+                                  struct hk_cs *pre_gfx)
+{
+   if (!pre_gfx)
+      return;
+   pre_gfx->sync.depth_only_pre_gfx = false;
+   pre_gfx->sync.robust_index_pre_gfx = false;
+   pre_gfx->sync.indirect_vdm_pre_gfx = false;
+   pre_gfx->sync.pre_gfx_no_img_sync = false;
+
+   /* If an open general compute stream precedes pre_gfx, close it before
+    * taking a dependency on it so later compute work opens a new stream
+    * instead of extending one that pre_gfx waits on. */
+   if (cmd->current_cs.cs && hk_sync_before(cmd->current_cs.cs, pre_gfx))
+      hk_cmd_buffer_end_compute(cmd);
+
+   const struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {
+      [HK_SYNC_VDM] = {
+         .cut = latest_before(cmd, HK_SYNC_VDM, pre_gfx),
+         .prior = hk_sync_first_scope(HK_SYNC_ALL),
+         .rpack_vdm_img_bloom = UINT64_MAX,
+      },
+      [HK_SYNC_CDM] = {
+         .cut = latest_before(cmd, HK_SYNC_CDM, pre_gfx),
+         .prior = hk_sync_first_scope(HK_SYNC_ALL),
+      },
+   };
+   hk_sync_stream_wait(pre_gfx, dep);
+   hk_sync_after_stream(cmd, pre_gfx, HK_SYNC_ALL);
 }
 
 void

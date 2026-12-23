@@ -1327,14 +1327,22 @@ enum hk_feature_key {
    /* Keep this proof for twins, which recompile without pipeline state. */
    HK_FEAT_STATIC_ZERO_TO_ONE = BITFIELD_BIT(12),
 
+   /* Vertex shaders with static non-robust vertex input disable 4-byte
+    * attribute coalescing when legacyVertexAttributes is enabled. */
+   HK_FEAT_LEGACY_VERTEX_ATTRIBUTES = BITFIELD_BIT(13),
+
+   /* Ray-query shaders may choose a different SCS layout when
+    * rayTracingPositionFetch is enabled. */
+   HK_FEAT_RAY_TRACING_POSITION_FETCH = BITFIELD_BIT(14),
+
    /* The viewports are not known, so one of them can reach further than the
     * window coordinates of the hardware (agx_viewport_axis_fits()). A vertex or
     * evaluation shader keeps what hk_viewport_twin() needs for that case. */
-   HK_FEAT_DYNAMIC_VIEWPORT = BITFIELD_BIT(13),
+   HK_FEAT_DYNAMIC_VIEWPORT = BITFIELD_BIT(15),
 
    /* The last pre-rasterization stage moves its positions as the root table says
     * (agx_nir_lower_viewport_remap()). */
-   HK_FEAT_VIEWPORT_REMAP = BITFIELD_BIT(14),
+   HK_FEAT_VIEWPORT_REMAP = BITFIELD_BIT(16),
 };
 
 /* What a dynamic-sample-count G17P fragment shader needs to compile its
@@ -1568,6 +1576,13 @@ hk_make_feature_key(enum agx_chip chip, const struct vk_features *feats,
 
    return key | hk_image_uab_key(chip, feats, stages, hints) |
           (rt && hk_rt_features_enabled(feats) ? HK_FEAT_RAY_TRACING : 0) |
+          (rt && feats->rayTracingPositionFetch
+              ? HK_FEAT_RAY_TRACING_POSITION_FETCH
+              : 0) |
+          ((stages & VK_SHADER_STAGE_VERTEX_BIT) &&
+                 feats->legacyVertexAttributes
+              ? HK_FEAT_LEGACY_VERTEX_ATTRIBUTES
+              : 0) |
           (feats->nullDescriptor ? HK_FEAT_NULL_DESCRIPTOR : 0) |
           (feats->minLod ? HK_FEAT_IMAGE_VIEW_MIN_LOD : 0) |
           (feats->cooperativeMatrixRobustBufferAccess
@@ -26691,6 +26706,28 @@ hk_twin_set_sw_mesh(const struct hk_device *dev,
    twin->mesh_sw = sw->compiled ? sw : obj->mesh_sw;
 }
 
+static void
+hk_twin_set_sparse_bda_deferred(const struct hk_api_shader *obj,
+                                enum hk_twin_kind twin_kind,
+                                bool apply_lod_bias, bool apply_long_texel,
+                                struct hk_api_shader *shader)
+{
+   if (twin_kind == HK_TWIN_SPARSE_BDA || !shader->sparse_bda_source)
+      return;
+
+   if (twin_kind == HK_TWIN_MIN_LOD || obj->sparse_bda_deferred_min_lod)
+      shader->sparse_bda_deferred_min_lod = true;
+   if (twin_kind == HK_TWIN_MINMAX || obj->sparse_bda_deferred_minmax ||
+       obj->minmax_source != NULL)
+      shader->sparse_bda_deferred_minmax = true;
+   if (twin_kind == HK_TWIN_LOD_BIAS || apply_lod_bias ||
+       obj->sparse_bda_deferred_lod_bias)
+      shader->sparse_bda_deferred_lod_bias = true;
+   if (twin_kind == HK_TWIN_LONG_TEXEL || apply_long_texel ||
+       obj->sparse_bda_deferred_long_texel)
+      shader->sparse_bda_deferred_long_texel = true;
+}
+
 static VkResult
 hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                 const struct hk_border_source *src,
@@ -26913,17 +26950,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          shader = NULL;
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       } else {
-         if (twin_kind == HK_TWIN_MIN_LOD || obj->sparse_bda_deferred_min_lod)
-            shader->sparse_bda_deferred_min_lod = true;
-         if (twin_kind == HK_TWIN_MINMAX || obj->sparse_bda_deferred_minmax ||
-             obj->minmax_source != NULL)
-            shader->sparse_bda_deferred_minmax = true;
-         if (twin_kind == HK_TWIN_LOD_BIAS || apply_lod_bias ||
-             obj->sparse_bda_deferred_lod_bias)
-            shader->sparse_bda_deferred_lod_bias = true;
-         if (twin_kind == HK_TWIN_LONG_TEXEL || apply_long_texel ||
-             obj->sparse_bda_deferred_long_texel)
-            shader->sparse_bda_deferred_long_texel = true;
+         hk_twin_set_sparse_bda_deferred(obj, twin_kind, apply_lod_bias,
+                                         apply_long_texel, shader);
       }
    }
    if (result == VK_SUCCESS && is_emulation_twin && obj->late_desc_lazy_twin &&
@@ -27044,7 +27072,10 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
       (effective_long_texel ? (1u << 6) : 0u) |
       (obj->long_texel_source != NULL ? (1u << 7) : 0u);
    const uint8_t flags4 =
-      (obj->sparse_bda_deferred_long_texel ? (1u << 0) : 0u);
+      (obj->sparse_bda_deferred_long_texel ? (1u << 0) : 0u) |
+      ((obj->vk.stage == MESA_SHADER_VERTEX &&
+        dev->vk.enabled_features.legacyVertexAttributes) ? (1u << 1) : 0u) |
+      (dev->vk.enabled_features.rayTracingPositionFetch ? (1u << 2) : 0u);
    const uint8_t per_vertex_twin = obj->per_vertex_twin;
    const uint8_t has_sw_vs_source = obj->sw_vs_source != NULL;
    const uint64_t per_vertex_slots =
@@ -27053,7 +27084,7 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
-   static const char tag[] = "hk emulation twin v5";
+   static const char tag[] = "hk emulation twin v6";
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
    _mesa_blake3_update(&ctx, &binary_version, sizeof(binary_version));
    _mesa_blake3_update(&ctx, &stage, sizeof(stage));
@@ -27099,6 +27130,7 @@ hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
                        uint32_t want_min_lod_mask, bool want_lod_bias,
                        bool want_lod_bias_source, bool want_long_texel,
                        bool want_long_texel_source,
+                       bool want_sparse_bda_source,
                        const VkAllocationCallbacks *pAllocator,
                        struct hk_api_shader **out)
 {
@@ -27138,7 +27170,8 @@ hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
       (!want_lod_bias_source || twin->lod_bias_source != NULL) &&
       (want_long_texel ? (twin->long_texel_lowered && !twin->long_texel_source)
                        : !twin->long_texel_lowered) &&
-      (!want_long_texel_source || twin->long_texel_source != NULL);
+      (!want_long_texel_source || twin->long_texel_source != NULL) &&
+      (!want_sparse_bda_source || twin->sparse_bda_source != NULL);
    if (!ok) {
       hk_api_shader_destroy(&dev->vk, &twin->vk, pAllocator);
       return false;
@@ -27199,6 +27232,8 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
                                      : obj->long_texel_lowered;
    const bool want_long_texel_source =
       obj->long_texel_source != NULL && !apply_long_texel;
+   const bool want_sparse_bda_source =
+      twin_kind != HK_TWIN_SPARSE_BDA && obj->sparse_bda_source != NULL;
    const uint32_t binary_version = hk_shader_binary_version(dev->dev.chip);
 
    cache_key key;
@@ -27211,11 +27246,13 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
                               want_min_lod_mask,
                               want_lod_bias, want_lod_bias_source,
                               want_long_texel, want_long_texel_source,
-                              pAllocator, out)) {
-      /* Not serialized: the key holds it. */
+                              want_sparse_bda_source, pAllocator, out)) {
+      /* Not serialized: the key holds them. */
       hk_twin_per_vertex_slots(dev->dev.chip, obj, src,
                                &(*out)->per_vertex_twin);
       hk_twin_set_sw_mesh(dev, obj, *out);
+      hk_twin_set_sparse_bda_deferred(obj, twin_kind, apply_lod_bias,
+                                      apply_long_texel, *out);
       p_atomic_set(&(*out)->prelink_pending, 1);
       return VK_SUCCESS;
    }

@@ -8586,6 +8586,7 @@ hk_render_pack_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    e->head = dep != HK_M5_MERGE_DEP_END;
    e->head_stream = NULL;
    e->head_ended = false;
+   e->head_split = false;
    if (!e->head) {
       e->head_why = why;
       hk_frame_anatomy_note(dev, "pass-merge render pack: no head: %s", why);
@@ -9737,6 +9738,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
       perf_debug(cmd, "eMRT render pass");
 
+      bool decomp_unbarriered = false;
       for (unsigned i = 0; i < render->color_att_count; ++i) {
          /* Resident targets retain compression. Only memory-backed targets
           * need their compressed contents converted before shader stores.
@@ -9764,6 +9766,27 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                                                   view->vk.base_mip_level)) {
 
                perf_debug(cmd, "Decompressing in-place");
+
+               /* An attachment with NONE/NONE (no Vulkan access) or LOAD/NONE
+                * (read-only access) needs no application write barrier before
+                * or after the pass, yet in-place decompression rewrites its
+                * tiles and metadata. Record that pre_gfx must wait for all
+                * earlier work and order all later work after it. */
+               const VkAttachmentLoadOp eff_load =
+                  (render->flags & VK_RENDERING_RESUMING_BIT)
+                     ? VK_ATTACHMENT_LOAD_OP_NONE
+                     : pRenderingInfo->pColorAttachments[i].loadOp;
+               const VkAttachmentStoreOp eff_store =
+                  (render->flags & VK_RENDERING_SUSPENDING_BIT)
+                     ? VK_ATTACHMENT_STORE_OP_NONE
+                     : pRenderingInfo->pColorAttachments[i].storeOp;
+               if (eff_store == VK_ATTACHMENT_STORE_OP_NONE &&
+                   pRenderingInfo->pColorAttachments[i].resolveMode ==
+                      VK_RESOLVE_MODE_NONE &&
+                   (eff_load == VK_ATTACHMENT_LOAD_OP_NONE ||
+                    eff_load == VK_ATTACHMENT_LOAD_OP_LOAD)) {
+                  decomp_unbarriered = true;
+               }
 
                unsigned level = view->vk.base_mip_level;
                unsigned layer = view->vk.base_array_layer;
@@ -9883,6 +9906,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             }
          }
       }
+
+      if (decomp_unbarriered && cmd->current_cs.pre_gfx)
+         hk_sync_pre_gfx_unbarriered_write(cmd, cmd->current_cs.pre_gfx);
    }
 
    const bool suspending = (render->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
@@ -11700,7 +11726,9 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    }
 
    for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb_query); ++i) {
-      uint64_t q = gfx->xfb_query[i];
+      /* VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT only counts primitives
+       * while transform feedback is active. */
+      uint64_t q = gfx->xfb_enabled ? gfx->xfb_query[i] : 0;
 
       if (q) {
          params.xfb_prims_generated_counter[i] = q;
@@ -13354,6 +13382,30 @@ hk_fs_reads_zs_attachment(const struct hk_cmd_buffer *cmd,
                                             depth_ia_mask, read_mask) ||
           hk_local_read_zs_aspect_read_mask(stencil_written, stencil_mapped,
                                             stencil_ia_mask, read_mask);
+}
+
+/* Whether the subpass has an image only as an input attachment. The runtime
+ * doesn't name it in vkCmdBeginRendering(), so it isn't among the attachments
+ * that the render is known to use. */
+static bool
+hk_subpass_has_input_only(const struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->vk.render_pass)
+      return false;
+
+   const struct vk_subpass *subpass =
+      &cmd->vk.render_pass->subpasses[cmd->vk.subpass_idx];
+   for (uint32_t i = 0; i < subpass->input_count; ++i) {
+      const uint32_t att = subpass->input_attachments[i].attachment;
+      bool found = att == VK_ATTACHMENT_UNUSED ||
+                   (subpass->depth_stencil_attachment &&
+                    subpass->depth_stencil_attachment->attachment == att);
+      for (uint32_t c = 0; c < subpass->color_count && !found; ++c)
+         found = subpass->color_attachments[c].attachment == att;
+      if (!found)
+         return true;
+   }
+   return false;
 }
 
 /* Whether a draw may read, as an input attachment, what the pass cleared at its
@@ -27134,26 +27186,6 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
 
-   if (cs)
-      cs->m5_shader_writes_memory |=
-         gfx->shaders_write_memory || gfx->xfb_enabled;
-
-   /* Submit-time render packing continues across an ordered dependency only
-    * into and out of streams whose draws hk_m5_ordered_draw_hazard() would
-    * pass; shader memory writes and transform feedback are tracked above. */
-   assert((((gfx->shaders[MESA_SHADER_TESS_CTRL] != NULL) << MESA_SHADER_TESS_CTRL) |
-           ((gfx->shaders[MESA_SHADER_TESS_EVAL] != NULL) << MESA_SHADER_TESS_EVAL) |
-           ((gfx->shaders[MESA_SHADER_GEOMETRY] != NULL) << MESA_SHADER_GEOMETRY) |
-           ((gfx->shaders[MESA_SHADER_TASK] != NULL) << MESA_SHADER_TASK) |
-           ((gfx->shaders[MESA_SHADER_MESH] != NULL) << MESA_SHADER_MESH)) ==
-          gfx->non_vs_fs_stage_mask);
-   if (cs && !cmd->in_meta &&
-       (cmd->state.conditional.active ||
-        gfx->non_vs_fs_stage_mask != 0 ||
-        mesa_prim_has_adjacency(vk_topology_to_mesa(
-           cmd->vk.dynamic_graphics_state.ia.primitive_topology))))
-      cs->render_pack_unsafe = true;
-
    if (!cs)
       return NULL;
 
@@ -27386,11 +27418,45 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       hk_ensure_cs_has_space(cmd, cs, HK_GFX_DRAW_RESERVATION);
    }
 
+   /* Load operations come before every read of the pass. So the application may
+    * order the reads with a barrier between attachment accesses. The wait of such
+    * a barrier is left to renders whose attachments overlap, and the clear of a
+    * pass without draws to a later pass that loads the image. An image that this
+    * render only reads isn't among its attachments: do both now. */
+   if (unlikely(input_fs &&
+                input_fs->variants[0].info.fs.has_input_attachments) &&
+       !cmd->in_meta &&
+       (cs->sync.att_barrier_fallback || cmd->state.deferred_clear_count) &&
+       hk_subpass_has_input_only(cmd)) {
+      hk_flush_deferred_clears(cmd);
+      hk_sync_note_input_only_read(cmd, cs);
+   }
+
    /* Reject heap allocation failure after any render-pass split above (which
     * resets cmd->heap_slot_assigned) and before parameter upload or lowering
     * can dereference the heap. Direct adjacency without restart uses no heap. */
    if (needs_heap && !hk_cmd_ensure_geometry_heap(cmd))
       return NULL;
+
+   /* Note what the draw does only now: it lands in this stream, not in one that
+    * a split above ended. Barriers order later work after the streams that
+    * wrote memory. */
+   cs->m5_shader_writes_memory |= gfx->shaders_write_memory || gfx->xfb_enabled;
+
+   /* Submit-time render packing continues across an ordered dependency only
+    * into and out of streams whose draws hk_m5_ordered_draw_hazard() would
+    * pass; shader memory writes and transform feedback are tracked above. */
+   assert((((gfx->shaders[MESA_SHADER_TESS_CTRL] != NULL) << MESA_SHADER_TESS_CTRL) |
+           ((gfx->shaders[MESA_SHADER_TESS_EVAL] != NULL) << MESA_SHADER_TESS_EVAL) |
+           ((gfx->shaders[MESA_SHADER_GEOMETRY] != NULL) << MESA_SHADER_GEOMETRY) |
+           ((gfx->shaders[MESA_SHADER_TASK] != NULL) << MESA_SHADER_TASK) |
+           ((gfx->shaders[MESA_SHADER_MESH] != NULL) << MESA_SHADER_MESH)) ==
+          gfx->non_vs_fs_stage_mask);
+   if (!cmd->in_meta &&
+       (cmd->state.conditional.active || gfx->non_vs_fs_stage_mask != 0 ||
+        mesa_prim_has_adjacency(vk_topology_to_mesa(
+           cmd->vk.dynamic_graphics_state.ia.primitive_topology))))
+      cs->render_pack_unsafe = true;
 
    hk_flush_dynamic_state(cmd, cs, draw_id, *draw,
                           ordinary_draw_path || g17p_transformed_path,
