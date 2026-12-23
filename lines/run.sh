@@ -1,5 +1,6 @@
 #!/bin/bash
-# OpenGL lines and wireframes: checks mesa#4082 and mesa#4132 on M1 to M6.   ./run.sh   See README.md.
+# OpenGL lines and wireframes: checks mesa#4082 and mesa#4132 on M1 to M6, and what a switch of GL_MULTISAMPLE costs.
+#   ./run.sh   See README.md.
 cd "$(dirname "$(readlink -f "$0")")" || exit 4
 o=result; rm -rf "${o:?}"; mkdir $o || exit 4
 # What must not get into the results: names, home folders, network addresses, serial numbers
@@ -10,7 +11,7 @@ for n in "$(uname -n)" "$(id -un)" "$(tr -d '\0' 2>/dev/null < /proc/device-tree
    [[ ${#n} -lt 2 || $n = root ]] || hide+=(-e "s/\b$(sed 's/[^A-Za-z0-9_-]/\\&/g' <<< "$n")\b/(name)/g")
 done 2>/dev/null
 say() { sed "${hide[@]}" <<< "$*" | tee -a $o/RESULT.txt; }
-for v in $(env | grep -oE '^(MESA_|GALLIUM_|LIBGL_|EGL_|__EGL|AGX_|ASAHI_|AURORA_|LD_LIBRARY_PATH|LD_PRELOAD)[A-Z_a-z0-9]*'); do unset "$v"; done
+for v in $(env | grep -oE '^(MESA_|GALLIUM_|GBM_|LIBGL_|EGL_|__EGL|AGX_|ASAHI_|AURORA_|LD_LIBRARY_PATH|LD_PRELOAD)[A-Z_a-z0-9]*'); do unset "$v"; done
 
 # Only lines that name a GPU event, since the start of this run
 bad='gpu (fault|timeout|wedged|recovery)|agx.*fault|dart.*fault|firmware (crash|panic)|channel .* timed out|device wedged|no (completion-)?stamp progress|GPU work of a client failed|refused (a )?submission|deadline exceeded|kick timeout|channel error|GPU firmware [(]|GPU cores still on|fault_(info|addr)|fail-stop|ChannelError|recovery (gen|record|exceeded|phase)|watchdog gave up'
@@ -19,11 +20,11 @@ events() { [[ -z $cursor ]] || journalctl -q -k -b --no-pager --no-hostname -o s
 
 run() {   # driver, seconds, program...
    local k=$1 most=$2; shift 2
-   env LD_LIBRARY_PATH="$PWD/$k:$PWD/lib" __EGL_VENDOR_LIBRARY_FILENAMES="$PWD/lib/egl.json" MESA_SHADER_CACHE_DISABLE=true timeout -k 5 "$most" "$@" 2>&1
+   env LD_LIBRARY_PATH="$PWD/$k:$PWD/lib" GBM_BACKENDS_PATH="$PWD/$k" __EGL_VENDOR_LIBRARY_FILENAMES="$PWD/lib/egl.json" MESA_SHADER_CACHE_DISABLE=true timeout -k 5 "$most" "$@" 2>&1
 }
 group() {   # driver, pull request, program, cases...: each case is a program run of its own, so a fault has a name
    local k=$1 g=$2 p=$3 c rc e dir=(); shift 3
-   [[ $k = before ]] || dir=("$o/pictures")   # wrong pictures of the new driver are kept
+   [[ $k != after ]] || dir=("$o/pictures")   # wrong pictures of the new driver are kept
    for c in "$@"; do
       echo "### $k, $g, $c" | tee -a $o/log.txt; sync $o/log.txt   # before the run: if the Mac hangs, this is the last line
       run $k 20 ./$p "$c" "${dir[@]}" > $o/case.txt; rc=$?
@@ -37,30 +38,58 @@ group() {   # driver, pull request, program, cases...: each case is a program ru
 }
 need=$(cat lib/GLIBC) have=$(getconf GNU_LIBC_VERSION | grep -oE '[0-9.]+$')
 [[ $(uname -m) = aarch64 && $(printf '%s\n' "$need" "$have" | sort -V | head -1) = "$need" ]] || { say "NOT RUN: this needs a 64-bit Arm Linux with glibc $need or newer, here is $(uname -m) with glibc $have"; exit 4; }
-mkdir $o/pictures; touch $o/cases.txt
+NODE=''; for d in /dev/dri/renderD*; do [[ $(readlink /sys/class/drm/"${d##*/}"/device/driver) =~ (aurora|asahi|agx) ]] && NODE=$d; done; export NODE=${NODE:-/dev/dri/renderD128}
+mkdir $o/pictures $o/times; touch $o/cases.txt
 mapfile -t off < <(run after 5 ./multisample-off list); mapfile -t fill < <(run after 5 ./polygon-mode list)
-[[ ${#off[@]} = 15 && ${#fill[@]} = 10 ]] || { say "NOT RUN: the test programs don't start: $(run after 5 ./multisample-off list | tail -1)"; exit 4; }
-for k in after before; do
+[[ ${#off[@]} = 21 && ${#fill[@]} = 15 ]] || { say "NOT RUN: the test programs don't start: $(run after 5 ./multisample-off list | tail -1)"; exit 4; }
+for k in after moved before; do
    run $k 20 ./multisample-off "triangles, on" > $o/case.txt; rc=$?; sleep 0.3; e=$(events | head -3)
    [[ $rc != 124 && $rc != 137 && -z $e ]] || { say "STOPPED: the first draw (\"triangles, on\", $k) hung or made a GPU event. Please don't repeat it."; [[ -z $e ]] || say "$e"; exit 2; }
-   id=$(grep -m1 'Mesa' $o/case.txt)
+   id=$(grep -m1 'Mesa' $o/case.txt)   # GL_RENDERER and GL_VERSION, which ends with the commit of the build
    [[ $id = *"git-$(cut -c1-10 $k/COMMIT)"* ]] || { say "NOT RUN: the driver \"$k\" didn't start: $(tail -1 $o/case.txt)"; exit 4; }
    say "$k: $id"
 done
-say "Linux $(uname -r), $(date -u +%F)"
+say "Linux $(uname -r), $(date -u +%F), load $(cut -d' ' -f1-3 /proc/loadavg)"
 [[ -n $cursor ]] || say "This user can't read the kernel log. Please look at it yourself afterwards (sudo journalctl -k -b) for GPU faults."
 stopped=0
-group after 4082 multisample-off "${off[@]}" && group after 4132 polygon-mode "${fill[@]}" && group before 4082 multisample-off "${off[@]}" && group before 4132 polygon-mode "${fill[@]}"
+times() {   # three rounds, the drivers in turns, so a change of the clock hits all of them. A driver that refuses draws would fill the log.
+   local i k what e rc f skip=''
+   for i in 1 2 3; do for k in before moved after; do for what in "glmsswitch 0.4" "glmspaint image 0.4" "glmspaint window 0.4"; do
+      [[ $skip != *"$what;"* ]] || continue
+      f=$o/times/$k-$i-${what//[ .]/_}.txt
+      echo "### $k, times, $what" | tee -a $o/log.txt; sync $o/log.txt
+      MESA_LOG=null run $k 60 ./$what > $o/case.txt; rc=$?; sed "${hide[@]}" $o/case.txt > "$f"
+      sleep 0.3; e=$(events | head -3)
+      [[ -z $e ]] || { say "STOPPED: a GPU event in the kernel log in \"$what\" ($k). Please don't repeat it."; say "$e"; stopped=2; return 1; }
+      case $rc in 0) ;; 1) grep '^FAIL ' "$f" | sed "s/^/$k times /" >> $o/cases.txt;;
+      124|137) say "STOPPED: \"$what\" ($k) hung. Please don't repeat it."; stopped=2; return 1;;
+      *) say "no times of \"$what\": it ended early with $k (exit $rc): $(tail -1 "$f")"; skip+="$what;"; rm -f $o/times/*-"${what//[ .]/_}".txt;; esac
+   done; done; done
+}
+group after 4082 multisample-off "${off[@]}" && group after 4132 polygon-mode "${fill[@]}" && group moved 4082 multisample-off "${off[@]}" &&
+   group before 4082 multisample-off "${off[@]}" && group before 4132 polygon-mode "${fill[@]}" && times
 if ((!stopped)); then sleep 2; e=$(events | head -3); [[ -z $e ]] || { say "STOPPED: a GPU event in the kernel log after the last case. Please don't repeat it."; say "$e"; stopped=2; }; fi
-rm -f $o/case.txt; rmdir $o/pictures 2>/dev/null
-grep '^after [0-9]* FAIL ' $o/cases.txt | sed 's/^after /WRONG: mesa#/' | tee -a $o/RESULT.txt
+rm -f $o/case.txt; rmdir $o/pictures $o/times 2>/dev/null
+grep -E '^after ([0-9]*|times) FAIL ' $o/cases.txt | sed -e 's/^after times /WRONG: times: /' -e 's/^after /WRONG: mesa#/' | tee -a $o/RESULT.txt
 all=0
-while read -r pr total what; do
-   a=$(grep -c "^after $pr PASS " $o/cases.txt) b=$(grep -c "^before $pr PASS " $o/cases.txt); [[ $a = "$total" ]] || all=1
-   say "$(printf 'mesa#%s %-22s right: before %2d of %d, after %2d of %d' "$pr" "$what" "$b" "$total" "$a" "$total")"
-done <<T
-4082 30 GL_MULTISAMPLE off
-4132 30 triangles as lines
-T
+right() { grep -c "^$1 $2 PASS " $o/cases.txt; }   # driver, pull request
+[[ $(right after 4082) = 42 && $(right after 4132) = 45 ]] && ! grep -q '^after times FAIL ' $o/cases.txt || all=1
+say "$(printf 'mesa#4082 GL_MULTISAMPLE off   right of 42: before %2d, moved %2d, after %2d' "$(right before 4082)" "$(right moved 4082)" "$(right after 4082)")"
+say "$(printf 'mesa#4132 triangles as lines   right of 45: before %2d,           after %2d' "$(right before 4132)" "$(right after 4132)")"
+# The middle of the three times of each line
+[[ ! -d $o/times ]] || awk '/ switches +[0-9.]+ ms +[0-9.]+ ms processor/ {
+      k = FILENAME; sub(/.*\//, "", k); sub(/-.*/, "", k); l = $0; sub(/ switches .*/, "", l); n = split($0, f, " +"); switches[l] = f[n - 6]
+      if (!(l in seen)) { seen[l] = 1; order[++lines] = l }
+      i = ++got[k, l]; ms[k, l, i] = f[n - 4] + 0; cpu[k, l, i] = f[n - 2] + 0 }
+   function mid(a, k, l,   x, y, z) { x = a[k, l, 1]; y = a[k, l, 2]; z = a[k, l, 3]; return x > y ? (y > z ? y : x > z ? z : x) : (x > z ? x : y > z ? z : y) }
+   END { for (i = 1; i <= lines; i++) { l = order[i]; if (got["before", l] < 3 || got["moved", l] < 3 || got["after", l] < 3) continue
+      if (!head++) print "ms for one frame, and ms of processor time in it (middle of three)       before           moved           after"
+      printf "%-62s", l " switches"
+      split("before moved after", d, " "); for (j = 1; j <= 3; j++) printf "  %6.3f (%.3f)", mid(ms, d[j], l), mid(cpu, d[j], l)
+      if (switches[l] + 0) printf "  per switch: moved %+.4f, after %+.4f", (mid(ms, "moved", l) - mid(ms, "before", l)) / switches[l], (mid(ms, "after", l) - mid(ms, "before", l)) / switches[l]
+      print "" } }' $o/times/*.txt | tee -a $o/RESULT.txt
+for k in before moved after; do
+   ! grep -q "^$k times FAIL " $o/cases.txt || say "The window of widgets is drawn wrong with \"$k\", so its times mean nothing."
+done
 if ((stopped)); then all=$stopped; say "END: stopped early"; elif ((all)); then say "END: something is wrong"; else say "END: everything is right"; fi
 exit $all
