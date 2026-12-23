@@ -3,9 +3,10 @@
  *
  * aurora-gl-polygon-mode: draws triangles as lines and as points
  * (glPolygonMode), and compares them with the same edges drawn with GL_LINES
- * and the same corners drawn with GL_POINTS while the mode is GL_FILL. Four more
- * cases check that the mode doesn't change lines and points. Needs the GPU, run
- * it by hand. It also builds alone: cc aurora_gl_polygon_mode.c -lEGL
+ * and the same corners drawn with GL_POINTS while the mode is GL_FILL. Corners
+ * have the point size, not the line width. Four more cases check that the mode
+ * doesn't change lines and points. Needs the GPU, run it by hand. It also builds
+ * alone: cc aurora_gl_polygon_mode.c -lEGL
  *
  * OpenGL doesn't say from which end an edge is drawn, and that decides about
  * single pixels. So a pixel is right if the other picture has one there or next
@@ -274,7 +275,27 @@ big_points(bool plain)
    gl.PointSize(1);
 }
 
-/* The same shader fills the triangles first, which needs no size. */
+/* The width of lines says nothing about corners. */
+static void
+points_wide_lines(bool plain)
+{
+   gl.LineWidth(5);
+   points(plain);
+   gl.LineWidth(1);
+}
+
+static void
+points_then_lines(bool plain)
+{
+   gl.PointSize(9);
+   gl.LineWidth(3);
+   points(plain);
+   lines(3, 0, 0);
+   gl.LineWidth(1);
+   gl.PointSize(1);
+}
+
+/* The same shader fills the triangles first. */
 static void
 points_geometry_shader(bool plain)
 {
@@ -328,6 +349,8 @@ static const struct {
    {"edges, geometry shader", GL_LINE, edges_geometry_shader},
    {"corners", GL_POINT, points},
    {"big corners", GL_POINT, big_points},
+   {"corners while lines are wide", GL_POINT, points_wide_lines},
+   {"big corners, then lines", GL_POINT, points_then_lines},
    {"big corners, geometry shader", GL_POINT, points_geometry_shader},
    {"lines in mode GL_LINE", GL_LINE, real_lines},
    {"lines in mode GL_POINT", GL_POINT, real_lines},

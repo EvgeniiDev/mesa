@@ -1090,11 +1090,8 @@ struct asahi_gs_shader_key {
     * and is not affected. */
    uint64_t rast_varyings;
    uint64_t trim_rast_varyings;
-   /* The shader outputs triangles, but only their corners are drawn (GL_POINT).
-    * The copy program then has to write a point size. */
-   uint64_t corners;
 };
-static_assert(sizeof(struct asahi_gs_shader_key) == 48, "no holes");
+static_assert(sizeof(struct asahi_gs_shader_key) == 40, "no holes");
 
 union asahi_shader_key {
    struct asahi_vs_shader_key vs;
@@ -1695,6 +1692,8 @@ struct agx_rasterizer {
    struct pipe_rasterizer_state base;
    uint8_t cull[AGX_CULL_LENGTH];
    uint8_t line_width;
+   /* The point size in the format of line_width */
+   uint8_t corner_size;
    uint8_t polygon_mode;
    bool depth_bias;
 };
