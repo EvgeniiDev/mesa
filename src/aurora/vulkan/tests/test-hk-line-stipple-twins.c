@@ -115,7 +115,22 @@ __wrap_hk_device_ensure_geometry_heap(struct hk_device *dev)
    return VK_SUCCESS;
 }
 
+/* A hardware vertex shader with a constant program compiles through
+ * agx_compile_shader_nir(), and any other through
+ * agx_compile_shader_nir_capture_ex(). */
 static unsigned compiles;
+
+bool __real_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                                   struct agx_shader_part *out);
+__typeof__(__real_agx_compile_shader_nir) __wrap_agx_compile_shader_nir;
+
+bool
+__wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                              struct agx_shader_part *out)
+{
+   ++compiles;
+   return __real_agx_compile_shader_nir(nir, key, out);
+}
 
 bool __real_agx_compile_shader_nir_capture_ex(nir_shader *nir,
                                               struct agx_shader_key *key,
@@ -532,12 +547,14 @@ check_cached_viewport_twin(struct fixture *f, struct hk_api_shader *first)
 
    compiles = 0;
    struct hk_api_shader *twin = hk_viewport_twin(f->dev, first);
-   CHECK(twin && compiles > 0);
+   CHECK(twin);
+   CHECK(compiles > 0);
    disk_cache_wait_for_idle(f->pdev->vk.disk_cache);
 
    compiles = 0;
    struct hk_api_shader *cached = hk_viewport_twin(f->dev, again);
-   CHECK(cached && cached != twin && compiles == 0);
+   CHECK(cached && cached != twin);
+   CHECK(compiles == 0);
    CHECK(cached->viewport_remap && !cached->viewport_source);
    CHECK(cached->border_emulating && twin->border_emulating);
    CHECK(!cached->sw_vs_source == !twin->sw_vs_source);
