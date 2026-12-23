@@ -710,6 +710,27 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Draws that the driver adds a geometry shader to, on each generation: the
+  # kernels of indirect draws behind the count must not run, and the first
+  # direct draw must count the primitives that the shader can emit.
+  foreach chip : ['g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-count-added-gs',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_count_added_gs_test,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Draws of task shaders that write memory, on both M5 kernels with task
   # shaders: what hk_m5_task_writes cannot see without a device.
   foreach chip : ['g17s-kernel', 'g17s-task']
