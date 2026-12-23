@@ -51,6 +51,7 @@ enum submitted_by {
    DRAW_LIMIT,
    PRIMITIVE_LIMIT,
    CONDITION,
+   CONDITION_NEW_COLOR,
    NO_WAIT,
    MERGE,
 };
@@ -63,6 +64,7 @@ static const struct {
    [DRAW_LIMIT] = {"the draw is the last one that the batch takes", 1},
    [PRIMITIVE_LIMIT] = {"the draw doesn't fit in the render", 2},
    [CONDITION] = {"the clear waits for a query of the batch", 2},
+   [CONDITION_NEW_COLOR] = {"the same with a color that has no contents", 2},
    [NO_WAIT] = {"the query finishes before the draw", 2},
    [MERGE] = {"the draw leaves a batch that has a color, too", 2},
 };
@@ -209,13 +211,20 @@ test(struct pipe_context *pctx, enum submitted_by by, void *write_depth,
       .zsbuf = create_surface(pctx->screen, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
                               PIPE_BIND_DEPTH_STENCIL, 1),
    };
+   /* The draw doesn't write or load this color, only depth. So the clear of the
+    * color is one at the start of the render. */
+   if (by == CONDITION_NEW_COLOR)
+      BITSET_CLEAR(agx_resource(fb.cbufs[0].texture)->data_valid, 0);
+
+   const bool draws_depth = by == MERGE || by == CONDITION_NEW_COLOR;
    pctx->set_framebuffer_state(pctx, &fb);
    pctx->bind_depth_stencil_alpha_state(pctx,
-                                        by == MERGE ? write_depth : no_depth);
+                                        draws_depth ? write_depth : no_depth);
    num_renders = 0;
 
    struct pipe_query *query = NULL;
-   if (by == CONDITION || by == NO_WAIT) {
+   const bool waits = by == CONDITION || by == CONDITION_NEW_COLOR;
+   if (waits || by == NO_WAIT) {
       query = pctx->create_query(pctx, PIPE_QUERY_OCCLUSION_COUNTER, 0);
       CHECK(query && pctx->begin_query(pctx, query));
    }
@@ -235,8 +244,8 @@ test(struct pipe_context *pctx, enum submitted_by by, void *write_depth,
    if (query) {
       CHECK(pctx->end_query(pctx, query));
       pctx->render_condition(
-         pctx, query, by == CONDITION,
-         by == CONDITION ? PIPE_RENDER_COND_WAIT : PIPE_RENDER_COND_NO_WAIT);
+         pctx, query, waits,
+         waits ? PIPE_RENDER_COND_WAIT : PIPE_RENDER_COND_NO_WAIT);
    }
 
    /* Draws to the depth buffer alone go on in the batch of the framebuffer that
@@ -274,7 +283,7 @@ test(struct pipe_context *pctx, enum submitted_by by, void *write_depth,
       batch->draws = 100000;
 
    /* A draw clears what the batch has used, and only that. */
-   CHECK(((batch->draw | batch->load) & buffers) == (by == MERGE ? Z : C0));
+   CHECK(((batch->draw | batch->load) & buffers) == (draws_depth ? Z : C0));
    const union pipe_color_union color = {.f = {0.1, 0.2, 0.3, 0.4}};
    real_set_stencil_ref = pctx->set_stencil_ref;
    if (by == NO_WAIT) {
@@ -290,9 +299,15 @@ test(struct pipe_context *pctx, enum submitted_by by, void *write_depth,
    const bool goes_on = ctx->batch && ctx->batch->seq == seq;
    CHECK(goes_on == (by == NOTHING));
 
+   /* The render doesn't have this value in the same place on all chips. */
+   const bool color_ok =
+      by != CONDITION_NEW_COLOR ||
+      (ctx->batch && (ctx->batch->clear & C0) &&
+       !memcmp(ctx->batch->clear_color[0].f, color.f, sizeof(color.f)));
+
    /* The new batch may clear everything at its start. Some chips do that in
     * compute, without a render, if there is no draw. */
-   if (by == CONDITION)
+   if (waits)
       pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
    pctx->flush(pctx, NULL, 0);
 
@@ -306,10 +321,10 @@ test(struct pipe_context *pctx, enum submitted_by by, void *write_depth,
                  (r->isp_bgobjvals & 0xff) == CLEAR_STENCIL;
    }
    const bool ok = num_renders == cases[by].renders && stencil == 1 &&
-                   depth == (by == MERGE ? 0 : 1);
-   printf("%s: %s: %u renders of %u, depth cleared in %u, stencil in %u\n",
+                   depth == (by == MERGE ? 0 : 1) && color_ok;
+   printf("%s: %s: %u renders of %u, depth cleared in %u, stencil in %u%s\n",
           ok ? "ok" : "FAIL", cases[by].name, num_renders, cases[by].renders,
-          depth, stencil);
+          depth, stencil, color_ok ? "" : ", color lost");
 
    pctx->render_condition(pctx, NULL, false, PIPE_RENDER_COND_WAIT);
    pctx->destroy_query(pctx, query);
@@ -410,6 +425,8 @@ main(void)
             });
    void *blend = pctx->create_blend_state(
       pctx, &(struct pipe_blend_state){.rt[0].colormask = PIPE_MASK_RGBA});
+   void *no_color =
+      pctx->create_blend_state(pctx, &(struct pipe_blend_state){0});
    void *no_depth = pctx->create_depth_stencil_alpha_state(
       pctx, &(struct pipe_depth_stencil_alpha_state){0});
    void *write_depth = pctx->create_depth_stencil_alpha_state(
@@ -418,7 +435,7 @@ main(void)
                .depth_writemask = true,
                .depth_func = PIPE_FUNC_LEQUAL,
             });
-   CHECK(vs && fs && ve && rs && blend && no_depth && write_depth);
+   CHECK(vs && fs && ve && rs && blend && no_color && no_depth && write_depth);
    pctx->bind_vs_state(pctx, vs);
    pctx->bind_fs_state(pctx, fs);
    pctx->bind_vertex_elements_state(pctx, ve);
@@ -436,6 +453,7 @@ main(void)
       /* Only M5 has this limit. */
       if (i == PRIMITIVE_LIMIT && !agx_chip_g17_m5(dev->chip))
          continue;
+      pctx->bind_blend_state(pctx, i == CONDITION_NEW_COLOR ? no_color : blend);
       ok &= test(pctx, i, write_depth, no_depth);
    }
    /* The other chips clear all layers in one render. */
@@ -455,6 +473,7 @@ main(void)
    pctx->delete_vertex_elements_state(pctx, ve);
    pctx->delete_rasterizer_state(pctx, rs);
    pctx->delete_blend_state(pctx, blend);
+   pctx->delete_blend_state(pctx, no_color);
    pctx->delete_depth_stencil_alpha_state(pctx, no_depth);
    pctx->delete_depth_stencil_alpha_state(pctx, write_depth);
    pctx->destroy(pctx);
