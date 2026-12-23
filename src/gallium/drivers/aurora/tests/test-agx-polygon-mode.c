@@ -46,6 +46,8 @@ struct face {
 };
 static struct face faces[2];
 static bool has_point_size;
+/* M1 and M2 only */
+static unsigned output_size;
 
 /* M3, M4 and A18 Pro */
 bool __real_agx_hal200_draw_state_pack_bind_group(
@@ -177,6 +179,14 @@ read_records(struct agx_batch *batch, const uint8_t *cur)
          agx_unpack(stderr, records + agx_ppp_update_size(&before),
                     OUTPUT_SELECT, select);
          has_point_size = select.point_size;
+      }
+      if (header.output_size) {
+         /* The last one */
+         CHECK(!header.varying_word_2);
+         agx_unpack(stderr,
+                    records + state.size_words * 4 - AGX_OUTPUT_SIZE_LENGTH,
+                    OUTPUT_SIZE, size);
+         output_size = size.count;
       }
    }
    CHECK(any);
@@ -338,14 +348,11 @@ check(struct pipe_context *pctx, void *rs[], void *gs)
       pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
       CHECK(ctx->batch == batch && batch->draws == before + 1);
       CHECK(!batch->native_rejected && !batch->draws_refused);
-      if (stream)
+      if (stream) {
          read_records(batch, state);
-      /* The point size moves the color behind it. */
-      if (ctx->gs) {
-         struct agx_varyings_vs linked = {0};
-         agx_assign_uvs(&linked, &ctx->gs->gs_copy->uvs, 0, 0);
-         CHECK(batch->uniforms.uvs_index[VARYING_SLOT_VAR0] ==
-               linked.slots[VARYING_SLOT_VAR0]);
+         /* A point size makes the output larger. */
+         CHECK(output_size ==
+               (ctx->gs ? ctx->gs->gs_copy : ctx->vs)->uvs.size);
       }
 
       const bool triangles =

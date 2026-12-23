@@ -23237,7 +23237,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    assert(agx_batch_uses_bo(batch, ctx->vs->bo));
    assert(!ctx->linked.vs || agx_batch_uses_bo(batch, ctx->linked.vs->bo));
 
-   /* The copy program stands in for the vertex shader. */
+   /* The copy program stands in for the vertex shader. M1 and M2 get the size
+    * of its output only if it changes. */
    const struct agx_compiled_shader *old_gs = ctx->gs;
    agx_update_gs(ctx, info, indirect);
    if (ctx->gs != old_gs)
