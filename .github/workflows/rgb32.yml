@@ -1,0 +1,35 @@
+name: RGB32 texel buffers on M5
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/rgb32.yml']
+permissions:
+  contents: read
+jobs:
+  tests:
+    name: tests
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: e8d61446d7aaafd7e8e1202fb9d90a3de998f2e4, persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true >/dev/null
+          t=$(ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)agx_tests$'); g=$(ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)agx3_graphics_compile_test$'); echo "$t $g"
+          ninja -C build $t $g 2>&1 | grep -E "warning|error|FAILED" | head -20 || true
+          echo "=== whole change"; build/$t --gtest_filter='*TexelBuffer*' 2>&1 | tail -20; build/$g > /dev/null 2>&1 && echo "graphics compile test OK" || echo "graphics compile test FAILS"
+          echo "=== all compiler tests"; build/$t --gtest_brief=1 2>&1 | tail -6 || true
+          echo "=== without the change"; f=src/aurora/compiler/agx_nir_lower_texture.c; cp $f keep.c; sed -i 's/   } else if (options \&\& options->gen10) {$/   } else if (false) {/' $f; git diff -U0 -- $f | tail -3
+          ninja -C build $t 2>&1 | grep -E "warning|error|FAILED" | head || true
+          build/$t --gtest_filter='*TexelBuffer*' > out.txt 2>&1 || true; grep -E "^\[ +(OK|FAILED|PASSED)|Which|Expected|  [0-9a-z_.]+: |address=" out.txt | head -30; grep -E "^\[ +(OK|FAILED|PASSED)" out.txt | tail -8
