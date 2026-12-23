@@ -223,7 +223,7 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
             rhi = base[a] + float(qhi) * s;
          }
          /* On its last grid, a node can end below its bounds. */
-         if (rlo > lo[a] || (rhi < hi[a] && exponent[a] != M5_ROOT_LAST_EXPONENT))
+         if (rlo > lo[a] || (rhi < hi[a] && exponent[a] != LIBAGX_M5_NODE_OPEN_EXPONENT))
             ok = false;
          lows[a] = qlo;
          highs[a] = qhi;

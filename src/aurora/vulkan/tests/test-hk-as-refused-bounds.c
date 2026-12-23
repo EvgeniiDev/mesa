@@ -459,8 +459,11 @@ static const struct row {
     {{0x1p127f, 0x1p127f, 0x1p127f}, {FLT_MAX, FLT_MAX, FLT_MAX}}, FITS},
    {"x 0..FLT_MAX", {{0, 0, 0}, {FLT_MAX, 1, 1}}, FITS},
    {"x -1..FLT_MAX", {{-1, 0, 0}, {FLT_MAX, 1, 1}}, FITS},
-   {"x -2^121..2^128 - 2^122 + 2^104",
-    {{-0x1p121f, 0, 0}, {0x1.f80002p127f, 1, 1}}, FITS},
+   /* These end between line 63 and line 64 of steps of 2^122, which a negative
+    * origin keeps below 2^128. */
+   {"x -2^120..0x1.fcfffep127", {{-0x1p120f, 0, 0}, {0x1.fcfffep127f, 1, 1}}, FITS},
+   {"x -2^121..0x1.f80002p127", {{-0x1p121f, 0, 0}, {0x1.f80002p127f, 1, 1}}, FITS},
+   {"x -2^123..0x1.ec0002p127", {{-0x1p123f, 0, 0}, {0x1.ec0002p127f, 1, 1}}, FITS},
    /* The Gen1 envelope pads flat axes, and refuses this one at infinity. */
    {"plane at x FLT_MAX", {{FLT_MAX, 0, 0}, {FLT_MAX, 1, 1}}, FITS, .m5_only = true},
    {"x 1.96875 * 2^127..FLT_MAX", {{0x1.f8p127f, 0, 0}, {FLT_MAX, 1, 1}}, FITS},
@@ -529,10 +532,23 @@ bits(float value)
    return result;
 }
 
+/* The step of an M5 node with an exponent, as shaders take it for lower lines
+ * and, if `upper`, for upper ones. */
+static double
+m5_step(uint32_t exponent, bool upper)
+{
+   const uint32_t step = upper && exponent == LIBAGX_M5_NODE_OPEN_EXPONENT
+                            ? LIBAGX_M5_NODE_OPEN_UPPER_STEP : exponent << 23;
+   float value;
+   memcpy(&value, &step, sizeof(value));
+   return value;
+}
+
 /* Checks the grid lines around the children of an M5 node. They must enclose
- * each child and be finite, or rays miss it. No grid has a finite line at
- * FLT_MAX: a child up there ends at the last line of the best grid for the
- * node's lowest coordinate. */
+ * each child and be finite, or rays miss it. Only if no grid from the node's
+ * origin has a finite line above the children may the node have another origin
+ * and end below them, at the last line of the best grid. What shaders make of
+ * such a node must still enclose the children. */
 static void
 check_m5_node(const uint32_t *image, uint32_t slot, const struct vk_aabb *children,
               uint32_t count)
@@ -562,12 +578,21 @@ check_m5_node(const uint32_t *image, uint32_t slot, const struct vk_aabb *childr
          origin_bits += 0x10000;
       float origin;
       memcpy(&origin, &origin_bits, sizeof(origin));
-      const bool top = highest > 0x1.f8p127f;
-      check(top || base == origin, "node at %u: axis %u starts at %a, not %a", slot, a,
+      /* The finest grid that reaches the highest coordinate has the lowest line
+       * above it. */
+      double above = INFINITY;
+      for (uint32_t e = 1; e < 255 && above == INFINITY; ++e) {
+         const double lines = ceil(((double)highest - origin) / m5_step(e, false));
+         if (lines <= 127)
+            above = origin + lines * m5_step(e, false);
+      }
+      const bool cut = isinf((float)above);
+      check(cut || base == origin, "node at %u: axis %u starts at %a, not %a", slot, a,
             base, origin);
       const float last = fmin(origin, 0x1.fep120) + 127 * 0x1p121;
 
-      const double step = ldexp(1, (int)exponents[a] - 127);
+      const double step = m5_step(exponents[a], false);
+      const double upper_step = m5_step(exponents[a], true);
       for (uint32_t c = 0; c < count; ++c) {
          const uint32_t low = node[2 * c], high = node[2 * c + 1];
          const uint32_t q[3][2] = {
@@ -577,9 +602,12 @@ check_m5_node(const uint32_t *image, uint32_t slot, const struct vk_aabb *childr
          };
          const float from = base + q[a][0] * step, to = base + q[a][1] * step;
          check(isfinite(from) && isfinite(to) && from <= lo[c] &&
-                  to >= (top ? fminf(hi[c], last) : hi[c]),
+                  to >= (cut ? fminf(hi[c], last) : hi[c]),
                "node at %u: axis %u of child %u is %a..%a, for %a..%a", slot, a, c,
                from, to, lo[c], hi[c]);
+         const float read = base + q[a][1] * upper_step;
+         check(read >= hi[c], "node at %u: shaders end axis %u of child %u at %a, not %a",
+               slot, a, c, read, hi[c]);
       }
    }
 }

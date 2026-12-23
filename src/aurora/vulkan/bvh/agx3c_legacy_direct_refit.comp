@@ -216,7 +216,7 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
             rhi = origin + float(qhi) * s;
          }
          /* On its last grid, a node can end below its bounds. */
-         if (rlo > lo.x || (rhi < hi.x && (fit.x & 255u) != M5_ROOT_LAST_EXPONENT))
+         if (rlo > lo.x || (rhi < hi.x && (fit.x & 255u) != LIBAGX_M5_NODE_OPEN_EXPONENT))
             ok = false;
          qmin = (qmin << 7) | qlo;
          qmax = (qmax << 7) | qhi;
@@ -490,7 +490,7 @@ main()
          uint exponent = root_exponent(base, node_hi[lane]);
          precise float upper = base + 127.0 * step_exp(exponent);
          if (exponent == 255u || base > node_lo[lane] ||
-             (upper < node_hi[lane] && exponent != M5_ROOT_LAST_EXPONENT))
+             (upper < node_hi[lane] && exponent != LIBAGX_M5_NODE_OPEN_EXPONENT))
             my_bad |= HK_AGX3_LEAF_RANGE;
          root_axis_fit = (floatBitsToUint(base) & 0xffff0000u) | exponent;
       }

@@ -1,6 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
+#include "../../libagx/agx3c_as_metadata.h"
 
 void
 store128(uint64_t address, uvec4 value)
@@ -30,27 +31,6 @@ root_overflows(float lo, float hi)
    return isinf(extent);
 }
 
-/* M5 never hits a box whose upper grid line is 2^128, infinite in float32. Only
- * bounds that end within a step of 2^128 can need that line. Move them to the
- * grid whose last line is the highest finite one: steps of 2^121 from
- * 2^121 - 2^113, or from the node's origin if that is lower.
- *
- * No origin and step give a line between 2^128 - 2^113 and 2^128, so bounds that
- * end above the last line are cut off there. An A18 Pro does hit a box that ends
- * at 2^128, so GEN1 nodes (agx3_node.h) keep the line and with it all of the
- * box. */
-#define M5_ROOT_LAST_EXPONENT 248u
-
-void
-m5_root_keep_finite(float hi, inout float base, inout uint exponent)
-{
-   precise float next = hi + uintBitsToFloat(exponent << 23);
-   if (isinf(next)) {
-      base = min(base, uintBitsToFloat(0x7bff0000u));
-      exponent = M5_ROOT_LAST_EXPONENT;
-   }
-}
-
 /* The reciprocal of a root node's step, 2^(exponent - 127). A finite extent
  * over 127 steps gives a root exponent of 1 to 249, so both are normal powers
  * of two, and multiplying by this is exactly dividing by the step. */
@@ -58,6 +38,29 @@ float
 m5_root_inv_step(uint exponent)
 {
    return uintBitsToFloat((254u - exponent) << 23);
+}
+
+/* M5 never hits a box whose upper grid line is 2^128, infinite in float32. Move
+ * bounds that need that line to the grid whose last line is the highest finite
+ * one: steps of 2^121 from 2^121 - 2^113, or from the node's origin if that is
+ * lower. All other bounds keep their grid.
+ *
+ * No origin and step give a line between 2^128 - 2^113 and 2^128, so bounds that
+ * end above the last line are cut off there for the hardware. Shaders that read
+ * the node take that line as open ended (LIBAGX_M5_NODE_OPEN_EXPONENT). An A18
+ * Pro does hit a box that ends at 2^128, so GEN1 nodes (agx3_node.h) keep the
+ * line and with it all of the box. */
+void
+m5_root_keep_finite(float hi, inout float base, inout uint exponent)
+{
+   precise float extent = hi - base;
+   float steps = ceil(extent * m5_root_inv_step(exponent));
+   /* Half of the line rounds as the line does, but cannot overflow. */
+   precise float half_line = base * 0.5 + steps * uintBitsToFloat((exponent - 1u) << 23);
+   if (half_line >= uintBitsToFloat(0x7f000000u)) {
+      base = min(base, uintBitsToFloat(0x7bff0000u));
+      exponent = LIBAGX_M5_NODE_OPEN_EXPONENT;
+   }
 }
 
 /* The 128-byte header at +64 of a nonempty image, each word written once.
