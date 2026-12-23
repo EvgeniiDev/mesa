@@ -5,8 +5,8 @@
 /* If the tiler heap runs out, the hardware renders a pass in parts. The first
  * part can skip tiles without geometry, and then the next one doesn't find a
  * clear in memory. Check for which passes the driver asks the kernel to process
- * these tiles after a split. Each pass is recorded without and with the
- * kernel's feature. */
+ * these tiles after a split. Each pass is recorded without the kernel's feature,
+ * with it, and on a kernel that also covers layers without any geometry. */
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -420,7 +420,8 @@ main(void)
    pctx->set_sample_mask(pctx, 0xf);
 
    const uint64_t features =
-      dev->params.features & ~DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES;
+      dev->params.features & ~(DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES |
+                               DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS);
    unsigned checked = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(passes); ++i) {
       const struct pass *p = &passes[i];
@@ -433,25 +434,31 @@ main(void)
       const struct drm_asahi_cmd_render old = record(pctx, p, fs[p->read]);
       CHECK(!(old.flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES));
 
-      dev->params.features = features | DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES;
-      const struct drm_asahi_cmd_render new = record(pctx, p, fs[p->read]);
-      const bool split = new.flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
-      printf("%s: %s\n", p->name,
-             split ? "asks for empty tiles after a split" : "doesn't ask");
-      CHECK(split == asks(dev, p));
+      for (unsigned covers_layers = 0; covers_layers < 2; ++covers_layers) {
+         dev->params.features =
+            features | DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES |
+            (covers_layers ? DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS : 0);
+         const struct drm_asahi_cmd_render new = record(pctx, p, fs[p->read]);
+         const bool split = new.flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
+         if (!covers_layers)
+            printf("%s: %s\n", p->name,
+                   split ? "asks for empty tiles after a split"
+                         : "doesn't ask");
+         CHECK(split == asks(dev, p));
 
-      /* A layer that is empty until then needs both flags. Nothing else about
-       * the render changes. */
-      uint32_t want = old.flags;
-      if (split) {
-         want |= DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
-         if (p->layers > 1)
-            want |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
+         /* A layer that is empty until then needs both flags, unless the kernel
+          * covers it with the first. Nothing else about the render changes. */
+         uint32_t want = old.flags;
+         if (split) {
+            want |= DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
+            if (p->layers > 1 && !covers_layers)
+               want |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
+         }
+         CHECK(new.flags == want);
+         CHECK(new.zls_ctrl == old.zls_ctrl);
+         CHECK(!new.depth.base == !old.depth.base &&
+               !new.stencil.base == !old.stencil.base);
       }
-      CHECK(new.flags == want);
-      CHECK(new.zls_ctrl == old.zls_ctrl);
-      CHECK(!new.depth.base == !old.depth.base &&
-            !new.stencil.base == !old.stencil.base);
       ++checked;
    }
    check_blit(pctx);

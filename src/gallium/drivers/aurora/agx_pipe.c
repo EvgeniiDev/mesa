@@ -2856,14 +2856,16 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
     * drop the store of depth.
     *
     * With this flag the first part processes these tiles, but only if the
-    * hardware does split the render. It doesn't reach a layer that is still
+    * hardware does split the render. Without the kernel's
+    * DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS it doesn't reach a layer that is still
     * completely empty then, so a render with layers asks for both. */
    if (batch->clear &&
        (dev->params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES) &&
        agx_empty_tiles_keep_attachments(dev, batch, tib, c)) {
       assert(!batch->elided_load_mask && "restored by the clear");
       c->flags |= DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
-      if (c->layers > 1)
+      if (c->layers > 1 &&
+          !(dev->params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_LAYERS))
          c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
    }
 
