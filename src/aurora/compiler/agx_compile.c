@@ -16494,10 +16494,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * Pro). Lowerings that depend on the instruction set, rather than on one
     * part's measured tuning, key on it instead of on the G17P part. */
    const bool agx3b = byte_indices;
-   /* Reassociation for the FP32 pipe of AGX3B and M5. Not for positions, which
-    * must not differ between the shaders that compute them. */
-   const bool agx3_compute_math = (agx3b || m5) && !g18_scans &&
-                                  !graphics_kernel &&
+   /* Reassociation for the FP32 pipe of AGX3. Not for positions, which must
+    * not differ between the shaders that compute them. */
+   const bool agx3_compute_math = (agx3b || m5) && !graphics_kernel &&
                                   nir->info.stage == MESA_SHADER_COMPUTE;
    const bool agx2_compute =
       !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
