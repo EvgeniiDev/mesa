@@ -3,7 +3,7 @@
 Checks four changes for Mesa pixel by pixel, and measures what the first one costs:
 
 - [mesa#4082](https://github.com/aurora-silicon/mesa/pull/4082), `@H4082@`: with `GL_MULTISAMPLE` off, a multisampled image gets the same picture as one with a single sample.
-- [mesa#4132](https://github.com/aurora-silicon/mesa/pull/4132), `@H4132@`: M5 and M6 draw triangles as lines and points (`glPolygonMode`), and on all chips the corners are as big as `glPointSize` says. On an M3 Pro they were always 1 pixel wide.
+- [mesa#4132](https://github.com/aurora-silicon/mesa/pull/4132), `@H4132@`: M5 and M6 draw triangles as lines and points (`glPolygonMode`), and on all chips the corners are as big as `glPointSize` says. On an M3 Pro they were as big as `glLineWidth` says.
 - [mesa#4142](https://github.com/aurora-silicon/mesa/pull/4142), `@H4142@`: in Vulkan on M6, the edges of triangles are as wide as `lineWidth` says. Before, they were always 1 pixel wide.
 - [mesa#4101](https://github.com/aurora-silicon/mesa/pull/4101), `@H4101@`: tells the compiler that the sample mask and the sample positions are the same for a whole draw. No picture may change.
 
@@ -53,7 +53,7 @@ Exit status: 0 everything is right, 1 something is wrong, 2 stopped early, 4 cou
 
 - `before/`: Mesa from the branch `aurora-wip`, `@BEFORE@`
 - `moved/`: the same with mesa#4082 as of `@H4082OLD@` and mesa#4132, `@MOVED@`
-- `after/`: the same with mesa#4082, mesa#4132 and mesa#4142 as named at the top, `@AFTER@`. It also has the repair for RGB32 textures from a buffer object ([mesa#4144](https://github.com/aurora-silicon/mesa/issues/4144)), which this kit doesn't test.
+- `after/`: `aurora-wip` of the evening of 2026-12-23, `@WIP@`, with mesa#4082, mesa#4132 and mesa#4142 as named at the top, `@AFTER@`. That `aurora-wip` is newer than the one in `before/`: it already has mesa#4101 and a few other merged changes, mostly for Vulkan. `after/` also has the repair for RGB32 textures from a buffer object ([mesa#4144](https://github.com/aurora-silicon/mesa/issues/4144)), which this kit doesn't test.
 - `uniform/`: `before` with only mesa#4101, `@UNIFORM@`
 - `lib/`: the libraries that Mesa needs and the Vulkan loader, from Fedora 44
 - `multisample-off`, `polygon-mode`: the test programs from mesa#4082 and mesa#4132. `wide-edges`: the pictures for mesa#4142. `sample-mask-in`: the pictures for mesa#4101. `glmsswitch`, `glmspaint`: the times. Sources: `src/`

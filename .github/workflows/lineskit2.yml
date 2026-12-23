@@ -9,7 +9,8 @@ permissions:
 env:
   BEFORE: 92959d63d371db1c077e59cb3b9c9662e12f5b60
   MOVED: 4c07a5a21acdc53d569631099cc9e77b5d2cdb48
-  AFTER: a17e4474f802fb7672ffcd4f6ab5dd4a1a0c05e8
+  WIP: 06a55b02bd6e0564e3de0fc63b56f9cb123b4136
+  AFTER: a37c38e108786ea224e2fe11539936e984bd18c5
   UNIFORM: bf029af6a2b020aad29c6635bd674d0ef4695aa5
   OLD: 51449547839   # moved
   OLD2: 51451679306   # uniform
@@ -123,7 +124,7 @@ jobs:
           echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > $k/lib/egl.json
           chmod +x $k/run.sh $k/{multisample-off,polygon-mode,wide-edges,sample-mask-in,glmsswitch,glmspaint}; dnf install -y -q binutils libglvnd-egl libglvnd-opengl zstd systemd >/dev/null 2>&1 || true
           readelf -V $k/*/*.so* $k/{multisample-off,polygon-mode,wide-edges,sample-mask-in,glmsswitch,glmspaint} | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1 | cut -d_ -f2 > $k/lib/GLIBC; cat $k/lib/GLIBC
-          sed -i "s|@H4082@|$H4082|; s|@H4082OLD@|$H4082OLD|; s|@MOVED@|$MOVED|; s|@UNIFORM@|$UNIFORM|; s|@H4101@|$H4101|; s|@OLDRUN@|https://github.com/${{ github.repository }}/actions/runs/$OLD|; s|@H4132@|$H4132|; s|@H4142@|$H4142|; s|@OLDRUN2@|https://github.com/${{ github.repository }}/actions/runs/$OLD2|; s|@OLDRUN3@|https://github.com/${{ github.repository }}/actions/runs/$OLD3|; s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.md
+          sed -i "s|@H4082@|$H4082|; s|@H4082OLD@|$H4082OLD|; s|@MOVED@|$MOVED|; s|@UNIFORM@|$UNIFORM|; s|@H4101@|$H4101|; s|@OLDRUN@|https://github.com/${{ github.repository }}/actions/runs/$OLD|; s|@H4132@|$H4132|; s|@H4142@|$H4142|; s|@OLDRUN2@|https://github.com/${{ github.repository }}/actions/runs/$OLD2|; s|@OLDRUN3@|https://github.com/${{ github.repository }}/actions/runs/$OLD3|; s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@WIP@|$WIP|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.md
           ! grep -n '@[A-Z0-9]*@' $k/README.md
           shim=$PWD/parts/lines-driver-after/shim/libasahi_noop_drm_shim.so
           one() {   # a simulated chip; no waiting, one frame for each line of times
