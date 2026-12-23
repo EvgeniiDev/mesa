@@ -122,25 +122,45 @@ enum fs {
    FS_ID_ZERO,
    FS_MASK_IN, /* a color from gl_SampleMaskIn[0] */
    FS_COVERED, /* what gl_SampleMaskIn[0] is with one sample */
+   FS_ALL,     /* all three */
+   FS_ALL_COVERED,
    FS_COUNT,
 };
 
 static nir_shader *
-build_fs(enum fs fs)
+build_fs(enum fs fs, enum agx_chip chip)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   &agx_nir_options, "fs%u", fs);
    nir_def *value = nir_imm_int(&b, 0);
-   if (fs == FS_ID) {
-      b.shader->info.fs.uses_sample_shading = true;
+   switch (fs) {
+   case FS_ID:
       value = nir_load_sample_id(&b);
-   } else if (fs == FS_MASK_IN) {
+      break;
+   case FS_MASK_IN:
       value = nir_load_sample_mask_in(&b);
-   } else if (fs == FS_COVERED) {
+      break;
+   case FS_ALL:
+      value = nir_iadd(&b, nir_load_sample_id(&b), nir_load_sample_mask_in(&b));
+      break;
+   case FS_COVERED:
+   case FS_ALL_COVERED:
       value = nir_b2i32(&b, nir_inot(&b, nir_load_helper_invocation(&b, 1)));
+      /* M6 adds masks to a shader that runs once per sample only later, so
+       * there are none left to add. */
+      if (fs == FS_ALL_COVERED && agx_chip_is_agx3d(chip))
+         break;
       value = nir_iand(&b, value,
                        nir_u2u32(&b, nir_load_api_sample_mask_agx(&b)));
+      /* The other chips have masked out the other samples of the pixel. Once
+       * per pixel, none is left out. */
+      if (fs == FS_ALL_COVERED)
+         value = nir_iand_imm(&b, value, 0xff);
+      break;
+   default:
+      break;
    }
+   b.shader->info.fs.uses_sample_shading = fs == FS_ID || fs == FS_ALL;
 
    nir_def *red = nir_fmul_imm(&b, nir_u2f32(&b, value), 0.0625);
    nir_store_output(&b,
@@ -152,7 +172,7 @@ build_fs(enum fs fs)
                        .location = FRAG_RESULT_DATA0,
                        .num_slots = 1,
                     });
-   if (fs == FS_MASK_OUT) {
+   if (fs == FS_MASK_OUT || fs == FS_ALL) {
       nir_store_output(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 0), .base = 0,
                        .write_mask = 1, .src_type = nir_type_int32,
                        .io_semantics = {
@@ -326,7 +346,7 @@ static void
 check_shaders(struct pipe_context *pctx, void *fs[FS_COUNT], void *rs[RS_COUNT])
 {
    static const char *names[] = {"gl_SampleMask", "gl_SampleID",
-                                 "gl_SampleMaskIn"};
+                                 "gl_SampleMaskIn", "all three"};
    for (unsigned i = 0; i < ARRAY_SIZE(names); ++i) {
       context = names[i];
       pctx->bind_fs_state(pctx, fs[2 * i]);
@@ -340,9 +360,9 @@ check_shaders(struct pipe_context *pctx, void *fs[FS_COUNT], void *rs[RS_COUNT])
              want->b.info.binary_size);
       CHECK(!same_program(on, want));
 
-      /* The last one has the same instructions, but the compiler may order them
-       * differently or choose other registers. */
-      if (2 * i == FS_MASK_IN)
+      /* With gl_SampleMaskIn the instructions are the same, but the compiler
+       * may order them differently or choose other registers. */
+      if (2 * i >= FS_MASK_IN)
          CHECK(same_size(off, want) && !same_program(off, on));
       else
          CHECK(same_program(off, want));
@@ -377,7 +397,7 @@ main(void)
    for (unsigned i = 0; i < FS_COUNT; ++i) {
       fs[i] = pctx->create_fs_state(
          pctx, &(struct pipe_shader_state){.type = PIPE_SHADER_IR_NIR,
-                                           .ir.nir = build_fs(i)});
+                                           .ir.nir = build_fs(i, dev->chip)});
       CHECK(fs[i]);
    }
    void *ve = pctx->create_vertex_elements_state(pctx, 0, NULL);
