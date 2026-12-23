@@ -5,7 +5,8 @@
 /* Draw into multisampled targets with and without multisampling
  * (GL_MULTISAMPLE), and check the sample positions of each render on its way to
  * the kernel. They hold for a whole render, so a draw that needs others has to
- * start a new one, which loads what the last one stored. */
+ * start a new one, which loads what the last one stored. Then check that the
+ * fragment shader doesn't notice the samples without multisampling. */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -112,18 +113,53 @@ build_vs(void)
    return b.shader;
 }
 
+/* Each shader that notices the samples is followed by what has to be left of it
+ * without multisampling. */
+enum fs {
+   FS_MASK_OUT, /* gl_SampleMask[0] = 1 */
+   FS_ONE_COLOR,
+   FS_ID, /* a color from gl_SampleID */
+   FS_ID_ZERO,
+   FS_MASK_IN, /* a color from gl_SampleMaskIn[0] */
+   FS_COVERED, /* what gl_SampleMaskIn[0] is with one sample */
+   FS_COUNT,
+};
+
 static nir_shader *
-build_fs(void)
+build_fs(enum fs fs)
 {
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "one-color");
-   nir_store_output(&b, nir_imm_vec4(&b, 0.25, 0.5, 0.75, 1.0),
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "fs%u", fs);
+   nir_def *value = nir_imm_int(&b, 0);
+   if (fs == FS_ID) {
+      b.shader->info.fs.uses_sample_shading = true;
+      value = nir_load_sample_id(&b);
+   } else if (fs == FS_MASK_IN) {
+      value = nir_load_sample_mask_in(&b);
+   } else if (fs == FS_COVERED) {
+      value = nir_b2i32(&b, nir_inot(&b, nir_load_helper_invocation(&b, 1)));
+      value = nir_iand(&b, value,
+                       nir_u2u32(&b, nir_load_api_sample_mask_agx(&b)));
+   }
+
+   nir_def *red = nir_fmul_imm(&b, nir_u2f32(&b, value), 0.0625);
+   nir_store_output(&b,
+                    nir_vec4(&b, red, nir_imm_float(&b, 0.5),
+                             nir_imm_float(&b, 0.75), nir_imm_float(&b, 1.0)),
                     nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
                     .src_type = nir_type_float32,
                     .io_semantics = {
                        .location = FRAG_RESULT_DATA0,
                        .num_slots = 1,
                     });
+   if (fs == FS_MASK_OUT) {
+      nir_store_output(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 0), .base = 0,
+                       .write_mask = 1, .src_type = nir_type_int32,
+                       .io_semantics = {
+                          .location = FRAG_RESULT_SAMPLE_MASK,
+                          .num_slots = 1,
+                       });
+   }
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
@@ -251,6 +287,68 @@ check_pass(struct pipe_context *pctx, const char *steps, const char *want,
    release_targets(pctx, &fb);
 }
 
+/* The bound fragment shader, as compiled for a draw */
+static const struct agx_compiled_shader *
+compiled(struct pipe_context *pctx, void *rs)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_framebuffer_state fb = bind_targets(pctx);
+   pctx->bind_rasterizer_state(pctx, rs);
+   draw(pctx);
+
+   const struct agx_batch *batch = agx_get_batch(ctx);
+   CHECK(batch && !batch->native_rejected && !batch->draws_refused);
+   const struct agx_compiled_shader *fs = ctx->fs;
+   CHECK(fs && !fs->failed && fs->b.info.binary_size);
+   pctx->flush(pctx, NULL, 0);
+   num_renders = 0;
+   release_targets(pctx, &fb);
+   return fs;
+}
+
+static bool
+same_size(const struct agx_compiled_shader *a,
+          const struct agx_compiled_shader *b)
+{
+   return a->epilog_key.sample_shading == b->epilog_key.sample_shading &&
+          a->b.info.binary_size == b->b.info.binary_size;
+}
+
+static bool
+same_program(const struct agx_compiled_shader *a,
+             const struct agx_compiled_shader *b)
+{
+   return same_size(a, b) &&
+          !memcmp(a->b.binary, b->b.binary, a->b.info.binary_size);
+}
+
+static void
+check_shaders(struct pipe_context *pctx, void *fs[FS_COUNT], void *rs[RS_COUNT])
+{
+   static const char *names[] = {"gl_SampleMask", "gl_SampleID",
+                                 "gl_SampleMaskIn"};
+   for (unsigned i = 0; i < ARRAY_SIZE(names); ++i) {
+      context = names[i];
+      pctx->bind_fs_state(pctx, fs[2 * i]);
+      const struct agx_compiled_shader *on = compiled(pctx, rs[RS_MULTISAMPLE]);
+      const struct agx_compiled_shader *off = compiled(pctx, rs[0]);
+      pctx->bind_fs_state(pctx, fs[2 * i + 1]);
+      const struct agx_compiled_shader *want = compiled(pctx, rs[0]);
+
+      printf("%ux %s: %u bytes, without multisampling %u, expected %u\n",
+             samples, names[i], on->b.info.binary_size, off->b.info.binary_size,
+             want->b.info.binary_size);
+      CHECK(!same_program(on, want));
+
+      /* The last one has the same instructions, but the compiler may order them
+       * differently or choose other registers. */
+      if (2 * i == FS_MASK_IN)
+         CHECK(same_size(off, want) && !same_program(off, on));
+      else
+         CHECK(same_program(off, want));
+   }
+}
+
 int
 main(void)
 {
@@ -275,9 +373,13 @@ main(void)
    void *vs = pctx->create_vs_state(
       pctx, &(struct pipe_shader_state){.type = PIPE_SHADER_IR_NIR,
                                         .ir.nir = build_vs()});
-   void *fs = pctx->create_fs_state(
-      pctx, &(struct pipe_shader_state){.type = PIPE_SHADER_IR_NIR,
-                                        .ir.nir = build_fs()});
+   void *fs[FS_COUNT];
+   for (unsigned i = 0; i < FS_COUNT; ++i) {
+      fs[i] = pctx->create_fs_state(
+         pctx, &(struct pipe_shader_state){.type = PIPE_SHADER_IR_NIR,
+                                           .ir.nir = build_fs(i)});
+      CHECK(fs[i]);
+   }
    void *ve = pctx->create_vertex_elements_state(pctx, 0, NULL);
    void *rs[RS_COUNT];
    for (unsigned i = 0; i < RS_COUNT; ++i) {
@@ -302,9 +404,9 @@ main(void)
                .depth_writemask = true,
                .depth_func = PIPE_FUNC_LEQUAL,
             });
-   CHECK(vs && fs && ve && blend && zsa);
+   CHECK(vs && ve && blend && zsa);
    pctx->bind_vs_state(pctx, vs);
-   pctx->bind_fs_state(pctx, fs);
+   pctx->bind_fs_state(pctx, fs[FS_ONE_COLOR]);
    pctx->bind_vertex_elements_state(pctx, ve);
    pctx->bind_blend_state(pctx, blend);
    pctx->bind_depth_stencil_alpha_state(pctx, zsa);
@@ -335,6 +437,9 @@ main(void)
    }
    dev->params.features = features;
 
+   for (samples = 2; samples <= 4; samples *= 2)
+      check_shaders(pctx, fs, rs);
+
    dev->ops.submit = real_submit;
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_fs_state(pctx, NULL);
@@ -343,7 +448,8 @@ main(void)
    pctx->bind_blend_state(pctx, NULL);
    pctx->bind_depth_stencil_alpha_state(pctx, NULL);
    pctx->delete_vs_state(pctx, vs);
-   pctx->delete_fs_state(pctx, fs);
+   for (unsigned i = 0; i < FS_COUNT; ++i)
+      pctx->delete_fs_state(pctx, fs[i]);
    pctx->delete_vertex_elements_state(pctx, ve);
    for (unsigned i = 0; i < RS_COUNT; ++i)
       pctx->delete_rasterizer_state(pctx, rs[i]);
