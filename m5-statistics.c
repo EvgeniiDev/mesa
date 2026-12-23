@@ -13,6 +13,7 @@
  * Every case clears a framebuffer of 120x100 pixels, draws while a query is active, reads the
  * picture back and compares each pixel, and compares the number that was counted. The colours
  * change from case to case, so a picture that was left over from an earlier case is wrong, too.
+ * With GL_RASTERIZER_DISCARD, only the clear must be in the picture.
  *
  * Exit status: 0 every case passed, 1 at least one FAIL, 2 nothing was tested, 3 a case took longer
  * than a minute, 77 no FAIL, but at least one SKIP.
@@ -552,7 +553,7 @@ static const struct {
    [GENERATED] = {GL_PRIMITIVES_GENERATED, "PRIMITIVES_GENERATED"},
 };
 
-static bool has_statistics, has_overflow;
+static bool is_m5, has_statistics, has_overflow;
 
 /* Why the driver cannot count this, or NULL */
 static const char *
@@ -578,6 +579,7 @@ enum rule {
    ONLY,    /* lo */
    EITHER,  /* lo or hi */
    BETWEEN, /* lo to hi */
+   OURS,    /* hi on M5, lo or hi on another GPU */
 };
 
 struct range {
@@ -594,13 +596,16 @@ struct range {
 #define CLIP_OUT_IS(n)                                                                             \
    {ONLY, (n), (n), "OpenGL allows more, our driver counts one for each primitive"}
 #define RUNS_ARE(n) {ONLY, (n), (n), "OpenGL allows others, our driver counts one for each vertex"}
+#define CLIP_DISCARDED(n) {OURS, 0, (n), "OpenGL allows 0 with discard, our driver counts them"}
 
 static void
 add_number(struct text *t, uint64_t value, const struct range *r)
 {
-   add(t, "%llu, right %llu", (unsigned long long)value, (unsigned long long)r->lo);
-   if (r->rule != ONLY)
-      add(t, " %s %llu", r->rule == EITHER ? "or" : "to", (unsigned long long)r->hi);
+   const bool only_hi = r->rule == ONLY || (r->rule == OURS && is_m5);
+   add(t, "%llu, right %llu", (unsigned long long)value,
+       (unsigned long long)(only_hi ? r->hi : r->lo));
+   if (!only_hi)
+      add(t, " %s %llu", r->rule == BETWEEN ? "to" : "or", (unsigned long long)r->hi);
    if (r->why)
       add(t, " (%s)", r->why);
 }
@@ -610,6 +615,8 @@ in_range(uint64_t value, const struct range *r)
 {
    if (r->rule == BETWEEN)
       return value >= r->lo && value <= r->hi;
+   if (r->rule == OURS && is_m5)
+      return value == r->hi;
    return value == r->lo || value == r->hi;
 }
 
@@ -633,6 +640,9 @@ get_program(const struct shaders *s)
       .salt = glGetUniformLocation(id, "salt"),
    };
 }
+
+/* Draw with GL_RASTERIZER_DISCARD. It is off for the clear, which would be discarded, too. */
+static bool discard;
 
 #define RESTART 0xffff
 enum index_kind { NO_INDICES, INDICES, INDICES_RESTART, NUM_INDEX_KINDS };
@@ -690,11 +700,14 @@ draw_case(const char *name, const char *what, const struct draw *const *draws, u
       if (mask & (1u << i))
          glBeginQueryIndexed(counters[i].target, 0, queries[i]);
    }
+   if (discard)
+      glEnable(GL_RASTERIZER_DISCARD);
    for (unsigned i = 0; i < num_draws; ++i) {
       const unsigned row = num_draws == 1 ? 1 : i;
       do_draw(draws[i], row);
-      rows |= 1u << row;
+      rows |= discard ? 0 : 1u << row;
    }
+   glDisable(GL_RASTERIZER_DISCARD);
    for (unsigned i = 0; i < NUM_COUNTERS; ++i) {
       if (mask & (1u << i))
          glEndQueryIndexed(counters[i].target, 0);
@@ -808,14 +821,17 @@ many_draws_case(const char *name, enum target target, bool count)
    const double start = seconds();
    if (count)
       glBeginQueryIndexed(counters[VERTICES].target, 0, query);
+   if (discard)
+      glEnable(GL_RASTERIZER_DISCARD);
    for (GLint i = 0; i < MANY_DRAWS; ++i)
       glDrawArrays(GL_TRIANGLES, 3 * i, 3);
+   glDisable(GL_RASTERIZER_DISCARD);
    if (count)
       glEndQueryIndexed(counters[VERTICES].target, 0);
    const long after = free_memory();
 
    struct text picture = {{0}, 0};
-   ok &= check_picture(&picture, target, MANY);
+   ok &= check_picture(&picture, target, discard ? 0 : MANY);
    if (count) {
       GLuint64 value = UINT64_MAX;
       glGetQueryObjectui64v(query, GL_QUERY_RESULT, &value);
@@ -1048,7 +1064,8 @@ main(int argc, char **argv)
       nothing_tested("the driver has no name");
    if (driver && !strstr(version, driver))
       nothing_tested("this is not the driver that you asked for, its version has no \"%s\"", driver);
-   if (!any_gpu && !strstr(renderer, "Apple M5"))
+   is_m5 = strstr(renderer, "Apple M5") != NULL;
+   if (!any_gpu && !is_m5)
       nothing_tested("this is not an M5 (--any-gpu runs the cases anyway)");
 
    GLint num_extensions = 0, gl_major = 0, gl_minor = 0;
@@ -1216,6 +1233,61 @@ main(int argc, char **argv)
    stream_cases("stream 1, feedback paused", FEEDBACK_PAUSED, 0, false);
    stream_cases("stream 1, room for 3 of 4 points", FEEDBACK_TOO_SMALL, NUM_POINTS - 1, true);
    stream_cases("stream 1, room for 4 points", FEEDBACK_FITS, NUM_POINTS, false);
+
+   /* M5 leaves out draws that are discarded, but has to count them. */
+   static const struct draw discard_draws[] = {
+      {
+         "discard", &plain, GL_TRIANGLES, 6, NO_INDICES, ONE_ATTACHMENT,
+         {
+            [VERTICES] = EXACT(12), [PRIMITIVES] = EXACT(4), [VS_RUNS] = RUNS_ARE(12),
+            [CLIP_IN] = CLIP_DISCARDED(4), [CLIP_OUT] = CLIP_DISCARDED(4), [GENERATED] = EXACT(4),
+         },
+      },
+      {
+         "discard, indices", &indexed, GL_TRIANGLES, 6, INDICES, ONE_ATTACHMENT,
+         {
+            [VERTICES] = EXACT(12), [PRIMITIVES] = EXACT(4), [VS_RUNS] = SHARED,
+            [CLIP_IN] = CLIP_DISCARDED(4), [CLIP_OUT] = CLIP_DISCARDED(4), [GENERATED] = EXACT(4),
+         },
+      },
+      {
+         "discard, primitive restart", &indexed, GL_TRIANGLES, 7, INDICES_RESTART, ONE_ATTACHMENT,
+         {
+            [VERTICES] = EXACT(12), [PRIMITIVES] = EXACT(4), [VS_RUNS] = SHARED,
+            [CLIP_IN] = CLIP_DISCARDED(4), [CLIP_OUT] = CLIP_DISCARDED(4), [GENERATED] = EXACT(4),
+         },
+      },
+      {
+         "discard, two attachments, 4x MSAA", &plain, GL_TRIANGLES, 6, NO_INDICES,
+         TWO_ATTACHMENTS_MSAA,
+         {
+            [VERTICES] = EXACT(12), [PRIMITIVES] = EXACT(4), [VS_RUNS] = RUNS_ARE(12),
+            [CLIP_IN] = CLIP_DISCARDED(4), [CLIP_OUT] = CLIP_DISCARDED(4), [GENERATED] = EXACT(4),
+         },
+      },
+   };
+   discard = true;
+   for (unsigned i = 0; i < ARRAY_SIZE(discard_draws); ++i) {
+      const struct draw *d = &discard_draws[i];
+      draw_cases(d->name, &d, 1, d->right);
+   }
+   many_draws_case(MANY_DRAWS_NAME ", discard", ONE_ATTACHMENT, false);
+   many_draws_case(MANY_DRAWS_NAME ", discard", ONE_ATTACHMENT, true);
+   discard = false;
+
+   /* M5 draws this framebuffer one attachment at a time, but the draw counts once. In the range of
+    * the other tessellation cases, twice as many runs of the evaluation shader would be right. */
+   static const struct draw tess_two_attachments = {
+      "tessellation, two attachments, 4x MSAA", &tess, GL_PATCHES, 6, NO_INDICES,
+      TWO_ATTACHMENTS_MSAA,
+      {
+         [VERTICES] = EXACT(12), [PRIMITIVES] = EXACT(4), [VS_RUNS] = RUNS_ARE(12),
+         [TES_RUNS] = RUNS_ARE(4 * PATCH_VERTICES), [CLIP_IN] = EXACT(4 * PATCH_TRIANGLES),
+         [CLIP_OUT] = CLIP_OUT_IS(4 * PATCH_TRIANGLES), [GENERATED] = EXACT(4 * PATCH_TRIANGLES),
+      },
+   };
+   const struct draw *const tess_two = &tess_two_attachments;
+   draw_cases(tess_two->name, &tess_two, 1, tess_two->right);
 
    printf("TOTAL: %u cases, %u PASS, %u FAIL, %u SKIP\n", passed + failed + skipped, passed, failed,
           skipped);
