@@ -36,3 +36,4 @@ hang)
 whole)
    s0=$SECONDS; try ./run.sh old 18; ls -la out-deqp/*/old | head -30;;
 esac
+tail -n 15 out-deqp/*/*/stopped-*.txt 2>/dev/null | cut -c1-300 || true

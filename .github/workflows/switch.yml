@@ -6,45 +6,43 @@ on:
 permissions:
   contents: read
 env:
-  DISCARD: 8dd755ef4b26e9633f9bd04ae1991c18802ab539
-  BASE: 03217a78071859c6f122890caed553ba15e71820
-  PROGRAM: bff6bc4f7319e4dc429de9001042294247889eaa
+  OLD: 838bc29f2b872ab24cab4221f795d843a5f0b8f3
+  NEW: 8a0c8611b76f4f74eb9414244f861112be4a03d7
 jobs:
-  build:
+  programs:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-    name: build ${{ matrix.os }}
+    name: programs ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
-        with: { ref: '${{ env.PROGRAM }}', path: mesa, persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora/tests }
+        with: { ref: '${{ env.NEW }}', path: mesa, persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora/tests }
       - run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgl-dev libopengl-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgl-dev libopengl-dev libgbm-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
           mkdir out
           gcc -O2 -Wall -o out/glmsoff mesa/src/gallium/drivers/aurora/tests/aurora_gl_multisample_off.c -lEGL
-          for p in glmsswitch msmatrix; do gcc -O2 -Wall -o out/$p $p.c -lEGL -lOpenGL -lm; done
+          gcc -O2 -Wall -o out/glmsswitch glmsswitch.c -lEGL -lOpenGL -lm
+          gcc -O2 -Wall -o out/glmspaint glmspaint.c -lEGL -lOpenGL -lgbm -lm
           export LIBGL_ALWAYS_SOFTWARE=1
-          out/glmsoff | tail -1; out/msmatrix | tail -1; timeout 200 out/glmsswitch 0.01 || echo "exit $?"
+          out/glmsoff | tail -1; timeout 200 out/glmsswitch 0.01 || echo "exit $?"; timeout 200 out/glmspaint image 0.01 || echo "exit $?"
       - uses: actions/upload-artifact@v4
         with: { name: 'programs-${{ matrix.os }}', path: out }
   driver:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: old, ref: 03217a78071859c6f122890caed553ba15e71820 }
-          - { name: new, ref: bff6bc4f7319e4dc429de9001042294247889eaa }
+        name: [old, new]
     name: driver ${{ matrix.name }}
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ matrix.ref }}', path: src, persist-credentials: false }
+        with: { ref: "${{ matrix.name == 'old' && env.OLD || env.NEW }}", path: src, persist-credentials: false }
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache
@@ -61,61 +59,7 @@ jobs:
             -Db_ndebug=true -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11
           t=$SECONDS; meson compile -C build; echo "compile: $((SECONDS - t)) s"; ccache -s
           DESTDIR="$PWD/stage" meson install -C build --no-rebuild >/dev/null
-          mkdir dist; cp -L stage/usr/lib64/{libEGL_mesa.so.0,libgallium-27.0.0-devel.so,libgbm.so.1} dist/
+          mkdir dist; cp -L stage/usr/lib64/{libEGL_mesa.so.0,libgallium-27.0.0-devel.so,libgbm.so.1,gbm/dri_gbm.so} dist/
           (cd dist && sha256sum *)
       - uses: actions/upload-artifact@v4
         with: { name: 'driver-${{ matrix.name }}', path: dist/ }
-  simulated:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: before, points: false }
-          - { name: after, points: true }
-    name: program ${{ matrix.name }}
-    runs-on: ubuntu-24.04-arm
-    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: '${{ env.PROGRAM }}', persist-credentials: false }
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ~/.cache/ccache
-          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
-      - shell: bash
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "$PWD"
-          git fetch -q --depth 1 origin $DISCARD
-          git checkout -q FETCH_HEAD -- src/aurora/compiler/agx_compile.c
-          git fetch -q --depth 1 origin ${{ github.sha }}
-          mkdir ../kit; for f in glctx.h glmsswitch.c msmatrix.c points.py; do git show FETCH_HEAD:$f > ../kit/$f; done
-          if [ ${{ matrix.points }} = true ]; then python3 ../kit/points.py src/gallium/drivers/aurora/agx_state.c; git diff; fi
-          git status --short
-          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
-          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
-          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 \
-            -Dbuild-tests=true -Dtools=drm-shim >/dev/null
-          t=$SECONDS
-          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)(libasahi_noop_drm_shim\.so|aurora-gl-multisample-off|libEGL[^/]*\.so[.0-9]*|libgallium[^/]*\.so|libgbm\.so[.0-9]*|dri_gbm\.so)$' | sort -u > want.txt; cat want.txt
-          ninja -C build $(cat want.txt) 2>&1 | tail -2
-          echo "compiled in $((SECONDS - t)) s"
-          dnf install -y -q libglvnd-devel gcc >/dev/null 2>&1 || dnf install -y libglvnd-devel gcc | tail -3
-          for p in glmsswitch msmatrix; do gcc -O2 -Wall -o $p ../kit/$p.c -lEGL -lOpenGL -lm; done
-          b=$PWD/build; mkdir lib; cp -L $b/src/egl/libEGL_mesa.so.0.0.0 lib/libEGL_mesa.so.0; cp -L $b/src/gallium/targets/dri/libgallium-*.so lib/; cp -L $b/src/gbm/libgbm.so.1.0.0 lib/libgbm.so.1
-          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
-          run() { # chip, program, output
-            LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json \
-              ASAHI_SHIM_CHIP=$1 ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true ASAHI_MESA_DEBUG=perf \
-              timeout 60 $2 > $3 2>&1 || echo "exit $?"
-          }
-          run g18g ./msmatrix matrix.txt
-          head -1 matrix.txt
-          echo "=== table"
-          awk '/MESA: error/ {if (!bad) bad = $0} /^DREW/ {sub(/^DREW /, ""); print (bad ? "refused" : "ok") "|" $0 "|" substr(bad, 1, 150); bad = ""}' matrix.txt
-          echo "=== switches, M5 Pro"
-          run g17s "./glmsswitch 0" switch.txt
-          awk '/Sample positions/ {n++} /Flush|flush/ {} /^switch_/ {print $0 "   passes split: " n + 0; n = 0} /error/ {print}' switch.txt | cut -c1-200
-          grep "Gallium flush" switch.txt || true

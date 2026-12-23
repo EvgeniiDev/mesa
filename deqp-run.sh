@@ -45,7 +45,7 @@ drive() {   # one driver; returns 0 all parts done, 2 stopped, 3 not finished
       for s in gles2 gles3 gles31; do
          printf '[[deqp]]\ndeqp = "%s"\ncaselists = ["%s"]\ntests_per_group = 100\ntimeout = 60.0\ndeqp_args = [%s]\n\n' "$PWD/modules/$s/deqp-$s" "$PWD/parts/$p/$s.txt" "$(printf '"%s",' "${args[@]}")" >> "$d/suite.toml"
       done
-      "${with[@]}" setsid ./deqp-runner suite "$d/suite.toml" --output "$d/out" --jobs "$jobs" > "$d/log.txt" 2>&1 & child=$!
+      "${with[@]}" setsid ./deqp-runner suite --suite "$d/suite.toml" --output "$d/out" --jobs "$jobs" > "$d/log.txt" 2>&1 & child=$!
       while kill -0 "$child" 2>/dev/null; do
          sleep 1; e=$(events | head -3)
          if [[ -n $e ]]; then

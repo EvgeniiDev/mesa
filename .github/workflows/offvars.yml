@@ -6,17 +6,23 @@ on:
 permissions:
   contents: read
 env:
-  OFF: 31823f584f0b3c1c07569026a7c8e85064d3fd3e
+  OFF: 8a0c8611b76f4f74eb9414244f861112be4a03d7
   DISCARD: cecbbe41e98c525b47c9f618626ddd6a9a77ac3c
 jobs:
   tests:
-    name: driver tests
+    name: driver tests, ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: whole, ref: 8a0c8611b76f4f74eb9414244f861112be4a03d7 }
+          - { part: second repair alone, ref: f74cdd41e0aafff6bb9d07abdc7daa4da46d9081 }
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ env.OFF }}', persist-credentials: false }
+        with: { ref: '${{ matrix.ref }}', persist-credentials: false }
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache
@@ -30,10 +36,17 @@ jobs:
           export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
           meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 \
             -Dbuild-tests=true -Dtools=drm-shim >/dev/null
-          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '/(libasahi_noop_drm_shim\.so|asahi-multisample-off)$' | tee want.txt
-          ninja -C build $(cat want.txt) 2>&1 | tail -1
-          run() { LD_PRELOAD=$PWD/build/src/aurora/drm-shim/libasahi_noop_drm_shim.so ASAHI_SHIM_CHIP=$1 ASAHI_GL_NOOP_SHIM=1 MESA_SHADER_CACHE_DISABLE=true \
-                  AGX_MESA_DEBUG=shaders,internal ASAHI_MESA_DEBUG=$2 stdbuf -oL build/src/gallium/drivers/aurora/asahi-multisample-off > $1.txt 2>&1 || echo "$1: exit $?"; }
-          for c in g13g g15g g17s; do run $c no; wc -l $c.txt; done
-      - uses: actions/upload-artifact@v4
-        with: { name: dump, path: 'g*.txt' }
+          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '/(libasahi_noop_drm_shim\.so|asahi-(multisample-off|reload-elision|zero-lod-bias|repeat-draw|m5-mrt-resident|viewport-edge|split-clear))$' | tee want.txt
+          t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|agx_|^\[[0-9]+/[0-9]+\] Linking" | tail -${2:-3}
+                meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed 's/.*[:/ ]\(asahi-[a-z0-9-]*\)$/\1/' | grep -E 'multisample-off|reload-elision|zero-lod-bias|repeat-draw|mrt-resident|viewport-edge|split-clear' | sort -u) 2>&1 | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true; }
+          t "with the repair" 40
+          grep -E "test-agx-multisample-off.c:[0-9]+:" build/meson-logs/testlog.txt || true
+          grep -A60 "test:.*g17s-multisample-off" build/meson-logs/testlog.txt | grep -E "^[1248]x (gl_|mSm|sMs|Ms)|test:" || true
+          [ '${{ matrix.part }}' = whole ] || exit 0
+          s=src/gallium/drivers/aurora/agx_state.c; cp $s keep.c
+          sed -i 's/key.multisample_off = agx_fs_multisample_off(batch);/key.multisample_off = false;/' $s; ! git diff --quiet --no-index $s keep.c
+          t "shaders notice the samples"
+          grep -E "test-agx-multisample-off.c:[0-9]+:" build/meson-logs/testlog.txt || true
+          cp keep.c $s; sed -i 's/!ctx->blitter->running && !ctx->rast->base.rasterizer_discard;/!ctx->blitter->running;/' $s; ! git diff --quiet --no-index $s keep.c
+          t "split for draws without rasterization"
+          grep -E "test-agx-multisample-off.c:[0-9]+:" build/meson-logs/testlog.txt || true
