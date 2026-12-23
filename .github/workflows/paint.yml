@@ -1,0 +1,25 @@
+name: timing programs
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/paint.yml', 'glmspaint.c']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    name: build ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgl-dev libopengl-dev libgbm-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
+          mkdir out
+          gcc -O2 -Wall -o out/glmspaint glmspaint.c -lEGL -lOpenGL -lgbm -lm
+          LIBGL_ALWAYS_SOFTWARE=1 timeout 200 out/glmspaint image 0.01 || echo "exit $?"
+      - uses: actions/upload-artifact@v4
+        with: { name: 'paint-${{ matrix.os }}', path: out }
