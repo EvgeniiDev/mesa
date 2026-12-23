@@ -34,9 +34,11 @@ jobs:
           b=$PWD/build
           mapfile -t near < <(meson test -C build --list 2>/dev/null | sed 's/^.*mesa://; s/^.* \/ //' | grep -E 'point-coord|unused-varyings|raster-state|hal300|shade-model|agx3_graphics|viewport-edge|noop-gl|packing|uvs' | sort -u)
           mapfile -t pc < <(printf '%s\n' "${near[@]}" | grep point-coord); [ ${#pc[@]} = 4 ]
+          ninja -C build -k 0 $(ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '/asahi-point-coord$') > build.txt 2>&1 || { grep -E 'error:|warning:|undefined' -A6 build.txt | head -90; exit 1; }
+          grep -A6 'test-agx-point-coord.c.*warning' build.txt | head -40 || true
           echo "=== all three fixes: ${#near[@]} tests"
           meson test -C build --timeout-multiplier 3 "${near[@]}" > all.txt 2>&1 || true
-          grep -E ' (OK|FAIL|ERROR|TIMEOUT|SKIP) ?|^(Ok|Expected Fail|Fail|Skipped|Timeout)' all.txt; grep -qE '^Ok: +[1-9]' all.txt
+          grep -E ' (OK|FAIL|ERROR|TIMEOUT|SKIP) ?|^(Ok|Expected Fail|Fail|Skipped|Timeout)' all.txt || true; grep -qE '^Ok: +[1-9]' all.txt || { tail -60 all.txt; exit 1; }
           one() { meson test -C build --timeout-multiplier 3 --verbose "${pc[@]}" > one.txt 2>&1 || true; grep -E 'not drawn|object type|comes from|test-agx-point-coord.c|Unhandled| (OK|FAIL|ERROR|TIMEOUT) |^(Ok|Fail)' one.txt; }
           echo "=== point-coord with all"; one
           echo "=== point-coord without the origin fix"
