@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  REF: 83faffd364c834dbf63fec6c0170642e07b5f723
+  REF: 1ebea977ee1481f71dfd224751c565e636181db1
 jobs:
   tests:
     runs-on: ubuntu-24.04-arm
@@ -39,6 +39,7 @@ jobs:
           sed -i 's/      (IS_DIRTY(PRIM) \&\& rast->polygon_mode == AGX_POLYGON_MODE_POINT);/      false;/' $s; no keep.c $s; t "M1 and M2 keep the size after another kind of primitive" polygon-mode; cp keep.c $s
           sed -i 's/                        fields->polygon_mode != 0;/                        fields->polygon_mode == 1;/' $p; no keepp.c $p; t "the packer for M6 takes a width only for edges" 'g18g-polygon-mode|graphics-core'; cp keepp.c $p
           sed -i 's/           batch->ctx->rast->polygon_mode != AGX_POLYGON_MODE_FILL);/           batch->ctx->rast->polygon_mode == AGX_POLYGON_MODE_LINE);/' $s; no keep.c $s; t "M5 and M6 send no size for corners, as in d007faa4" polygon-mode; cp keep.c $s
+          sed -i 's/agx_has_line_width(batch) ? agx_line_width(batch) : 0/agx_line_width(batch)/' $s; no keep.c $s; t "M5 sends a width for filled triangles too" polygon-mode; cp keep.c $s
           exit $bad
   program:
     runs-on: ubuntu-24.04-arm
