@@ -26,7 +26,7 @@ parts=$(ls parts); total=$(wc -w <<< "$parts"); child='' stop=''
 trap 'stop="ended from outside"' TERM INT HUP
 
 # The kernel log since the start of this run: only lines that name a GPU or memory event (the M5 runner's own pattern)
-bad='out of memory|oom[-_ ]kill|killed process [0-9]+ .*total-vm|fail[- ]stop|gpu (fault|timeout|wedged|recovery)|agx.*fault|dart.*fault|firmware (crash|panic)|channel .* timed out|device wedged|no (completion-)?stamp progress|GPU work of a client failed|fw event tag=|refused (a )?submission|deadline exceeded|fw event ([0-9]+ w=|fault_info=|conflicting)|kick timeout site=|channel error (engine=|ack)|ContextKill of the timed|recovery (gen|record)|GPU firmware [(]|GPU cores still on'
+bad='out of memory|oom[-_ ]kill|killed process [0-9]+ .*total-vm|fail[- ]stop|gpu (fault|timeout|wedged|recovery)|agx.*fault|dart.*fault|firmware (crash|panic)|channel .* timed out|device wedged|no (completion-)?stamp progress|GPU work of a client failed|fw event tag=|refused (a )?submission|deadline exceeded|fw event ([0-9]+ w=|fault_info=|conflicting)|kick timeout site=|channel error (engine=|ack)|ContextKill of the timed|recovery (gen|record)|GPU firmware [(]|GPU cores still on|watchdog gave up|fault_info='
 log() { if [[ -n ${KLOG:-} ]]; then cat "$KLOG"; else journalctl -q -k -b --no-pager -o short-monotonic --after-cursor "$cursor"; fi; }   # KLOG: a file instead, to test this script
 events() { log 2>/dev/null | grep -vi 'firmware crash storage' | sed 's/default/dflt/Ig' | grep -iE "$bad"; }
 
@@ -67,7 +67,9 @@ drive() {   # one driver; returns 0 all parts done, 2 stopped, 3 not finished
       grep '^dEQP' "$d/out/results.csv" | cut -d, -f1,2 | sort > "$o/$k/$p.tmp" && mv "$o/$k/$p.tmp" "$o/$k/$p.csv"
       t=$((SECONDS - t)); ((t > longest)) && longest=$t; echo "$k part $p of $total: $t s, $(cut -d, -f2 "$o/$k/$p.csv" | sort | uniq -c | awk '{printf "%s %s  ", $2, $1}')"
    done
-   rm -rf "${o:?}/$k/part"; say "$k: all $total parts done, GPU events in the kernel log: $(events | wc -l)"; return 0
+   sleep 2; e=$(events | head -3)   # the kernel may write a little later
+   [[ -z $e ]] || { say "STOPPED: a GPU event in the kernel log with $k after the last part. Please don't repeat it."; sed 's/^/DEQP    /' <<< "$e" | tee -a "$o/RESULT"; return 2; }
+   rm -rf "${o:?}/$k/part"; say "$k: all $total parts done, no GPU event in the kernel log"; return 0
 }
 # A case that deqp-runner ended after 60 seconds: "Timeout", or a "Crash" that took as long (third column)
 slow() { awk -F, '($2 == "Crash" && $3 >= 55) || $2 == "Timeout" { print $1; exit }' "$d/out/results.csv" 2>/dev/null; }

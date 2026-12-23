@@ -7,8 +7,8 @@ permissions:
   contents: read
   actions: read
 env:
-  RUN: 51415375209
-  WAS: 2bace82373c80ee398b6e052c037c30e71daea1e033b9514d47f0eaa4ceb274a
+  RUN: 51419024942
+  WAS: 0b3ae6cc173ab6714fb2a39560bfbd9bc1fa38387834c61d8774edf0cf748a9f
 jobs:
   kit:
     runs-on: ubuntu-24.04-arm
@@ -24,7 +24,7 @@ jobs:
           # README.md: the same values as before
           v() { grep -oE "$1" $k/README.md | grep -oE '[0-9a-f]{40}' | head -1; }
           h4082=$(v 'pull/4082\), `[0-9a-f]{40}') h4083=$(v 'pull/4083\), `[0-9a-f]{40}') h4093=$(v 'pull/4093\), `[0-9a-f]{40}')
-          sed "s|@H4082@|$h4082|; s|@H4083@|$h4083|; s|@H4093@|$h4093|; s|@BEFORE@|$(cat $k/before/COMMIT)|; s|@AFTER@|$(cat $k/after/COMMIT)|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/$RUN|" m6/README.md > $k/README.md
+          sed "s|@H4082@|$h4082|; s|@H4083@|$h4083|; s|@H4093@|$h4093|; s|@BEFORE@|$(cat $k/before/COMMIT)|; s|@AFTER@|$(cat $k/after/COMMIT)|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/51415375209|" m6/README.md > $k/README.md
           ! grep -n '@[A-Z0-9]*@' $k/README.md
           cp m6/run.sh $k/run.sh; chmod +x $k/run.sh
           (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)

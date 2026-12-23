@@ -17,7 +17,7 @@ run() {   # driver, seconds, program...
 group() {   # driver, name of the group, program, cases...: each case is a program run of its own, so a fault has a name
    local k=$1 g=$2 p=$3 c rc e; shift 3
    for c in "$@"; do
-      echo "### $k, $g, $c" >> $o/log.txt; sync $o/log.txt   # before the run: if the Mac hangs, this is the last line
+      echo "### $k, $g, $c" | tee -a $o/log.txt; sync $o/log.txt   # before the run: if the Mac hangs, this is the last line
       run $k 20 ./$p "$c" > $o/case.txt; rc=$?
       { echo "exit $rc"; cat $o/case.txt; } >> $o/log.txt
       grep -E '^(PASS|FAIL) [24]x' $o/case.txt | sed "s/^/$k $g /" >> $o/cases.txt
