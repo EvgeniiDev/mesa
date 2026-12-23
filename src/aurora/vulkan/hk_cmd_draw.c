@@ -12236,6 +12236,22 @@ hk_conservative_rast_active(const struct hk_cmd_buffer *cmd)
    return u_reduced_prim(in_prim) == MESA_PRIM_TRIANGLES;
 }
 
+/* Whether a query of a transform feedback stream counts the primitives of a
+ * draw. It counts those of a geometry shader that captures nothing too. */
+static bool
+hk_xfb_queries_active(const struct hk_cmd_buffer *cmd)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (cmd->in_meta || !gfx->xfb_enabled)
+      return false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb_query); ++i) {
+      if (gfx->xfb_query[i])
+         return true;
+   }
+   return false;
+}
+
 static bool
 hk_gs_queries_active(struct hk_cmd_buffer *cmd)
 {
@@ -12247,7 +12263,7 @@ hk_gs_queries_active(struct hk_cmd_buffer *cmd)
 
    return (cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags &
            gs_queries) ||
-          hk_prims_generated_active(cmd);
+          hk_prims_generated_active(cmd) || hk_xfb_queries_active(cmd);
 }
 
 /* Arguments of the kernel that writes the stipple record of every line for
@@ -17778,7 +17794,7 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
 }
 
 static inline struct hk_api_shader *
-hk_cmd_late_lazy_fs_api(struct hk_cmd_buffer *cmd)
+hk_cmd_late_lazy_fs_api(const struct hk_cmd_buffer *cmd)
 {
    if (cmd->in_meta)
       return NULL;
@@ -17820,6 +17836,8 @@ hk_cmd_note_fs_lazy_twin_site(
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   assert(!gfx->linked[MESA_SHADER_FRAGMENT] ||
+          !gfx->linked[MESA_SHADER_FRAGMENT]->uses_local_read_tile);
    const bool use_lazy_fs_root =
       agx_chip_agx3_path(dev->dev.chip) && gfx->lazy_fs_root_gpu != 0;
    const bool use_fs_root =
@@ -21169,7 +21187,10 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    /* run_zs_tests is no obstacle: with no statistics, cull distance, line
     * stipple or API mask, only a read-only early reject sets it, and that
     * prolog changes no coverage and exports nothing. */
+   /* Late lazy-twin patching cannot split the render pass after recording, so
+    * refuse on-chip tile reads if the bound FS is still late-patchable (#4129). */
    if (fs && fs->local_read_nir && hk_local_read_tilebuffer(dev->dev.chip) &&
+       (!in->cmd || !hk_cmd_late_lazy_fs_api(in->cmd)) &&
        !key->epilog.native_spills && !key->epilog.blend.logicop_enable &&
        !key->epilog.blend.alpha_to_coverage &&
        !key->epilog.blend.alpha_to_one && !key->epilog.defer_api_sample_mask &&
