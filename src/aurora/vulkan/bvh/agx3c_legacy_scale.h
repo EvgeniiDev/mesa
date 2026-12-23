@@ -30,6 +30,27 @@ root_overflows(float lo, float hi)
    return isinf(extent);
 }
 
+/* M5 never hits a box whose upper grid line is 2^128, infinite in float32. Only
+ * bounds that end within a step of 2^128 can need that line. Move them to the
+ * grid whose last line is the highest finite one: steps of 2^121 from
+ * 2^121 - 2^113, or from the node's origin if that is lower.
+ *
+ * No origin and step give a line between 2^128 - 2^113 and 2^128, so bounds that
+ * end above the last line are cut off there. An A18 Pro does hit a box that ends
+ * at 2^128, so GEN1 nodes (agx3_node.h) keep the line and with it all of the
+ * box. */
+#define M5_ROOT_LAST_EXPONENT 248u
+
+void
+m5_root_keep_finite(float hi, inout float base, inout uint exponent)
+{
+   precise float next = hi + uintBitsToFloat(exponent << 23);
+   if (isinf(next)) {
+      base = min(base, uintBitsToFloat(0x7bff0000u));
+      exponent = M5_ROOT_LAST_EXPONENT;
+   }
+}
+
 /* The reciprocal of a root node's step, 2^(exponent - 127). A finite extent
  * over 127 steps gives a root exponent of 1 to 249, so both are normal powers
  * of two, and multiplying by this is exactly dividing by the step. */
