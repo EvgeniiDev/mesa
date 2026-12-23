@@ -1059,6 +1059,10 @@ struct hk_api_shader {
     * True for a remapped shader or a pipeline fixed to zero-to-one. */
    bool clip_m1_1;
 
+   /* The last vertex stage moves its positions as the root table says, so it
+    * can draw with a viewport that the hardware cannot take. Serialized. */
+   bool viewport_remap;
+
    /* G17P: non-NULL for a fragment shader compiled without its mesh shader
     * that reads per-primitive inputs, gl_PrimitiveID, gl_Layer or
     * gl_ViewportIndex. A mesh shader stores those in per-primitive records
@@ -2310,6 +2314,14 @@ struct hk_shader *hk_shader_get_preamble_cs(struct hk_device *dev,
 struct hk_api_shader *hk_sw_vs_twin(struct hk_device *dev,
                                     struct hk_api_shader *obj);
 struct hk_shader *hk_api_shader_sw_vs(struct hk_api_shader *api);
+
+/* Whether the hardware can get other viewports than those of the application,
+ * because this last vertex stage or its twin makes up for it. */
+static inline bool
+hk_can_remap_viewport(const struct hk_api_shader *last)
+{
+   return last && (last->viewport_source || last->viewport_remap);
+}
 
 /* The twin of a vertex/TES shader with a viewport_source that draws right with
  * every viewport. NULL if there is no memory for it. */

@@ -36,6 +36,7 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_xfb_info.h"
 #include "util/blob.h"
 #include "util/disk_cache.h"
 #include "vk_graphics_state.h"
@@ -122,6 +123,8 @@ bool __real_agx_compile_shader_nir_capture_ex(nir_shader *nir,
                                               struct agx_shader_part *out,
                                               struct blob *pre_preamble_blob,
                                               nir_shader **post_opt_nir_out);
+__typeof__(__real_agx_compile_shader_nir_capture_ex)
+   __wrap_agx_compile_shader_nir_capture_ex;
 
 bool
 __wrap_agx_compile_shader_nir_capture_ex(nir_shader *nir,
@@ -261,14 +264,14 @@ fixture_fini(struct fixture *f)
 }
 
 static struct hk_api_shader *
-compile_vs_scaled(struct fixture *f,
-                  const struct vk_graphics_pipeline_state *state,
-                  float uv_scale)
+compile_vs_nir(struct fixture *f,
+               const struct vk_graphics_pipeline_state *state, nir_shader *nir,
+               VkShaderStageFlags next_stages)
 {
    struct vk_shader_compile_info info = {
       .stage = MESA_SHADER_VERTEX,
-      .nir = build_sampling_vs(uv_scale),
-      .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .nir = nir,
+      .next_stage_mask = next_stages,
       .robustness = &vk_robustness_disabled,
       .set_layout_count = 1,
       .set_layouts = f->layouts,
@@ -284,7 +287,8 @@ compile_vs_scaled(struct fixture *f,
 static struct hk_api_shader *
 compile_vs(struct fixture *f, const struct vk_graphics_pipeline_state *state)
 {
-   return compile_vs_scaled(f, state, 0.0625f);
+   return compile_vs_nir(f, state, build_sampling_vs(0.0625f),
+                         VK_SHADER_STAGE_FRAGMENT_BIT);
 }
 
 static struct hk_api_shader *
@@ -454,7 +458,13 @@ check_viewport(struct fixture *f, bool deserialized)
    struct hk_api_shader *plain = compile_vs(f, &state);
    state.vp = &reaches_out;
    struct hk_api_shader *moves = compile_vs(f, &state);
+   if (deserialized) {
+      struct hk_api_shader *copy = round_trip(f, moves);
+      destroy(f, moves);
+      moves = copy;
+   }
    CHECK(!plain->viewport_source && !moves->viewport_source);
+   CHECK(!plain->viewport_remap && moves->viewport_remap);
    CHECK(hw_code_size(moves) > hw_code_size(plain));
 
    /* With dynamic ones, the shader is the plain one and keeps a source. */
@@ -466,6 +476,7 @@ check_viewport(struct fixture *f, bool deserialized)
       dynamic = copy;
    }
    CHECK(dynamic->viewport_source && !dynamic->sw_vs_source);
+   CHECK(!dynamic->viewport_remap && hk_can_remap_viewport(dynamic));
    CHECK(hw_code_size(dynamic) == hw_code_size(plain));
    CHECK(!memcmp(dynamic->variants[HK_VS_VARIANT_HW].code_ptr,
                  plain->variants[HK_VS_VARIANT_HW].code_ptr,
@@ -475,6 +486,7 @@ check_viewport(struct fixture *f, bool deserialized)
    CHECK(dynamic->border_source && !dynamic->border_emulating);
    struct hk_api_shader *twin = hk_viewport_twin(f->dev, dynamic);
    CHECK(twin && twin != dynamic && !twin->viewport_source);
+   CHECK(twin->viewport_remap && hk_can_remap_viewport(twin));
    CHECK(twin->border_emulating && !twin->border_source);
    CHECK(hw_code_size(twin) > hw_code_size(moves));
    CHECK(hk_viewport_twin(f->dev, dynamic) == twin);
@@ -491,6 +503,35 @@ check_viewport(struct fixture *f, bool deserialized)
    twin = hk_viewport_twin(f->dev, object);
    CHECK(twin && !twin->viewport_source && twin->sw_vs_source);
 
+   /* A feedback buffer that nothing is captured to: the hardware draws with the
+    * shader itself, and not with a geometry shader. */
+   nir_shader *nir = build_sampling_vs(0.0625f);
+   nir->xfb_info = rzalloc_size(nir, nir_xfb_info_size(0));
+   nir->xfb_info->buffers_written = 1;
+   nir->xfb_info->streams_written = 1;
+   nir->xfb_info->buffers[0].stride = 16;
+   struct hk_api_shader *no_output =
+      compile_vs_nir(f, &state, nir, VK_SHADER_STAGE_FRAGMENT_BIT);
+   if (deserialized) {
+      struct hk_api_shader *copy = round_trip(f, no_output);
+      destroy(f, no_output);
+      no_output = copy;
+   }
+   CHECK(no_output->viewport_source);
+   twin = hk_viewport_twin(f->dev, no_output);
+   CHECK(twin && twin->viewport_remap);
+
+   /* A shader that cannot move its positions says so, and then its draws keep
+    * the viewports of the application (hk_flush_viewport_twin()). */
+   nir = build_sampling_vs(0.0625f);
+   nir->info.internal = true;
+   struct hk_api_shader *fixed =
+      compile_vs_nir(f, &state, nir, VK_SHADER_STAGE_FRAGMENT_BIT);
+   CHECK(!hk_can_remap_viewport(fixed) && !hk_can_remap_viewport(plain));
+   CHECK(!hk_can_remap_viewport(NULL));
+
+   destroy(f, fixed);
+   destroy(f, no_output);
    destroy(f, object);
    destroy(f, dynamic);
    destroy(f, moves);
@@ -503,6 +544,31 @@ remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
    return remove(path);
 }
 
+/* What a second start of the application gets for a shader. */
+static void
+check_cached_viewport_twin(struct fixture *f, struct hk_api_shader *first)
+{
+   struct hk_api_shader *again = round_trip(f, first);
+
+   compiles = 0;
+   struct hk_api_shader *twin = hk_viewport_twin(f->dev, first);
+   CHECK(twin && compiles > 0);
+   disk_cache_wait_for_idle(f->pdev->vk.disk_cache);
+
+   compiles = 0;
+   struct hk_api_shader *cached = hk_viewport_twin(f->dev, again);
+   CHECK(cached && cached != twin && compiles == 0);
+   CHECK(cached->viewport_remap && !cached->viewport_source);
+   CHECK(cached->border_emulating && twin->border_emulating);
+   CHECK(!cached->sw_vs_source == !twin->sw_vs_source);
+   CHECK(hw_code_size(cached) == hw_code_size(twin));
+   CHECK(!memcmp(cached->variants[HK_VS_VARIANT_HW].code_ptr,
+                 twin->variants[HK_VS_VARIANT_HW].code_ptr,
+                 hw_code_size(twin)));
+
+   destroy(f, again);
+}
+
 /* The twin for such a viewport is compiled once, not each time the application
  * starts. */
 static void
@@ -511,38 +577,36 @@ check_viewport_disk_cache(struct fixture *f)
    char dir[] = "/tmp/hk-viewport-twin-XXXXXX";
    CHECK(mkdtemp(dir));
    setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+   setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);
    struct disk_cache *cache = disk_cache_create("hk-twins", "test", 0);
    if (cache) {
       f->pdev->vk.disk_cache = cache;
       p_atomic_set(&f->pdev->border_emulation, 0);
 
       struct hk_api_shader *first = compile_vs(f, NULL);
-      struct hk_api_shader *again = round_trip(f, first);
-      compiles = 0;
-      struct hk_api_shader *twin = hk_viewport_twin(f->dev, first);
-      CHECK(twin && compiles > 0);
-      disk_cache_wait_for_idle(cache);
-
-      compiles = 0;
-      struct hk_api_shader *cached = hk_viewport_twin(f->dev, again);
-      CHECK(cached && cached != twin && compiles == 0);
-      CHECK(cached->border_emulating && cached->sw_vs_source &&
-            !cached->viewport_source);
-      CHECK(hw_code_size(cached) == hw_code_size(twin));
-      CHECK(!memcmp(cached->variants[HK_VS_VARIANT_HW].code_ptr,
-                    twin->variants[HK_VS_VARIANT_HW].code_ptr,
-                    hw_code_size(twin)));
+      check_cached_viewport_twin(f, first);
 
       /* Another shader must not get this one, though the two sources of the
        * viewport twins are the same: their NIR is in sw_vs_source. */
-      struct hk_api_shader *other = compile_vs_scaled(f, NULL, 0.125f);
+      struct hk_api_shader *other =
+         compile_vs_nir(f, NULL, build_sampling_vs(0.125f),
+                        VK_SHADER_STAGE_FRAGMENT_BIT);
       struct hk_api_shader *border = hk_border_twin(f->dev, other);
       CHECK(border && border->viewport_source && border->sw_vs_source);
-      compiles = 0;
-      CHECK(hk_viewport_twin(f->dev, other) && compiles > 0);
+      check_cached_viewport_twin(f, other);
 
+      /* With such descriptors, a shader for these next stages has the border
+       * emulation without a twin for it. An evaluation shader always does. */
+      f->layout->binding[0].flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+      struct hk_api_shader *late = compile_vs_nir(
+         f, NULL, build_sampling_vs(0.0625f),
+         VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_GEOMETRY_BIT);
+      f->layout->binding[0].flags = 0;
+      CHECK(!late->border_source && !late->border_emulating);
+      check_cached_viewport_twin(f, late);
+
+      destroy(f, late);
       destroy(f, other);
-      destroy(f, again);
       destroy(f, first);
       disk_cache_destroy(cache);
       f->pdev->vk.disk_cache = NULL;

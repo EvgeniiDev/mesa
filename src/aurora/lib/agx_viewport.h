@@ -161,12 +161,20 @@ agx_viewport_axis_fits(float start, float size)
 }
 
 static inline struct agx_viewport_axis
+agx_viewport_axis_unchanged(float start, float size)
+{
+   const float scale = 0.5f * size;
+
+   return (struct agx_viewport_axis){start + scale, scale, 1.0f, 0.0f};
+}
+
+static inline struct agx_viewport_axis
 agx_viewport_axis(float start, float size)
 {
    const float scale = 0.5f * size, translate = start + scale;
 
    if (likely(agx_viewport_axis_fits(start, size)))
-      return (struct agx_viewport_axis){translate, scale, 1.0f, 0.0f};
+      return agx_viewport_axis_unchanged(start, size);
 
    const float center = 0.5f * AGX_MAX_HW_VIEWPORT;
    return (struct agx_viewport_axis){

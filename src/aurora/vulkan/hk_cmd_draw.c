@@ -16604,8 +16604,10 @@ hk_emit_hal300_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
              sizeof(region_clip));
 
       const VkViewport *vp = &viewports[i];
-      const struct agx_viewport_axis x = agx_viewport_axis(vp->x, vp->width);
-      const struct agx_viewport_axis y = agx_viewport_axis(vp->y, vp->height);
+      const struct agx_viewport_axis x =
+         hk_viewport_axis(cmd, vp->x, vp->width);
+      const struct agx_viewport_axis y =
+         hk_viewport_axis(cmd, vp->y, vp->height);
       viewport_fields.viewports[i] =
          (struct agx_ppp_viewport_transform_raw){
             .translate_x = fui(x.translate),
@@ -16780,10 +16782,7 @@ hk_flush_viewport_remap(struct hk_cmd_buffer *cmd)
    struct hk_descriptor_state *desc = &gfx->descriptors;
    uint64_t table = 0;
 
-   /* Mesh draws do not get to hk_flush_viewport_twin(). */
-   gfx->viewport_misfit = !hk_viewports_fit(&dyn->vp);
-
-   if (unlikely(gfx->viewport_misfit)) {
+   if (unlikely(gfx->viewport_remap)) {
       struct agx_viewport_remap remap[HK_MAX_VIEWPORTS];
 
       for (unsigned i = 0; i < ARRAY_SIZE(remap); ++i) {
@@ -16989,8 +16988,10 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    /* Upload viewports */
    for (unsigned i = 0; i < count; ++i) {
       const VkViewport *vp = &dyn->vp.viewports[i];
-      const struct agx_viewport_axis x = agx_viewport_axis(vp->x, vp->width);
-      const struct agx_viewport_axis y = agx_viewport_axis(vp->y, vp->height);
+      const struct agx_viewport_axis x =
+         hk_viewport_axis(cmd, vp->x, vp->width);
+      const struct agx_viewport_axis y =
+         hk_viewport_axis(cmd, vp->y, vp->height);
 
       agx_ppp_push(&ppp, VIEWPORT, cfg) {
          cfg.translate_x = x.translate;
@@ -17716,8 +17717,10 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
 
    for (unsigned i = 0; i < state->viewport_count; ++i) {
       const VkViewport *v = &dyn->vp.viewports[i];
-      const struct agx_viewport_axis x = agx_viewport_axis(v->x, v->width);
-      const struct agx_viewport_axis y = agx_viewport_axis(v->y, v->height);
+      const struct agx_viewport_axis x =
+         hk_viewport_axis(cmd, v->x, v->width);
+      const struct agx_viewport_axis y =
+         hk_viewport_axis(cmd, v->y, v->height);
 
       float min_z, max_z;
       hk_depth_clamp_bounds(dyn, v, &min_z, &max_z);
@@ -18648,8 +18651,8 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_fs_depth_clamp_range(dyn, clamp);
       if (unlikely(memcmp(desc->root.fs_depth_clamp, clamp, sizeof(clamp)) != 0))
          return false;
-      /* hk_flush_viewport_remap() has something to do. */
-      if (unlikely(desc->root.draw.viewport_remap ||
+      /* Leave it to hk_flush_viewport_twin() and hk_flush_viewport_remap(). */
+      if (unlikely(cmd->state.gfx.viewport_remap ||
                    !hk_viewports_fit(&dyn->vp)))
          return false;
    }
@@ -26688,39 +26691,56 @@ hk_flush_gfx_late_emulation_slow(struct hk_cmd_buffer *cmd)
    }
 }
 
-/* Draw with a vertex stage that can move its positions. The raster variant of a
- * geometry shader and a mesh shader always can. */
-static ATTRIBUTE_NOINLINE void
+/* Draw with a last vertex stage that can move its positions. False if there is
+ * none. */
+static ATTRIBUTE_NOINLINE bool
 hk_bind_viewport_twin(struct hk_cmd_buffer *cmd)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
-                                gfx->shaders[MESA_SHADER_VERTEX];
+   struct hk_api_shader *last = gfx->conservative_gs
+                                   ?: gfx->shaders[MESA_SHADER_GEOMETRY]
+                                   ?: gfx->shaders[MESA_SHADER_MESH]
+                                   ?: gfx->shaders[MESA_SHADER_TESS_EVAL]
+                                   ?: gfx->shaders[MESA_SHADER_VERTEX];
 
-   if (gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_MESH] ||
-       !last || !last->viewport_source)
-      return;
+   if (!hk_can_remap_viewport(last))
+      return false;
+   if (!last->viewport_source)
+      return true;
 
    struct hk_api_shader *twin =
       hk_viewport_twin(hk_cmd_buffer_device(cmd), last);
-   if (twin)
-      hk_cmd_bind_graphics_shader(cmd, last->vk.stage, twin);
-   else
+   if (!twin) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+
+   assert(twin->viewport_remap);
+   hk_cmd_bind_graphics_shader(cmd, last->vk.stage, twin);
+   return true;
 }
 
-/* Once the stages of the draw are known, but before they are linked. */
+/* Choose the viewports for the hardware, once the stages of the draw are known
+ * but before they are linked. A stage that cannot move its positions draws with
+ * those of the application. That is wrong only for corners that get out of the
+ * range of the hardware, while the others would be wrong for all. */
 static inline void
 hk_flush_viewport_twin(struct hk_cmd_buffer *cmd)
 {
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
 
    if (IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT))
-      cmd->state.gfx.viewport_misfit = !hk_viewports_fit(&dyn->vp);
+      gfx->viewport_misfit = !hk_viewports_fit(&dyn->vp);
 
-   if (unlikely(cmd->state.gfx.viewport_misfit))
-      hk_bind_viewport_twin(cmd);
+   const bool remap =
+      unlikely(gfx->viewport_misfit) && hk_bind_viewport_twin(cmd);
+
+   /* The same viewports, but the hardware gets others. */
+   if (unlikely(gfx->viewport_remap != remap)) {
+      gfx->viewport_remap = remap;
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   }
 }
 
 static __attribute__((hot)) struct hk_cs *

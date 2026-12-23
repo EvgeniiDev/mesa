@@ -2156,6 +2156,10 @@ struct hk_graphics_state {
    /* The hardware cannot take one of the viewports (hk_viewports_fit()). */
    bool viewport_misfit;
 
+   /* So it gets those of agx_viewport_axis() instead, and the bound last
+    * vertex stage makes up for it (hk_flush_viewport_twin()). */
+   bool viewport_remap;
+
    /* G17P: the twin of the bound fragment shader that reads its per-primitive
     * inputs from the bound mesh shader's records (hk_mesh_fs_twin()), or
     * NULL to draw with the bound fragment shader itself. */
@@ -6977,6 +6981,16 @@ hk_viewports_fit(const struct vk_viewport_state *vp)
    }
 
    return true;
+}
+
+/* One axis of a viewport as the hardware gets it. */
+static inline struct agx_viewport_axis
+hk_viewport_axis(const struct hk_cmd_buffer *cmd, float start, float size)
+{
+   if (unlikely(cmd->state.gfx.viewport_remap))
+      return agx_viewport_axis(start, size);
+
+   return agx_viewport_axis_unchanged(start, size);
 }
 
 static inline bool

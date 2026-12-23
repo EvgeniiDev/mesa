@@ -24665,12 +24665,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    }
 
    /* Likewise a stage that the hardware can rasterize, for the draws with a
-    * viewport that the hardware cannot take. The NIR is the one of sw_vs_nir. */
+    * viewport that the hardware cannot take. The NIR is the one of sw_vs_nir.
+    * With transform feedback, a geometry shader draws instead, but only if
+    * something is captured (hk_needs_passthrough_gs()). */
    const bool viewport_lazy =
       (features & HK_FEAT_DYNAMIC_VIEWPORT) && !nir->info.internal &&
       (info->stage == MESA_SHADER_VERTEX ||
        info->stage == MESA_SHADER_TESS_EVAL) &&
-      nir->xfb_info == NULL &&
+      !(nir->xfb_info && nir->xfb_info->output_count) &&
       (info->next_stage_mask == 0 ||
        (info->next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT));
    void *viewport_nir = NULL;
@@ -24835,6 +24837,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    obj->lod_bias_trigger_mask = lod_bias_trigger_mask;
    obj->long_texel_lowered = long_texel_lowered;
    obj->clip_m1_1 = hk_clip_compatible(dev, features);
+   obj->viewport_remap = info->stage == MESA_SHADER_GEOMETRY ||
+                               info->stage == MESA_SHADER_MESH
+                            ? hk_viewport_may_remap(features)
+                            : (features & HK_FEAT_VIEWPORT_REMAP) != 0;
 
    const uint8_t twin_static_set_mask =
       (late_patchable || late_patchable_texel) ? 0 : static_set_mask;
@@ -27020,7 +27026,7 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
 static bool
 hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
                        uint32_t binary_version, mesa_shader_stage stage,
-                       bool want_border, bool want_minmax,
+                       bool want_border, bool may_border, bool want_minmax,
                        uint32_t want_min_lod_mask, bool want_lod_bias,
                        bool want_lod_bias_source, bool want_long_texel,
                        bool want_long_texel_source,
@@ -27049,7 +27055,7 @@ hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
       !reader.overrun && reader.current == reader.end &&
       twin->vk.stage == stage &&
       (!want_border || !twin->border_source) &&
-      (want_border || !twin->border_emulating) &&
+      (may_border || !twin->border_emulating) &&
       (!want_minmax || !twin->minmax_source) &&
       (want_minmax || !twin->minmax_emulating) &&
       twin->min_lod_emulated_mask == want_min_lod_mask &&
@@ -27106,6 +27112,9 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
    *out = NULL;
    const bool want_border =
       obj->border_source != NULL ? keep_border_emu : obj->border_emulating;
+   /* A shader that cannot leave the emulation to a twin has it without saying
+    * so (allow_lazy_border). Its viewport twin says so. */
+   const bool may_border = want_border || src == obj->viewport_source;
    const bool want_minmax =
       (twin_kind == HK_TWIN_MINMAX || keep_minmax_emu) ? true
                                                        : obj->minmax_emulating;
@@ -27129,7 +27138,8 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
       target_min_lod_mask, apply_lod_bias, apply_long_texel, key);
    if (have_key &&
        hk_emulation_twin_load(dev, key, binary_version, obj->vk.stage,
-                              want_border, want_minmax, want_min_lod_mask,
+                              want_border, may_border, want_minmax,
+                              want_min_lod_mask,
                               want_lod_bias, want_lod_bias_source,
                               want_long_texel, want_long_texel_source,
                               pAllocator, out)) {
@@ -30508,6 +30518,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    const bool long_texel_lowered = (variant_flags5 & 128) != 0;
    const unsigned variant_flags6 = blob_read_uint8(blob);
    const bool has_viewport_source = (variant_flags6 & 1) != 0;
+   const bool viewport_remap = (variant_flags6 & 2) != 0;
    uint32_t min_lod_candidate_mask = 0;
    uint32_t min_lod_emulated_mask = 0;
    if (has_min_lod_source || min_lod_emulating) {
@@ -30701,6 +30712,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    obj->lod_bias_trigger_mask = lod_bias_trigger_mask;
    obj->long_texel_lowered = long_texel_lowered;
    obj->clip_m1_1 = clip_z;
+   obj->viewport_remap = viewport_remap;
 
    if (has_compute_pair) {
       struct hk_compute_pair_info pair;
@@ -31661,6 +31673,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       src_obj->sparse_bda_deferred_long_texel;
    obj->long_texel_lowered = src_obj->long_texel_lowered;
    obj->clip_m1_1 = src_obj->clip_m1_1;
+   obj->viewport_remap = src_obj->viewport_remap;
    obj->binary_cache_entry = entry;
 
    if (src_obj->sample_source) {
@@ -32277,7 +32290,8 @@ hk_api_shader_serialize_tier(struct vk_device *vk_dev,
                              (has_tier1_key ? 32 : 0) |
                              (obj->long_texel_source ? 64 : 0) |
                              (obj->long_texel_lowered ? 128 : 0));
-   blob_write_uint8(blob, obj->viewport_source ? 1 : 0);
+   blob_write_uint8(blob, (obj->viewport_source ? 1 : 0) |
+                             (obj->viewport_remap ? 2 : 0));
    if (obj->min_lod_source || obj->min_lod_emulating) {
       blob_write_uint32(blob, obj->min_lod_candidate_mask);
       blob_write_uint32(blob, obj->min_lod_emulated_mask);
