@@ -1,16 +1,21 @@
 Points that read gl_PointCoord. For M5, and also for M3, M4, A18 Pro and M6.
 
   ./run.sh        About a minute. Shaders that read gl_PointCoord: the fixes of mesa#4108 and mesa#4120.
-  ./run.sh risk   A few seconds. ON M5 ONLY WITH ITS OWN YES, as the last thing of the visit.
+  ./run.sh risk 4116
+  ./run.sh risk 4120
+  ./run.sh risk both
+                  A few seconds each. ON M5 ONLY WITH A YES FOR EACH, in this order, as the last thing of the visit.
 
 Each case draws three points of 16 x 16 pixels into an offscreen image and checks every pixel.
 
-THE RISK: a GPU fault or a hang is possible with "./run.sh risk". It draws two things that no M5 has seen, in this order:
-  1. Point sprites with GL_COORD_REPLACE (mesa#4120). gl_TexCoord then takes up to 4 components from the point coordinate.
-     Until now M5 got at most 2.
-  2. The object type 2 in the draw record (mesa#4116). M1 to M4 know that value, and an M6 has drawn with it. No M5 has.
-     aurora-wip writes it since December 23, 20:27 UTC, for the points of every OpenGL program that draws into an image.
-A plain ./run.sh draws neither. It never loads the driver of the second one, and says at the end that both were left out.
+THE RISK: a GPU fault or a hang is possible with "./run.sh risk ...". As far as we know, no M5 has drawn these things:
+  4116   The object type 2 in the draw record (mesa#4116). M1 to M4 know that value, and an M6 has drawn with it. No M5 has.
+         aurora-wip writes it since December 23, 20:27 UTC, for the points of every OpenGL program that draws into an image.
+  4120   Point sprites with GL_COORD_REPLACE (mesa#4120, not merged). gl_TexCoord then takes up to 4 components from the
+         point coordinate. Until now M5 got at most 2. The object type is the old one here.
+  both   The same sprites with the object type 2. Only if the other two were right, and only with a yes for both.
+Each command draws only its own part. A plain ./run.sh draws none of them, never loads the driver with the object type 2,
+and says at the end that they were left out.
 
 before/  Mesa aurora-wip @BEFORE@
 after/   the same with two fixes, @AFTER@:
@@ -27,8 +32,9 @@ Pictures that should be right. Nobody has run this on a Mac, so these numbers ar
   OpenGL, lower left origin             before 2 of 8, after 8              before 6 of 8, after 8
   OpenGL, default origin                before 1 of 8 (1 upside down),      before 6 of 8, after 8
                                         after 1 of 8 (7 upside down)
-  risk: sprites, lower left origin      after 3 of 3                        not needed
-  risk: default origin, sprites too     origin 8 of 8 and 3 of 3            not needed
+  risk 4116: default origin             origin 8 of 8                       not needed
+  risk 4120: sprites, lower left origin after 3 of 3                        not needed
+  risk both: sprites, default origin    origin 3 of 3                       not needed
 
 The script stops at the first GPU event in the kernel log and at the first hang. Please don't repeat it then: the result is
 useful as it is. After a stop it refuses to start until the Mac has restarted.

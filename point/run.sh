@@ -1,12 +1,17 @@
 #!/bin/bash
 # Are points right that read gl_PointCoord?
 #   ./run.sh          mesa#4108 and #4120. About a minute.
-#   ./run.sh risk     Point sprites and mesa#4116. Needs its own yes on M5: a GPU fault is possible (README.txt). A few seconds.
+#   ./run.sh risk 4116 | risk 4120 | risk both     What no M5 has drawn: a GPU fault is possible. Each needs its own yes on M5 (README.txt). A few seconds.
 # Brings its own Mesa in three builds: before, after, origin. Installs nothing. No root, window or sound.
 # Stops by itself at the first GPU event in the kernel log and at the first program that hangs. Writes only out-point/.
 # Exit: 0 right   1 a picture is wrong   2 STOPPED (please don't repeat it)   4 couldn't start
 cd "$(dirname "$(readlink -f "$0")")" || exit 4
-case "$#,${1-}" in 0,) mode=normal drivers="before after";; 1,risk) mode=risk drivers="after origin";; *) echo "usage: ./run.sh [risk]"; exit 4;; esac
+case "$*" in
+'') mode=normal drivers="before after";;
+'risk 4116') mode=risk-4116 drivers=origin;;
+'risk both') mode=risk-both drivers=origin;;
+'risk 4120') mode=risk-4120 drivers=after;;
+*) echo "usage: ./run.sh   or   ./run.sh risk 4116|4120|both"; exit 4;; esac
 b=out-point/$(uname -r)-$(cut -c1-8 /proc/sys/kernel/random/boot_id); o=$b/$mode
 if grep -qs STOPPED "$b"/*/RESULT; then echo "POINT NOT RUN: this kit already stopped once since the Mac started ($b). Please don't repeat it."; exit 4; fi
 for l in out-point/*/*/log.txt; do   # a run without an end: the Mac may have hung
@@ -68,21 +73,24 @@ row() {   # group, number of cases, drivers...
    for k in "$@"; do s+=", $k $(n "$k|$g|right") of $m"; u=$(n "$k|$g|upside down"); [[ $u = 0 ]] || s+=" ($u upside down)"; done
    say "$(printf '%-37s' "$g") right:${s#,}"
 }
-if [[ $mode = normal ]]; then
+case $mode in   # each part draws only what its name says
+normal)
    for k in before after; do group $k Vulkan vk "${vk[@]}"; group $k "OpenGL, lower left origin" gl "${lower[@]}"; done
    for k in before after; do group $k "OpenGL, default origin" gl "${upper[@]}"; done
-else
-   # New on M5: a point coordinate with 3 or 4 components
-   group after "OpenGL sprites, lower left origin" gl "${lowernew[@]}"
-   # New on M5: the object type 2. Only the driver "origin" writes it there.
-   group origin "OpenGL, default origin" gl "${upper[@]}"; group origin "OpenGL sprites, default origin" gl "${uppernew[@]}"
-fi
+;;
+# New on M5: the object type 2. Only the driver "origin" writes it there.
+risk-4116) group origin "OpenGL, default origin" gl "${upper[@]}";;
+# New on M5: a point coordinate with 3 or 4 components. The object type is the old one.
+risk-4120) group after "OpenGL sprites, lower left origin" gl "${lowernew[@]}";;
+# Both together
+risk-both) group origin "OpenGL sprites, default origin" gl "${uppernew[@]}";;
+esac
 sleep 2; e=$(events | head -3); [[ -z $e ]] || { say "STOPPED: a GPU event in the kernel log after the last case. Please don't repeat it."; say "$e"; exit 2; }
 rm -f "$o/case.txt"
 wrong() { say "END: a picture of \"$1\" is $2"; exit 1; }
 if [[ $mode = normal ]]; then
    row Vulkan 8 before after; row "OpenGL, lower left origin" 8 before after; row "OpenGL, default origin" 8 before after
-   say "LEFT OUT: point sprites and mesa#4116. They need their own yes on M5 (README.txt)"
+   say "LEFT OUT: the three risk parts. Each needs its own yes on M5 (README.txt)"
    ! grep -q '^after|.*|wrong$' "$o/cases.txt" || wrong after WRONG
    ! grep -q '^after|.*lower left.*|upside down$' "$o/cases.txt" || wrong after "upside down"
    if grep -q '^after|.*|upside down$' "$o/cases.txt"; then
@@ -90,7 +98,11 @@ if [[ $mode = normal ]]; then
       say "END: \"after\" is right. Only the default origin is upside down, as expected here (mesa#4109)"; exit 0
    fi
 else
-   row "OpenGL sprites, lower left origin" 3 after; row "OpenGL, default origin" 8 origin; row "OpenGL sprites, default origin" 3 origin
-   for k in after origin; do ! grep -q "^$k|.*|wrong$" "$o/cases.txt" || wrong $k WRONG; ! grep -q "^$k|.*|upside down$" "$o/cases.txt" || wrong $k "upside down"; done
+   case $mode in
+   risk-4116) row "OpenGL, default origin" 8 origin;;
+   risk-4120) row "OpenGL sprites, lower left origin" 3 after;;
+   risk-both) row "OpenGL sprites, default origin" 3 origin;;
+   esac
+   ! grep -q "^$k|.*|wrong$" "$o/cases.txt" || wrong $k WRONG; ! grep -q "^$k|.*|upside down$" "$o/cases.txt" || wrong $k "upside down"
 fi
 say "END: all pictures are right"
