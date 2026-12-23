@@ -1499,6 +1499,10 @@ agx_pack_integer_8_word_agx3(agx_builder *b, nir_intrinsic_instr *instr,
 static bool
 agx_background_holds_colour(agx_context *ctx)
 {
+   /* Probe only: the reload as it was before #1210. */
+   if (getenv("AURORA_PROBE_LOAD_NO_HOLD"))
+      return false;
+
    if (ctx->stage != MESA_SHADER_FRAGMENT ||
        !ctx->key->fs.ignore_tib_dependencies ||
        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||

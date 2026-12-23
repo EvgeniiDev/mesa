@@ -34,31 +34,8 @@ jobs:
           git rev-parse HEAD > out/COMMIT; ls -la out; ccache -s | head -5
           S=$(find $PWD/build -name 'libasahi_noop_drm_shim.so' | head -1); J=$(find $PWD/build -name 'aurora_devenv_icd*.json' | head -1); T=$PWD/out/vulkan-msaa-mrt
           mkdir dump; bash .github/probe/dump.sh new "$S" "$J" "$T" "$PWD/dump"
+          mkdir dump/swap; AURORA_PROBE_CLEAR_HOLD=1 AURORA_PROBE_LOAD_NO_HOLD=1 bash .github/probe/dump.sh swap "$S" "$J" "$T" "$PWD/dump/swap"
       - uses: actions/upload-artifact@v4
         with: {name: driver, path: out, retention-days: 7}
       - uses: actions/upload-artifact@v4
         with: {name: dump-new, path: dump, retention-days: 7}
-  october:
-    runs-on: ubuntu-24.04-arm
-    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
-    timeout-minutes: 45
-    env: {CC: ccache clang, CXX: ccache clang++, CCACHE_COMPILERCHECK: content, CCACHE_NAMESPACE: mesa-asahi}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/ccache
-          key: ccache-mesa-probe-october-${{ github.run_id }}
-          restore-keys: |
-            ccache-mesa-probe-october-
-            ccache-mesa-fedora44-ARM64-
-      - run: |
-          git config --global --add safe.directory "$PWD"; cp -r .github/probe /tmp/probe
-          git fetch -q --depth=1 origin 0acd8afe2b4fdfe8d511a6bd7b3b41006be51506; git checkout -qf FETCH_HEAD; python3 /tmp/probe/old.py; git diff --stat
-          export CCACHE_BASEDIR=$PWD
-          meson setup build -Dgallium-drivers= -Dvulkan-drivers=asahi -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dbuild-tests=true -Dtools=drm-shim | tail -5
-          time ninja -C build src/asahi/vulkan/libvulkan_asahi.so src/asahi/drm-shim/libasahi_noop_drm_shim.so src/asahi/vulkan/vulkan-msaa-mrt $(cd build && ninja -t targets all | grep -oE '^src/asahi/vulkan/asahi_devenv_icd[^:]*json' | head -1) | awk 'NR%400==0 || /warning|error|FAILED/ {print; fflush()}'
-          S=$(find $PWD/build -name 'libasahi_noop_drm_shim.so' | head -1); J=$(find $PWD/build -name 'asahi_devenv_icd*.json' | head -1); T=$PWD/build/src/asahi/vulkan/vulkan-msaa-mrt
-          mkdir dump; bash /tmp/probe/dump.sh old "$S" "$J" "$T" "$PWD/dump"
-      - uses: actions/upload-artifact@v4
-        with: {name: dump-old, path: dump, retention-days: 7}

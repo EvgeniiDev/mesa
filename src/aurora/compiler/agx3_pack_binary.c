@@ -20023,6 +20023,22 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             const bool store_f13 = enc == AGX_ISA_ENCODING_AGX3C &&
                ((!g17p_multi_background && ctx->key->fs.nr_samples <= 1) ||
                 I->src[0].kill || I->src[0].discard);
+            /* Probe only: a multisample clear background holds the colour class
+             * across its stores, as a reload does. */
+            const bool probe_hold =
+               I->op == AGX_OPCODE_ST_TILE && enc == AGX_ISA_ENCODING_AGX3B &&
+               ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
+               ctx->key->fs.ignore_tib_dependencies &&
+               ctx->key->fs.nr_samples > 1 && ctx->nir &&
+               !ctx->nir->info.fs.uses_sample_shading &&
+               getenv("AURORA_PROBE_CLEAR_HOLD");
+            if (probe_hold && ctx->background_stores_left == 0) {
+               uint8_t acquire[AGX3_PIXEL_MAX_LENGTH], acquire_len = 0;
+               if (!agx3_pixel_wait(enc, 12, 0, acquire, &acquire_len) ||
+                   !agx3_append(emission, acquire, acquire_len))
+                  AGX3_REFUSE(I);
+               ctx->background_stores_left = -99;
+            }
             if (!agx3_emit_tile(emission, enc, I, slot, wait, first, last,
                                 g17p_multi_background ||
                                    g17p_sample_colour_stores,
@@ -20032,6 +20048,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                                 store_f13,
                                 agx3_g18_msaa4_tile_shader(ctx)))
                AGX3_REFUSE(I);
+            if (probe_hold && last) {
+               uint8_t release[AGX3_PIXEL_MAX_LENGTH], release_len = 0;
+               if (!agx3_pixel_release(enc, 12, false, 0, release, &release_len) ||
+                   !agx3_append(emission, release, release_len))
+                  AGX3_REFUSE(I);
+               ctx->background_stores_left = 0;
+            }
 
             /* Native1094 a2c (Apple M6, verified): a 2x/4x fragment whose
              * coverage write sits in the same part as its colour store ends
