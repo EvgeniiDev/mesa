@@ -4451,12 +4451,17 @@ agx_compile_variant(struct agx_device *dev,
        * default of 1.0 (nir_lower_default_point_size, the GLES geometry
        * shader rule); the replacement below then clamps it and substitutes
        * the API point size whenever the size is not per-vertex.
+       *
+       * The same goes for the corners of triangles (GL_POINT). The copy program
+       * has dropped a gl_PointSize that the shader writes for those, so with
+       * GL_PROGRAM_POINT_SIZE they are 1 pixel wide.
        */
-      if (agx_chip_hal300_path(dev->chip) && so->gs_mode == MESA_PRIM_POINTS)
+      if (key_->gs.corners ||
+          (agx_chip_hal300_path(dev->chip) && so->gs_mode == MESA_PRIM_POINTS))
          NIR_PASS(_, gs_copy, nir_lower_default_point_size);
 
       /* Replace the point size write if present, but do not insert a write:
-       * the GS rast program writes point size iff we have points.
+       * the GS rast program writes point size iff we have points or corners.
        */
       NIR_PASS(_, gs_copy, agx_nir_lower_point_size, false);
 
@@ -7451,7 +7456,10 @@ agx_update_gs(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
-   struct asahi_gs_shader_key key = {0};
+   struct asahi_gs_shader_key key = {
+      .corners = u_reduced_prim(gs->gs_mode) == MESA_PRIM_TRIANGLES &&
+                 ctx->rast->base.fill_front == PIPE_POLYGON_MODE_POINT,
+   };
    if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip)) {
       key.link_uvs = true;
       if (fs) {
@@ -23229,7 +23237,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    assert(agx_batch_uses_bo(batch, ctx->vs->bo));
    assert(!ctx->linked.vs || agx_batch_uses_bo(batch, ctx->linked.vs->bo));
 
+   /* The copy program stands in for the vertex shader. */
+   const struct agx_compiled_shader *old_gs = ctx->gs;
    agx_update_gs(ctx, info, indirect);
+   if (ctx->gs != old_gs)
+      ctx->dirty |= AGX_DIRTY_VS | AGX_DIRTY_VS_PROG;
 
    if (ctx->gs &&
        agx_drop_for_unusable_program(ctx, ctx->gs, true, "geometry"))

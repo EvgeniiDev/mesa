@@ -4,7 +4,8 @@
 
 /* Draw triangles of which only the edges or the corners are visible
  * (glPolygonMode), and check that the draw goes out with that mode, the line
- * width and a point size (run under the no-op DRM shim, one run per chip). */
+ * width and a point size (run under the no-op DRM shim, one run per chip).
+ * Lines and points must go out as well, whatever the mode says. */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -158,6 +159,19 @@ read_records(struct agx_batch *batch, const uint8_t *cur)
                     FRAGMENT_FACE, face);
          faces[1] = (struct face){face.polygon_mode, face.line_width};
       }
+      before.fragment_back_face = header.fragment_back_face;
+      before.fragment_back_face_2 = header.fragment_back_face_2;
+      before.fragment_back_stencil = header.fragment_back_stencil;
+      before.depth_bias_scissor = header.depth_bias_scissor;
+      before.region_clip = header.region_clip;
+      before.viewport = header.viewport;
+      before.viewport_count = header.viewport_count;
+      before.w_clamp = header.w_clamp;
+      if (header.output_select) {
+         agx_unpack(stderr, records + agx_ppp_update_size(&before),
+                    OUTPUT_SELECT, select);
+         has_point_size = select.point_size;
+      }
    }
    CHECK(any);
 }
@@ -177,6 +191,19 @@ build_vs(void)
                     .io_semantics.location = VARYING_SLOT_POS);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
+}
+
+/* Outputs the triangle that comes in, without a point size */
+static nir_shader *
+build_gs(void)
+{
+   nir_shader *vs = build_vs();
+   nir_shader *gs =
+      nir_create_passthrough_gs(&agx_nir_options, vs, MESA_PRIM_TRIANGLES,
+                                MESA_PRIM_TRIANGLE_STRIP, false, false, false);
+   ralloc_free(vs);
+   nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
+   return gs;
 }
 
 static nir_shader *
@@ -202,6 +229,7 @@ static const struct {
    enum mesa_prim prim;
    unsigned fill;
    enum agx_polygon_mode mode;
+   bool geometry_shader;
 } draws[] = {
    {"filled", MESA_PRIM_TRIANGLES, PIPE_POLYGON_MODE_FILL,
     AGX_POLYGON_MODE_FILL},
@@ -211,18 +239,33 @@ static const struct {
     AGX_POLYGON_MODE_POINT},
    {"filled after corners", MESA_PRIM_TRIANGLES, PIPE_POLYGON_MODE_FILL,
     AGX_POLYGON_MODE_FILL},
-   {"line", MESA_PRIM_LINES, PIPE_POLYGON_MODE_FILL,
-    AGX_POLYGON_MODE_FILL},
+   {"line", MESA_PRIM_LINES, PIPE_POLYGON_MODE_FILL, AGX_POLYGON_MODE_FILL},
    {"corners after a line", MESA_PRIM_TRIANGLES, PIPE_POLYGON_MODE_POINT,
     AGX_POLYGON_MODE_POINT},
    {"edges after corners", MESA_PRIM_TRIANGLE_STRIP, PIPE_POLYGON_MODE_LINE,
     AGX_POLYGON_MODE_LINE},
-   {"filled after edges", MESA_PRIM_TRIANGLES, PIPE_POLYGON_MODE_FILL,
+   {"line in mode line", MESA_PRIM_LINES, PIPE_POLYGON_MODE_LINE,
+    AGX_POLYGON_MODE_LINE},
+   {"point in mode line", MESA_PRIM_POINTS, PIPE_POLYGON_MODE_LINE,
+    AGX_POLYGON_MODE_LINE},
+   {"line in mode point", MESA_PRIM_LINES, PIPE_POLYGON_MODE_POINT,
+    AGX_POLYGON_MODE_POINT},
+   {"point in mode point", MESA_PRIM_POINTS, PIPE_POLYGON_MODE_POINT,
+    AGX_POLYGON_MODE_POINT},
+   {"filled after a point", MESA_PRIM_TRIANGLES, PIPE_POLYGON_MODE_FILL,
+    AGX_POLYGON_MODE_FILL},
+   {"filled, geometry shader", MESA_PRIM_TRIANGLES, PIPE_POLYGON_MODE_FILL,
+    AGX_POLYGON_MODE_FILL, true},
+   {"corners, geometry shader", MESA_PRIM_TRIANGLES, PIPE_POLYGON_MODE_POINT,
+    AGX_POLYGON_MODE_POINT, true},
+   {"edges, geometry shader", MESA_PRIM_TRIANGLES, PIPE_POLYGON_MODE_LINE,
+    AGX_POLYGON_MODE_LINE, true},
+   {"filled at the end", MESA_PRIM_TRIANGLES, PIPE_POLYGON_MODE_FILL,
     AGX_POLYGON_MODE_FILL},
 };
 
 static void
-check(struct pipe_context *pctx, void *rs[])
+check(struct pipe_context *pctx, void *rs[], void *gs)
 {
    struct agx_context *ctx = agx_context(pctx);
    const enum agx_chip chip = agx_device(pctx->screen)->chip;
@@ -255,6 +298,7 @@ check(struct pipe_context *pctx, void *rs[])
    for (unsigned i = 0; i < ARRAY_SIZE(draws); ++i) {
       context = draws[i].name;
       pctx->bind_rasterizer_state(pctx, rs[draws[i].fill]);
+      pctx->bind_gs_state(pctx, draws[i].geometry_shader ? gs : NULL);
       struct agx_batch *batch = agx_get_batch(ctx);
       const unsigned before = batch->draws;
       const uint8_t *state = batch->vdm.current;
@@ -263,7 +307,9 @@ check(struct pipe_context *pctx, void *rs[])
          .instance_count = 1,
       };
       const struct pipe_draw_start_count_bias draw = {
-         .count = draws[i].prim == MESA_PRIM_LINES ? 2 : 3,
+         .count = draws[i].prim == MESA_PRIM_POINTS  ? 1
+                  : draws[i].prim == MESA_PRIM_LINES ? 2
+                                                     : 3,
       };
       pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
       CHECK(ctx->batch == batch && batch->draws == before + 1);
@@ -271,19 +317,24 @@ check(struct pipe_context *pctx, void *rs[])
       if (stream)
          read_records(batch, state);
 
+      const bool triangles =
+         u_reduced_prim(draws[i].prim) == MESA_PRIM_TRIANGLES;
       const bool lines = draws[i].prim == MESA_PRIM_LINES ||
-                         draws[i].fill == PIPE_POLYGON_MODE_LINE;
-      printf("%ux %-22s", samples, context);
+                         (triangles && draws[i].fill == PIPE_POLYGON_MODE_LINE);
+      const bool points =
+         draws[i].prim == MESA_PRIM_POINTS ||
+         (triangles && draws[i].fill == PIPE_POLYGON_MODE_POINT);
+      printf("%ux %-24s", samples, context);
       for (unsigned f = 0; f < 2; ++f) {
          printf(" mode %u width %#x", faces[f].mode, faces[f].line_width);
          CHECK(faces[f].mode == draws[i].mode);
          /* 3 pixels, in steps of 1/16 */
          CHECK(!lines || faces[f].line_width == 0x2f);
       }
-      printf("\n");
-      if (!stream && draws[i].fill == PIPE_POLYGON_MODE_POINT)
-         CHECK(has_point_size);
+      printf("%s\n", has_point_size ? ", point size" : "");
+      CHECK(!points || has_point_size);
    }
+   pctx->bind_gs_state(pctx, NULL);
 
    pctx->flush(pctx, NULL, 0);
    pctx->set_framebuffer_state(pctx, &(struct pipe_framebuffer_state){0});
@@ -311,14 +362,17 @@ main(void)
                                          .ir.nir = build_vs()};
    const struct pipe_shader_state fss = {.type = PIPE_SHADER_IR_NIR,
                                          .ir.nir = build_fs()};
+   const struct pipe_shader_state gss = {.type = PIPE_SHADER_IR_NIR,
+                                         .ir.nir = build_gs()};
    void *vs = pctx->create_vs_state(pctx, &vss);
+   void *gs = pctx->create_gs_state(pctx, &gss);
    void *fs = pctx->create_fs_state(pctx, &fss);
    void *ve = pctx->create_vertex_elements_state(pctx, 0, NULL);
    const struct pipe_blend_state blend = {.rt[0].colormask = PIPE_MASK_RGBA};
    void *bs = pctx->create_blend_state(pctx, &blend);
    const struct pipe_depth_stencil_alpha_state zsa = {0};
    void *zs = pctx->create_depth_stencil_alpha_state(pctx, &zsa);
-   CHECK(vs && fs && ve && bs && zs);
+   CHECK(vs && gs && fs && ve && bs && zs);
    pctx->bind_vs_state(pctx, vs);
    pctx->bind_fs_state(pctx, fs);
    pctx->bind_vertex_elements_state(pctx, ve);
@@ -331,9 +385,8 @@ main(void)
    };
    pctx->set_viewport_states(pctx, 0, 1, &viewport);
 
-   static const unsigned fills[] = {PIPE_POLYGON_MODE_FILL,
-                                    PIPE_POLYGON_MODE_LINE,
-                                    PIPE_POLYGON_MODE_POINT};
+   static const unsigned fills[] = {
+      PIPE_POLYGON_MODE_FILL, PIPE_POLYGON_MODE_LINE, PIPE_POLYGON_MODE_POINT};
    void *rs[8] = {NULL};
    for (unsigned i = 0; i < ARRAY_SIZE(fills); ++i) {
       const struct pipe_rasterizer_state rast = {
@@ -352,7 +405,7 @@ main(void)
    }
 
    for (samples = 1; samples <= 4; samples *= 2)
-      check(pctx, rs);
+      check(pctx, rs, gs);
 
    pctx->bind_rasterizer_state(pctx, NULL);
    for (unsigned i = 0; i < ARRAY_SIZE(fills); ++i)
@@ -360,6 +413,7 @@ main(void)
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_fs_state(pctx, NULL);
    pctx->delete_vs_state(pctx, vs);
+   pctx->delete_gs_state(pctx, gs);
    pctx->delete_fs_state(pctx, fs);
    pctx->bind_vertex_elements_state(pctx, NULL);
    pctx->delete_vertex_elements_state(pctx, ve);
