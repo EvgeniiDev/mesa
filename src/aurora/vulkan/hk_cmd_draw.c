@@ -14473,6 +14473,28 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       return NULL;
    }
 
+   /* Early fragment tests come before all that the program does to coverage,
+    * and behind the API's sample mask. A main without discards or side effects
+    * leaves them to the coverage update of the epilog, if it has one. For alpha
+    * to coverage, that is conditional and too late to start the depth
+    * transaction, and samples that should only lose their colour would not write
+    * depth either. So run the tests at the start of the program below, as a main
+    * with side effects does, and let the epilog mask its colours. */
+   const bool tests_at_start =
+      required && shader->b.info.early_fragment_tests &&
+      !ekey->link.already_ran_zs &&
+      (ekey->defer_api_sample_mask ||
+       (ekey->blend.alpha_to_coverage && !ekey->a2c_in_main));
+   const uint8_t tested_samples =
+      ekey->defer_api_sample_mask ? ekey->api_sample_mask : 0xff;
+   struct agx_fs_epilog_key tested_ekey;
+   if (tests_at_start) {
+      tested_ekey = *ekey;
+      tested_ekey.link.already_ran_zs = true;
+      tested_ekey.defer_api_sample_mask = false;
+      ekey = &tested_ekey;
+   }
+
    /* Build the epilog first so trivial non-ALU epilogs can reuse the
     * standalone fragment's post-agx_optimize_nir clone during pre-linking
     * without deserializing or re-running late NIR optimization passes. */
@@ -14771,6 +14793,13 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       } while (progress);
       NIR_PASS(_, nir, agx_nir_hoist_g17p_zs_writes);
       NIR_PASS(_, nir, agx_nir_lower_g17p_tile_samples, ekey->nr_samples);
+   }
+   /* After unrolling, which would test once per sample. */
+   if (tests_at_start) {
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
+                          nir_imm_intN_t(&b, tested_samples, 16));
+      nir_progress(true, impl, nir_metadata_control_flow);
    }
    /* Every sample has its own copy of the code now. */
    if (required)
