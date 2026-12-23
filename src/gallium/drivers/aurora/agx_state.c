@@ -23134,7 +23134,6 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * the bound render targets.
     */
    agx_check_zs_merge(ctx);
-
    agx_legalize_feedback_loops(ctx);
    agx_legalize_xfb(ctx);
 
