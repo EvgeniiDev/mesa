@@ -19941,7 +19941,7 @@ agx3_space_reads_before_ra(agx_context *ctx)
    if (opaque || light)
       AGX_PASS(ctx, agx3_space_material_reads, opaque ? 9 : 6);
 
-   if (opaque && !agx_is_g18g(&ctx->key->dev))
+   if (opaque)
       AGX_PASS(ctx, agx3_pair_material_indices);
 }
 

@@ -888,6 +888,44 @@ TEST(ShaderProfile, MaterialIndexMustBeIndependent)
    }
 }
 
+TEST(ShaderProfile, G18GPairsMaterialIndices)
+{
+   G18GProgram p(MESA_SHADER_FRAGMENT, opaque_module);
+   agx_builder *b = p.b;
+   agx_index x = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   auto read = [&](agx_index index) {
+      return agx_device_load_to(b, agx_vec_temp(p.ctx, AGX_SIZE_32, 2),
+                                agx_uniform(4, AGX_SIZE_64), index,
+                                AGX_FORMAT_I32, 3, 0, false);
+   };
+   auto lanes = [&](agx_instr *load) {
+      agx_instr *split = agx_split(b, 2, load->dest[0]);
+      split->dest[0] = agx_temp(p.ctx, AGX_SIZE_32);
+      split->dest[1] = agx_temp(p.ctx, AGX_SIZE_32);
+      return split;
+   };
+
+   agx_instr *first = read(x);
+   agx_instr *a = lanes(first);
+   agx_index pick = agx_icmpsel(b, x, agx_zero(), a->dest[0], a->dest[1],
+                                AGX_ICOND_UEQ);
+   agx_index index = agx_iadd(b, x, agx_immediate(4), 0);
+   agx_instr *second = read(index);
+   agx_instr *c = lanes(second);
+   agx_index sum = agx_iadd(b, pick, c->dest[0], 0);
+   agx_export(b, agx_iadd(b, sum, c->dest[1], 0), 8);
+   agx_stop(b);
+
+   agx3_space_reads_before_ra(p.ctx);
+   agx_instr *add = agx_next_op(first);
+   ASSERT_EQ(add->op, AGX_OPCODE_IADD);
+   EXPECT_TRUE(agx_is_equiv(add->dest[0], index));
+   EXPECT_EQ(agx_next_op(add), second);
+
+   ASSERT_NO_FATAL_FAILURE(p.allocate());
+   p.encode();
+}
+
 TEST(ShaderProfile, IndependentFilterTapsLeadWithFirstConsumer)
 {
    enum Case { Reverse, Forward, Depends, Staged, Coherent, Barrier, OtherDim };
