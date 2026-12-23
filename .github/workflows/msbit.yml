@@ -6,8 +6,8 @@ on:
 permissions:
   contents: read
 env:
-  REF: bedd85ea27629fd2c83e88e4c6c3b28a735f40e4
-  BASE: 120ef06efaefc768c4b65e8d2528cd996b77f50e
+  REF: ecddd41b0fb1cedb725615fbf300cd91bce471eb
+  BASE: 7635282d0dbe6d98dd1e6b41aecb4a9b44d0c63c
 jobs:
   picture:
     name: program, software renderer
@@ -76,6 +76,8 @@ jobs:
             cp keep.c $s
             cp keepn.c $n; sed -i '/case nir_intrinsic_load_barycentric_centroid:/{N;/at_sample/d}' $n; changed keepn.c $n; git diff --no-index -U0 keepn.c $n | grep '^-' || true
             t "centroid and interpolateAtSample don't count" multisample-off
+            cp keepn.c $n; v=src/compiler/nir/nir_divergence_analysis.c; cp $v keepv.c; sed -i '/load_api_sample_mask_agx/d' $v; changed keepv.c $v
+            t "NIR doesn't know the API sample mask" multisample-off
             exit $bad
           fi
           ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)(libasahi_noop_drm_shim\.so|libEGL[^/]*\.so[.0-9]*|libgallium[^/]*\.so|libgbm\.so[.0-9]*|dri_gbm\.so)$' | sort -u > want.txt
