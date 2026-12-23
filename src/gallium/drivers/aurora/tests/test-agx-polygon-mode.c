@@ -187,8 +187,10 @@ build_vs(void)
    nir_def *pos =
       nir_vec4(&b, nir_fmul_imm(&b, x, 0.7), nir_fmul_imm(&b, y, 0.6),
                nir_imm_float(&b, 0.0), nir_imm_float(&b, 1.0));
-   nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
-                    .io_semantics.location = VARYING_SLOT_POS);
+   /* The geometry shader gets its inputs from this list. */
+   nir_variable *out = nir_create_variable_with_location(
+      b.shader, nir_var_shader_out, VARYING_SLOT_POS, glsl_vec4_type());
+   nir_store_var(&b, out, pos, 0xf);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
@@ -202,6 +204,7 @@ build_gs(void)
       nir_create_passthrough_gs(&agx_nir_options, vs, MESA_PRIM_TRIANGLES,
                                 MESA_PRIM_TRIANGLE_STRIP, false, false, false);
    ralloc_free(vs);
+   CHECK(gs->info.outputs_written == VARYING_BIT_POS);
    nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
    return gs;
 }
@@ -295,10 +298,16 @@ check(struct pipe_context *pctx, void *rs[], void *gs)
    const union pipe_color_union color = {.f = {0.1, 0.2, 0.3, 0.4}};
    pctx->clear(pctx, PIPE_CLEAR_COLOR0, ~0u, 0, NULL, &color, 0, 0);
 
+   bool has_gs = false;
    for (unsigned i = 0; i < ARRAY_SIZE(draws); ++i) {
       context = draws[i].name;
       pctx->bind_rasterizer_state(pctx, rs[draws[i].fill]);
-      pctx->bind_gs_state(pctx, draws[i].geometry_shader ? gs : NULL);
+      /* Bound once, so that the driver has to notice by itself when it needs
+       * another variant. */
+      if (draws[i].geometry_shader != has_gs) {
+         has_gs = draws[i].geometry_shader;
+         pctx->bind_gs_state(pctx, has_gs ? gs : NULL);
+      }
       struct agx_batch *batch = agx_get_batch(ctx);
       const unsigned before = batch->draws;
       const uint8_t *state = batch->vdm.current;
