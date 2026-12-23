@@ -977,10 +977,25 @@ agx_op_is_async_load(enum agx_opcode op)
           op == AGX_OPCODE_STACK_LOAD;
 }
 
+/* Whether a bank-constrained value cannot make room below `limit`: with
+ * `evict_banked`, one that may also live above it can move there. */
+static bool
+ssa_is_pinned_below(const struct ra_ctx *rctx, unsigned ssa, unsigned limit,
+                    bool evict_banked)
+{
+   if (!ssa_has_bank_constraint(rctx, ssa))
+      return false;
+
+   unsigned bank_floor, bank_limit;
+   ssa_bank_range(rctx, ssa, &bank_floor, &bank_limit);
+   return !evict_banked || bank_limit <= limit;
+}
+
 static bool
 find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
                         unsigned limit, bool avoid_half_copies,
-                        unsigned *base_out, unsigned *span_out)
+                        bool evict_banked, unsigned *base_out,
+                        unsigned *span_out)
 {
    unsigned best = ~0u, best_moves = ~0u, best_span = 0;
 
@@ -1015,7 +1030,7 @@ find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
                /* G17P's grounded half COPY has a seven-bit destination. A
                 * constrained result shuffle cannot preserve a half victim in
                 * the high bank, so choose another initial victim region. */
-               if (ssa_has_bank_constraint(rctx, ssa) ||
+               if (ssa_is_pinned_below(rctx, ssa, limit, evict_banked) ||
                    (avoid_half && rctx->sizes[ssa] == AGX_SIZE_16)) {
                   valid = false;
                   break;
@@ -1082,10 +1097,10 @@ assign_regs_by_copying(struct ra_ctx *rctx, agx_index dest, const agx_instr *I,
        * victim anyway and let find_best_region_to_evict() keep its new home
        * under AGX3_COPY_REG16_DEST_HALVES. */
       bool found =
-         find_constrained_region(rctx, count, minimum, limit, avoid_half, &base,
-                                 &span) ||
+         find_constrained_region(rctx, count, minimum, limit, avoid_half, false,
+                                 &base, &span) ||
          (avoid_half && find_constrained_region(rctx, count, minimum, limit,
-                                                false, &base, &span));
+                                                false, false, &base, &span));
 
       /* The tile-store bank (agx3_tile_store_bank()) is sized per colour
        * target, one live payload each. A fragment can hold two payloads for
@@ -1106,9 +1121,19 @@ assign_regs_by_copying(struct ra_ctx *rctx, agx_index dest, const agx_instr *I,
          if (!tile_bank || limit >= wide || wide > rctx->bound[RA_GPR])
             continue;
          found = find_constrained_region(rctx, count, minimum, wide, true,
-                                         &base, &span) ||
+                                         false, &base, &span) ||
                  find_constrained_region(rctx, count, minimum, wide, false,
-                                         &base, &span);
+                                         false, &base, &span);
+      }
+
+      /* Values that may also live above this bank can fill it. A fragment that
+       * stores four samples of two RGBA32F targets had texture coordinates all
+       * over halves 16..63, no room for its second payload there, and halves
+       * 64..103 almost empty. It did not spill, so a smaller spill budget could
+       * not help either. Move such values up. */
+      if (!found) {
+         found = find_constrained_region(rctx, count, minimum, limit, false,
+                                         true, &base, &span);
       }
 
       if (!found) {
