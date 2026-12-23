@@ -233,6 +233,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A render pass object that only reads an input attachment waits for the render
+  # that drew it.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-input-attachment-wait',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_input_attachment_wait_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # A render pass object that clears an attachment waits for an earlier render
   # that samples it: the transition of the attachment comes without a barrier.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
@@ -259,6 +275,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       args : [
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim, hk_render_stores_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A barrier for shader memory at the start of a resumed render pass keeps the
+  # part before it out of its render.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-resumed-pass-barrier',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_resumed_pass_barrier_device_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
@@ -349,6 +381,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       args : [
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim, hk_split_clear_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A draw that stores to memory and splits its render pass: the render it lands
+  # in counts as one that wrote memory.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-split-draw-stores',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_split_draw_stores_device_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
@@ -817,6 +865,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_m5_empty_eot,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Layered and multiview passes that store or resolve only one colour at a
+  # non-zero tile offset must compile and record across all generations.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-layered-single-store',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_layered_single_store,
         '--shim',
       ],
       env : [
@@ -1882,6 +1952,53 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         'VK_DRIVER_FILES=' + _dev_icd.full_path(),
       ],
       depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # AGX2 (M1, M2): verify Cull 2 sets rasterizer_discard and re-emits when
+  # dynamic rasterizerDiscardEnable toggles with unchanged varyings.
+  foreach chip : ['g13g', 'g14g']
+    test(
+      'hk-' + chip + '-discard-cull2',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_discard_cull2_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Merged subpass changing duplicate depth/stencil input-attachment indices
+  # without changing the last mapped index must still re-select fbl_fs.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-merged-subpass-zs-ia',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_merged_subpass_zs_ia_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Multisample depth/stencil with loadOp=NONE, storeOp=NONE and a resolve mode
+  # must load its tile before storing so untouched memory contents survive.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-zls-none-resolve',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_zls_none_resolve_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
     )
   endforeach

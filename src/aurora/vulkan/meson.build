@@ -1390,6 +1390,19 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_input_attachment_wait_device_test = executable(
+    'hk_input_attachment_wait_device_test',
+    [files('tests/test-hk-input-attachment-wait-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_render_pass_clear_order_device_test = executable(
     'hk_render_pass_clear_order_device_test',
     [files('tests/test-hk-render-pass-clear-order-device.c'), libagx[1],
@@ -1405,6 +1418,19 @@ if with_tests
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_render_stores_device_test = executable('hk_render_stores_device_test',
     [files('tests/test-hk-render-stores-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_resumed_pass_barrier_device_test = executable(
+    'hk_resumed_pass_barrier_device_test',
+    [files('tests/test-hk-resumed-pass-barrier-device.c'), libagx[1],
       libagx_shaders[0]],
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
@@ -1453,6 +1479,19 @@ if with_tests
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_split_clear_device_test = executable('hk_split_clear_device_test',
     [files('tests/test-hk-split-clear-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_split_draw_stores_device_test = executable(
+    'hk_split_draw_stores_device_test',
+    [files('tests/test-hk-split-draw-stores-device.c'), libagx[1],
       libagx_shaders[0]],
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
@@ -3238,6 +3277,30 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_layered_single_store_spv = []
+  foreach name, args : {
+    'vert_layer' : ['-S', 'vert', '-DVERT_LAYER=1'],
+    'vert_multiview' : ['-S', 'vert', '-DVERT_MULTIVIEW=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_layered_single_store_spv += custom_target(
+      'hk_vulkan_layered_single_store_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_layered_single_store.glsl',
+      output : 'hk_vulkan_layered_single_store_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_layered_single_store = executable(
+    'hk-vulkan-layered-single-store',
+    files('tests/hk_vulkan_layered_single_store.c'),
+    hk_vulkan_layered_single_store_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_msaa_mixed_spill_spv = []
   foreach name, args : {
     'vert' : ['-S', 'vert', '-DVERT=1'],
@@ -3900,6 +3963,44 @@ if with_tests
 
   # Runs on a device under the no-op DRM shim (src/aurora/meson.build). As in
   # hk_agx3c_rt_overlap, -u links the weak entry points for the traces.
+  hk_discard_cull2_device_test = executable(
+    'hk_discard_cull2_device_test',
+    [files('tests/test-hk-discard-cull2-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+
+  hk_merged_subpass_zs_ia_device_test = executable(
+    'hk_merged_subpass_zs_ia_device_test',
+    [files('tests/test-hk-merged-subpass-zs-ia-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+
+  hk_zls_none_resolve_device_test = executable(
+    'hk_zls_none_resolve_device_test',
+    [files('tests/test-hk-zls-none-resolve-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
   hk_indirect_barrier_device_test = executable(
     'hk_indirect_barrier_device_test',
     files('tests/test-hk-indirect-barrier-device.c'),

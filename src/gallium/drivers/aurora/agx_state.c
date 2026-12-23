@@ -15757,6 +15757,14 @@ agx_point_object_type(struct agx_rasterizer *rast)
              : AGX_OBJECT_TYPE_POINT_SPRITE_UV10;
 }
 
+static enum agx_ppp_hal300_object_type
+agx_hal300_point_object_type(const struct agx_rasterizer *rast)
+{
+   return (rast->base.sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT)
+             ? AGX_PPP_HAL300_POINTS
+             : AGX_PPP_HAL300_POINTS_LOWER_LEFT;
+}
+
 #define MAX_PPP_UPDATES 2
 #define IS_DIRTY(ST)    !!(ctx->dirty & AGX_DIRTY_##ST)
 
@@ -16334,7 +16342,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .flat_shading_vertex = rast->base.flatshade_first ? 0 : 2,
       .clip_distance_words = clip_dist_words,
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
-                        ? AGX_PPP_HAL300_POINTS
+                        ? agx_hal300_point_object_type(rast)
                      : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
@@ -17579,7 +17587,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
                           batch->reduced_prim == MESA_PRIM_LINES,
       .line_width = rast->line_width,
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
-                        ? AGX_PPP_HAL300_POINTS
+                        ? agx_hal300_point_object_type(rast)
                         : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
@@ -17939,7 +17947,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       .varying_counts_32 = varyings_dirty,
       .varying_counts_16 = varyings_dirty,
       .cull = IS_DIRTY(RS) || IS_DIRTY(PRIM),
-      .cull_2 = varyings_dirty,
+      .cull_2 = varyings_dirty || IS_DIRTY(RS),
       .fragment_shader =
          (IS_DIRTY(FS) || varyings_dirty || IS_DIRTY(SAMPLE_MASK)) &&
          !ctx->linked.fs->no_op,
@@ -18045,6 +18053,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       agx_ppp_push(&ppp, CULL_2, cfg) {
          cfg.needs_primitive_id = batch->generate_primitive_id;
          cfg.clamp_w = true;
+         cfg.rasterizer_discard = ctx->rast->base.rasterizer_discard;
       }
    }
 
@@ -19022,6 +19031,7 @@ agx_get_passthrough_gs(struct agx_context *ctx,
    struct agx_uncompiled_shader *cso =
       ctx->base.create_gs_state(&ctx->base, &state);
    cso->is_xfb_passthrough = xfb_passthrough;
+   cso->is_passthrough_gs = true;
    *cached = cso;
    return cso;
 }
@@ -23127,7 +23137,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * The small budget is for the output of a tessellation stage, where the
     * timeouts were seen, on the GPU or on the CPU (agx_swtnl.c). A render of
     * plain draws takes AGX_G17G_RENDER_PRIMS_PLAIN: every render started for
-    * the budget loads and stores the whole framebuffer again. */
+    * the budget loads and stores the whole framebuffer again.
+    *
+    * Look at the batch from agx_get_batch(). A change of the framebuffer clears
+    * ctx->batch, but not the render, which goes on if the framebuffer is bound
+    * again. The batch may still be flushed here, before this draw adds to it. */
    const bool g17g_budget =
       agx_chip_g17_m5(agx_device(pctx->screen)->chip) && !indirect;
    const bool g17g_small = info->mode == MESA_PRIM_PATCHES || ctx->swtnl_inner;
@@ -23140,14 +23154,15 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          : (uint64_t)u_decomposed_prims_for_vertices(info->mode,
                                                      draws->count) *
               info->instance_count;
-   if (g17g_budget && ctx->batch && ctx->batch->g17g_prims &&
-       ctx->batch->g17g_prims + prims >
-          (g17g_small || ctx->batch->g17g_small_budget
-              ? AGX_G17G_RENDER_PRIMS
-              : AGX_G17G_RENDER_PRIMS_PLAIN))
-      agx_flush_batch_for_reason(ctx, ctx->batch, "G17G primitive budget");
-
    struct agx_batch *batch = agx_get_batch(ctx);
+   if (g17g_budget && batch && batch->g17g_prims &&
+       batch->g17g_prims + prims >
+          (g17g_small || batch->g17g_small_budget
+              ? AGX_G17G_RENDER_PRIMS
+              : AGX_G17G_RENDER_PRIMS_PLAIN)) {
+      agx_flush_batch_for_reason(ctx, batch, "G17G primitive budget");
+      batch = agx_get_batch(ctx);
+   }
    if (unlikely(!batch))
       return;
    batch->g17g_prims += prims;
@@ -23183,9 +23198,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
 
    /* Increment IA statistics before lowering tessellation. This ensures we
-    * count the patches instead of counting the tessellated outputs.
+    * count the patches instead of counting the tessellated outputs. The draw of
+    * the CPU stages' output is not the application's: agx_swtnl_draw() counts
+    * that one.
     */
-   if (ctx->active_queries && !ctx->in_tess &&
+   if (ctx->active_queries && !ctx->in_tess && !ctx->swtnl_inner &&
        !ctx->active_draw_without_restart &&
        (ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_VERTICES] ||
         ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_PRIMITIVES] ||
