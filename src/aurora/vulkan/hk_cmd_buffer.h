@@ -1485,6 +1485,12 @@ struct hk_rendering_state {
    bool color_read;
    bool color_tib_touched;
 
+   /* Aspects of attachments that the background program or the depth hardware
+    * clears, but that the end of the pass doesn't store. Tiles without geometry
+    * miss that clear, which only matters if the pass is split: see
+    * hk_split_pass_keeps_clears(). */
+   uint8_t unstored_clears;
+
    /* G17P: the pass's first draw was seen, and the colour/depth attachments it
     * overwrote at every sample before anything could read them. See
     * hk_g17p_note_first_draw(). */
@@ -2938,17 +2944,6 @@ struct hk_cover_draw {
    struct hk_bg_eot bg;
 };
 
-/* How far a dependency chain has got: groups of pipeline stages, the graphics
- * ones in the order they run. Compute and transfer have the values that
- * hk_sync_kinds_src() and hk_sync_kinds_dst() give them. */
-enum hk_chain_stages {
-   HK_CHAIN_INPUT = 1 << 0, /* draw indirect; index and vertex input */
-   HK_CHAIN_COMPUTE = HK_SYNC_COMPUTE,
-   HK_CHAIN_XFER = HK_SYNC_XFER,
-   HK_CHAIN_GEOM = 1 << 3, /* shaders before the fragment shader */
-   HK_CHAIN_FRAG = 1 << 4, /* fragment shader, tests, attachments */
-};
-
 /* The images that the full-screen passes run as dispatches of a compute stream
  * (hk_fs2cs.c) may read in their shaders. Only images that can be an attachment
  * count: nothing else is compared with this. */
@@ -3101,7 +3096,7 @@ struct hk_cs {
     * compute dispatch may skip the flush, whatever
     * pending_xfer_requires_global_store allows. */
    bool pending_xfer_chain;
-   /* AGX3 CDM: the stages those chains have reached (enum hk_chain_stages).
+   /* AGX3 CDM: the stages those chains have reached (hk_sync_chain_dst()).
     * Only a barrier that starts from one of them continues a chain
     * (hk_dependency_chain_links()). */
    uint16_t pending_xfer_reaches;
