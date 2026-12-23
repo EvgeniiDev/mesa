@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <gtest/gtest.h>
+#include "agx_debug.h"
 #include "agx_test.h"
 extern "C" {
 #include "compiler/nir/nir_builder.h"
@@ -1108,6 +1109,54 @@ TEST_F(DemoteEarlyKill, DeferredDemoteVectorConstBcselMask)
       nir_validate_shader(b.shader, "after deferred vector bcsel");
 
       EXPECT_EQ(kill_is_early(b.shader), false_arm_is_zero);
+      ralloc_free(b.shader);
+   }
+}
+
+static bool
+lower_tests_zs_to_uniform(nir_builder *b, nir_intrinsic_instr *intr,
+                          UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_shader_part_tests_zs_agx)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_preamble(b, 1, 16, .base = 0));
+   return true;
+}
+
+/* A fragment shader that discards, compiled the way the OpenGL driver does for
+ * a multisampled target. M6 refused it: splitting the coverage update into
+ * branches dropped its mark, and M6 can only encode the marked one. */
+TEST_F(DemoteEarlyKill, M6CompilesMultisampledDiscard)
+{
+   for (unsigned samples : {2u, 4u}) {
+      SCOPED_TRACE(samples);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "multisampled discard");
+      nir_def *x = nir_channel(&b, nir_load_pixel_coord(&b), 0);
+      nir_demote_if(&b, nir_ult_imm(&b, x, 8));
+      nir_export_agx(&b, nir_imm_float(&b, 1.0), .base = 8);
+      b.shader->info.fs.uses_discard = true;
+
+      agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
+      NIR_PASS(_, b.shader, agx_nir_lower_discard_zs_emit);
+      NIR_PASS(_, b.shader, agx_nir_lower_sample_mask);
+      ASSERT_TRUE(agx_nir_mark_g18_sample_mask_tests(b.shader));
+      NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+               lower_tests_zs_to_uniform, nir_metadata_control_flow, NULL);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.no_preamble = true;
+      key.fs.nr_samples = samples;
+
+      agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_EQ(part.info.g18_sample_mask_forms, AGX_G18_SAMPLE_MASK_FULL);
+
+      free(part.binary);
       ralloc_free(b.shader);
    }
 }
