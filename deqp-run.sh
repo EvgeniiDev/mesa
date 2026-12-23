@@ -30,10 +30,11 @@ bad='out of memory|oom[-_ ]kill|killed process [0-9]+ .*total-vm|fail[- ]stop|gp
 log() { if [[ -n ${KLOG:-} ]]; then cat "$KLOG"; else journalctl -q -k -b --no-pager -o short-monotonic --after-cursor "$cursor"; fi; }   # KLOG: a file instead, to test this script
 events() { log 2>/dev/null | grep -vi 'firmware crash storage' | sed 's/default/dflt/Ig' | grep -iE "$bad"; }
 
-end_part() { [[ -z $child ]] || { kill -TERM -- "-$child"; sleep 0.5; kill -KILL -- "-$child"; wait "$child"; } 2>/dev/null; child=''; }
+# deqp-runner starts each program in a process group of its own, but all of them stay in the session that setsid made
+end_part() { [[ -z $child ]] || { pkill -TERM -s "$child"; sleep 0.5; pkill -KILL -s "$child"; wait "$child"; } 2>/dev/null; child=''; }
 
 drive() {   # one driver; returns 0 all parts done, 2 stopped, 3 not finished
-   local k=$1 end=$((SECONDS + min * 60)) longest=0 p d t rc want got e
+   local k=$1 end=$((SECONDS + min * 60)) longest=0 p d t rc want got e seen since
    driver "$k"; "${with[@]}" ./modules/gles2/deqp-gles2 "${args[@]}" '--deqp-case=dEQP-GLES2.info.*' --deqp-log-filename="$o/$k/info.qpa" > "$o/$k/info.txt" 2>&1 || true
    grep -aqE "$(cat "$k/IS")" "$o/$k/info.qpa" 2>/dev/null || { say "NOT RUN: $k isn't the driver of this kit, or it didn't start: $(tail -1 "$o/$k/info.txt")"; return 4; }
    say "$k $(cat "$k/IS"): $(grep -aoE '(Apple M|llvmpipe|AMD )[^<"]*' "$o/$k/info.qpa" | head -1), $jobs at a time, at most $min min, $(date -u +%FT%TZ)"
@@ -46,26 +47,29 @@ drive() {   # one driver; returns 0 all parts done, 2 stopped, 3 not finished
          printf '[[deqp]]\ndeqp = "%s"\ncaselists = ["%s"]\ntests_per_group = 100\ntimeout = 60.0\ndeqp_args = [%s]\n\n' "$PWD/modules/$s/deqp-$s" "$PWD/parts/$p/$s.txt" "$(printf '"%s",' "${args[@]}")" >> "$d/suite.toml"
       done
       "${with[@]}" setsid ./deqp-runner suite --suite "$d/suite.toml" --output "$d/out" --jobs "$jobs" > "$d/log.txt" 2>&1 & child=$!
+      seen='' since=$SECONDS
       while kill -0 "$child" 2>/dev/null; do
          sleep 1; e=$(events | head -3)
          if [[ -n $e ]]; then
             end_part; cp "$d/log.txt" "$o/$k/stopped-$p.txt"
             say "STOPPED: a GPU event in the kernel log with $k in part $p. Please don't repeat it."; sed 's/^/DEQP    /' <<< "$e" | tee -a "$o/RESULT"; return 2
          fi
-         if grep -qE 'Timeout$|, Timeout|: Timeout' "$d/log.txt"; then end_part; hang "$k" "$p"; return 2; fi
+         if grep -qE 'Timeout$|, Timeout|: Timeout' "$d/log.txt"; then end_part; hang "$k" "$p" "a case hung for 60 seconds"; return 2; fi
+         e=$(tail -1 "$d/log.txt" | sed 's/,* *Duration.*//'); [[ $e = "$seen" ]] || { seen=$e; since=$SECONDS; }   # a program that can't even be ended
+         if ((SECONDS - since > 120)); then end_part; hang "$k" "$p" "no result for two minutes"; return 2; fi
          [[ -z $stop ]] || { end_part; say "$k: $stop in part $p"; return 3; }
          ((SECONDS < end)) || { end_part; say "$k: the time was over in part $p of $total"; return 3; }
       done
       wait "$child"; rc=$?; child=''
       want=$(cat parts/"$p"/*.txt | wc -l) got=$(grep -c '^dEQP' "$d/out/results.csv" 2>/dev/null)
-      grep -q ',Timeout,' "$d/out/results.csv" 2>/dev/null && { hang "$k" "$p"; return 2; }
+      grep -q ',Timeout,' "$d/out/results.csv" 2>/dev/null && { hang "$k" "$p" "a case hung for 60 seconds"; return 2; }
       [[ $got = "$want" ]] || { cp "$d/log.txt" "$o/$k/stopped-$p.txt"; say "STOPPED: $k has ${got:-0} results for the $want cases of part $p (exit $rc): $(tail -1 "$d/log.txt")"; return 2; }
       grep '^dEQP' "$d/out/results.csv" | cut -d, -f1,2 | sort > "$o/$k/$p.tmp" && mv "$o/$k/$p.tmp" "$o/$k/$p.csv"
       t=$((SECONDS - t)); ((t > longest)) && longest=$t; echo "$k part $p of $total: $t s, $(cut -d, -f2 "$o/$k/$p.csv" | sort | uniq -c | awk '{printf "%s %s  ", $2, $1}')"
    done
    rm -rf "${o:?}/$k/part"; say "$k: all $total parts done, GPU events in the kernel log: $(events | wc -l)"; return 0
 }
-hang() { cp "$o/$1/part/log.txt" "$o/$1/stopped-$2.txt"; say "STOPPED: a case hung for 60 seconds with $1 in part $2: $(grep -h -E 'Timeout' "$o/$1/part/log.txt" "$o/$1/part/out/results.csv" 2>/dev/null | head -1). Please don't repeat it."; }
+hang() { cp "$o/$1/part/log.txt" "$o/$1/stopped-$2.txt"; say "STOPPED: $3 with $1 in part $2: $(grep -h -E 'Timeout' "$o/$1/part/log.txt" "$o/$1/part/out/results.csv" 2>/dev/null | head -1). Please don't repeat it."; }
 
 # Cases with another result, three more times on their own with both drivers, to tell a real difference from chance
 again() {

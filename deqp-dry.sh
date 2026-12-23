@@ -29,10 +29,10 @@ fault)
    short 400
    ./run.sh both & sleep 8; echo "[ 12.3] drm_aurora 2300000000.gpu: GPU fault at 0x123" >> $KLOG; s=$SECONDS; wait $!; echo "----- exit $?, $((SECONDS - s)) s after the line"; left; : > $KLOG
    s0=$SECONDS; echo 'git-9a8cca6b83' > new/IS; try ./run.sh new;;
-hang)
-   short 400; mv modules/gles2/deqp-gles2 modules/gles2/real; s0=$SECONDS
-   printf '#!/bin/bash\ncase "$*" in *info*) exec "$(dirname "$0")/real" "$@";; esac\n"$(dirname "$0")/real" "$@" | head -40\nsleep 1000\n' > modules/gles2/deqp-gles2; chmod +x modules/gles2/deqp-gles2
-   try ./run.sh new; left; ls out-deqp/*/new;;
+hang|stall)   # hang: the program can be ended, stall: something of it stays
+   short 400; mv modules/gles2/deqp-gles2 modules/gles2/real; s0=$SECONDS; [ $1 = hang ] && e=exec || e=''
+   printf '#!/bin/bash\ncase "$*" in *info*) exec "$(dirname "$0")/real" "$@";; esac\n"$(dirname "$0")/real" "$@" | head -40\n%s sleep 1000\n' "$e" > modules/gles2/deqp-gles2; chmod +x modules/gles2/deqp-gles2
+   try ./run.sh new; left; pgrep -l sleep; ls out-deqp/*/new;;
 whole)
    s0=$SECONDS; try ./run.sh old 18; ls -la out-deqp/*/old | head -30;;
 esac
