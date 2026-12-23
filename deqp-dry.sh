@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tries deqp-run.sh with the software renderer: normal | signal | fault | hang | whole
+# Tries deqp-run.sh with the software renderer: normal | signal | fault | hang | stall | one | whole
 set -u
 dnf install -y -q mesa-dri-drivers mesa-libEGL libglvnd-egl libglvnd-gles procps-ng python3 zstd libpng > /tmp/dnf 2>&1 || tail -5 /tmp/dnf
 ls /usr/lib64/libEGL.so /usr/lib64/libGLESv2.so 2>&1 | sed 's/^/developer names: /'
@@ -34,6 +34,10 @@ hang|stall)   # hang: the program can be ended, stall: something of it stays
    short 400; mv modules/gles2/deqp-gles2 modules/gles2/real; s0=$SECONDS; [ $1 = hang ] && e=exec || e=''
    printf '#!/bin/bash\ncase "$*" in *info*) exec "$(dirname "$0")/real" "$@";; esac\n"$(dirname "$0")/real" "$@" | head -40\n%s sleep 1000\n' "$e" > modules/gles2/deqp-gles2; chmod +x modules/gles2/deqp-gles2
    try ./run.sh new 6; left; ls out-deqp/*/new; tail -5 out-deqp/*/new/part/log.txt;;
+one)   # a single case hangs, and all others go on
+   short 400; mv modules/gles2/deqp-gles2 modules/gles2/real; s0=$SECONDS; c=$(sed -n 7p parts/02/gles2.txt); echo "hangs: $c"
+   printf '#!/bin/bash\n"$(dirname "$0")/real" "$@" | awk -v c="%s" '"'{ print; fflush() } index(\$0, \"Test case\") && index(\$0, c) { exit 1 }'"' && exit 0\nexec sleep 1000\n' "$c" > modules/gles2/deqp-gles2; chmod +x modules/gles2/deqp-gles2; cat modules/gles2/deqp-gles2
+   try ./run.sh new 8; left; grep -h Crash out-deqp/*/new/part/out/results.csv; try ./run.sh compare;;
 whole)
    s0=$SECONDS; try ./run.sh old 18; ls -la out-deqp/*/old | head -30;;
 esac
