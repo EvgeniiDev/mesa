@@ -16,6 +16,13 @@
 struct hk_device_memory;
 struct hk_physical_device;
 
+struct hk_g17p_storage_buf_bind {
+   struct uinterval_node node;
+   struct hk_device_memory *mem;
+   uint64_t lo;
+   uint64_t hi;
+};
+
 struct hk_buffer {
    struct vk_buffer vk;
 
@@ -83,6 +90,12 @@ struct hk_buffer {
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
    bool va_bind_tracked;
+
+   /* Live non-sparse buffer interval tracking on
+    * g17p_storage_bind.mem->g17p_storage_buf_binds for Gen9 storage+RT lazy
+    * decompression (hk_agx3b_storage_decomp.c), guarded by
+    * hk_device::g17p_storage_decomp.lock. */
+   struct hk_g17p_storage_buf_bind g17p_storage_bind;
 
    /* Live binding link on linear_alias_mem->linear_alias_buffers for
     * linear-shader-image / buffer memory-alias tracking, guarded by

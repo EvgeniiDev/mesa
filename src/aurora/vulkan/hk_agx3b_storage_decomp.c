@@ -19,6 +19,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_physical_device.h"
 #include "hk_queue.h"
 #include "hk_render_pack.h"
 #include "hk_sync.h"
@@ -467,10 +468,22 @@ hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image)
 {
    if (!image)
       return false;
+   if (__atomic_load_n(&image->g17p_storage_has_buf_alias,
+                       __ATOMIC_ACQUIRE) != 0)
+      return true;
    const struct hk_device_memory *mem = image->planes[0].mem;
    if (!mem)
       return false;
-   return p_atomic_read(&mem->has_buffer_binding) != 0 ||
+   /* Tracked image binds check exact BO range overlap against buffers in
+    * mem->g17p_storage_buf_binds (recording overlaps in
+    * g17p_storage_has_buf_alias) plus untracked-buffer poison
+    * (g17p_storage_buf_alias_all). Untracked images fall back to the
+    * whole-memory has_buffer_binding flag. */
+   const bool untracked_buf =
+      p_atomic_read(&image->g17p_storage_mem_bind_count) == 0 &&
+      p_atomic_read(&mem->has_buffer_binding) != 0;
+   return untracked_buf ||
+          p_atomic_read(&mem->g17p_storage_buf_alias_all) != 0 ||
           p_atomic_read(&mem->g17p_storage_sparse_alias) != 0 ||
           mem->alias_import || mem->alias_fd ||
           mem->vk.export_handle_types != 0;
@@ -498,14 +511,28 @@ entry_has_sparse_alias(const struct hk_g17p_storage_dirty_entry *entry)
 
 /* Whether the host could write the image's memory, once this submit is done,
  * through a buffer that is not bound yet. Nothing announces that write before
- * it happens. */
+ * it happens. Non-HOST_VISIBLE memory cannot be host-mapped on any kernel. */
+static bool
+hk_device_memory_is_host_visible(const struct hk_device_memory *mem)
+{
+   if (!mem || !mem->bo || (mem->bo->flags & AGX_BO_GPU_CACHED))
+      return false;
+   const struct hk_device *dev = (const struct hk_device *)mem->vk.base.device;
+   const struct hk_physical_device *pdev =
+      dev ? (const struct hk_physical_device *)dev->vk.physical : NULL;
+   if (pdev && mem->vk.memory_type_index < pdev->mem_type_count) {
+      return (pdev->mem_types[mem->vk.memory_type_index].propertyFlags &
+              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+   }
+   return true;
+}
+
 static bool
 entry_has_host_alias(const struct hk_g17p_storage_dirty_entry *entry)
 {
    if (entry->reset_only || !image_meta(entry->image))
       return false;
-   const struct hk_device_memory *mem = entry->image->planes[0].mem;
-   return mem && mem->bo && !(mem->bo->flags & AGX_BO_GPU_CACHED);
+   return hk_device_memory_is_host_visible(entry->image->planes[0].mem);
 }
 
 /* The mips known to have uncompressed metadata. With detached metadata every
@@ -1280,6 +1307,13 @@ remove_mem_bind_locked(struct hk_g17p_storage_mem_bind *b)
    p_atomic_dec(&b->image->g17p_storage_mem_bind_count);
 }
 
+static void
+remove_buf_bind_locked(struct hk_g17p_storage_buf_bind *b)
+{
+   uinterval_tree_remove(&b->mem->g17p_storage_buf_binds, &b->node);
+   __atomic_store_n(&b->mem, NULL, __ATOMIC_RELEASE);
+}
+
 void
 hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
 {
@@ -1390,6 +1424,25 @@ hk_g17p_storage_note_image_bind(struct hk_device *dev,
       }
    }
 
+   bool overlaps_buf = p_atomic_read(&mem->g17p_storage_buf_alias_all) != 0;
+   if (!overlaps_buf) {
+      uinterval_tree_foreach(struct hk_g17p_storage_buf_bind, buf_b,
+                             b->node.interval, &mem->g17p_storage_buf_binds,
+                             node) {
+         if (buf_b->lo < hi && lo < buf_b->hi) {
+            overlaps_buf = true;
+            break;
+         }
+      }
+   }
+   if (overlaps_buf) {
+      __atomic_store_n(&image->g17p_storage_has_buf_alias, 1u,
+                       __ATOMIC_RELEASE);
+      if (!image_meta(image))
+         __atomic_store_n(&image->g17p_storage_uncomp_mips, 0u,
+                          __ATOMIC_RELEASE);
+   }
+
    if (image->g17p_storage_decomp)
       image->g17p_storage_id = storage_id ? storage_id : ++st->next_storage_id;
 
@@ -1413,6 +1466,88 @@ hk_g17p_storage_note_image_bind(struct hk_device *dev,
    simple_mtx_unlock(&st->lock);
 
    hk_g17p_storage_meta_unref(own_meta);
+}
+
+void
+hk_g17p_storage_note_buffer_bind(struct hk_device *dev,
+                                 struct hk_device_memory *mem,
+                                 struct hk_buffer *buffer, uint64_t offset)
+{
+   if (!dev || !mem || !buffer || !buffer->vk.size)
+      return;
+
+   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
+   if (!st->initialized || !st->enabled)
+      return;
+
+   const bool eligible =
+      buffer->va == NULL &&
+      !(buffer->vk.create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                                   VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                                   VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)) &&
+      offset <= UINT64_MAX - buffer->vk.size;
+
+   simple_mtx_lock(&st->lock);
+
+   struct hk_g17p_storage_buf_bind *b = &buffer->g17p_storage_bind;
+   if (b->mem)
+      remove_buf_bind_locked(b);
+
+   if (!eligible) {
+      p_atomic_set(&mem->g17p_storage_buf_alias_all, 1);
+      rb_tree_foreach(struct hk_g17p_storage_mem_bind, other,
+                      &mem->g17p_storage_binds, node.node) {
+         __atomic_store_n(&other->image->g17p_storage_has_buf_alias, 1u,
+                          __ATOMIC_RELEASE);
+         if (!image_meta(other->image))
+            __atomic_store_n(&other->image->g17p_storage_uncomp_mips, 0u,
+                             __ATOMIC_RELEASE);
+      }
+      simple_mtx_unlock(&st->lock);
+      return;
+   }
+
+   const uint64_t lo = offset;
+   const uint64_t hi = offset + buffer->vk.size;
+   const struct uinterval interval = hk_va_bind_units(lo, hi);
+
+   b->node.interval = interval;
+   b->lo = lo;
+   b->hi = hi;
+   __atomic_store_n(&b->mem, mem, __ATOMIC_RELEASE);
+
+   uinterval_tree_foreach(struct hk_g17p_storage_mem_bind, other, interval,
+                          &mem->g17p_storage_binds, node) {
+      if (other->lo < hi && lo < other->hi) {
+         __atomic_store_n(&other->image->g17p_storage_has_buf_alias, 1u,
+                          __ATOMIC_RELEASE);
+         if (!image_meta(other->image))
+            __atomic_store_n(&other->image->g17p_storage_uncomp_mips, 0u,
+                             __ATOMIC_RELEASE);
+      }
+   }
+
+   uinterval_tree_insert(&mem->g17p_storage_buf_binds, &b->node);
+   simple_mtx_unlock(&st->lock);
+}
+
+void
+hk_g17p_storage_dev_forget_buffer(struct hk_device *dev,
+                                  struct hk_buffer *buffer)
+{
+   if (!dev || !buffer)
+      return;
+   if (!__atomic_load_n(&buffer->g17p_storage_bind.mem, __ATOMIC_ACQUIRE))
+      return;
+
+   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
+   if (!st->initialized || !st->enabled)
+      return;
+
+   simple_mtx_lock(&st->lock);
+   if (buffer->g17p_storage_bind.mem)
+      remove_buf_bind_locked(&buffer->g17p_storage_bind);
+   simple_mtx_unlock(&st->lock);
 }
 
 void
@@ -1796,6 +1931,9 @@ hk_g17p_storage_dev_forget_memory(struct hk_device *dev,
    rb_tree_foreach_safe(struct hk_g17p_storage_mem_bind, b,
                         &mem->g17p_storage_binds, node.node)
       remove_mem_bind_locked(b);
+   rb_tree_foreach_safe(struct hk_g17p_storage_buf_bind, b,
+                        &mem->g17p_storage_buf_binds, node.node)
+      remove_buf_bind_locked(b);
    util_dynarray_foreach(&st->inflight, struct hk_g17p_storage_inflight, inf) {
       if (inf->mem == mem)
          inf->forgotten = true;

@@ -206,6 +206,13 @@ struct hk_device_memory {
     * hk_g17p_storage_mem_bind::node keyed by hk_va_bind_units(), guarded by
     * hk_device::g17p_storage_decomp.lock. */
    struct rb_tree g17p_storage_binds;
+   /* Live non-sparse buffer bindings tracked alongside g17p_storage_binds,
+    * as an interval tree of hk_g17p_storage_buf_bind::node keyed by
+    * hk_va_bind_units(), guarded by hk_device::g17p_storage_decomp.lock. */
+   struct rb_tree g17p_storage_buf_binds;
+   /* Atomic 0/1: an untracked buffer (e.g. alternate VA or sparse) was bound
+    * to this memory, so any image bound to it may alias a buffer. */
+   uint32_t g17p_storage_buf_alias_all;
    /* Atomic 0/1: a sparse bind mapped this memory into a resource with an
     * address of its own, which the tree above does not know. */
    uint32_t g17p_storage_sparse_alias;

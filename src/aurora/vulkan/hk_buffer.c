@@ -6,6 +6,7 @@
  */
 #include "hk_buffer.h"
 #include "hk_acceleration_structure.h"
+#include "hk_agx3b_storage_decomp.h"
 
 #include <errno.h>
 
@@ -792,6 +793,7 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
       hk_frame_anatomy_forget_buffer(dev, buffer);
    hk_sync_note_buffer_destroy(dev, buffer);
    hk_device_memory_note_buffer_destroy(dev, buffer);
+   hk_g17p_storage_dev_forget_buffer(dev, buffer);
 
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
 }
@@ -965,6 +967,8 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          hk_device_memory_note_buffer_bind(dev, mem, buffer);
 
          const uint64_t offset = pBindInfos[i].memoryOffset;
+         if (dev->g17p_storage_decomp.enabled)
+            hk_g17p_storage_note_buffer_bind(dev, mem, buffer, offset);
          const char *reject = hk_cover_note_buffer_bind(dev, buffer, mem, offset);
          if (unlikely(reject && dev->frame_anatomy)) {
             uint64_t addr = buffer->va ? hk_buffer_address_ro(buffer, 0)

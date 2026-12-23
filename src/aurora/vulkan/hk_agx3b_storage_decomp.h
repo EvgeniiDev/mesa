@@ -17,6 +17,7 @@
 #include "vk_queue.h"
 #include "vulkan/vulkan_core.h"
 
+struct hk_buffer;
 struct hk_cmd_buffer;
 struct hk_cs;
 struct hk_device;
@@ -268,6 +269,10 @@ void hk_g17p_storage_note_image_bind(struct hk_device *dev,
                                      struct hk_device_memory *mem,
                                      struct hk_image *image,
                                      uint64_t lo, uint64_t hi);
+void hk_g17p_storage_note_buffer_bind(struct hk_device *dev,
+                                      struct hk_device_memory *mem,
+                                      struct hk_buffer *buffer,
+                                      uint64_t offset);
 void hk_g17p_storage_note_decompress(struct hk_device *dev,
                                      struct hk_image *image,
                                      uint32_t base_mip, uint32_t mip_count,
@@ -284,6 +289,8 @@ bool hk_g17p_storage_cmd_needs_flush(const struct hk_g17p_storage_cmd_state *st)
 
 void hk_g17p_storage_dev_forget_image(struct hk_device *dev,
                                       struct hk_image *image);
+void hk_g17p_storage_dev_forget_buffer(struct hk_device *dev,
+                                       struct hk_buffer *buffer);
 void hk_g17p_storage_dev_forget_memory(struct hk_device *dev,
                                        struct hk_device_memory *mem);
 /* A sparse bind maps `mem` into a resource with an address of its own. */

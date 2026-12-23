@@ -904,6 +904,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    rb_tree_init(&mem->image_va_binds);
    rb_tree_init(&mem->buffer_va_binds);
    rb_tree_init(&mem->g17p_storage_binds);
+   rb_tree_init(&mem->g17p_storage_buf_binds);
    hk_device_memory_init_linear_alias(mem);
    if (dedicated_info)
       mem->dedicated_buffer = dedicated_info->buffer;

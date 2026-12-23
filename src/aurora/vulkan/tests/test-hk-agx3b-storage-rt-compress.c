@@ -6236,7 +6236,11 @@ test_detached_alias_ends_contents(void)
 {
    struct alias_fixture f;
    alias_fixture_init(&f, 1);
-   f.mem.has_buffer_binding = 1;
+   struct hk_buffer ov_buf = {
+      .vk.size = ALIAS_SPAN,
+   };
+   hk_g17p_storage_note_buffer_bind(f.m.dev, &f.mem, &ov_buf, 0);
+   assert(p_atomic_read(&f.rt->g17p_storage_has_buf_alias) == 1);
 
    /* 1. The storage shader follows in the command buffer of the texture. */
    alias_render_submit(&f);
@@ -6319,6 +6323,8 @@ test_detached_alias_ends_contents(void)
    assert(!entry_at(&f.prep, 0)->reset_only);
    assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
 
+   hk_g17p_storage_dev_forget_buffer(f.m.dev, &ov_buf);
+   assert(rb_tree_is_empty(&f.mem.g17p_storage_buf_binds));
    alias_fixture_finish(&f);
 }
 
@@ -6329,7 +6335,11 @@ test_detached_live_buffer_alias(void)
 {
    struct alias_fixture f;
    alias_fixture_init(&f, 1);
-   f.mem.has_buffer_binding = 1;
+   struct hk_buffer ov_buf = {
+      .vk.size = ALIAS_SPAN,
+   };
+   hk_g17p_storage_note_buffer_bind(f.m.dev, &f.mem, &ov_buf, 0);
+   assert(p_atomic_read(&f.rt->g17p_storage_has_buf_alias) == 1);
 
    /* The barrier before the buffer writes finds the compressed tiles of this
     * command buffer, and the end of a submit those of earlier ones. */
@@ -6380,6 +6390,8 @@ test_detached_live_buffer_alias(void)
    alias_storage_shader(&f);
    assert(hk_g17p_storage_should_write_uncompressed(&f.cmd, f.rt, 0, 1, 0, 1));
 
+   hk_g17p_storage_dev_forget_buffer(f.m.dev, &ov_buf);
+   assert(rb_tree_is_empty(&f.mem.g17p_storage_buf_binds));
    alias_fixture_finish(&f);
 }
 
@@ -6633,6 +6645,163 @@ test_detached_unannounced_alias_writes(void)
    alias_fixture_finish(&f);
 }
 
+/* Sub-allocating buffers and placed storage RTs at disjoint byte ranges of the
+ * same VkDeviceMemory (e.g. vkd3d-proton / VMA Tier-2 heaps) must not falsely
+ * treat the RT as buffer-aliased, while overlapping or untracked buffers must
+ * immediately activate buffer-alias protection. Non-HOST_VISIBLE DEVICE_LOCAL
+ * allocations must not trigger host-alias drains even without AGX_BO_GPU_CACHED. */
+static void
+test_disjoint_buffer_in_shared_heap(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G16G);
+   struct hk_g17p_storage_dev_state *dev_st = &m.dev->g17p_storage_decomp;
+
+   /* Configure memory type 0 as pure DEVICE_LOCAL (non-HOST_VISIBLE). */
+   m.pdev.mem_type_count = 2;
+   m.pdev.mem_types[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+   m.pdev.mem_types[1].propertyFlags =
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+
+   struct agx_bo bo = { .flags = 0 }; /* No AGX_BO_GPU_CACHED (e.g. M4) */
+   struct hk_device_memory mem = { 0 };
+   mem.vk.base.device = &m.dev->vk;
+   mem.vk.memory_type_index = 0;
+   mem.bo = &bo;
+   p_atomic_set(&mem.has_buffer_binding, 1);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   ci.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+   struct hk_image *rt =
+      create_detached(&m, &mem, &ci, 0, ALIAS_SPAN, META_VA);
+   hk_g17p_storage_note_storage_view(m.dev, rt);
+
+   /* 1. Disjoint buffer in the same VkDeviceMemory: no buffer alias, no host
+    * alias, layout-hidden survives storage shaders, global barriers and buffer
+    * writes do not flush. */
+   struct hk_buffer disjoint_buf = { .vk.size = ALIAS_SPAN };
+   hk_g17p_storage_note_buffer_bind(m.dev, &mem, &disjoint_buf, ALIAS_SPAN);
+   assert(p_atomic_read(&rt->g17p_storage_has_buf_alias) == 0);
+   assert(p_atomic_read(&rt->g17p_storage_has_va_alias) == 0);
+
+   struct hk_cmd_buffer cmd = { 0 };
+   cmd.vk.base.device = &m.dev->vk;
+   struct hk_g17p_storage_cmd_state *st = &cmd.g17p_storage;
+   hk_g17p_storage_cmd_init(st);
+   struct util_dynarray prep = UTIL_DYNARRAY_INIT;
+
+   struct hk_image_view rt_view = {
+      .vk = {
+         .image = &rt->vk,
+         .base_mip_level = 0,
+         .level_count = 1,
+         .base_array_layer = 0,
+         .layer_count = 1,
+      },
+   };
+   struct hk_rendering_state render = {
+      .layer_count = 1,
+      .color_att_count = 1,
+      .color_att = {
+         [0] = {
+            .iview = &rt_view,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         },
+      },
+   };
+   hk_g17p_storage_mark_render_dirty(&cmd, &render, false);
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+   };
+   const VkDependencyInfo dep_mem = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   assert(!hk_g17p_storage_dep_needs_buf_alias_flush(&cmd, &dep_mem));
+
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, st, &prep);
+   assert(prep.size == 0);
+   assert(p_atomic_read(&dev_st->dirty_count) == 1);
+
+   /* Non-HOST_VISIBLE memory without AGX_BO_GPU_CACHED must not drain. */
+   hk_g17p_storage_dev_drain_queue_dirty_ex(dev_st, NULL, true, &prep);
+   assert(prep.size == 0);
+   assert(p_atomic_read(&dev_st->dirty_count) == 1);
+
+   /* Subsequent CB that writes buffers and runs a storage shader must not
+    * decompress the disjoint layout-hidden RT. */
+   hk_g17p_storage_cmd_reset(st);
+   st->writes_buffer_mem = true;
+   st->uses_storage_shader = true;
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, st, &prep);
+   assert(prep.size == 0);
+   assert(p_atomic_read(&dev_st->dirty_count) == 1);
+
+   /* Switching memory type to HOST_VISIBLE (still no GPU_CACHED) must drain. */
+   mem.vk.memory_type_index = 1;
+   hk_g17p_storage_dev_drain_queue_dirty_ex(dev_st, NULL, true, &prep);
+   assert(entry_count(&prep) == 1);
+   assert(p_atomic_read(&dev_st->dirty_count) == 0);
+   mem.vk.memory_type_index = 0;
+
+   /* 2. Overlapping buffer bound AFTER RT: immediately activates buffer alias
+    * and stays sticky after buffer destruction. */
+   struct hk_buffer ov_buf = { .vk.size = ALIAS_SPAN / 2 };
+   hk_g17p_storage_note_buffer_bind(m.dev, &mem, &ov_buf, ALIAS_SPAN / 2);
+   assert(p_atomic_read(&rt->g17p_storage_has_buf_alias) == 1);
+
+   hk_g17p_storage_cmd_reset(st);
+   hk_g17p_storage_cmd_mark_dirty(&cmd, rt, 0, 1, 0, 1);
+   assert(hk_g17p_storage_dep_needs_buf_alias_flush(&cmd, &dep_mem));
+   util_dynarray_clear(&prep);
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, st, &prep);
+   hk_g17p_storage_cmd_reset(st);
+   st->writes_buffer_mem = true;
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, st, &prep);
+   assert(entry_count(&prep) == 1);
+   assert(p_atomic_read(&dev_st->dirty_count) == 0);
+
+   /* 3. Overlapping buffer bound BEFORE a second RT marks it at bind time;
+    * once forgotten, a third RT at the same range starts unaliased. */
+   struct hk_image *rt2 =
+      create_detached(&m, &mem, &ci, ALIAS_SPAN / 2, ALIAS_SPAN, META_VA + 0x10000);
+   assert(p_atomic_read(&rt2->g17p_storage_has_buf_alias) == 1);
+
+   hk_g17p_storage_dev_forget_buffer(m.dev, &ov_buf);
+   assert(p_atomic_read(&rt->g17p_storage_has_buf_alias) == 1); /* sticky */
+
+   struct hk_image *rt3 =
+      create_detached(&m, &mem, &ci, 0, ALIAS_SPAN, META_VA + 0x20000);
+   assert(p_atomic_read(&rt3->g17p_storage_has_buf_alias) == 0);
+
+   /* 4. Untracked (alternate-VA) buffer poisons the whole memory. */
+   struct hk_buffer alt_buf = {
+      .vk.size = 4096,
+      .va = (struct agx_va *)(uintptr_t)1,
+   };
+   hk_g17p_storage_note_buffer_bind(m.dev, &mem, &alt_buf, ALIAS_SPAN * 4);
+   assert(p_atomic_read(&mem.g17p_storage_buf_alias_all) == 1);
+   assert(p_atomic_read(&rt3->g17p_storage_has_buf_alias) == 1);
+
+   /* 5. Freeing memory cleanly unlinks live buffer binds. */
+   hk_g17p_storage_dev_forget_memory(m.dev, &mem);
+   assert(rb_tree_is_empty(&mem.g17p_storage_buf_binds));
+   assert(disjoint_buf.g17p_storage_bind.mem == NULL);
+   hk_g17p_storage_dev_forget_buffer(m.dev, &disjoint_buf); /* safe no-op */
+
+   destroy_placed(&m, rt3);
+   destroy_placed(&m, rt2);
+   destroy_placed(&m, rt);
+   util_dynarray_fini(&prep);
+   hk_g17p_storage_cmd_fini(st);
+   mock_device_finish(&m);
+}
+
 int
 main(void)
 {
@@ -6684,5 +6853,6 @@ main(void)
    test_detached_consistent_aliases_share_metadata();
    test_detached_dormant_alias();
    test_detached_unannounced_alias_writes();
+   test_disjoint_buffer_in_shared_heap();
    return 0;
 }

@@ -214,6 +214,8 @@ struct hk_image {
    uint32_t g17p_storage_uncomp_mips;
    /* Atomic 0/1: another live image overlapped this image's BO range. */
    uint32_t g17p_storage_has_va_alias;
+   /* Atomic 0/1: a live buffer overlapped this image's BO range. */
+   uint32_t g17p_storage_has_buf_alias;
 
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;
