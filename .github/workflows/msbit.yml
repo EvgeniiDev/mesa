@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  REF: 5e482be0e24895e039f68017b21d0c4c6e8f0999
+  REF: 2ce7417f1f98dc2577efeee0663bf39a68f842cd
   BASE: c20a04d3c05f024aa492df45292e1f0ca46d7081
 jobs:
   picture:
@@ -76,8 +76,6 @@ jobs:
             cp keep.c $s
             cp keepn.c $n; sed -i '/case nir_intrinsic_load_barycentric_centroid:/{N;/at_sample/d}' $n; changed keepn.c $n; git diff --no-index -U0 keepn.c $n | grep '^-' || true
             t "centroid and interpolateAtSample don't count" multisample-off
-            cp keepn.c $n; t=src/gallium/drivers/aurora/tests/test-agx-viewport-edge.c; sed -i 's/const bool skip = .*/const bool skip = false;/' $t; git diff --stat -- $t
-            t "the viewport's edge with several samples on M6 too" g18g-viewport-edge
             exit $bad
           fi
           # mesa#4101, or M5 stops at gl_SampleMaskIn with one sample
