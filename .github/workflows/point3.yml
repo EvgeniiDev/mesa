@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  ALL: 467edce978e012b2cbad262611a0fcb494e5bc4d
+  ALL: f0609ea53bd4abfa88ae3c3280889a129e486242
   B: 828141887359d6f1843df036bb66bd895eb8d69b
   WIP: f84f03801db342d39e6f7297b4ccba018be15cd4
 jobs:
@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ env.ALL }}', persist-credentials: false, fetch-depth: 4 }
+        with: { ref: '${{ env.ALL }}', persist-credentials: false, fetch-depth: 8 }
       - uses: actions/checkout@v4
         with: { path: kit, persist-credentials: false }
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -43,7 +43,9 @@ jobs:
           echo "=== point-coord with all"; one
           echo "=== point-coord without the origin fix"
           git show $B:src/gallium/drivers/aurora/agx_state.c > src/gallium/drivers/aurora/agx_state.c; one
-          echo "=== point-coord with the M5 path as before"
+          echo "=== the first PR alone, with its own test"
+          for f in $(git diff --name-only $B $ALL -- src/gallium src/aurora/lib); do echo "    $f"; git show $B:$f > $f; done; one
+          echo "=== the same with the M5 path as before"
           git show $WIP:src/gallium/drivers/aurora/agx_state.c > src/gallium/drivers/aurora/agx_state.c; one
-          echo "=== point-coord without the sprite mask in the analysis"
-          git checkout -q -- src/gallium/drivers/aurora/agx_state.c; git show $WIP:src/compiler/nir/nir_divergence_analysis.c > src/compiler/nir/nir_divergence_analysis.c; one
+          echo "=== the first PR alone without the sprite mask in the analysis"
+          git show $B:src/gallium/drivers/aurora/agx_state.c > src/gallium/drivers/aurora/agx_state.c; git show $WIP:src/compiler/nir/nir_divergence_analysis.c > src/compiler/nir/nir_divergence_analysis.c; one
