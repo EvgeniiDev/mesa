@@ -13,6 +13,9 @@
  *  3. Stipple statically off: the twin builds neither.
  *  4. The mode survives a serialize/deserialize round trip of the parent.
  *
+ * The twin that moves the positions for a viewport which the hardware cannot
+ * take (hk_viewport_twin()): only such viewports pay for it.
+ *
  * Also exercise serialization of fragment and compute optimization twins.
  */
 
@@ -48,7 +51,7 @@ struct fake_code_bo {
    uint8_t *data;
 };
 
-static struct fake_code_bo fake_code_storage[512];
+static struct fake_code_bo fake_code_storage[1024];
 static unsigned fake_code_next;
 
 static void
@@ -387,6 +390,81 @@ check_static(struct fixture *f, bool stipple, bool deserialized)
    f->dev->vk.enabled_features.depthClipControl = false;
 }
 
+static unsigned
+hw_code_size(const struct hk_api_shader *shader)
+{
+   CHECK(shader->variants[HK_VS_VARIANT_HW].compiled);
+   return shader->variants[HK_VS_VARIANT_HW].code_size;
+}
+
+static void
+check_viewport(struct fixture *f, bool deserialized)
+{
+   struct vk_graphics_pipeline_state state;
+   struct vk_input_assembly_state ia;
+   struct vk_rasterization_state rs;
+   init_line_state(&state, &ia, &rs, false);
+   p_atomic_set(&f->pdev->border_emulation, 0);
+
+   /* The largest framebuffer, and three times 3840x2160 about its middle. */
+   const struct vk_viewport_state fits = {
+      .viewport_count = 1,
+      .viewports = {{0.0f, 0.0f, 16384.0f, 16384.0f, 0.0f, 1.0f}},
+   };
+   const struct vk_viewport_state reaches_out = {
+      .viewport_count = 2,
+      .viewports = {{0.0f, 0.0f, 3840.0f, 2160.0f, 0.0f, 1.0f},
+                    {-3840.0f, -2160.0f, 11520.0f, 6480.0f, 0.0f, 1.0f}},
+   };
+
+   /* With static viewports it is known which shader to compile. */
+   state.vp = &fits;
+   struct hk_api_shader *plain = compile_vs(f, &state);
+   state.vp = &reaches_out;
+   struct hk_api_shader *moves = compile_vs(f, &state);
+   CHECK(!plain->viewport_source && !moves->viewport_source);
+   CHECK(hw_code_size(moves) > hw_code_size(plain));
+
+   /* With dynamic ones, the shader is the plain one and keeps a source. */
+   BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   struct hk_api_shader *dynamic = compile_vs(f, &state);
+   if (deserialized) {
+      struct hk_api_shader *copy = round_trip(f, dynamic);
+      destroy(f, dynamic);
+      dynamic = copy;
+   }
+   CHECK(dynamic->viewport_source && !dynamic->sw_vs_source);
+   CHECK(hw_code_size(dynamic) == hw_code_size(plain));
+   CHECK(!memcmp(dynamic->variants[HK_VS_VARIANT_HW].code_ptr,
+                 plain->variants[HK_VS_VARIANT_HW].code_ptr,
+                 hw_code_size(plain)));
+
+   /* The twin takes in the emulation that its shader leaves out. */
+   CHECK(dynamic->border_source && !dynamic->border_emulating);
+   struct hk_api_shader *twin = hk_viewport_twin(f->dev, dynamic);
+   CHECK(twin && twin != dynamic && !twin->viewport_source);
+   CHECK(twin->border_emulating && !twin->border_source);
+   CHECK(hw_code_size(twin) > hw_code_size(moves));
+   CHECK(hk_viewport_twin(f->dev, dynamic) == twin);
+
+   /* A shader object can meet any viewport, and stippled lines. Both twins
+    * compile from the same NIR, which it has only once. */
+   struct hk_api_shader *object = compile_vs(f, NULL);
+   if (deserialized) {
+      struct hk_api_shader *copy = round_trip(f, object);
+      destroy(f, object);
+      object = copy;
+   }
+   CHECK(object->viewport_source && object->sw_vs_source);
+   twin = hk_viewport_twin(f->dev, object);
+   CHECK(twin && !twin->viewport_source && twin->sw_vs_source);
+
+   destroy(f, object);
+   destroy(f, dynamic);
+   destroy(f, moves);
+   destroy(f, plain);
+}
+
 static void
 check_chip(enum agx_chip chip)
 {
@@ -396,6 +474,7 @@ check_chip(enum agx_chip chip)
       check_lazy(&f, deserialized);
       check_static(&f, true, deserialized);
       check_static(&f, false, deserialized);
+      check_viewport(&f, deserialized);
    }
    fixture_fini(&f);
 }

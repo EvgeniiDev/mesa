@@ -1326,6 +1326,15 @@ enum hk_feature_key {
 
    /* Keep this proof for twins, which recompile without pipeline state. */
    HK_FEAT_STATIC_ZERO_TO_ONE = BITFIELD_BIT(12),
+
+   /* The viewports are not known, so one of them can reach further than the
+    * window coordinates of the hardware (agx_viewport_axis_fits()). A vertex or
+    * evaluation shader keeps what hk_viewport_twin() needs for that case. */
+   HK_FEAT_DYNAMIC_VIEWPORT = BITFIELD_BIT(13),
+
+   /* The last pre-rasterization stage moves its positions as the root table says
+    * (agx_nir_lower_viewport_remap()). */
+   HK_FEAT_VIEWPORT_REMAP = BITFIELD_BIT(14),
 };
 
 /* What a dynamic-sample-count G17P fragment shader needs to compile its
@@ -1539,6 +1548,12 @@ hk_make_feature_key(enum agx_chip chip, const struct vk_features *feats,
          key |= HK_FEAT_STATIC_ZERO_TO_ONE;
       else if (!feats || feats->depthClipControl)
          key |= HK_FEAT_DEPTH_CLIP_CONTROL;
+
+      if (!state || !state->vp ||
+          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_VIEWPORTS))
+         key |= HK_FEAT_DYNAMIC_VIEWPORT;
+      else if (!hk_viewports_fit(state->vp))
+         key |= HK_FEAT_VIEWPORT_REMAP;
    }
 
    if (!feats)
@@ -1600,6 +1615,17 @@ hk_clip_m1_1(const struct hk_device *dev, enum hk_feature_key features)
    return (features & HK_FEAT_DEPTH_CLIP_CONTROL) &&
           (dev->vk.enabled_features.depthClipControl ||
            dev->vk.physical->supported_features.depthClipControl);
+}
+
+/* Whether a geometry or mesh shader has to be able to move its positions for a
+ * viewport that the hardware cannot take. Their rasterized variant reads memory
+ * anyway, so with a dynamic viewport it always checks. A vertex or evaluation
+ * shader does not, but is replaced (hk_viewport_twin()).
+ */
+static bool
+hk_viewport_may_remap(enum hk_feature_key features)
+{
+   return features & (HK_FEAT_DYNAMIC_VIEWPORT | HK_FEAT_VIEWPORT_REMAP);
 }
 
 /* The serialized bit means the binary is usable with depthClipControl
@@ -15846,7 +15872,8 @@ hk_gather_output_components(nir_shader *nir, struct hk_shader_info *info)
 static void
 hk_lower_hw_vs(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader,
                bool kill_psiz, bool layer_as_varying, bool default_layer,
-               bool clip_m1_1, int layer_zero_root_offset)
+               bool clip_m1_1, bool viewport_remap,
+               int layer_zero_root_offset)
 {
    /* Point size must be clamped, excessively large points don't render
     * properly on G13.
@@ -15862,6 +15889,10 @@ hk_lower_hw_vs(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader,
 
    if (clip_m1_1)
       NIR_PASS(_, nir, agx_nir_lower_clip_m1_1);
+
+   if (viewport_remap)
+      NIR_PASS(_, nir, agx_nir_lower_viewport_remap,
+               hk_root_descriptor_offset(draw.viewport_remap));
 
    NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
    NIR_PASS(_, nir, agx_nir_lower_cull_distance_vs);
@@ -18863,6 +18894,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          hk_lower_hw_vs(dev, nir, shader, kill_psiz,
                         agx_chip_agx3_path(dev->dev.chip),
                         default_layer, hk_clip_m1_1(dev, features),
+                        features & HK_FEAT_VIEWPORT_REMAP,
                         hk_root_descriptor_offset(draw.no_attachments));
          outputs = nir->info.outputs_written;
       } else {
@@ -20067,6 +20099,7 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
    hk_border_source_destroy(dev, obj->mesh_source);
    hk_border_source_destroy(dev, obj->fbl_source);
    hk_border_source_destroy(dev, obj->sw_vs_source);
+   hk_border_source_destroy(dev, obj->viewport_source);
 
    if (obj->byte_stencil) {
       hk_shader_destroy(dev, &obj->byte_stencil->shader, owns_payload);
@@ -24631,6 +24664,33 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       }
    }
 
+   /* Likewise a stage that the hardware can rasterize, for the draws with a
+    * viewport that the hardware cannot take. The NIR is the one of sw_vs_nir. */
+   const bool viewport_lazy =
+      (features & HK_FEAT_DYNAMIC_VIEWPORT) && !nir->info.internal &&
+      (info->stage == MESA_SHADER_VERTEX ||
+       info->stage == MESA_SHADER_TESS_EVAL) &&
+      nir->xfb_info == NULL &&
+      (info->next_stage_mask == 0 ||
+       (info->next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT));
+   void *viewport_nir = NULL;
+   size_t viewport_nir_size = 0;
+   if (viewport_lazy && !sw_vs_nir) {
+      if (!hk_serialize_nested_nir(nir, &viewport_nir, &viewport_nir_size)) {
+         free(border_nir);
+         free(sparse_bda_nir);
+         free(lod_bias_nir);
+         free(long_texel_nir);
+         free(min_lod_nir);
+         free(minmax_nir);
+         free(mesh_nir);
+         free(fbl_nir);
+         ralloc_free(lr_nir);
+         ralloc_free(nir);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
    /* Per-primitive inputs read zero without a mesh shader's records: a mesh
     * draw uses the twin instead. */
    if (agx_chip_gen1_mesh(dev->dev.chip) &&
@@ -24758,6 +24818,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       free(mesh_nir);
       free(fbl_nir);
       free(sw_vs_nir);
+      free(viewport_nir);
       ralloc_free(lr_nir);
       ralloc_free(nir);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -24827,6 +24888,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          free(mesh_nir);
          free(fbl_nir);
          free(sw_vs_nir);
+         free(viewport_nir);
          ralloc_free(lr_nir);
          ralloc_free(nir);
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -24860,10 +24922,19 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       struct vk_shader_compile_info sw_info = *info;
       sw_info.next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
       obj->sw_vs_source = hk_compile_source_create(
-         sw_vs_nir, sw_vs_nir_size, &key_tmp, has_key, &sw_info, features,
-         static_set_mask, stipple_mode, conservative_mode);
+         sw_vs_nir, sw_vs_nir_size, &key_tmp, has_key, &sw_info,
+         features & ~HK_FEAT_DYNAMIC_VIEWPORT, static_set_mask, stipple_mode,
+         conservative_mode);
       if (!obj->sw_vs_source)
          free(sw_vs_nir);
+   }
+   if (viewport_lazy) {
+      obj->viewport_source = hk_compile_source_create(
+         viewport_nir, viewport_nir_size, &key_tmp, has_key, info,
+         (features & ~HK_FEAT_DYNAMIC_VIEWPORT) | HK_FEAT_VIEWPORT_REMAP,
+         static_set_mask, stipple_mode, conservative_mode);
+      if (!obj->viewport_source)
+         free(viewport_nir);
    }
    if ((need_border_source && !obj->border_source) ||
        (minmax_nir && !obj->minmax_source) ||
@@ -24873,7 +24944,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        (sparse_bda_nir && !obj->sparse_bda_source) ||
        (mesh_nir && !obj->mesh_source) ||
        (fbl_nir && !obj->fbl_source) ||
-       (sw_vs_nir && !obj->sw_vs_source)) {
+       (sw_vs_nir && !obj->sw_vs_source) ||
+       (viewport_lazy && !obj->viewport_source)) {
       ralloc_free(lr_nir);
       ralloc_free(nir);
       hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -25060,6 +25132,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                               : agx_gen1_mesh_gather_varyings(nir, &varyings,
                                                               per_vertex_slots);
       varyings.clip_m1_1 = clip_m1_1 && agx_chip_agx3bc_path(dev->dev.chip);
+      if (hk_viewport_may_remap(features))
+         varyings.viewport_remap_root_B =
+            hk_root_descriptor_offset(draw.viewport_remap);
       if (agx_chip_agx3bc_path(dev->dev.chip) &&
           nir->info.mesh.primitive_type == MESA_PRIM_LINES) {
          varyings.line_bias_root_B = hk_root_descriptor_offset(line_y_bias);
@@ -25620,6 +25695,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       hk_lower_hw_vs(dev, rast, shader, false,
                      agx_chip_agx3_path(dev->dev.chip),
                      true, hk_clip_m1_1(dev, features),
+                     hk_viewport_may_remap(features),
                      hk_root_descriptor_offset(draw.no_attachments));
       shader->info.gs = count_variant->info.gs;
       main_variant->info.gs = count_variant->info.gs;
@@ -26564,6 +26640,12 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
    if (src->nir) {
       nir = hk_deserialize_nested_nir(NULL, src->nir, src->nir_size,
                                       obj->vk.stage);
+   } else if (src == obj->viewport_source) {
+      /* The same NIR, which that source has already. */
+      if (obj->sw_vs_source)
+         nir = hk_deserialize_nested_nir(NULL, obj->sw_vs_source->nir,
+                                         obj->sw_vs_source->nir_size,
+                                         obj->vk.stage);
    } else if (src == obj->border_source &&
               ((obj->min_lod_source && obj->min_lod_source->nir) ||
                (obj->minmax_source && obj->minmax_source->nir) ||
@@ -27518,6 +27600,21 @@ struct hk_api_shader *
 hk_sw_vs_twin(struct hk_device *dev, struct hk_api_shader *obj)
 {
    return hk_source_twin(dev, obj, obj->sw_vs_source, HK_TWIN_BORDER);
+}
+
+struct hk_api_shader *
+hk_viewport_twin(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   /* The twin is bound in place of its shader and has no sources of its own for
+    * these, so take them all in first. */
+   if (obj->border_source || obj->minmax_source || obj->min_lod_source ||
+       obj->lod_bias_source || obj->long_texel_source) {
+      obj = hk_resolve_emulation_twin(dev, obj, true);
+      if (!obj)
+         return NULL;
+   }
+   assert(obj->viewport_source);
+   return hk_source_twin(dev, obj, obj->viewport_source, HK_TWIN_BORDER);
 }
 
 struct hk_shader *
@@ -30405,6 +30502,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    const bool has_tier1_cache_key = (variant_flags5 & 32) != 0;
    const bool has_long_texel_source = (variant_flags5 & 64) != 0;
    const bool long_texel_lowered = (variant_flags5 & 128) != 0;
+   const unsigned variant_flags6 = blob_read_uint8(blob);
+   const bool has_viewport_source = (variant_flags6 & 1) != 0;
    uint32_t min_lod_candidate_mask = 0;
    uint32_t min_lod_emulated_mask = 0;
    if (has_min_lod_source || min_lod_emulating) {
@@ -30425,7 +30524,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          has_stencil_2d || has_compute_opt ||
          !agx_chip_is_admitted(dev->dev.chip))) ||
        (folded_passthrough_gs && stage != MESA_SHADER_GEOMETRY) ||
-       (has_sw_vs_source &&
+       ((has_sw_vs_source || has_viewport_source) &&
         stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_TESS_EVAL) ||
        (late_desc_lazy_twin &&
         ((!has_border_source && !has_minmax_source && !has_min_lod_source &&
@@ -30911,6 +31010,15 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    if (has_sw_vs_source) {
       VkResult result =
          hk_border_source_deserialize(&obj->sw_vs_source, blob, stage, false);
+      if (result != VK_SUCCESS) {
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return vk_error(dev, result);
+      }
+   }
+
+   if (has_viewport_source) {
+      VkResult result = hk_border_source_deserialize(
+         &obj->viewport_source, blob, stage, has_sw_vs_source);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, result);
@@ -31680,9 +31788,27 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       }
    }
 
+   if (src_obj->viewport_source) {
+      obj->viewport_source = hk_border_source_clone(src_obj->viewport_source);
+      if (!obj->viewport_source) {
+         hk_border_source_destroy(dev, obj->sw_vs_source);
+         hk_border_source_destroy(dev, obj->sparse_bda_source);
+         hk_border_source_destroy(dev, obj->min_lod_source);
+         hk_border_source_destroy(dev, obj->fbl_source);
+         hk_border_source_destroy(dev, obj->mesh_source);
+         hk_border_source_destroy(dev, obj->minmax_source);
+         hk_border_source_destroy(dev, obj->border_source);
+         hk_fs_sample_source_destroy(obj->sample_source);
+         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
+         hk_shader_binary_cache_entry_unref(dev, entry);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
    if (src_obj->lod_bias_source) {
       obj->lod_bias_source = hk_border_source_clone(src_obj->lod_bias_source);
       if (!obj->lod_bias_source) {
+         hk_border_source_destroy(dev, obj->viewport_source);
          hk_border_source_destroy(dev, obj->sw_vs_source);
          hk_border_source_destroy(dev, obj->sparse_bda_source);
          hk_border_source_destroy(dev, obj->min_lod_source);
@@ -31702,6 +31828,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
          hk_border_source_clone(src_obj->long_texel_source);
       if (!obj->long_texel_source) {
          hk_border_source_destroy(dev, obj->lod_bias_source);
+         hk_border_source_destroy(dev, obj->viewport_source);
          hk_border_source_destroy(dev, obj->sw_vs_source);
          hk_border_source_destroy(dev, obj->sparse_bda_source);
          hk_border_source_destroy(dev, obj->min_lod_source);
@@ -31723,6 +31850,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       if (!obj->lazy_twin_ref) {
          hk_border_source_destroy(dev, obj->long_texel_source);
          hk_border_source_destroy(dev, obj->lod_bias_source);
+         hk_border_source_destroy(dev, obj->viewport_source);
          hk_border_source_destroy(dev, obj->sw_vs_source);
          hk_border_source_destroy(dev, obj->sparse_bda_source);
          hk_border_source_destroy(dev, obj->min_lod_source);
@@ -32145,6 +32273,7 @@ hk_api_shader_serialize_tier(struct vk_device *vk_dev,
                              (has_tier1_key ? 32 : 0) |
                              (obj->long_texel_source ? 64 : 0) |
                              (obj->long_texel_lowered ? 128 : 0));
+   blob_write_uint8(blob, obj->viewport_source ? 1 : 0);
    if (obj->min_lod_source || obj->min_lod_emulating) {
       blob_write_uint32(blob, obj->min_lod_candidate_mask);
       blob_write_uint32(blob, obj->min_lod_emulated_mask);
@@ -32268,6 +32397,7 @@ hk_api_shader_serialize_tier(struct vk_device *vk_dev,
                                                obj->min_lod_source,
                                                obj->sparse_bda_source,
                                                obj->sw_vs_source,
+                                               obj->viewport_source,
                                                obj->lod_bias_source,
                                                obj->long_texel_source};
    for (unsigned i = 0; i < ARRAY_SIZE(sources); ++i) {

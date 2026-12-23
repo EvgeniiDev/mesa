@@ -303,6 +303,11 @@ struct hk_root_descriptor_table {
          uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: wide */
          uint32_t _pad_line_stipple;
 
+         /* A struct agx_viewport_remap for each viewport, or zero if the
+          * hardware can take all of them as they are, which is the case for
+          * all inside of a framebuffer (agx_nir_lower_viewport_remap()). */
+         uint64_t viewport_remap;
+
          /* Secondary poly_vertex_params pointer for chained conservative
           * rasterization (GS rast_sw or compute mesh -> conservative GS). */
          uint64_t conservative_vp;
@@ -2147,6 +2152,9 @@ struct hk_graphics_state {
     * lowering that has a long-texel twin to switch to once a > 2^28-element
     * texel buffer view exists. */
    uint32_t long_texel_free_stages;
+
+   /* The hardware cannot take one of the viewports (hk_viewports_fit()). */
+   bool viewport_misfit;
 
    /* G17P: the twin of the bound fragment shader that reads its per-primitive
     * inputs from the bound mesh shader's records (hk_mesh_fs_twin()), or
@@ -6953,6 +6961,22 @@ hk_draw_primitive_bound(const struct hk_cmd_buffer *cmd,
    if (max_out > 0 && input_prims > UINT64_MAX / max_out)
       return UINT64_MAX;
    return input_prims * max_out;
+}
+
+/* Whether the hardware can take the viewports as they are. If not, the last
+ * vertex stage has to do a part of the transform (agx_viewport_axis()). */
+static inline bool
+hk_viewports_fit(const struct vk_viewport_state *vp)
+{
+   for (unsigned i = 0; i < vp->viewport_count; ++i) {
+      const VkViewport *v = &vp->viewports[i];
+
+      if (unlikely(!agx_viewport_axis_fits(v->x, v->width) ||
+                   !agx_viewport_axis_fits(v->y, v->height)))
+         return false;
+   }
+
+   return true;
 }
 
 static inline bool

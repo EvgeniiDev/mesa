@@ -1087,6 +1087,12 @@ struct hk_api_shader {
     * Bresenham lines is built lazily on first stippled draw (hk_sw_vs_twin). */
    struct hk_border_source *sw_vs_source;
 
+   /* Non-NULL for a vertex/TES shader that can meet a viewport which the
+    * hardware cannot take: what the twin that moves the positions for it
+    * compiles from (hk_viewport_twin()). It has no NIR of its own if
+    * sw_vs_source has the same. */
+   struct hk_border_source *viewport_source;
+
    /* Non-NULL for a compute shader matched as a separable 1D byte-image
     * stencil: holds the dispatch validation plan and compiled tiled variant. */
    struct hk_byte_stencil_variant *byte_stencil;
@@ -2304,6 +2310,11 @@ struct hk_shader *hk_shader_get_preamble_cs(struct hk_device *dev,
 struct hk_api_shader *hk_sw_vs_twin(struct hk_device *dev,
                                     struct hk_api_shader *obj);
 struct hk_shader *hk_api_shader_sw_vs(struct hk_api_shader *api);
+
+/* The twin of a vertex/TES shader with a viewport_source that draws right with
+ * every viewport. NULL if there is no memory for it. */
+struct hk_api_shader *hk_viewport_twin(struct hk_device *dev,
+                                       struct hk_api_shader *obj);
 
 struct blob;
 struct blob_reader;
