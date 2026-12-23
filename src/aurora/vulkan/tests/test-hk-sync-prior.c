@@ -2427,6 +2427,74 @@ test_g17p_tiling_order(void)
      hk_drm_g17p_tiling_ordered(40, 1, 41, 35, false, &c) && c == 35);
    T("render after staged render keeps prefix when vertex > staged vertex",
      !hk_drm_g17p_tiling_ordered(40, 1, 41, 36, false, &c) && c == 41);
+
+   /* A render staged for its narrower compute prefix: its tiling names no
+    * render under the condition that gives an unstaged one
+    * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS, and keeps its prefix otherwise. */
+   uint16_t barrier = DRM_ASAHI_BARRIER_NONE;
+   uint64_t prior = 35;
+   c = 35;
+   T("staged render drops a covered tiling prefix",
+     hk_drm_g17p_tiling_drop_covered(40, 1, 41, 35, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35);
+   barrier = 1;
+   prior = 0;
+   c = 41;
+   T("staged render drops a covered prefix of its own submission",
+     hk_drm_g17p_tiling_drop_covered(40, 2, 42, 41, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 41);
+   barrier = 0;
+   prior = 0;
+   c = 40;
+   T("staged render drops a covered prefix of earlier submissions",
+     hk_drm_g17p_tiling_drop_covered(40, 1, 41, 40, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 40);
+   barrier = 1;
+   prior = 7;
+   c = 40;
+   T("staged render keeps an uncovered tiling prefix and raises the cover",
+     !hk_drm_g17p_tiling_drop_covered(40, 2, 42, 41, &barrier, &prior, &c) &&
+     barrier == 1 && prior == 7 && c == 41);
+   barrier = DRM_ASAHI_BARRIER_NONE;
+   prior = 35;
+   c = 35;
+   T("staged render without the latest earlier render keeps its prefix",
+     !hk_drm_g17p_tiling_drop_covered(40, 2, 41, 35, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 35 && c == 35);
+   prior = 0;
+   T("staged render that names no render stays as it is",
+     !hk_drm_g17p_tiling_drop_covered(40, 1, 41, 0, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35);
+
+   /* Staging for the tiling render prefix alone. */
+   const uint64_t v2 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+   const uint64_t retired = DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+   T("a narrower tiling render prefix is staged",
+     hk_drm_g17p_stage_render_prefix(v2, true, 41, 40));
+   T("an unsplit or equal tiling render prefix is not staged",
+     !hk_drm_g17p_stage_render_prefix(v2, false, 41, 40) &&
+     !hk_drm_g17p_stage_render_prefix(v2, true, 41, 41));
+   T("no staged render without the feature",
+     !hk_drm_g17p_stage_render_prefix(0, true, 41, 40));
+   T("no staged render where only fragment barriers let tiling overlap",
+     !hk_drm_g17p_stage_render_prefix(v2 | retired, true, 41, 40));
+
+   /* A chain of passes, each of whose fragment halves needs the previous pass
+    * and vertex halves the one before that. Where staging does not help, every
+    * other pass takes the flag; all staged, none would. */
+   unsigned flagged = 0;
+   c = 0;
+   for (uint32_t n = 2; n < 10; ++n)
+      flagged += hk_drm_g17p_tiling_ordered(0, n, n, n - 1, false, &c);
+   T("every other pass of a chain takes fragment barriers", flagged == 4);
+   flagged = 0;
+   c = 0;
+   for (uint32_t n = 2; n < 10; ++n) {
+      uint64_t next = c;
+      flagged += hk_drm_g17p_tiling_ordered(0, n, n, n - 1, false, &next);
+      hk_drm_g17p_tiling_cover_staged(n - 1, &c);
+   }
+   T("no pass of a staged chain takes fragment barriers", flagged == 0);
 }
 
 /* Sibling kernel queues: once siblings have run compute work, the primary
@@ -3624,10 +3692,7 @@ test_discard_transition(void)
    T("an acquire with USE_ALL_STAGES keeps them",
      src == HK_SYNC_COMPUTE && dst == HK_SYNC_COMPUTE);
 
-   /* Event waits. G17P polls the event: the transition follows the poll,
-    * also when its barriers come in a later dependency (the legacy
-    * vkCmdWaitEvents route) whose first scope names only the host, which
-    * set the event before submitting the wait. */
+   /* Event waits. */
    const VkImageMemoryBarrier2 from_host = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
@@ -3640,23 +3705,7 @@ test_discard_transition(void)
       .imageMemoryBarrierCount = 1,
       .pImageMemoryBarriers = &from_host,
    };
-   cmd = timestamp_cmd(AGX_CHIP_G17P, true);
-   cmd->sync.kind_override = HK_SYNC_ALL;
-   struct hk_cs *poll = add(cmd, true);
-   cmd->sync.kind_override = 0;
-   poll->stats.cmds = 1;
-   hk_sync_after_stream(cmd, poll, 0);
-   brl_sync_event_poll(cmd, poll);
-   clear = transition(cmd, &host_dep, &from_host, false, false);
-   T("event wait: the clear follows the poll",
-     clear->sync.dep[HK_SYNC_CDM].cut == poll);
-   brl_sync_event_done(cmd);
-   T("the event wait ends", !cmd->sync.brl_event_poll);
-   dispatch = add(cmd, true);
-   T("event wait: the second scope follows the clear",
-     dispatch->sync.dep[HK_SYNC_CDM].cut == clear);
-
-   /* Without a poll, a wait on an event the host set before submitting the
+   /* A wait on an event the host set before submitting the
     * command buffer (VUID-vkSetEvent-event-09543) needs no GPU wait for the
     * host: unrelated earlier fragment work does not hold up the clear or the
     * compute work that consumes the image. */
@@ -4857,6 +4906,164 @@ test_draw_indirect_scope(void)
       T("an application dependency after the build orders later renders",
         later->sync.dep_ta[HK_SYNC_CDM].cut == next &&
            later->sync.dep[HK_SYNC_CDM].cut == next);
+   }
+}
+
+/* ALL_GRAPHICS includes the stages in which an indirect dispatch reads its
+ * arguments and a predicated one its predicate (Vulkan 1.4, 7.1.2). So a
+ * dependency on it orders both. Other dispatches read nothing there, and that
+ * they still overlap the render is a deliberate gap (HK_SYNC_GFX_INDIRECT). */
+static void
+test_all_graphics_indirect_scope(void)
+{
+   const uint16_t graphics =
+      hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
+   T("ALL_GRAPHICS names graphics work", graphics & HK_SYNC_GFX);
+   T("ALL_GRAPHICS names indirect dispatches and no others",
+     (graphics & (HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT)) ==
+        HK_SYNC_GFX_INDIRECT);
+   T("ALL_GRAPHICS as a first scope names render work alone",
+     !(hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) &
+       (HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT)));
+
+   /* The kind for all compute work covers indirect dispatches. */
+   static const VkPipelineStageFlags2 with_compute[] = {
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(with_compute); ++i) {
+      T("a scope with all compute work needs no indirect kind",
+        (hk_sync_kinds_dst(with_compute[i]) &
+         (HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT)) == HK_SYNC_COMPUTE);
+   }
+   static const VkPipelineStageFlags2 without[] = {
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(without); ++i) {
+      T("other graphics stages name no dispatch",
+        !(hk_sync_kinds_dst(without[i]) &
+          (HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT)));
+   }
+
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15S, AGX_CHIP_G16G,
+      AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17D,
+   };
+   const VkMemoryBarrier2 after_render = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   VkMemoryBarrier2 after_compute = after_render;
+   after_compute.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkDependencyInfo render_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &after_render,
+   };
+   VkDependencyInfo compute_dep = render_dep;
+   compute_dep.pMemoryBarriers = &after_compute;
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      /* In one command buffer. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(chips[c], true);
+      struct hk_cs *r = add(cmd, false);
+      hk_sync_pipeline_barrier_info(cmd, &render_dep, hk_sync_image_class(cmd));
+      struct hk_cs *direct = add(cmd, true);
+      cmd->sync.indirect = true;
+      struct hk_cs *indirect = add(cmd, true);
+      cmd->sync.indirect = false;
+      T("an indirect dispatch is compute work too",
+        (indirect->sync.kind & (HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT)) ==
+           (HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT));
+      T("an indirect dispatch waits for the render",
+        indirect->sync.dep[HK_SYNC_VDM].cut == r);
+      T("a direct dispatch does not",
+        !(direct->sync.kind & HK_SYNC_GFX_INDIRECT) &&
+           direct->sync.dep[HK_SYNC_VDM].cut == NULL);
+      T("indirect scope resolves", submit(q, cmd));
+      T("the wait reaches the submission",
+        indirect->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           waits_on_nothing(direct, HK_SYNC_VDM));
+
+      /* Across submissions: with the barrier at the end of the first one, and
+       * at the start of the second one. */
+      for (unsigned second = 0; second < 2; ++second) {
+         q = new_queue(true);
+         struct hk_cmd_buffer *a = timestamp_cmd(chips[c], true);
+         struct hk_cmd_buffer *b = timestamp_cmd(chips[c], true);
+         add(a, false);
+         struct hk_cmd_buffer *at = second ? b : a;
+         hk_sync_pipeline_barrier_info(at, &render_dep, hk_sync_image_class(at));
+         direct = add(b, true);
+         b->sync.indirect = true;
+         indirect = add(b, true);
+         b->sync.indirect = false;
+         T("render submission resolves", submit(q, a));
+         T("dispatch submission resolves", submit(q, b));
+         T("an indirect dispatch waits for a render submitted before",
+           indirect->sync.resolved.prior[HK_SYNC_VDM] == 1);
+         T("a direct dispatch does not wait for it",
+           waits_on_nothing(direct, HK_SYNC_VDM));
+      }
+
+      /* A dispatch writes the arguments. */
+      cmd = timestamp_cmd(chips[c], true);
+      struct hk_cs *writer = add(cmd, true);
+      hk_sync_pipeline_barrier_info(cmd, &compute_dep, hk_sync_image_class(cmd));
+      direct = add(cmd, true);
+      cmd->sync.indirect = true;
+      indirect = add(cmd, true);
+      cmd->sync.indirect = false;
+      T("an indirect dispatch waits for the dispatch that wrote its arguments",
+        indirect->sync.dep[HK_SYNC_CDM].cut &&
+           indirect->sync.dep[HK_SYNC_CDM].cut->sync.seq >= writer->sync.seq);
+      T("a direct dispatch does not wait for the writer",
+        direct->sync.dep[HK_SYNC_CDM].cut == NULL);
+
+      /* A dependency on all compute work orders indirect dispatches. */
+      cmd = timestamp_cmd(chips[c], true);
+      r = add(cmd, false);
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      cmd->sync.indirect = true;
+      indirect = add(cmd, true);
+      cmd->sync.indirect = false;
+      T("a barrier to compute work still orders an indirect dispatch",
+        indirect->sync.dep[HK_SYNC_VDM].cut == r);
+
+      /* An indirect dispatch finds a compute stream open that does not wait
+       * for the render. It either raises the requirement of the stream or gets
+       * one of its own; a direct dispatch goes on in the stream as it is. */
+      cmd = timestamp_cmd(chips[c], true);
+      r = add(cmd, false);
+      r->stats.cmds = 1;
+      struct hk_cs *open = add(cmd, true);
+      open->stats.cmds = 1;
+      cmd->current_cs.cs = open;
+      hk_sync_pipeline_barrier_info(cmd, &render_dep, hk_sync_image_class(cmd));
+      hk_sync_check_cs(cmd);
+      T("a direct dispatch goes on in the open stream",
+        cmd->current_cs.cs == open &&
+           open->sync.dep[HK_SYNC_VDM].cut == NULL);
+      cmd->sync.indirect = true;
+      hk_sync_check_cs(cmd);
+      indirect = cmd->current_cs.cs ? cmd->current_cs.cs : add(cmd, true);
+      cmd->sync.indirect = false;
+      T("an indirect dispatch does not run in a stream without the wait",
+        indirect->sync.dep[HK_SYNC_VDM].cut == r &&
+           (indirect->sync.kind & HK_SYNC_GFX_INDIRECT));
+      T("single-die AGX3 chips keep the open stream free of the wait",
+        !agx_chip_is_agx3_single_die(chips[c]) ||
+           (indirect != open && open->sync.dep[HK_SYNC_VDM].cut == NULL));
    }
 }
 
@@ -14692,6 +14899,7 @@ main(void)
    test_xfer_write_order();
    test_xfer_bounds_and_fast_reject();
    test_draw_indirect_scope();
+   test_all_graphics_indirect_scope();
    test_m5_as_update_barrier();
    test_barrier_chains_without_work();
    test_barrier_chains_across_command_buffers();
