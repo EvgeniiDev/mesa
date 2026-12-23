@@ -31,7 +31,7 @@ At the end there is one line for each change:
 
 Lines that start with `WRONG` name what isn't right. A low number under "before" is expected: the old driver leaves these draws out.
 
-**Please send back** `result/RESULT.txt`, and `result/log.txt` too if something is wrong or it stopped. They hold the kernel version, the name of the GPU, the Mesa version and the results, nothing else about your machine.
+**Please send back** `result/RESULT.txt`, and `result/log.txt` too if something is wrong or it stopped. They hold the kernel version, the name of the GPU, the Mesa version, the results and, if it stopped, the kernel's lines about the GPU. Nothing else about your machine.
 
 Exit status: 0 everything is right, 1 something is wrong, 2 stopped early, 4 couldn't start.
 

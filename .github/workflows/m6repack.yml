@@ -7,8 +7,8 @@ permissions:
   contents: read
   actions: read
 env:
-  RUN: 51419723497
-  WAS: 85a1b09cec13f37c9df8748a827266e20a42ec5c25decd66816f999c28820c18
+  RUN: 51420351018
+  WAS: 910fe10f6621b4193cc298d7f68d73d3c8afd0142f33d861082754ad310894ad
 jobs:
   kit:
     runs-on: ubuntu-24.04-arm
@@ -35,6 +35,11 @@ jobs:
           cp -r $k try; echo 2.30 > try/lib/GLIBC; rm try/lib/*.so* try/*/lib*.so* 2>/dev/null || true; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json try/lib/egl.json; echo x | tee try/before/COMMIT > try/after/COMMIT
           sed -i 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/' try/run.sh
           try/run.sh && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }
-          grep '^### after' try/result/log.txt | tail -6; cat $k/README.md
+          grep '^### after' try/result/log.txt | tail -6
+          echo "=== a GPU line in the kernel log: it must stop, and the computer's name must not be in the result"
+          rm -rf try/result; (sleep 4; echo '<4>asahi 0.gpu: GPU fault: only a test' | sudo tee /dev/kmsg >/dev/null) & try/run.sh > stop.txt && echo "exit 0" || echo "exit $?"; wait; tail -4 stop.txt
+          echo "a kernel line as journalctl shows it otherwise: $(journalctl -q -k -b --no-pager -o short-monotonic | tail -1 | cut -c1-90)"
+          grep -q STOPPED try/result/RESULT.txt; grep -q 'only a test' try/result/RESULT.txt; ! grep -rnF "$(hostname)" try/result; echo "name $(hostname): not in the result"
+          cat $k/README.md
       - uses: actions/upload-artifact@v4
         with: { name: m6-multisample-kit, path: m6-multisample-kit.tar.zst, compression-level: 0, retention-days: 90, if-no-files-found: error }
