@@ -16,9 +16,9 @@
  * Lines may differ a little. 14.5.1 wants the diamond-exit rule for them, but
  * since its "initial and final conditions [...] may be difficult to implement",
  * a line may have one pixel more or less. By the number of pixels, M6 makes use
- * of that: with one sample it draws by that rule, and with several samples one
- * pixel per row or column. So one pixel for each line may differ, next to one of
- * its ends.
+ * of that: with one sample it draws by that rule, and with several samples only
+ * one pixel per row or column. So one pixel for each line may differ, next to
+ * one of its ends.
  *
  * A shader doesn't notice the samples either: gl_SampleID is zero,
  * gl_SampleMaskIn has only bit 0, and gl_SampleMask is ignored, just as in an
