@@ -1209,6 +1209,18 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_dispatch_precomp'])
+  hk_m5_task_writes_draw_test = executable('hk_m5_task_writes_draw_test',
+    [files('tests/test-hk-m5-task-writes-draw.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_dispatch_precomp', '-Wl,--wrap=hk_dispatch_m5_native'])
   hk_pack_alias_device_test = executable('hk_pack_alias_device_test',
     [files('tests/test-hk-pack-alias-device.c'), libagx[1], libagx_shaders[0]],
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1246,6 +1258,13 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
+  hk_as_batch_memory_test = executable('hk_as_batch_memory_test',
+    files('tests/test-hk-as-batch-memory.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_bo_import'])
   hk_tier1_recovery_test = executable('hk_tier1_recovery_test',
     files('tests/test-hk-tier1-recovery.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1544,6 +1563,17 @@ if with_tests
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_bo_unreference',
       '-Wl,--wrap=hk_gen1_upload_rq_uniforms_ex',
+      '-Wl,--wrap=__vk_errorf']), suite : ['asahi'])
+  test('hk_m5_task_writes', executable('hk_m5_task_writes_test',
+    files('tests/test-hk-m5-task-writes.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=agx_preprocess_nir_m5_chip',
+      '-Wl,--wrap=agx_preprocess_nir_post_lower',
       '-Wl,--wrap=__vk_errorf']), suite : ['asahi'])
   test('hk_agx3b_task_kernel', executable('hk_agx3b_task_kernel_test',
     files('tests/test-hk-agx3b-task-kernel.c'),
@@ -1980,7 +2010,7 @@ if with_tests and ld_args_gc_sections.length() > 0
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
       suite : ['asahi'], timeout : 120)
     test('hk_soft_bvh', executable('hk_soft_bvh_test',
-      files('tests/test-hk-soft-bvh.c'), hk_bvh_spv,
+      files('tests/test-hk-soft-bvh.c'), hk_bvh_spv, vk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
       suite : ['asahi'], timeout : 120)
@@ -2402,6 +2432,15 @@ if with_tests
     'aurora-texel-raw',
     files('tests/aurora_texel_raw.c'),
     include_directories : [inc_include, inc_src],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'brl-vulkan-texel-store-barrier',
+    files('tests/brl_vulkan_texel_store_barrier.c'),
+    include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
@@ -3132,12 +3171,15 @@ if with_tests
       '-Wl,--wrap=hk_get_free_swap_memory']),
     timeout : 30, suite : ['asahi'])
 
+  # Entry points are declared weak, and a weak reference does not take its
+  # object out of an archive: without -u, hk_CmdTraceRaysKHR is null here.
   test('hk_agx3c_rt_overlap', executable('hk_agx3c_rt_overlap_test',
     files('tests/test-hk-agx3c-rt-overlap.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,-u,hk_CmdTraceRaysKHR',
       '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference']),
     timeout : 30, suite : ['asahi'])
 
@@ -3410,6 +3452,18 @@ if with_tests
     test('hk_conservative_xfb_' + chip, hk_conservative_xfb_test,
       args : [chip], timeout : 120, suite : ['asahi'])
   endforeach
+  hk_tess_primitive_id_test = executable('hk_tess_primitive_id_test',
+    files('tests/test-hk-tess-primitive-id.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap'])
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g16g', 'g17p', 'g17g', 'g18g']
+    test('hk_tess_primitive_id_' + chip, hk_tess_primitive_id_test,
+      args : [chip], timeout : 120, suite : ['asahi'])
+  endforeach
   test('hk_tess_adj_direct_overflow', executable('hk_tess_adj_direct_overflow_test',
     files('tests/test-hk-tess-adj-direct-overflow.c'),
     hk_entrypoints[0],
@@ -3419,6 +3473,34 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_pool_alloc_from_slow']),
     timeout : 30, suite : ['asahi'])
+endif
+
+if with_tests
+  # The tessellator that libagx compiles into kernels, as NIR.
+  hk_test_tessellator_spv = custom_target(
+    input : 'tests/hk_test_tessellator.cl',
+    output : 'hk_test_tessellator.spv',
+    command : [
+      prog_mesa_clc, '-o', '@OUTPUT@', '--depfile', '@DEPFILE@', '@INPUT@', '--',
+      '-I' + join_paths(meson.project_source_root(), 'include'),
+      '-I' + join_paths(meson.project_source_root(), 'src/compiler/libcl'),
+      '-I' + join_paths(meson.project_source_root(), 'src'),
+      cl_args,
+      '-DNDEBUG',
+    ],
+    depfile : 'hk_test_tessellator.h.d',
+  )
+  hk_test_tessellator = custom_target(
+    input : hk_test_tessellator_spv,
+    output : ['hk_test_tessellator.cpp', 'hk_test_tessellator.h'],
+    command : [prog_vtn_bindgen2, '@INPUT@', '@OUTPUT0@', '@OUTPUT1@'],
+  )
+  test('hk_tess_winding', executable('hk_tess_winding_test',
+    files('tests/test-hk-tess-winding.c'), hk_test_tessellator,
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil, idep_libpoly, dep_m],
+    link_args : [hk_test_ld_args]),
+    timeout : 60, suite : ['asahi'])
 endif
 
 if with_tests

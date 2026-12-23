@@ -2338,10 +2338,10 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_sync_note_memory_write(cmd, cs);
    /* A draw that can write memory other than its attachments, in a hardware
     * stage or in the compute work of a software one, may write a depth layer
-    * that holds one value (struct hk_zclear_state). AGX_CAP_ZCLEAR_DEPTH_LOAD
-    * relies on this hook running on every slow draw; enabling the capability
-    * on a chip that does not enter hk_m5_note_render_resources_slow() (such
-    * as G18G) requires wiring the same invalidation there. */
+    * that holds one value (struct hk_zclear_state).
+    * agx_chip_zclear_depth_load() relies on this hook running on every slow
+    * draw; hk_m5_note_render_resources() does the same on the chips that do
+    * not come here. */
    if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                 gfx->shaders[MESA_SHADER_MESH] ||
                 gfx->shaders[MESA_SHADER_TESS_CTRL] ||
@@ -2524,8 +2524,8 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
    }
    if (!agx_chip_g17_m5(dev->dev.chip)) {
-      /* AGX_CAP_ZCLEAR_DEPTH_LOAD depends on hk_m5_note_render_resources_slow()
-       * invalidating tracked depth layers on storage/xfb/mesh/tess/geom draws. */
+      /* agx_chip_zclear_depth_load() depends on this function invalidating
+       * tracked depth layers on storage/xfb/mesh/tess/geom draws. */
       assert(!cmd->zclear.enabled);
       return;
    }
@@ -16633,19 +16633,14 @@ hk_g17p_bind_tail_state_matches_impl(
    const struct hk_g17p_prepared_bind_tail *prepared, bool ignore_cull);
 
 static inline bool
-hk_g17p_front_face_ccw(const struct hk_cmd_buffer *cmd)
+hk_front_face_ccw(const struct hk_cmd_buffer *cmd)
 {
-   const struct hk_graphics_state *gfx = &cmd->state.gfx;
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
-   bool front_face_ccw = dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
-   if (gfx->shaders[MESA_SHADER_TESS_CTRL] &&
-       !gfx->shaders[MESA_SHADER_GEOMETRY]) {
-      front_face_ccw ^= gfx->tess.info.ccw;
-      front_face_ccw ^= dyn->ts.domain_origin ==
-                        VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
-   }
-   return front_face_ccw;
+   /* The tessellator writes triangles with the winding of the evaluation shader
+    * and the domain origin (hk_init_tess_params()), so tessellation does not
+    * change the front face, with or without a geometry stage.
+    */
+   return cmd->vk.dynamic_graphics_state.rs.front_face ==
+          VK_FRONT_FACE_COUNTER_CLOCKWISE;
 }
 
 static void
@@ -16684,7 +16679,6 @@ hk_g17p_bind_tail_dyn_capture(const struct vk_dynamic_graphics_state *dyn,
    out->line_mode = dyn->rs.line.mode;
    out->line_stipple_enable = dyn->rs.line.stipple.enable;
    out->depth_compare_op = dyn->ds.depth.compare_op;
-   out->domain_origin = dyn->ts.domain_origin;
    out->rasterization_samples = dyn->ms.rasterization_samples;
    out->depth_clip_negative_one_to_one =
       dyn->vp.depth_clip_negative_one_to_one;
@@ -16848,7 +16842,6 @@ hk_g17p_bind_tail_dyn_matches_slow(
        snap->depth_bounds_test_active !=
           hk_depth_bounds_test_active(&dyn->ds) ||
        snap->stencil_test_enable != dyn->ds.stencil.test_enable ||
-       snap->domain_origin != dyn->ts.domain_origin ||
        snap->rasterization_samples != dyn->ms.rasterization_samples ||
        memcmp(&snap->stencil_front, &dyn->ds.stencil.front,
               stencil_cmp_len) != 0 ||
@@ -17095,10 +17088,7 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
    state->polygon_mode = dyn->rs.polygon_mode;
    state->object_type = gfx->object_type;
    state->cull_mode = dyn->rs.cull_mode;
-   /* Software tessellation emits its own winding; fold the domain's
-    * orientation into the front face as the common CULL packet does
-    * (shader_object.misc.state.*.vert_tess_frag.cull.*). */
-   state->front_face_ccw = hk_g17p_front_face_ccw(cmd);
+   state->front_face_ccw = hk_front_face_ccw(cmd);
    state->provoking = gfx->provoking;
    state->depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
    state->rasterizer_discard = hk_rast_discard(cmd);
@@ -17359,7 +17349,7 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       uint32_t memo_cull_word = gfx->g17p_bind_tail_memo.cull_word;
       if (!agx_ppp_hal200_cull_mode_pack(
-             dev->dev.chip, dyn->rs.cull_mode, hk_g17p_front_face_ccw(cmd),
+             dev->dev.chip, dyn->rs.cull_mode, hk_front_face_ccw(cmd),
              memo_cull_word, &memo_cull_word))
          return hk_g17p_bind_tail_refused(__LINE__);
 
@@ -18367,7 +18357,7 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             if (unlikely(cull_changed)) {
                if (!agx_ppp_hal200_cull_mode_pack(
                       hk_cmd_buffer_device(cmd)->dev.chip, dyn->rs.cull_mode,
-                      hk_g17p_front_face_ccw(cmd),
+                      hk_front_face_ccw(cmd),
                       gfx->g17p_bind_tail_memo.cull_word, &new_cull_word))
                   return hk_g17p_bind_tail_refused(__LINE__);
             }
@@ -18601,17 +18591,14 @@ static void
 hk_update_first_fan(struct hk_cmd_buffer *cmd)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const enum mesa_prim prim =
       (gfx->shaders[MESA_SHADER_MESH] && !gfx->conservative_gs)
          ? gfx->shaders[MESA_SHADER_MESH]->variants[0].info.mesh.prim
          : hk_rast_prim(cmd);
    const unsigned topology = translate_hw_primitive_topology(prim);
    const bool first_fan =
-      (!gfx->shaders[MESA_SHADER_MESH] &&
-       hk_provoking_selector(&cmd->vk.dynamic_graphics_state, topology) == 1) ||
-      (!agx_chip_clipped_barycentrics(dev->dev.chip) &&
-       topology == AGX_PRIMITIVE_POINTS);
+      !gfx->shaders[MESA_SHADER_MESH] &&
+      hk_provoking_selector(&cmd->vk.dynamic_graphics_state, topology) == 1;
    if (first_fan == gfx->first_fan)
       return;
 
@@ -18923,14 +18910,6 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          (dyn->rs.depth_bias.constant_factor != 0.0f ||
           dyn->rs.depth_bias.slope_factor != 0.0f);
       agx_unpack(NULL, &linked->b.fragment_control, FRAGMENT_CONTROL, fc);
-      bool front_face_ccw =
-         dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
-      if (gfx->shaders[MESA_SHADER_TESS_CTRL] &&
-          !gfx->shaders[MESA_SHADER_GEOMETRY]) {
-         front_face_ccw ^= gfx->tess.info.ccw;
-         front_face_ccw ^= dyn->ts.domain_origin ==
-                           VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
-      }
       uint32_t front_stencil_word, back_stencil_word;
       if (stencil_active) {
          struct vk_stencil_test_face_state fs_st = dyn->ds.stencil.front;
@@ -18975,7 +18954,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          fc.disable_tri_merging ||
          agx_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
                                     &linked->b, &fs->info.fs.epilog_key);
-      fields.front_face_ccw = front_face_ccw;
+      fields.front_face_ccw = hk_front_face_ccw(cmd);
       fields.point_size_output =
          (hw_vs->info.uvs.osel.opaque[0] & 0x40000) != 0;
       fields.layer_output =
@@ -19259,16 +19238,6 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      /* Software tessellation determines the generated triangle winding.
-       * Match the shared CULL path when the TES feeds rasterization directly. */
-      bool front_face_ccw =
-         dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
-      if (gfx->shaders[MESA_SHADER_TESS_CTRL] &&
-          !gfx->shaders[MESA_SHADER_GEOMETRY]) {
-         front_face_ccw ^= gfx->tess.info.ccw;
-         front_face_ccw ^= dyn->ts.domain_origin ==
-                           VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
-      }
       struct agx_ppp_hal300_graphics_fields fields;
       /* Zeroed padding lets m5_ppp_pack_memo compare it bytewise. */
       memset(&fields, 0, sizeof(fields));
@@ -19314,7 +19283,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       fields.line_width = agx_pack_line_width(dyn->rs.line.width);
       fields.rasterizer_discard = discard;
       fields.cull_mode = dyn->rs.cull_mode;
-      fields.front_face_ccw = front_face_ccw;
+      fields.front_face_ccw = hk_front_face_ccw(cmd);
       fields.point_size_output = psiz;
       fields.layer_output = layer_word;
       fields.clip_distance_words = clip_words;
@@ -19436,7 +19405,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
               IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
               (gfx->dirty & HK_DIRTY_PROVOKING) || IS_SHADER_DIRTY(TESS_CTRL) ||
               IS_SHADER_DIRTY(TESS_EVAL) || IS_SHADER_DIRTY(GEOMETRY) ||
-              IS_SHADER_DIRTY(MESH) || IS_DIRTY(TS_DOMAIN_ORIGIN),
+              IS_SHADER_DIRTY(MESH),
       .cull_2 = varyings_dirty,
 
       .fragment_shader = fs_dirty || linked_fs_dirty || varyings_dirty ||
@@ -19580,15 +19549,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       agx_ppp_push(&ppp, CULL, cfg) {
          cfg.cull_front = dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT;
          cfg.cull_back = dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT;
-         cfg.front_face_ccw = dyn->rs.front_face != VK_FRONT_FACE_CLOCKWISE;
-
-         if (gfx->shaders[MESA_SHADER_TESS_CTRL] &&
-             !gfx->shaders[MESA_SHADER_GEOMETRY]) {
-            cfg.front_face_ccw ^= gfx->tess.info.ccw;
-            cfg.front_face_ccw ^= dyn->ts.domain_origin ==
-                                  VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
-         }
-
+         cfg.front_face_ccw = hk_front_face_ccw(cmd);
          cfg.flat_shading_vertex = translate_ppp_vertex(gfx->provoking);
          cfg.rasterizer_discard = hk_rast_discard(cmd);
 
@@ -22033,26 +21994,18 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_DIRTY(RS_PROVOKING_VERTEX) ||
        gt_dirty || vgt_dirty || IS_SHADER_DIRTY(MESH) || topology_changed) {
       unsigned provoking = hk_provoking_selector(dyn, gfx->topology);
-      const uint16_t root_provoking =
-         (!agx_chip_clipped_barycentrics(dev->dev.chip) &&
-          gfx->topology == AGX_PRIMITIVE_POINTS)
-            ? 3
-            : provoking;
 
       if (provoking != gfx->provoking) {
          gfx->provoking = provoking;
          gfx->dirty |= HK_DIRTY_PROVOKING;
       }
-      if (root_provoking != gfx->descriptors.root.draw.provoking) {
-         gfx->descriptors.root.draw.provoking = root_provoking;
+      if (provoking != gfx->descriptors.root.draw.provoking) {
+         gfx->descriptors.root.draw.provoking = provoking;
          hk_root_mark_dirty(&gfx->descriptors);
       }
    }
    /* hk_bound_fs() chose the fragment form for this selector. */
-   assert(gfx->first_fan ==
-          (gfx->provoking == 1 ||
-           (!agx_chip_clipped_barycentrics(dev->dev.chip) &&
-            gfx->topology == AGX_PRIMITIVE_POINTS)));
+   assert(gfx->first_fan == (gfx->provoking == 1));
 
    /* Attachmentless sample count initialization and variableMultisampleRate
     * mid-pass transitions are handled early in hk_flush_gfx_state(), before
@@ -22765,7 +22718,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           gfx->g17p_bind_tail_dyn.front_face != dyn->rs.front_face ||
           !cull_matches_prepared) {
          if (!agx_ppp_hal200_cull_mode_pack(
-                dev->dev.chip, dyn->rs.cull_mode, hk_g17p_front_face_ccw(cmd),
+                dev->dev.chip, dyn->rs.cull_mode, hk_front_face_ccw(cmd),
                 gfx->g17p_bind_tail_memo.cull_word, &new_cull_word))
             return false;
          cull_changed = new_cull_word != cs->g17p_bind_tail.cull_word;
@@ -23253,8 +23206,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          if (unlikely(m5_any_dyn_dirty)) {
             m5_vp_scissors_dirty = IS_DIRTY(VP_SCISSORS);
             ppp_fields.cull_mode = dyn->rs.cull_mode;
-            ppp_fields.front_face_ccw =
-               dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            ppp_fields.front_face_ccw = hk_front_face_ccw(cmd);
             const bool stencil_active = hk_stencil_test_enabled(cmd);
             ppp_fields.front_stencil_reference =
                stencil_active ? (dyn->ds.stencil.front.reference & 0xffu) : 0;
@@ -25450,8 +25402,8 @@ hk_added_gs_words(const struct poly_passthrough_gs_key *key, uint64_t outputs,
 
 /* Let the first geometry shader that the driver adds pass gl_PrimitiveID on if
  * the fragment shader reads it: the index of the patch, which the last stage
- * writes after tessellation (poly_nir_lower_tes()), or that of the primitive.
- * The hardware would number the primitives that are rasterized.
+ * writes after tessellation (poly_nir_write_tes_patch_id()), or that of the
+ * primitive. The hardware would number the primitives that are rasterized.
  *
  * 31 vec4 outputs leave no word for it. The fragment shader then does get the
  * number of the hardware, as one more word would lose the device. `words` are
@@ -28518,7 +28470,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                          gfx->g17p_bind_tail_memo.state_compact))
             return false;
          if (!agx_ppp_hal200_cull_mode_pack(
-                dev->dev.chip, dyn->rs.cull_mode, hk_g17p_front_face_ccw(cmd),
+                dev->dev.chip, dyn->rs.cull_mode, hk_front_face_ccw(cmd),
                 gfx->g17p_bind_tail_memo.cull_word, &new_cull_word))
             return false;
          cull_changed = new_cull_word != cs->g17p_bind_tail.cull_word;
@@ -29874,8 +29826,54 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
 
 /* A known grid's entries are allocated at recording (a large allocation gets
  * its own BO); a grid only the GPU knows allocates them from the geometry
- * heap. */
+ * heap. So does every grid of a command buffer that may be pending twice at
+ * once: with entries allocated at recording, one submission would write those
+ * that another still reads. Submissions to a queue that use the same heap slot
+ * wait for each other (hk_sync_heap_slot_used()). */
 #define HK_TASK_POOL_ENTRIES_B (1u << 30)
+
+/* Allocate the record of a software task draw. mesh_threads: invocations of a
+ * mesh workgroup, for the task kernel to count, or 0 if the mesh shader counts
+ * them itself. *pool_entries: the entries are allocated too, otherwise
+ * libagx_task_setup takes them from the geometry heap. Returns 0 with the
+ * command buffer's error set on failure. */
+static uint64_t
+hk_upload_task_record(struct hk_cmd_buffer *cmd, const struct hk_shader *task,
+                      uint32_t mesh_threads, const uint32_t *cpu_grid,
+                      bool *pool_entries)
+{
+   struct libagx_task_record rec = {
+      .stride_B = task->info.mesh.payload_size_B,
+      .mesh_threads = mesh_threads,
+   };
+   const uint64_t tasks = cpu_grid
+      ? (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] : 0;
+   *pool_entries =
+      cpu_grid && tasks * rec.stride_B <= HK_TASK_POOL_ENTRIES_B &&
+      !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+   if (*pool_entries) {
+      struct agx_ptr entries = hk_pool_alloc(cmd, tasks * rec.stride_B, 16);
+      if (!entries.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return 0;
+      }
+      /* Pool memory is recycled from earlier command buffers. A task entry
+       * must not carry an earlier draw's bytes into this one: start every
+       * entry, its payload included, from zero, as a fresh allocation does.
+       */
+      memset(entries.cpu, 0, tasks * rec.stride_B);
+      rec.entries = entries.gpu;
+      rec.task_count = tasks;
+      for (unsigned i = 0; i < 3; ++i)
+         rec.dispatch[i] = cpu_grid[i];
+   } else if (!hk_cmd_ensure_geometry_heap(cmd)) {
+      return 0;
+   }
+   const uint64_t record = hk_pool_upload(cmd, &rec, sizeof(rec), 16);
+   if (!record)
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   return record;
+}
 
 /* The software task stage's pre-graphics work for one draw: resolve the grid
  * on the GPU if needed, then run the task kernel. Uses the uploaded root. */
@@ -29885,6 +29883,10 @@ hk_dispatch_task_kernel(struct hk_cmd_buffer *cmd, struct hk_shader *task,
                         uint32_t draw_id, uint64_t count_address,
                         bool conditional, bool gpu_setup, bool pool_entries)
 {
+   /* Flushing the draw may have split the render pass and given up the heap
+    * that hk_upload_task_record() leased. */
+   if (!pool_entries && !hk_cmd_ensure_geometry_heap(cmd))
+      return;
    struct hk_cs *ccs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
    if (!ccs)
@@ -29943,41 +29945,15 @@ hk_draw_mesh_sw_task(struct hk_cmd_buffer *cmd, uint64_t grid,
 
    const bool conditional = hk_conditional_render_is_active(
       &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
-   struct libagx_task_record rec = {
-      .stride_B = task->info.mesh.payload_size_B,
-      .mesh_threads = mesh_info->local_size[0] * mesh_info->local_size[1] *
-                      mesh_info->local_size[2],
-   };
-   const uint64_t tasks = cpu_grid
-      ? (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] : 0;
-   const bool pool_entries =
-      cpu_grid &&
-      !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
-      tasks * rec.stride_B <= HK_TASK_POOL_ENTRIES_B;
+   bool pool_entries;
+   const uint64_t record = hk_upload_task_record(
+      cmd, task,
+      mesh_info->local_size[0] * mesh_info->local_size[1] *
+         mesh_info->local_size[2],
+      cpu_grid, &pool_entries);
+   if (!record)
+      return;
    const bool gpu_setup = !pool_entries || count_address || conditional;
-   if (pool_entries) {
-      struct agx_ptr entries = hk_pool_alloc(cmd, tasks * rec.stride_B, 16);
-      if (!entries.cpu) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-      /* Pool memory is recycled from earlier command buffers. A task entry
-       * must not carry an earlier draw's bytes into this one: start every
-       * entry, its payload included, from zero, as a fresh allocation does.
-       */
-      memset(entries.cpu, 0, tasks * rec.stride_B);
-      rec.entries = entries.gpu;
-      rec.task_count = tasks;
-      for (unsigned i = 0; i < 3; ++i)
-         rec.dispatch[i] = cpu_grid[i];
-   }
-   if (!pool_entries && !hk_cmd_ensure_geometry_heap(cmd))
-      return;
-   const uint64_t record = hk_pool_upload(cmd, &rec, sizeof(rec), 16);
-   if (!record) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
 
    struct hk_descriptor_state *desc = &gfx->descriptors;
    desc->root.mesh_task_flag = record;
@@ -30270,34 +30246,14 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    struct hk_shader *task_sw = NULL;
    if (task_api) {
       task_sw = hk_sw_task_variant(task_api);
-      struct libagx_task_record rec = {
-         .stride_B = task_sw->info.mesh.payload_size_B,
-         .mesh_threads = mesh_sw->info.mesh.local_size[0] *
-                         mesh_sw->info.mesh.local_size[1] *
-                         mesh_sw->info.mesh.local_size[2],
-      };
-      const uint64_t tasks =
-         cpu_grid ? (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] : 0;
-      task_pool_entries =
-         cpu_grid && tasks * rec.stride_B <= HK_TASK_POOL_ENTRIES_B;
-      task_gpu_setup = !task_pool_entries || count_address || conditional;
-      if (task_pool_entries) {
-         struct agx_ptr entries = hk_pool_alloc(cmd, tasks * rec.stride_B, 16);
-         if (!entries.cpu) {
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-            return;
-         }
-         memset(entries.cpu, 0, tasks * rec.stride_B);
-         rec.entries = entries.gpu;
-         rec.task_count = tasks;
-         for (unsigned i = 0; i < 3; ++i)
-            rec.dispatch[i] = cpu_grid[i];
-      }
-      task_record = hk_pool_upload(cmd, &rec, sizeof(rec), 16);
-      if (!task_record) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      task_record = hk_upload_task_record(
+         cmd, task_sw,
+         mesh_sw->info.mesh.local_size[0] * mesh_sw->info.mesh.local_size[1] *
+            mesh_sw->info.mesh.local_size[2],
+         cpu_grid, &task_pool_entries);
+      if (!task_record)
          return;
-      }
+      task_gpu_setup = !task_pool_entries || count_address || conditional;
    }
 
    struct agx_ptr vp2 =
@@ -30624,11 +30580,18 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
    const struct hk_mesh_info *mesh_info =
       &hk_main_mesh_variant(gfx->shaders[MESA_SHADER_MESH])->info.mesh;
    const struct hk_shader *task = task_api ? &task_api->variants[0] : NULL;
+   /* The object of a task shader that writes memory replays the record of the
+    * task kernel, which runs once ahead of the render and leaves the mesh
+    * invocations for the mesh shader to count. The record then takes the place
+    * of the flag below (hk_build_m5_task_replay()). */
+   struct hk_shader *task_kernel = task && task->info.mesh.m5_task_replay
+      ? &task_api->variants[HK_TASK_VARIANT_SW] : NULL;
+   bool task_pool_entries = false;
    /* A task draw whose grid, draw count or predicate lives in GPU memory is
     * recorded with one object workgroup; libagx_m5_task_dispatch patches the
     * object thread counts before the render and publishes whether the draw
     * executes (hk_m5_task_predicate). */
-   const bool task_gpu_dispatch = task_api &&
+   bool task_gpu_dispatch = task_api &&
       (!cpu_grid || count_address || conditional);
    uint64_t task_flag = 0;
    if (task) {
@@ -30640,13 +30603,21 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
        * out, and those are only drawn together (hk_m5_no_grid_record()). */
       assert(task->info.mesh.m5_no_grid_record ==
              mesh_info->m5_no_grid_record);
-      if (task_gpu_dispatch) {
+      if (task_kernel) {
+         task_flag = hk_upload_task_record(cmd, task_kernel, 0, cpu_grid,
+                                           &task_pool_entries);
+         if (!task_flag)
+            return;
+         task_gpu_dispatch |= !task_pool_entries;
+      } else if (task_gpu_dispatch) {
          struct agx_ptr flag = hk_pool_alloc(cmd, 4, 4);
          if (!flag.cpu) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
             return;
          }
          task_flag = flag.gpu;
+      }
+      if (task_gpu_dispatch) {
          for (unsigned i = 0; i < 3; ++i)
             gfx->mesh.task_grid[i] = 1;
       } else {
@@ -30728,7 +30699,22 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
       return;
    }
    cs->current += AGX_VDM_MESH_DISPATCH_LENGTH;
-   if (task_gpu_dispatch) {
+   if (task_kernel) {
+      hk_dispatch_task_kernel(cmd, task_kernel, task_flag, grid, cpu_grid,
+                              draw_id, count_address, conditional,
+                              task_gpu_dispatch, task_pool_entries);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      if (task_gpu_dispatch) {
+         /* libagx_task_setup resolved the draw count, the predicate and the
+          * heap allocation into the grid of the task kernel. */
+         libagx_m5_task_dispatch(
+            cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, dispatch_threads, 0,
+            task_flag + offsetof(struct libagx_task_record, dispatch), 0, 0,
+            draw_id, false, task->b.info.workgroup_size[0],
+            task->b.info.workgroup_size[1], task->b.info.workgroup_size[2]);
+      }
+   } else if (task_gpu_dispatch) {
       libagx_m5_task_dispatch(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
                               dispatch_threads, task_flag, grid, count_address,
                               conditional ? cmd->state.conditional.address : 0,
@@ -30738,7 +30724,8 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
                               task->b.info.workgroup_size[1],
                               task->b.info.workgroup_size[2]);
    }
-   if (task && !cmd->in_meta) {
+   /* The task kernel counts its own invocations. */
+   if (task && !task_kernel && !cmd->in_meta) {
       uint64_t stat = hk_pipeline_stat_addr(
          cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
       if (hk_stat_enabled(stat)) {

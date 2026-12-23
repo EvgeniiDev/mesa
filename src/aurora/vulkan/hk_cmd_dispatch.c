@@ -932,9 +932,8 @@ hk_cdm_pack_visibility_flush(const struct hk_device *dev, bool memory,
    const struct agx3_cdm_barrier_info info = {
       .chip = dev->dev.chip,
       .flags = 0x5,
-      .wide_visibility = agx_chip_cdm_wide_visibility(dev->dev.chip) ||
-                         (memory_scope &&
-                          agx_chip_cdm_memory_scope_wide_vis(dev->dev.chip)),
+      .wide_visibility = memory_scope &&
+                         agx_chip_cdm_memory_scope_wide_vis(dev->dev.chip),
       .flush_memory = memory_scope &&
                       agx_chip_has_record(dev->dev.chip,
                                           AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
@@ -3345,6 +3344,7 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    if (flags == 5) {
       /* M5's strong launch tail has memory scope. */
+      cs->anatomy_m5_strong_tails++;
       cs->strong_flush_end = cs->current;
       cs->memory_flush_end = cs->current;
       cs->weak_barrier_end = NULL;
@@ -3662,6 +3662,7 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
       return false;
 
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
+   cs->anatomy_m5_strong_tails++;
    cs->strong_flush_end = cs->current;
    cs->memory_flush_end = cs->current;
    cs->weak_barrier_end = NULL;
@@ -5557,8 +5558,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * does not make the producer's writes visible to the consumer. Every other
     * compute path in the driver flushes: hk_dispatch_with_usc_launch() calls
     * hk_cdm_cache_flush() after each AGX2 launch (or defers it until the next
-    * barrier, non-deferred launch, or stream close on AGX_CAP_CDM_DEFER_FLUSH
-    * chips), and hk_dispatch_precomp_g17p()
+    * barrier, non-deferred launch, or stream close), and
+    * hk_dispatch_precomp_g17p()
     * passes Apple's witnessed strong value 5 for AGX_BARRIER_ALL. So the
     * "flush after every launch" policy hk_cdm_cache_flush() documents is not
     * actually held on the one path every API dispatch and every vk_meta copy,

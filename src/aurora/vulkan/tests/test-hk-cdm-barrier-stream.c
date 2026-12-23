@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "agx_nir.h"
+#include "hk_agx3c_acceleration_structure.h"
 #include "hk_barrier.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
@@ -22,7 +24,6 @@
 #include "hk_event.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
-#include "hk_agx3c_acceleration_structure.h"
 #include "hk_pack.h"
 #include "hk_shader.h"
 #include "nir_builder.h"
@@ -906,9 +907,9 @@ test_agx3_war_and_layout_barrier_flushes(void)
 
       p_atomic_set(&f.dev.alias_live, 0);
 
-      /* 12. Pure compute-stream SSBO barriers on chips with
-       * AGX_CAP_CDM_PURE_SSBO_WEAK keep the weak 0x60000160 ordering record
-       * when !alias_scope, !cdm_stream_has_images, !gfx_open, and
+      /* 12. Pure compute-stream SSBO barriers on
+       * agx_chip_cdm_pure_ssbo_weak() chips keep the weak 0x60000160 ordering
+       * record when !alias_scope, !cdm_stream_has_images, !gfx_open, and
        * !xfer_pending, while recording pending_ssbo_barrier_end and an alias
        * patch site; other chips, image-stream, fullcdmbarrier, and
        * active-alias cases still emit a strong flush. */
@@ -1174,7 +1175,7 @@ test_m5_indirect_refit_visibility(void)
                              hk_m5_update_barrier_info());
 
       if (agx_chip_cdm_pure_ssbo_weak(chips[i].chip)) {
-         /* On M5 chips with AGX_CAP_CDM_PURE_SSBO_WEAK, the pure compute
+         /* On agx_chip_cdm_pure_ssbo_weak() M5 chips, the pure compute
           * barrier defers the visibility flush until the indirect refit
           * dispatch calls hk_agx3_prepare_cdm_dispatch_ex(...,
           * needs_flush=true, ...), which upgrades the barrier word in place
@@ -4059,6 +4060,24 @@ test_wave7_cdm_flush_narrowing(void)
       assert(hk_shader_reads_texel_buffers(bb.shader));
       ralloc_free(bb.shader);
 
+      /* A store to a texel buffer is a PBE write like a store to an image,
+       * before and after the AGX3 texture lowering makes a 2D image store of
+       * it: variants record this fact from the lowered shader. */
+      nir_builder bs = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                      &opts, "store_buf");
+      nir_def *zero = nir_imm_int(&bs, 0);
+      nir_def *handle = nir_bindless_image_agx(&bs, zero, .desc_set = 0);
+      nir_bindless_image_store(
+         &bs, handle, nir_imm_ivec4(&bs, 0, 0, 0, 0), zero,
+         nir_imm_ivec4(&bs, 1, 1, 1, 1), zero,
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
+         .access = ACCESS_NON_READABLE, .src_type = nir_type_uint32);
+      assert(hk_shader_reads_texel_buffers(bs.shader));
+      assert(hk_shader_writes_images(bs.shader));
+      agx_nir_lower_texture_with_buffer_metadata(bs.shader, 9, true, 0, false);
+      assert(hk_shader_writes_images(bs.shader));
+      ralloc_free(bs.shader);
+
       /* Real nir_lower_image_atomics_to_global() sets use_lowered_image_to_global
        * and leaves no image intrinsic behind; hk_shader_writes_images() MUST
        * still return true. */
@@ -4508,13 +4527,11 @@ test_g17p_scoped_alias_fd(void)
    const struct agx3_cdm_barrier_info mem_info = {
       .chip = AGX_CHIP_G17P,
       .flags = 0x5,
-      .wide_visibility = agx_chip_cdm_wide_visibility(AGX_CHIP_G17P),
       .flush_memory = true,
    };
    const struct agx3_cdm_barrier_info va_info = {
       .chip = AGX_CHIP_G17P,
       .flags = 0x5,
-      .wide_visibility = agx_chip_cdm_wide_visibility(AGX_CHIP_G17P),
       .flush_memory = false,
    };
    uint8_t mem_packed[AGX3_CDM_BARRIER_SIZE];
@@ -5386,10 +5403,11 @@ test_agx3_tiled_upload_pending_barrier_keep(void)
    test_agx3_tiled_upload_pending_barrier_keep_chip(AGX_CHIP_G17C, 17);
 }
 
-/* Pure-SSBO acceleration-structure build/update barriers stay weak on single-die
- * AGX_CAP_CDM_PURE_SSBO_WEAK chips (direct-to-direct AS phases), while indirect
- * launches, ray-traversal shaders, transfers, non-AS meta, dual-die chips, and
- * stream end still materialize a strong CDM visibility flush. */
+/* Pure-SSBO acceleration-structure build/update barriers stay weak on
+ * single-die agx_chip_cdm_pure_ssbo_weak() chips (direct-to-direct AS phases),
+ * while indirect launches, ray-traversal shaders, transfers, non-AS meta,
+ * dual-die chips, and stream end still materialize a strong CDM visibility
+ * flush. */
 static void
 test_as_build_pure_ssbo_weak_barrier(void)
 {
@@ -7541,6 +7559,61 @@ test_agx3_optimal_image_and_buffer_only_barriers(void)
    hk_CmdPipelineBarrier2(cb, &buf_only_dep);
    assert(f.cs.stats.flushes == 1);
    p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 0);
+
+   /* 7. Texel buffer stores are PBE writes of a VkBuffer, which a buffer
+    * barrier does publish. It stays weak all the same: later launches see PBE
+    * writes at the same address (brl-vulkan-texel-store-barrier tests that on
+    * the GPU). A launch that reads texel buffers, a VkMemoryBarrier2 and the
+    * end of the stream still flush. */
+   struct hk_shader texel_writer = {
+      .info.stage = MESA_SHADER_COMPUTE,
+      .info.reads_texel_buffers = true, /* set for stores, too */
+      .info.writes_images = true,
+   };
+   struct hk_shader texel_reader = {
+      .info.stage = MESA_SHADER_COMPUTE,
+      .info.reads_texel_buffers = true,
+   };
+   enum { TEXEL_READ, MEMORY_BARRIER, STREAM_END, NUM_FLUSH_CAUSES };
+   for (unsigned cause = 0; cause < NUM_FLUSH_CAUSES; ++cause) {
+      agx3_reset_cs_with_weak_barrier(&f);
+      util_dynarray_clear(&f.cmd.alias_sites);
+      f.cs.alias_sites = 0;
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      weak_word = (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+      *weak_word = 0x60000160u;
+
+      hk_agx3_prepare_cdm_dispatch_ex(
+         &f.cmd, &f.cs,
+         hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &texel_writer, NULL),
+         hk_agx3_shader_writes_images_for_cdm(&f.cmd, &texel_writer));
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+      hk_CmdPipelineBarrier2(cb, &buf_only_dep);
+      hk_agx3_prepare_cdm_dispatch_ex(
+         &f.cmd, &f.cs,
+         hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &pure_cs, NULL),
+         hk_agx3_shader_writes_images_for_cdm(&f.cmd, &pure_cs));
+      assert(f.cs.stats.flushes == 0);
+      assert(*weak_word == 0x60000160u);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+
+      if (cause == TEXEL_READ) {
+         hk_agx3_prepare_cdm_dispatch_ex(
+            &f.cmd, &f.cs,
+            hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &texel_reader,
+                                                    NULL),
+            hk_agx3_shader_writes_images_for_cdm(&f.cmd, &texel_reader));
+      } else if (cause == MEMORY_BARRIER) {
+         f.cs.current = f.stream + 128;
+         f.cs.weak_barrier_end = f.cs.current;
+         f.cs.stats.cmds++;
+         hk_CmdPipelineBarrier2(cb, &mem_dep);
+      } else {
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      }
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+   }
 
    util_dynarray_fini(&f.cmd.alias_sites);
    u_rwlock_destroy(&f.dev.host_alias.patch_lock);

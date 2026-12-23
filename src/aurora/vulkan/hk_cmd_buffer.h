@@ -120,7 +120,6 @@ struct hk_g17p_bind_tail_dyn_state {
    uint8_t front_face;
    uint8_t line_mode;
    uint8_t depth_compare_op;
-   uint8_t domain_origin;
    uint8_t rasterization_samples;
    bool line_stipple_enable;
    bool depth_clip_negative_one_to_one;
@@ -2918,7 +2917,7 @@ struct hk_cs {
     * flush requested with nothing recorded since it can be elided. */
    void *strong_flush_end;
 
-   /* AGX2 CDM (AGX_CAP_CDM_DEFER_FLUSH): post-launch flush deferred. */
+   /* AGX2 CDM: post-launch flush deferred. */
    bool cdm_flush_pending;
 
    /* Likewise for the weak ordering barrier attached to a native launch. A
@@ -3510,6 +3509,10 @@ struct hk_cs {
    uint32_t anatomy_m5_rt_inline_rq;
    uint32_t anatomy_m5_as_build;
    uint32_t anatomy_m5_as_update;
+
+   /* Frame anatomy profiler only: M5 launches recorded with a strong flush
+    * in their own tail. stats.flushes does not count these. */
+   uint32_t anatomy_m5_strong_tails;
 
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
@@ -4679,6 +4682,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_m5_rt_inline_rq += b->anatomy_m5_rt_inline_rq;
    a->anatomy_m5_as_build += b->anatomy_m5_as_build;
    a->anatomy_m5_as_update += b->anatomy_m5_as_update;
+   a->anatomy_m5_strong_tails += b->anatomy_m5_strong_tails;
    a->pre_gfx_writes_preamble |= b->pre_gfx_writes_preamble;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
    return aliases_ok;
@@ -5087,6 +5091,9 @@ struct hk_as_build_pending {
    VkAccelerationStructureTypeKHR type;
    bool has_type;
    bool has_unbounded_inputs;
+   /* Some of the memory can have a second address (struct hk_alias_range),
+    * so the intervals do not show every overlap. */
+   bool may_alias;
    bool had_kept_barrier;
    VkPipelineStageFlags2 kept_src_stages;
    VkAccessFlags2 kept_src_access;
@@ -5120,6 +5127,7 @@ hk_as_build_pending_init(struct hk_as_build_pending *p)
    p->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
    p->has_type = false;
    p->has_unbounded_inputs = false;
+   p->may_alias = false;
    p->had_kept_barrier = false;
    p->kept_src_stages = 0;
    p->kept_src_access = 0;
@@ -5152,6 +5160,7 @@ hk_as_build_pending_clear(struct hk_as_build_pending *p)
    p->inputs_max_end = 0;
    p->has_type = false;
    p->has_unbounded_inputs = false;
+   p->may_alias = false;
    p->had_kept_barrier = false;
    p->kept_src_stages = 0;
    p->kept_src_access = 0;
@@ -9766,6 +9775,12 @@ hk_line_is_wide(float width)
  * same with the edges: a flipped viewport can start at 99.99994 instead of 100,
  * and the row above must stay hidden, as stippled lines do not count it
  * (libagx_line_stipple_visible_col()).
+ *
+ * Round the upper edge up to a whole pixel so a fractional end does not clip
+ * off the last covered row or column (pixel centers when > 0.5, and MSAA
+ * samples or 1x points/lines when > 0). Like floor on the lower edge (and
+ * matching RADV/Turnip), this also permits oversized geometry past the viewport
+ * to reach that boundary pixel when the hardware relies on scissor clipping.
  */
 static inline void
 hk_viewport_pixel_range(float start, float size, uint32_t limit, unsigned *min,
@@ -9773,10 +9788,12 @@ hk_viewport_pixel_range(float start, float size, uint32_t limit, unsigned *min,
 {
    const float a = floorf(start * 256.0f + 0.5f) / 256.0f;
    const float b = floorf((start + size) * 256.0f + 0.5f) / 256.0f;
+   const float lo = MIN2(a, b);
+   const float hi = ceilf(MAX2(a, b));
 
    /* Clamp before the conversion to unsigned, so that negative edges become
     * zero instead of wrapping to huge coordinates.
     */
-   *min = CLAMP(MIN2(a, b), 0.0f, (float)limit);
-   *max = CLAMP(MAX2(a, b), 0.0f, (float)limit);
+   *min = CLAMP(lo, 0.0f, (float)limit);
+   *max = CLAMP(hi, 0.0f, (float)limit);
 }

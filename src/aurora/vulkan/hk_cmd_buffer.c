@@ -4020,11 +4020,22 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
         !(dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
           dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
           dev->vk.enabled_extensions.EXT_descriptor_buffer))) {
-      /* Optimal image writes in this open CDM stream cannot legally alias a
+      /* cdm_stream_has_images covers all PBE writes: optimal image writes, but
+       * also storage texel buffer writes.
+       *
+       * Optimal image writes in this open CDM stream cannot legally alias a
        * VkBuffer without an UNDEFINED layout transition. A pure
        * VkBufferMemoryBarrier2 (plus any batched image barriers carrying no
-       * availability or visibility work) therefore does not publish prior
-       * optimal image writes. Keep cdm_stream_has_images set so any later
+       * availability or visibility work) therefore does not publish them.
+       *
+       * Texel buffer writes do write a VkBuffer, and this barrier does publish
+       * them. The weak record is enough because later launches of the stream
+       * see PBE writes at the same address without a cache flush. That is
+       * measured, not derived: brl-vulkan-texel-store-barrier found no stale
+       * read on G16G and G17C. It has not run on G15, G17P, G17G or G17S. If it
+       * fails on a chip, that chip must flush here after texel buffer writes.
+       *
+       * Keep cdm_stream_has_images set so any later
        * VkImageMemoryBarrier2, VkMemoryBarrier2, or stream close flushes them,
        * and mark linear_img_deferred_ro_tex so late linear-image/buffer alias
        * creation patches this weak barrier site to strong. */
@@ -4126,7 +4137,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       /* Keep the preceding launch's weak ordering record in place (do not let
        * the next application dispatch elide it) and skip the flags-5 cache
        * flush when the barrier is execution-only/WAR, a pure compute-stream
-       * SSBO barrier (on chips with AGX_CAP_CDM_PURE_SSBO_WEAK, no prior image
+       * SSBO barrier (agx_chip_cdm_pure_ssbo_weak() chips, no prior image
        * accesses or buffer-only barrier with no live linear shader images, and
        * no VA aliasing). Pure execution/WAR barriers have no write availability
        * or read visibility accesses even under VA aliasing, so they need
@@ -5631,9 +5642,10 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
           * output.
           *
           * One that it writes is a flat user word and links like any other
-          * below. Mesh shaders write one, and so do geometry shaders: the
-          * application's, and those that the driver adds, which pass on the
-          * patch index from the evaluation shader (poly_nir_lower_tes()). */
+          * below. Mesh shaders write one, and so do evaluation shaders, the
+          * patch index (poly_nir_write_tes_patch_id()), and geometry shaders:
+          * the application's, and those that the driver adds, which pass on
+          * that index. */
          const bool primitive_id = b->slot == VARYING_SLOT_PRIMITIVE_ID;
          if (primitive_id &&
              (b->count != 1 || b->offset != 0 || b->smooth || b->perspective))
