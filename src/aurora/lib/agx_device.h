@@ -978,6 +978,16 @@ agx_g18_graphics_scratch(const struct agx_device *dev)
    return (dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH) != 0;
 }
 
+/* Whether a render can have sample positions other than the standard ones. On
+ * G18G, kernels without DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS refuse those
+ * with ENOTSUPP. */
+static inline bool
+agx_has_sample_locations(const struct agx_device *dev)
+{
+   return !agx_chip_is_agx3d(dev->chip) ||
+          (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS);
+}
+
 /* Classic and AGX3D submission can reject ZLS bit 0 even on eligible
  * passes. The backend folds implicit support into the device features.
  *
