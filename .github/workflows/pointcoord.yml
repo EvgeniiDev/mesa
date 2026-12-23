@@ -53,8 +53,8 @@ jobs:
           for g in g13g g15g g16g g17p g17g-compile-only g17s g17d g18g; do for p in gl vk; do
             echo "=== $g $p"
             LD_PRELOAD=$b/src/aurora/drm-shim/libasahi_noop_drm_shim.so LD_LIBRARY_PATH=$PWD/lib __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json VK_DRIVER_FILES=$icd \
-              ASAHI_SHIM_CHIP=$g $([ $p = gl ] && echo ASAHI_GL_NOOP_SHIM=1 || echo X=1) ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true \
-              timeout 100 env kit/pointcoord/$p > out.txt 2>&1 || echo "exit $?"
+              ASAHI_SHIM_CHIP=$g ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 MESA_SHADER_CACHE_DISABLE=true \
+              timeout 100 env $([ $p = gl ] && echo ASAHI_GL_NOOP_SHIM=1 || echo X=1) kit/pointcoord/$p > out.txt 2>&1 || echo "exit $?"
             # A picture can't be right here. Each line has the messages that came before it.
             awk '/^(OpenGL|Vulkan):/ {print; next} /^(PASS|FAIL) / {sub(/^(PASS|FAIL) /, ""); sub(/: [0-9]* pixels wrong/, ""); print "  " $0 (m == "" ? "" : "   <<< " substr(m, 1, 260)); m = ""; next} /error|refus|exceeds|warn|[Aa]ssert/ {if (index(m, $0) == 0) m = m $0 " | "} END {if (m != "") print "  at the end <<< " substr(m, 1, 400)}' out.txt
           done; done
