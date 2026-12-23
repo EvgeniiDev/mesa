@@ -91,6 +91,8 @@ static const struct test {
    bool reads_clear;
 } tests[] = {
    {"cleared color", 2, 0x2, .reads_clear = true},
+   {"loaded color, barrier, no draw before", 2, 0, .writes_depth = true,
+    .barriers = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT},
    {"cleared color, not stored", 2, 0x2, .unstored = true,
     .reads_clear = true},
    {"cleared color, dynamic rendering", 2, 0x2, .dynamic = true,
@@ -170,6 +172,12 @@ static const struct test {
     .drawn_before = true},
    {"another pass's color, own one cleared", 2, 0x1, .input_only = true,
     .drawn_before = true},
+   {"loaded color, another input cleared, writes depth", 2, 0x1,
+    .writes_depth = true},
+   {"loaded color, cleared depth, dynamic, writes depth", 2, 0,
+    .cleared_depth = true, .writes_depth = true, .dynamic = true},
+   {"another pass's color, own one cleared, writes depth", 2, 0x1,
+    .writes_depth = true, .input_only = true, .drawn_before = true},
 };
 
 static const char *const draw_names[] = {
@@ -461,6 +469,41 @@ create_pipeline(const struct test *t, bool reads, VkSampleCountFlagBits samples,
 }
 
 /* Whether a stream is still part of the command buffer. */
+static struct hk_cs *
+last_cdm(struct hk_cmd_buffer *cmd)
+{
+   struct hk_cs *last = NULL;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_CDM)
+         last = cs;
+   }
+   return last;
+}
+
+/* Whether a VDM stream's vertex (ta) or fragment half waits on target_cdm,
+ * either directly on the CDM subqueue or transitively through an earlier VDM
+ * stream that itself waits on target_cdm. */
+static bool
+vdm_waits_on_cdm(const struct hk_cs *vdm, const struct hk_cs *target_cdm,
+                 bool ta)
+{
+   const struct hk_sync_dep *d = ta ? vdm->sync.dep_ta : vdm->sync.dep;
+   if (d[HK_SYNC_CDM].cut && d[HK_SYNC_CDM].cut->sync.seq >= target_cdm->sync.seq)
+      return true;
+   const struct hk_cs *prev_vdm = d[HK_SYNC_VDM].cut;
+   while (prev_vdm) {
+      if (prev_vdm->sync.dep[HK_SYNC_CDM].cut &&
+          prev_vdm->sync.dep[HK_SYNC_CDM].cut->sync.seq >= target_cdm->sync.seq)
+         return true;
+      if (prev_vdm->sync.dep_ta[HK_SYNC_CDM].cut &&
+          prev_vdm->sync.dep_ta[HK_SYNC_CDM].cut->sync.seq >=
+             target_cdm->sync.seq)
+         return true;
+      prev_vdm = prev_vdm->sync.dep[HK_SYNC_VDM].cut;
+   }
+   return false;
+}
+
 static bool
 recorded(struct hk_cmd_buffer *cmd, const struct hk_cs *stream)
 {
@@ -667,9 +710,13 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
       }
       PROC(CmdSetLineStippleEnableEXT)(cb, kind == 3);
 
-      struct hk_cs *cs[2];
+      struct hk_cs *cs[2] = {0};
       bool tile = false;
+      struct hk_cs *cdm_before_first = last_cdm(cmd);
+      bool waits_ta = true, waits_frag = true;
+      bool count_used_slow_predicate = false;
       for (unsigned i = 0; i < ARRAY_SIZE(cs); ++i) {
+         const uint32_t cpu_calls_before = cmd->state.indirect_cpu.calls;
          record_draw(cb, kind);
          if (vk_command_buffer_has_error(&cmd->vk)) {
             printf("%s %ux %-46s %-20s doesn't record   WRONG\n",
@@ -683,6 +730,16 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
          CHECK(!i || linked->uses_local_read_tile == tile);
          tile = linked->uses_local_read_tile;
          cs[i] = cmd->current_cs.gfx;
+         if (kind == 2 && cmd->state.indirect_cpu.calls > cpu_calls_before &&
+             cmd->state.gfx.dirty == 0)
+            count_used_slow_predicate = true;
+         if (i == 0) {
+            struct hk_cs *first_draw_cdm = last_cdm(cmd);
+            if (first_draw_cdm && first_draw_cdm != cdm_before_first) {
+               waits_ta = vdm_waits_on_cdm(cs[0], first_draw_cdm, true);
+               waits_frag = vdm_waits_on_cdm(cs[0], first_draw_cdm, false);
+            }
+         }
       }
       CHECK(!(tile && (t->writes_depth || t->reads_depth || t->reads_stencil)));
 
@@ -706,16 +763,27 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
          (filled ? !t->drawn_before && !drawn_clears &&
                       (kind == 0 ? fills == clears : fills >= clears)
                  : stores_clear(t, first, drawn_clears));
+
+      /* A non-splitting, non-stippled count draw on a chip with VDM stream
+       * links must stay on the GPU builder or VDM-truncate fast path instead
+       * of falling back to the O(maxDrawCount) predicate kernel. */
+      const bool count_fast =
+         kind != 2 || split || !agx_chip_vdm_stream_link_supported(chip) ||
+         !count_used_slow_predicate;
       const bool ok = split == ((t->reads_clear || t->barriers) && !tile) &&
-                      stored && cs[1] == cs[0];
-      printf("%s %ux %-46s %-20s reads %s: %s%s%s%s\n", agx_chip_name(chip),
+                      stored && cs[1] == cs[0] && waits_ta && waits_frag &&
+                      count_fast;
+      printf("%s %ux %-46s %-20s reads %s: %s%s%s%s%s%s\n", agx_chip_name(chip),
              samples, t->name, draw_names[kind],
              tile ? "the tile" : "memory  ",
              !split   ? "one piece"
              : filled ? "split, filled"
                       : "split",
              stored ? "" : ", clear not stored",
-             cs[1] == cs[0] ? "" : ", split again", ok ? "" : "   WRONG");
+             cs[1] == cs[0] ? "" : ", split again",
+             (waits_ta && waits_frag) ? "" : ", misses pre-gfx wait",
+             count_fast ? "" : ", slow count fallback",
+             ok ? "" : "   WRONG");
       failures += !ok;
    }
 
@@ -779,9 +847,14 @@ main(void)
       .queueCount = 1,
       .pQueuePriorities = &priority,
    };
+   VkPhysicalDeviceShaderObjectFeaturesEXT shader_object = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
+      .shaderObject = VK_TRUE,
+   };
    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local_read = {
       .sType =
          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
+      .pNext = &shader_object,
       .dynamicRenderingLocalRead = VK_TRUE,
    };
    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT dynamic_state = {
@@ -811,6 +884,7 @@ main(void)
       VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME,
       VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
       VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME,
+      VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
    };
    const VkDeviceCreateInfo device_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -870,6 +944,64 @@ main(void)
       .pSetLayouts = &set_layout,
    };
    CHECK(PROC(AllocateDescriptorSets)(device, &set_info, &set) == VK_SUCCESS);
+
+   /* Verify input_attachment_mask is preserved even when local_read_nir is
+    * dropped (depth-writing FS) and survives binary serialization/reload. */
+   {
+      context = "shader binary input_attachment_mask round-trip";
+      const VkShaderCreateInfoEXT spv_info = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT,
+         .codeSize = sizeof(hk_read_cleared_input_frag_depth),
+         .pCode = hk_read_cleared_input_frag_depth,
+         .pName = "main",
+         .setLayoutCount = 1,
+         .pSetLayouts = &set_layout,
+      };
+      VkShaderEXT spv_shader = VK_NULL_HANDLE;
+      CHECK(PROC(CreateShadersEXT)(device, 1, &spv_info, NULL, &spv_shader) ==
+            VK_SUCCESS);
+      const struct hk_api_shader *s0 =
+         container_of(vk_shader_from_handle(spv_shader), struct hk_api_shader,
+                      vk);
+      CHECK(s0->variants[0].info.fs.has_input_attachments);
+      CHECK(s0->variants[0].info.fs.input_attachment_mask == BITFIELD_BIT(1));
+      CHECK(s0->variants[0].local_read_nir == NULL);
+
+      size_t bin_size = 0;
+      CHECK(PROC(GetShaderBinaryDataEXT)(device, spv_shader, &bin_size, NULL) ==
+            VK_SUCCESS);
+      CHECK(bin_size > 0);
+      void *bin = malloc(bin_size);
+      CHECK(bin != NULL);
+      CHECK(PROC(GetShaderBinaryDataEXT)(device, spv_shader, &bin_size, bin) ==
+            VK_SUCCESS);
+
+      const VkShaderCreateInfoEXT bin_info = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .codeType = VK_SHADER_CODE_TYPE_BINARY_EXT,
+         .codeSize = bin_size,
+         .pCode = bin,
+         .pName = "main",
+         .setLayoutCount = 1,
+         .pSetLayouts = &set_layout,
+      };
+      VkShaderEXT bin_shader = VK_NULL_HANDLE;
+      CHECK(PROC(CreateShadersEXT)(device, 1, &bin_info, NULL, &bin_shader) ==
+            VK_SUCCESS);
+      const struct hk_api_shader *s1 =
+         container_of(vk_shader_from_handle(bin_shader), struct hk_api_shader,
+                      vk);
+      CHECK(s1->variants[0].info.fs.has_input_attachments);
+      CHECK(s1->variants[0].info.fs.input_attachment_mask == BITFIELD_BIT(1));
+      CHECK(s1->variants[0].local_read_nir == NULL);
+
+      PROC(DestroyShaderEXT)(device, bin_shader, NULL);
+      PROC(DestroyShaderEXT)(device, spv_shader, NULL);
+      free(bin);
+   }
 
    for (unsigned samples = 1; samples <= 4; samples *= 4) {
       for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {

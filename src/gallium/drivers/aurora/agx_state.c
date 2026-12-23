@@ -15650,6 +15650,14 @@ agx_point_object_type(struct agx_rasterizer *rast)
              : AGX_OBJECT_TYPE_POINT_SPRITE_UV10;
 }
 
+static enum agx_ppp_hal300_object_type
+agx_hal300_point_object_type(const struct agx_rasterizer *rast)
+{
+   return (rast->base.sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT)
+             ? AGX_PPP_HAL300_POINTS
+             : AGX_PPP_HAL300_POINTS_LOWER_LEFT;
+}
+
 #define MAX_PPP_UPDATES 2
 #define IS_DIRTY(ST)    !!(ctx->dirty & AGX_DIRTY_##ST)
 
@@ -16099,11 +16107,13 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
        * linear counts live at bits 16..23 and its position-only reads carry no
        * varying components, so those shapes name their counts explicitly rather
        * than falling into the single-mode shift. The single-mode shape also
-       * stops at eight varying components and three coefficient bindings
-       * (agx_ppp_hal300_graphics_core_pack); a colour layout past either limit
-       * takes the linker's counts instead. */
+       * stops at eight varying components and three coefficient bindings, or
+       * two flat ones, and has no flat form for a render without colour
+       * (agx_ppp_hal300_graphics_core_pack). A layout past one of these limits
+       * takes the linker's counts instead. For flat varyings within them, both
+       * ways give the same record. */
       if (color_varying &&
-          (mixed_cf || (!color->perspective && color->smooth) ||
+          (mixed_cf || !color->perspective ||
            vs->uvs.user_size > 8 || cf->nr_bindings > 3 ||
            !single_mode_counts))
          general_varyings = true;
@@ -16196,6 +16206,12 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .disable_tri_merging =
          (fs->fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0,
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
+      /* The same rule as on M3 and M4 and in Borealis. Left at zero, it tells
+       * the hardware that every shader may change its depth. */
+      .fragment_depth_mode = agx_ppp_fragment_depth_mode(
+         agx_translate_depth_layout(ctx->fs->b.info.depth_layout),
+         ctx->fs->b.info.early_fragment_tests,
+         ctx->fs->so && ctx->fs->so->info.writes_memory),
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .general_varyings = general_varyings,
       .varying_counts_32 = counts_32,
@@ -16218,7 +16234,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .flat_shading_vertex = rast->base.flatshade_first ? 0 : 2,
       .clip_distance_words = clip_dist_words,
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
-                        ? AGX_PPP_HAL300_POINTS
+                        ? agx_hal300_point_object_type(rast)
                      : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
@@ -16256,8 +16272,14 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .rasterizer_discard = rast->base.rasterizer_discard,
    };
    struct agx_ppp_hal300_graphics_core graphics;
-   if (!agx_ppp_hal300_graphics_core_pack(dev->chip, &graphics_fields, &graphics))
+   if (!agx_ppp_hal300_graphics_core_pack(dev->chip, &graphics_fields, &graphics)) {
+      mesa_loge_once("G17G Gallium draw refused: no draw record for %u bindings "
+                     "over %u components (counts %#x, %s form)%s",
+                     graphics_fields.cf_binding_count, vs->uvs.user_size,
+                     counts_32, general_varyings ? "general" : "single-mode",
+                     graphics_fields.no_color_attachment ? ", no colour" : "");
       return NULL;
+   }
 
    struct agx_vdm_ppp_state_core records[2 + AGX_PPP_HAL300_GRAPHICS_RECORDS];
    unsigned record_count = 0;
@@ -17457,7 +17479,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
                           batch->reduced_prim == MESA_PRIM_LINES,
       .line_width = rast->line_width,
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
-                        ? AGX_PPP_HAL300_POINTS
+                        ? agx_hal300_point_object_type(rast)
                         : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
@@ -17817,7 +17839,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       .varying_counts_32 = varyings_dirty,
       .varying_counts_16 = varyings_dirty,
       .cull = IS_DIRTY(RS),
-      .cull_2 = varyings_dirty,
+      .cull_2 = varyings_dirty || IS_DIRTY(RS),
       .fragment_shader =
          (IS_DIRTY(FS) || varyings_dirty || IS_DIRTY(SAMPLE_MASK)) &&
          !ctx->linked.fs->no_op,
@@ -17922,6 +17944,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       agx_ppp_push(&ppp, CULL_2, cfg) {
          cfg.needs_primitive_id = batch->generate_primitive_id;
          cfg.clamp_w = true;
+         cfg.rasterizer_discard = ctx->rast->base.rasterizer_discard;
       }
    }
 
@@ -18899,6 +18922,7 @@ agx_get_passthrough_gs(struct agx_context *ctx,
    struct agx_uncompiled_shader *cso =
       ctx->base.create_gs_state(&ctx->base, &state);
    cso->is_xfb_passthrough = xfb_passthrough;
+   cso->is_passthrough_gs = true;
    *cached = cso;
    return cso;
 }
@@ -23052,9 +23076,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
 
    /* Increment IA statistics before lowering tessellation. This ensures we
-    * count the patches instead of counting the tessellated outputs.
+    * count the patches instead of counting the tessellated outputs. The draw of
+    * the CPU stages' output is not the application's: agx_swtnl_draw() counts
+    * that one.
     */
-   if (ctx->active_queries && !ctx->in_tess &&
+   if (ctx->active_queries && !ctx->in_tess && !ctx->swtnl_inner &&
        !ctx->active_draw_without_restart &&
        (ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_VERTICES] ||
         ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_PRIMITIVES] ||
