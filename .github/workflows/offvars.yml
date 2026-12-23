@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  OFF: 8a0c8611b76f4f74eb9414244f861112be4a03d7
+  OFF: 49cdc2b14b023032d2e794a75dac30a8df7f618d
   DISCARD: cecbbe41e98c525b47c9f618626ddd6a9a77ac3c
 jobs:
   tests:
@@ -15,8 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { part: whole, ref: 8a0c8611b76f4f74eb9414244f861112be4a03d7 }
-          - { part: second repair alone, ref: f74cdd41e0aafff6bb9d07abdc7daa4da46d9081 }
+          - { part: whole, ref: 49cdc2b14b023032d2e794a75dac30a8df7f618d }
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 45

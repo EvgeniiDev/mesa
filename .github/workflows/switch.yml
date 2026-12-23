@@ -7,7 +7,7 @@ permissions:
   contents: read
 env:
   OLD: 838bc29f2b872ab24cab4221f795d843a5f0b8f3
-  NEW: 8a0c8611b76f4f74eb9414244f861112be4a03d7
+  NEW: 49cdc2b14b023032d2e794a75dac30a8df7f618d
 jobs:
   programs:
     strategy:
