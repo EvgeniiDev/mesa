@@ -1165,6 +1165,30 @@ TEST(ShaderProfile, MaterialScalePreservesTheLowWord)
    }
 }
 
+TEST(ShaderProfile, G18GFoldsMaterialScales)
+{
+   G18GProgram p(MESA_SHADER_FRAGMENT, opaque_module);
+   agx_builder *b = p.b;
+   agx_index x = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index partial = agx_temp(p.ctx, AGX_SIZE_32);
+   agx_index scaled = agx_temp(p.ctx, AGX_SIZE_32);
+   agx_iadd_to(b, partial, agx_zero(), x, 3);
+   agx_iadd_to(b, scaled, agx_zero(), partial, 4);
+   agx_export(b, scaled, 0);
+   agx_stop(b);
+
+   agx3_fold_scheduled_addresses(p.ctx);
+   unsigned adds = 0, products = 0;
+   agx_foreach_instr_global(p.ctx, I) {
+      adds += I->op == AGX_OPCODE_IADD;
+      products += I->op == AGX_OPCODE_IMAD;
+   }
+   EXPECT_EQ(adds, 0u);
+   EXPECT_EQ(products, 1u);
+   ASSERT_NO_FATAL_FAILURE(p.allocate());
+   p.encode();
+}
+
 TEST(ShaderProfile, VertexSampleHidesWaitWithoutCrossingPhysicalHazards)
 {
    enum Case { Good, ReadsResult, WritesResult, WritesCoord, Stage, Overwrite,

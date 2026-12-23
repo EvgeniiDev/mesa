@@ -19964,7 +19964,6 @@ agx3_fold_scheduled_addresses(agx_context *ctx)
 
    if (agx3_spaces_reads(ctx) && ctx->stage == MESA_SHADER_FRAGMENT &&
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !agx_is_g18g(&key->dev) &&
        agx_shader_profile(ctx->nir)->remat == AGX_REMAT_OPAQUE)
       AGX_PASS(ctx, agx3_fold_material_scale);
 
