@@ -1,0 +1,40 @@
+name: M6 kit with a new script
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/m6repack.yml']
+permissions:
+  contents: read
+  actions: read
+env:
+  RUN: 51415375209
+  WAS: 2bace82373c80ee398b6e052c037c30e71daea1e033b9514d47f0eaa4ceb274a
+jobs:
+  kit:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: m6-multisample-kit, path: old, run-id: '${{ env.RUN }}', github-token: '${{ github.token }}' }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          k=m6-multisample-kit; echo "$WAS  old/$k.tar.zst" | sha256sum -c; tar -xf old/$k.tar.zst; (cd $k; sha256sum -c --quiet SHA256SUMS; cp SHA256SUMS ../was)
+          # README.md: the same values as before
+          v() { grep -oE "$1" $k/README.md | grep -oE '[0-9a-f]{40}' | head -1; }
+          h4082=$(v 'pull/4082\), `[0-9a-f]{40}') h4083=$(v 'pull/4083\), `[0-9a-f]{40}') h4093=$(v 'pull/4093\), `[0-9a-f]{40}')
+          sed "s|@H4082@|$h4082|; s|@H4083@|$h4083|; s|@H4093@|$h4093|; s|@BEFORE@|$(cat $k/before/COMMIT)|; s|@AFTER@|$(cat $k/after/COMMIT)|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/$RUN|" m6/README.md > $k/README.md
+          ! grep -n '@[A-Z0-9]*@' $k/README.md
+          cp m6/run.sh $k/run.sh; chmod +x $k/run.sh
+          (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
+          echo "=== files that changed"; diff was $k/SHA256SUMS | awk '/^>/ {print $3}'
+          tar -I 'zstd -12 -T0' --owner=0 --group=0 --numeric-owner -cf $k.tar.zst $k; ls -la $k.tar.zst; sha256sum $k.tar.zst
+          echo "=== the whole script with the software renderer: everything must be right"
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri >/dev/null
+          cp -r $k try; echo 2.30 > try/lib/GLIBC; rm try/lib/*.so* try/*/lib*.so* 2>/dev/null || true; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json try/lib/egl.json; echo x | tee try/before/COMMIT > try/after/COMMIT
+          sed -i 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/' try/run.sh
+          try/run.sh && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }
+          grep '^### after' try/result/log.txt | tail -6; cat $k/README.md
+      - uses: actions/upload-artifact@v4
+        with: { name: m6-multisample-kit, path: m6-multisample-kit.tar.zst, compression-level: 0, retention-days: 90, if-no-files-found: error }
