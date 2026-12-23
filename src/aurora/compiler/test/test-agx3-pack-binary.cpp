@@ -3465,11 +3465,13 @@ TEST_F(AGX3PackBinary, FmulMinifloatPreservesWaitLivenessAndCommutativity)
       std::vector<uint8_t> want;
       ASSERT_TRUE(agx3_sr_encode(enc, &sr, bytes, &len));
       append(want, bytes, len);
-      ASSERT_TRUE(agx3_alu_fmul_minifloat(enc, 4, 0, 0x02, AGX3_ALU_HINT_NONE, 1,
-                                         bytes, &len));
+      ASSERT_TRUE(agx3_alu_fmul_minifloat_narrow(
+         enc, 4, 0, 0x02, false, false, false, false, AGX3_ALU_HINT_NONE, 1,
+         bytes, &len));
       append(want, bytes, len);
-      ASSERT_TRUE(agx3_alu_fmul_minifloat(enc, 6, 0, 0x03, AGX3_ALU_HINT_DISCARD, 0,
-                                         bytes, &len));
+      ASSERT_TRUE(agx3_alu_fmul_minifloat_narrow(
+         enc, 6, 0, 0x03, false, false, false, false, AGX3_ALU_HINT_DISCARD, 0,
+         bytes, &len));
       append(want, bytes, len);
       struct agx3_encoded_end end;
       ASSERT_TRUE(agx3_pack_end(enc, &end));
@@ -3489,8 +3491,8 @@ TEST_F(AGX3PackBinary, FmulAbsoluteMinifloatIsOneInstruction)
 
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
    std::vector<uint8_t> want;
-   ASSERT_TRUE(agx3_alu_fmul_minifloat_mod(
-      AGX_ISA_ENCODING_AGX3B, 0, 2, 0x40, false, true,
+   ASSERT_TRUE(agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 0, 2, 0x40, false, true, false, false,
       AGX3_ALU_HINT_CACHE, 0, bytes, &len));
    append(want, bytes, len);
    struct agx3_encoded_end end;
@@ -3510,8 +3512,8 @@ TEST_F(AGX3PackBinary, FmulAbsoluteMinifloatCachesQtHiQStage6Result)
 
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
    std::vector<uint8_t> want;
-   ASSERT_TRUE(agx3_alu_fmul_minifloat_mod(
-      AGX_ISA_ENCODING_AGX3B, 64, 2, 0x40, true, true,
+   ASSERT_TRUE(agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 64, 2, 0x40, true, true, false, false,
       AGX3_ALU_HINT_NONE, 0, bytes, &len));
    append(want, bytes, len);
    struct agx3_encoded_end end;
@@ -28140,9 +28142,9 @@ TEST_F(AGX3PackBinary, Agx3bMinifloatAluNamesTwoLateSlots)
 
          uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
          if (multiply)
-            ASSERT_TRUE(agx3_alu_fmul_minifloat_mod(
-               enc, 8, 4, neg ? 0xc0 : 0x40, false, false, AGX3_ALU_HINT_NONE,
-               wait, bytes, &len));
+            ASSERT_TRUE(agx3_alu_fmul_minifloat_narrow(
+               enc, 8, 4, neg ? 0xc0 : 0x40, false, false, false, false,
+               AGX3_ALU_HINT_NONE, wait, bytes, &len));
          else if (neg)
             ASSERT_TRUE(agx3_alu_fadd_minifloat_mod(
                enc, 8, 4, 0x40, true, false, AGX3_ALU_HINT_NONE, wait, bytes,
