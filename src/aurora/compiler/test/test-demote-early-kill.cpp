@@ -1153,7 +1153,7 @@ expect_m6_multisampled_discard(bool in_branch, unsigned forms)
       agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
       NIR_PASS(_, b.shader, agx_nir_lower_discard_zs_emit);
       NIR_PASS(_, b.shader, agx_nir_lower_sample_mask);
-      ASSERT_TRUE(agx_nir_mark_g18_sample_mask_tests(b.shader));
+      EXPECT_TRUE(agx_nir_mark_g18_sample_mask_tests(b.shader));
       NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
                lower_tests_zs_to_uniform, nir_metadata_control_flow, NULL);
 
