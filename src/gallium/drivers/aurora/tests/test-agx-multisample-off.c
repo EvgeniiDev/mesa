@@ -347,23 +347,26 @@ check_shaders(struct pipe_context *pctx, void *fs[FS_COUNT], void *rs[RS_COUNT])
 {
    static const char *names[] = {"gl_SampleMask", "gl_SampleID",
                                  "gl_SampleMaskIn", "all three"};
+   const bool m6 = agx_chip_is_agx3d(agx_device(pctx->screen)->chip);
    for (unsigned i = 0; i < ARRAY_SIZE(names); ++i) {
       context = names[i];
       pctx->bind_fs_state(pctx, fs[2 * i]);
-      const struct agx_compiled_shader *on = compiled(pctx, rs[RS_MULTISAMPLE]);
+      /* M6 refuses a gl_SampleMask from a shader that runs once per sample. */
+      const struct agx_compiled_shader *on =
+         m6 && 2 * i == FS_ALL ? NULL : compiled(pctx, rs[RS_MULTISAMPLE]);
       const struct agx_compiled_shader *off = compiled(pctx, rs[0]);
       pctx->bind_fs_state(pctx, fs[2 * i + 1]);
       const struct agx_compiled_shader *want = compiled(pctx, rs[0]);
 
       printf("%ux %s: %u bytes, without multisampling %u, expected %u\n",
-             samples, names[i], on->b.info.binary_size, off->b.info.binary_size,
-             want->b.info.binary_size);
-      CHECK(!same_program(on, want));
+             samples, names[i], on ? on->b.info.binary_size : 0,
+             off->b.info.binary_size, want->b.info.binary_size);
+      CHECK(!on || !same_program(on, want));
 
       /* With gl_SampleMaskIn the instructions are the same, but the compiler
        * may order them differently or choose other registers. */
       if (2 * i >= FS_MASK_IN)
-         CHECK(same_size(off, want) && !same_program(off, on));
+         CHECK(same_size(off, want) && (!on || !same_program(off, on)));
       else
          CHECK(same_program(off, want));
    }

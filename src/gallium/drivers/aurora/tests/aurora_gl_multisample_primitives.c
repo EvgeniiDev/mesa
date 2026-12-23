@@ -106,9 +106,12 @@ static const struct {
    {"two color targets", TWO_TARGETS, GL_RGBA8, 0, "second = color.bgra;"},
    {"depth buffer alone", DEPTH, 0, GL_DEPTH_COMPONENT32F, ""},
    {"wide", WIDE, GL_RGBA8, 0, ""},
-   /* The value of a point is that of its center, so take what is the same for
-    * the whole row of points. */
-   {"varying", 0, GL_RGBA8, 0, "color.b = floor((place.y + 1) * 4) / 8;"},
+   /* A point has the value of its center, and a line that of the nearest place
+    * on it. So allow 4.5 and 2 pixels. */
+   {"varying", 0, GL_RGBA8, 0,
+    "vec2 off = abs(place - (gl_FragCoord.xy / 64 - 1));"
+    "if (any(greaterThan(off, vec2(points ? 0.0703 : 0.0313))))"
+    " color = vec4(1, 0, 0, 1);"},
    {"gl_PointCoord", POINTS_ONLY, GL_RGBA8, 0,
     "vec2 want = (gl_FragCoord.xy - (place + 1) * 64) / 7;"
     "if (points && any(greaterThan(abs(vec2(gl_PointCoord.x - 0.5,"
