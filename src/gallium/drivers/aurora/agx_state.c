@@ -15117,6 +15117,47 @@ agx_default_sample_positions(unsigned nr_samples)
    }
 }
 
+/*
+ * The sample positions for a draw with the bound rasterizer. Without
+ * multisampling (GL_MULTISAMPLE is off), a primitive covers a pixel of a
+ * multisampled target as if there were one sample at the center of the pixel,
+ * and all samples get the result. So all of them move there.
+ *
+ * On M6, a kernel without DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS refuses any
+ * but the standard positions. The edges stay multisampled then.
+ */
+static uint32_t
+agx_draw_sample_positions(const struct agx_batch *batch)
+{
+   const struct agx_context *ctx = batch->ctx;
+   const struct agx_device *dev = agx_device(ctx->base.screen);
+   const unsigned nr_samples = batch->tilebuffer_layout.nr_samples;
+   const bool can_move =
+      !agx_chip_is_agx3d(dev->chip) ||
+      (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS);
+
+   if (ctx->rast->base.multisample || !can_move)
+      return agx_default_sample_positions(nr_samples);
+
+   return 0x88888888 & BITFIELD_MASK(8 * nr_samples);
+}
+
+/*
+ * Start a new batch if the current one has a draw with other sample positions.
+ * The new one dirties every stage, so do this before anything that is checked
+ * once per batch.
+ */
+static void
+agx_split_for_sample_positions(struct agx_context *ctx)
+{
+   struct agx_batch *batch = agx_get_batch(ctx);
+
+   if (batch && batch->sample_positions_fixed &&
+       batch->uniforms.ppp_multisamplectl != agx_draw_sample_positions(batch)) {
+      agx_flush_batch_for_reason(ctx, batch, "Sample positions");
+      agx_get_batch(ctx);
+   }
+}
 
 static bool
 agx_batch_is_pure_fast_clear(const struct agx_batch *w)
@@ -16934,7 +16975,6 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
              fragment_pass == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH)) ||
            resident_mrt_preserve || g18_fbfetch_unrolled ||
            per_pixel_translucent) &&
-          ctx->rast->base.multisample &&
            (per_pixel_api_mask || per_pixel_api_shader_mask ||
             unrolled_colour || unrolled_memory ||
            (ctx->sample_mask & BITFIELD_MASK(batch->tilebuffer_layout.nr_samples)) ==
@@ -22983,6 +23023,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * the bound render targets.
     */
    agx_check_zs_merge(ctx);
+
+   /* The blitter covers whole pixels, so any sample positions will do. */
+   const bool needs_positions = !ctx->blitter->running;
+   if (needs_positions)
+      agx_split_for_sample_positions(ctx);
+
    agx_legalize_feedback_loops(ctx);
    agx_legalize_xfb(ctx);
 
@@ -23113,6 +23159,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 #endif
 
    agx_batch_init_state(batch);
+
+   if (needs_positions) {
+      batch->uniforms.ppp_multisamplectl = agx_draw_sample_positions(batch);
+      batch->sample_positions_fixed = true;
+   }
 
    /* Dirty track the reduced prim: lines vs points vs triangles. Happens before
     * agx_update_vs/agx_update_fs, which specialize based on primitive.

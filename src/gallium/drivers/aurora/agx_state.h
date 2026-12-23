@@ -750,6 +750,10 @@ struct agx_batch {
     * to AGX_G17G_RENDER_PRIMS. */
    bool g17g_small_budget;
 
+   /* A draw depends on uniforms.ppp_multisamplectl, which holds for the whole
+    * render. A draw that needs other sample positions starts a new batch. */
+   bool sample_positions_fixed;
+
    struct agx_tilebuffer_layout tilebuffer_layout;
 
    /* PIPE_CLEAR_* bitmask */
