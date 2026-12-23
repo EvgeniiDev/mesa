@@ -42,5 +42,6 @@ jobs:
           docker run --rm --user 0 --entrypoint bash -v "$PWD/mesa:/mesa:ro" -v "$PWD/w:/w" -v "$PWD/out:/out" \
             -v "$PWD/run.sh:/run.sh:ro" "$IMAGE" /run.sh
           ls -la out; sha256sum out/*
+          tar -cf mesa-aurora-packages.tar -C out .
       - uses: actions/upload-artifact@v4
-        with: {name: omarchy-mesa-aurora, path: out/, retention-days: 7, compression-level: 0}
+        with: {name: omarchy-mesa-aurora, path: mesa-aurora-packages.tar, retention-days: 7, compression-level: 0}
