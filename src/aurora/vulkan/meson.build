@@ -1286,7 +1286,8 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
-      '-Wl,--wrap=hk_dispatch_precomp'])
+      '-Wl,--wrap=hk_dispatch_precomp'],
+    install : true)
   hk_late_desc_lazy_mesh_twins_test = executable(
     'hk_late_desc_lazy_mesh_twins_test',
     [files('tests/test-hk-late-desc-lazy-mesh-twins.c'), libagx[1],
@@ -2990,6 +2991,7 @@ if with_tests
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
+    install : true,
   )
 
   hk_vulkan_vertex_ray_query_spv = []
