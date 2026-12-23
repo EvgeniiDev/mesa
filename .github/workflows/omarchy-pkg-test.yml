@@ -1,4 +1,4 @@
-# Test only, never merged: builds omacom/omarchy-pkgs' mesa-aurora recipe from this branch's parent commit.
+# Test only, never merged: builds omacom/omarchy-pkgs' mesa-aurora-fex-guest recipe from Mesa 5c3e8bc2.
 name: omarchy-pkg-test
 on:
   push:
@@ -6,42 +6,47 @@ on:
 permissions:
   contents: read
 jobs:
-  package:
-    runs-on: namespace-profile-linux-arm64-8x16
+  guest:
+    runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
       SOURCE: '5c3e8bc2f18e939d5667db075a4c82310d02615b'
-      IMAGE: ghcr.io/omacom/omarchy-pkg-builder:v1-aarch64-edge-cf2048a99db40656e545d028a9fa71e0163c7cb8d4ea8a9ed12897b4954a59dd
+      IMAGE: ghcr.io/omacom/omarchy-pkg-builder:v1-x86_64-edge-cf2048a99db40656e545d028a9fa71e0163c7cb8d4ea8a9ed12897b4954a59dd
     steps:
       - uses: actions/checkout@v4
         with: {ref: '5c3e8bc2f18e939d5667db075a4c82310d02615b', fetch-depth: 1, persist-credentials: false, path: mesa}
       - uses: actions/checkout@v4
         with: {repository: omacom/omarchy-pkgs, ref: '8f6b9c51f042e97375c05f72d4d85f30e46536e9', fetch-depth: 1, persist-credentials: false, path: recipes}
-      - name: Build the packages and run the recipe's tests
+      - name: Build the package and run the recipe's tests
         run: |
           set -euo pipefail
           df -h . ; nproc
           git -C mesa branch -f src "$SOURCE"
-          mkdir -p w out; cp recipes/pkgbuilds/mesa-aurora/PKGBUILD w/
+          mkdir -p out; cp -r recipes/pkgbuilds/mesa-aurora-fex-guest w
           sed -i -e "s/^_commit=.*/_commit=$SOURCE/" -e 's/^pkgver=.*/pkgver=27.0.0_devel.20261224.244432.5c3e8bc2f18/' -e 's/^pkgrel=.*/pkgrel=0.1/' \
-            -e 's#"$_src::git+$url.git\#commit=$_commit"#"$_src::git+file:///mesa\#commit=$_commit"#' w/PKGBUILD
+            -e 's#git+https://github.com/omacom/mesa.git\#commit=#git+file:///mesa\#commit=#' w/PKGBUILD
           grep -nE '^(_commit|pkgver|pkgrel|source)' w/PKGBUILD
           grep -q 'git+file:///mesa' w/PKGBUILD
           cat > run.sh <<'S'
           set -euo pipefail
           git config --system --add safe.directory '*'
+          grep -q '^\[multilib\]' /etc/pacman.conf || printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
           pacman -Syu --noconfirm
           . /w/PKGBUILD
           pacman -S --noconfirm --needed "${makedepends[@]}"
+          sed -e 's/^CARCH=.*/CARCH="aarch64"/' -e 's/^CHOST=.*/CHOST="aarch64-unknown-linux-gnu"/' \
+            -e '/^OPTIONS=/s/\([( ]\)strip/\1!strip/' /etc/makepkg.conf > /tmp/makepkg-aarch64.conf
+          chmod 644 /tmp/makepkg-aarch64.conf
           id b >/dev/null 2>&1 || useradd -m b
           chown -R b /w
           cd /w
-          su b -c 'export OMARCHY_BUILD_JOBS=$(nproc); makepkg -d --noconfirm --skippgpcheck'
+          su b -c 'export MAKEPKG_CONF=/tmp/makepkg-aarch64.conf OMARCHY_BUILD_JOBS=$(nproc); makepkg -d --noconfirm --skippgpcheck'
           cp /w/*.pkg.tar.* /out/
+          su b -c 'bash /w/test.sh'
           S
           docker run --rm --user 0 --entrypoint bash -v "$PWD/mesa:/mesa:ro" -v "$PWD/w:/w" -v "$PWD/out:/out" \
             -v "$PWD/run.sh:/run.sh:ro" "$IMAGE" /run.sh
           ls -la out; sha256sum out/*
-          tar -cf mesa-aurora-packages.tar -C out .
+          tar -cf mesa-aurora-fex-guest.tar -C out .
       - uses: actions/upload-artifact@v4
-        with: {name: omarchy-mesa-aurora, path: mesa-aurora-packages.tar, retention-days: 7, compression-level: 0}
+        with: {name: omarchy-mesa-aurora-fex-guest, path: mesa-aurora-fex-guest.tar, retention-days: 7, compression-level: 0}
