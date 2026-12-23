@@ -1,0 +1,100 @@
+name: multisampling kit for M6
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/m6kit.yml']
+permissions:
+  contents: read
+env:
+  BEFORE: 86433c525ac09f0e567eb6c40ecc84286d183d0f
+  AFTER: 491b5253ea615f9656064926a58d27ab9b2c22ec
+  H4082: 49cdc2b14b023032d2e794a75dac30a8df7f618d
+  H4083: cecbbe41e98c525b47c9f618626ddd6a9a77ac3c
+  H4093: e051a022de276caf3bc80af0a91ef92c8f0b9b09
+jobs:
+  programs:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.AFTER }}', path: mesa, persist-credentials: false, sparse-checkout: src/gallium/drivers/aurora/tests }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgl-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
+          t=mesa/src/gallium/drivers/aurora/tests; mkdir -p out/src
+          python3 discard.py < $t/aurora_gl_multisample_off.c | python3 m6/patch.py > out/src/multisample-off.c
+          python3 m6/patch.py < $t/aurora_gl_multisample_primitives.c > out/src/multisample-primitives.c
+          for p in multisample-off multisample-primitives; do gcc -O2 -Wall -o out/$p out/src/$p.c -lEGL; done
+          # The whole script with the software renderer: everything must be right
+          cp -r out try; mkdir -p try/{before,after,lib}; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json try/lib/egl.json; echo 2.30 > try/lib/GLIBC; echo x | tee try/before/COMMIT > try/after/COMMIT
+          sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/' m6/run.sh > try/run.sh; chmod +x try/run.sh
+          try/run.sh && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }; ls try/result
+      - uses: actions/upload-artifact@v4
+        with: { name: m6-programs, path: out, retention-days: 7 }
+  driver:
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [before, after]
+    name: driver ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.name == 'before' && env.BEFORE || env.AFTER }}", path: src, persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-overlay-fc44-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: ccache-overlay-fc44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD/src"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD/src"
+          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=2G CCACHE_NAMESPACE=mesa-overlay
+          meson setup build src --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc --buildtype=release \
+            -Db_ndebug=true -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11 >/dev/null
+          t=$SECONDS; meson compile -C build | tail -1; echo "compile: $((SECONDS - t)) s"; ccache -s | head -4
+          DESTDIR="$PWD/stage" meson install -C build --no-rebuild >/dev/null
+          mkdir -p dist/${{ matrix.name }} dist/lib; cp -L stage/usr/lib64/{libEGL_mesa.so.0,libgallium-27.0.0-devel.so,libgbm.so.1} dist/${{ matrix.name }}/
+          git -C src rev-parse HEAD > dist/${{ matrix.name }}/COMMIT
+          LD_LIBRARY_PATH=$PWD/dist/${{ matrix.name }} ldd dist/${{ matrix.name }}/*.so* | awk '$2 == "=>" && $3 ~ /^\/(usr\/)?lib64\// {print $3}' | sort -u | grep -vE '/(ld-linux.*|lib(c|m|dl|rt|pthread|resolv)\.so\..*)$' | xargs -I{} cp -L {} dist/lib/
+          if [ ${{ matrix.name }} = after ]; then
+            meson setup shim src -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+            ninja -C shim src/aurora/drm-shim/libasahi_noop_drm_shim.so | tail -1; mkdir dist/shim; cp shim/src/aurora/drm-shim/libasahi_noop_drm_shim.so dist/shim/
+          fi
+          ls -la dist/*
+      - uses: actions/upload-artifact@v4
+        with: { name: 'm6-driver-${{ matrix.name }}', path: dist/, retention-days: 7 }
+  kit:
+    needs: [programs, driver]
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'm6-*', path: parts }
+      - shell: bash
+        run: |
+          set -euo pipefail
+          k=m6-multisample-kit; mkdir $k; cp -r parts/m6-programs/* parts/m6-driver-before/before parts/m6-driver-after/{after,lib} $k/; cp m6/run.sh m6/README.md $k/
+          echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > $k/lib/egl.json
+          chmod +x $k/run.sh $k/multisample-*; dnf install -y -q binutils libglvnd-egl zstd systemd >/dev/null 2>&1 || true
+          readelf -V $k/*/*.so* $k/multisample-* | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1 | cut -d_ -f2 > $k/lib/GLIBC; cat $k/lib/GLIBC
+          sed -i "s|@H4082@|$H4082|; s|@H4083@|$H4083|; s|@H4093@|$H4093|; s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.md
+          ! grep -n '@[A-Z0-9]*@' $k/README.md
+          echo "=== on a simulated M6: nothing is drawn there, so every case must be wrong, but the draws must go out"
+          cp -r $k try; shim=$PWD/parts/m6-driver-after/shim/libasahi_noop_drm_shim.so
+          sed -i "s|env LD_LIBRARY_PATH|env LD_PRELOAD=$shim ASAHI_SHIM_CHIP=g18g ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 LD_LIBRARY_PATH|" try/run.sh
+          try/run.sh | grep -v '^WRONG' || echo "exit ${PIPESTATUS[0]}"
+          for d in before after; do echo "$d, refused draws: $(awk -v d="### $d," 'index($0, "###") == 1 {on = index($0, d) == 1} on' try/result/log.txt | grep -c 'exceeds the native\|cannot encode' || true)"; done
+          grep -E 'error|refused|encode' try/result/log.txt | cut -c1-160 | sort | uniq -c | sort -rn | head
+          (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
+          tar -I 'zstd -12 -T0' --owner=0 --group=0 --numeric-owner -cf $k.tar.zst $k; ls -la $k $k/lib; du -sh $k; ls -la $k.tar.zst; sha256sum $k.tar.zst; cat $k/README.md
+      - uses: actions/upload-artifact@v4
+        with: { name: m6-multisample-kit, path: m6-multisample-kit.tar.zst, compression-level: 0, retention-days: 90 }
