@@ -38,6 +38,25 @@ agx_ppp_hal300_emit_records(
           program_bytes, AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE);
 }
 
+/* VARYING_COUNTS for 32-bit varyings, as the linker lays it out: perspective
+ * inputs count in byte 0 and flat ones in byte 1, with or without a colour
+ * attachment. Only a single noperspective mode depends on it here: byte 0
+ * beside colour, byte 2 without. */
+static uint32_t
+agx_ppp_hal300_counts_32(const struct agx_ppp_hal300_graphics_fields *fields)
+{
+   if (fields->general_varyings)
+      return fields->varying_counts_32;
+
+   const unsigned shift =
+      fields->interpolation == AGX_PPP_HAL300_FLAT ? 8
+      : fields->interpolation == AGX_PPP_HAL300_LINEAR &&
+            fields->no_color_attachment
+         ? 16
+         : 0;
+   return fields->fragment_varying_components << shift;
+}
+
 /* The j873 G18G packer, unchanged; chip is AGX_CHIP_G18G. */
 static bool
 agx_ppp_hal300_graphics_core_pack_g18g(
@@ -209,13 +228,7 @@ agx_ppp_hal300_graphics_core_pack_g18g(
    /* General varyings: R1 is the linker's VARYING_COUNTS pair, R4 word 1
     * its OUTPUT_SELECT and word 4 the vertex output total (Apple builds both
     * from the same per-class counts). */
-   const uint32_t counts_32 =
-      fields->general_varyings
-         ? fields->varying_counts_32
-         : fields->fragment_varying_components <<
-              (fields->no_color_attachment
-                  ? 16
-                  : fields->interpolation == AGX_PPP_HAL300_FLAT ? 8 : 0);
+   const uint32_t counts_32 = agx_ppp_hal300_counts_32(fields);
    const uint32_t output_select =
       fields->general_varyings
          ? fields->output_select
@@ -433,13 +446,7 @@ agx_ppp_hal300_graphics_core_pack(
           chip, fields->fragment_program, program_template, &program))
       return false;
 
-   const uint32_t counts_32 =
-      fields->general_varyings
-         ? fields->varying_counts_32
-         : fields->fragment_varying_components <<
-              (fields->no_color_attachment
-                  ? 16
-                  : fields->interpolation == AGX_PPP_HAL300_FLAT ? 8 : 0);
+   const uint32_t counts_32 = agx_ppp_hal300_counts_32(fields);
    const uint32_t output_select =
       fields->general_varyings
          ? fields->output_select
