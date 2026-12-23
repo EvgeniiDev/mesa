@@ -3763,6 +3763,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    perf_debug(cmd, "Pipeline barrier");
 
+   /* In a render pass, only the barrier that stands for vkCmdWaitEvents() can
+    * name the host (vk_common_CmdWaitEvents()). What is recorded for it below
+    * returns before the host flush at the end. */
+   if (cmd->sync.in_pass && hk_cdm_host_flush_needed(dev))
+      hk_sync_defer_host_flush(cmd, pDependencyInfo);
+
    if (unlikely(cmd->state.pending_msaa_resolve.cs) && !cmd->sync.in_pass &&
        hk_resolve_fold_barrier_orders_fs(pDependencyInfo))
       cmd->state.pending_msaa_resolve.fs_barrier_seen = true;

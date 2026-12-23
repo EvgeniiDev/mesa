@@ -538,6 +538,11 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       hk_sync_dependency_kinds(&pDependencyInfos[i], hk_sync_image_class(cmd),
                                &src_kinds, &dst_kinds);
 
+      /* With VK_DEPENDENCY_ASYMMETRIC_EVENT_BIT_KHR, only the wait names the
+       * host. */
+      if (hk_cdm_host_flush_needed(dev))
+         hk_sync_defer_host_flush(cmd, &pDependencyInfos[i]);
+
       /* Vulkan 1.3, 7.5: the first synchronization scope of vkCmdWaitEvents2
        * is the union of the set operations' scopes, which are earlier in
        * submission order; the second scope is every later command in the
