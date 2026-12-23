@@ -10,6 +10,7 @@
  * one again. The vertices are placed so that they are at the same pixels each
  * time, so the target has to show one primitive. Every pixel is checked against
  * the primitive: whether it is drawn, and the interpolated position and depth.
+ * Some triangles have corners with different w, also behind the viewer.
  *
  * Exit status: 0 pass, 1 fail, 2 error.
  */
@@ -46,6 +47,7 @@ enum stage {
    VERT_INDEX,
    VERT_CLIP,
    VERT_XFB,
+   VERT_XFB_EMPTY,
    TESC,
    TESE,
    GEOM,
@@ -66,6 +68,7 @@ static const struct {
    S(VERT_INDEX, VERTEX_BIT, viewport_range_vert_index),
    S(VERT_CLIP, VERTEX_BIT, viewport_range_vert_clip),
    S(VERT_XFB, VERTEX_BIT, viewport_range_vert_xfb),
+   S(VERT_XFB_EMPTY, VERTEX_BIT, viewport_range_vert_xfb_empty),
    S(TESC, TESSELLATION_CONTROL_BIT, viewport_range_tesc),
    S(TESE, TESSELLATION_EVALUATION_BIT, viewport_range_tese),
    S(GEOM, GEOMETRY_BIT, viewport_range_geom),
@@ -103,6 +106,8 @@ static const struct mode {
     TRIANGLES, false, true, 1},
    {"clip distance", 1 << VERT_CLIP, NEED_CLIP, TRIANGLES, false, false, 1},
    {"transform feedback", 1 << VERT_XFB, NEED_XFB, TRIANGLES, false, false, 1},
+   {"feedback buffer without an output", 1 << VERT_XFB_EMPTY, NEED_XFB,
+    TRIANGLES, false, false, 1},
    {"conservative rasterization", 1 << VERT, NEED_CONSERVATIVE, TRIANGLES,
     false, false, 1},
    {"tessellation", 1 << VERT | 1 << TESC | 1 << TESE, NEED_TESSELLATION,
@@ -371,7 +376,8 @@ render(const struct mode *mode, const VkPipeline pipelines[2], VkViewport vp,
    };
    vkCmdBeginRendering(cmd, &rendering);
 
-   const bool mesh = mode->need & NEED_MESH, xfb = mode->need & NEED_XFB;
+   const bool mesh = mode->need & NEED_MESH;
+   const bool xfb = mode->stages & (1 << VERT_XFB);
    for (unsigned band = 0; band < 3; ++band) {
       const VkViewport v = band == 1 ? vp : ordinary;
       VkViewport viewports[3];
@@ -400,7 +406,7 @@ render(const struct mode *mode, const VkPipeline pipelines[2], VkViewport vp,
          bind_xfb(cmd, 0, 1, &captured, &offset, &size);
          begin_xfb(cmd, 0, 0, NULL, NULL);
       }
-      /* More than two triangles, so that no driver takes a shortcut for them. */
+      /* More than two triangles, so that no driver takes a shortcut. */
       if (mesh)
          draw_mesh(cmd, 1, 1, 1);
       else if (mode->topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST)
@@ -447,6 +453,7 @@ render(const struct mode *mode, const VkPipeline pipelines[2], VkViewport vp,
 
 struct result {
    unsigned missing, extra, moved, depth, captured;
+   unsigned ordinary; /* of these pixels, in the ordinary viewports */
    double worst;
 };
 
@@ -457,15 +464,39 @@ cross(const double a[3], const double b[3], double x, double y)
           hypot(b[0] - a[0], b[1] - a[1]);
 }
 
+/* The weight of each corner at a point, in clip space, where a corner can also
+ * be behind the viewer. All have the sign of the return value if the point is
+ * inside of the triangle and in front of the viewer. distance: how far that
+ * point is inside of the opposite edge, in pixels. */
+static double
+weights(const double c[3][3], double x, double y, double weight[3],
+        double distance[3])
+{
+   double line[3][3], sum = 0;
+   for (unsigned i = 0; i < 3; ++i) {
+      const double *a = c[(i + 1) % 3], *b = c[(i + 2) % 3];
+      const double ww = a[2] * b[2];
+      line[i][0] = ww * (a[1] - b[1]);
+      line[i][1] = ww * (b[0] - a[0]);
+      line[i][2] = ww * (a[0] * b[1] - a[1] * b[0]);
+   }
+   const double turn = c[0][2] * (line[0][0] * c[0][0] + line[0][1] * c[0][1] +
+                                  line[0][2]) < 0 ? -1 : 1;
+   for (unsigned i = 0; i < 3; ++i) {
+      weight[i] = line[i][0] * x + line[i][1] * y + line[i][2];
+      distance[i] = turn * weight[i] / hypot(line[i][0], line[i][1]);
+      sum += weight[i];
+   }
+   return sum;
+}
+
 /* How far a point is inside of the triangle, in pixels. */
 static double
 inside_triangle(const double c[3][3], double x, double y)
 {
-   const double turn = cross(c[0], c[1], c[2][0], c[2][1]) < 0 ? -1 : 1;
-   double d = INFINITY;
-   for (unsigned i = 0; i < 3; ++i)
-      d = fmin(d, turn * cross(c[i], c[(i + 1) % 3], x, y));
-   return d;
+   double weight[3], distance[3];
+   weights(c, x, y, weight, distance);
+   return fmin(distance[0], fmin(distance[1], distance[2]));
 }
 
 /* How far a point is from the line through a and b, along the shorter direction
@@ -478,42 +509,32 @@ from_line(const double a[3], const double b[3], double x, double y)
    return fabs(cross(a, b, x, y)) / major;
 }
 
-/* The place of the corners, interpolated with perspective. That is not the place
- * of the pixel if the corners differ in w. weight: of each corner without
- * perspective, up to a common factor. */
-static void
-interpolate(const double c[3][3], const double weight[3], double at[2])
-{
-   double sum = 0;
-   at[0] = at[1] = 0;
-   for (unsigned i = 0; i < 3; ++i) {
-      const double f = weight[i] / c[i][2];
-      at[0] += f * c[i][0];
-      at[1] += f * c[i][1];
-      sum += f;
-   }
-   at[0] /= sum;
-   at[1] /= sum;
-}
-
-/* line: 0 to 2 for the one that starts at this corner, or -1 for the triangle. */
+/* The place of the corners, interpolated with perspective. That is not the
+ * place of the pixel if the corners differ in w. line: 0 to 2 for the one that
+ * starts at this corner, or -1 for the triangle. */
 static void
 expected(const double c[3][3], int line, double x, double y, double at[2])
 {
-   double weight[3] = {0};
-   for (unsigned i = 0; i < 3; ++i) {
-      const double *a = c[(i + 1) % 3], *b = c[(i + 2) % 3];
-      weight[i] = (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
-   }
-   if (line >= 0) {
+   double weight[3] = {0}, distance[3];
+   double sum;
+   if (line < 0) {
+      sum = weights(c, x, y, weight, distance);
+   } else {
       const unsigned next = (line + 1) % 3;
       const double *a = c[line], *b = c[next];
       const double dx = b[0] - a[0], dy = b[1] - a[1];
-      memset(weight, 0, sizeof(weight));
-      weight[next] = ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy);
-      weight[line] = 1 - weight[next];
+      const double t =
+         ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy);
+      weight[line] = (1 - t) / a[2];
+      weight[next] = t / b[2];
+      sum = weight[line] + weight[next];
    }
-   interpolate(c, weight, at);
+
+   for (unsigned j = 0; j < 2; ++j) {
+      at[j] = 0;
+      for (unsigned i = 0; i < 3; ++i)
+         at[j] += weight[i] * c[i][j] / sum;
+   }
 }
 
 /* How many pixels away from here the interpolated position belongs. */
@@ -584,20 +605,22 @@ check(const struct mode *mode, VkViewport vp, const double corner[3][3])
 
       if (fabs(inside) < slack)
          continue;
-      if (inside < 0) {
-         r.extra += drawn;
+      const bool ordinary_band = i / SIZE / BAND != 1;
+      if (inside < 0 || !drawn) {
+         r.extra += inside < 0 && drawn;
+         r.missing += inside > 0;
+         r.ordinary += ordinary_band && (inside > 0 || drawn);
          continue;
       }
-      if (!drawn) {
-         ++r.missing;
-         continue;
-      }
-      r.moved += !(off <= tolerance);
+      const bool moved_here = !(off <= tolerance);
+      const bool depth_here = !(fabs(p[2] - (0.5 + depth_x * 1e-6)) <= 2e-6);
+      r.moved += moved_here;
+      r.depth += depth_here;
+      r.ordinary += ordinary_band && (moved_here || depth_here);
       r.worst = fmax(r.worst, off);
-      r.depth += !(fabs(p[2] - (0.5 + depth_x * 1e-6)) <= 2e-6);
    }
 
-   if (mode->need & NEED_XFB) {
+   if (mode->stages & (1 << VERT_XFB)) {
       for (unsigned i = 0; i < 27; ++i) {
          const VkViewport v = i / 9 == 1 ? vp : ordinary;
          const double *c = corner[i % 3];
@@ -651,6 +674,20 @@ shape(const struct mode *mode, VkViewport vp, unsigned index,
       corner[i][0] = (float)at[0];
       corner[i][1] = (float)at[1];
       corner[i][2] = index & 1 ? (float)random_in(1, 4) : 1.0;
+   }
+
+   /* The first corner behind the viewer. The triangle then starts at the edge
+    * between the others and goes on away from this corner without an end, so
+    * both ends of the edge through the target are on the same side of it. */
+   if (index % 4 == 3 && mode->topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
+       mode->topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST) {
+      const double near = random_in(0.2, 0.5) * reach;
+      const double far = near * random_in(1.5, 2.0);
+      corner[0][0] = (float)(x + cos(angle) * far);
+      corner[0][1] = (float)(y + sin(angle) * far);
+      corner[0][2] = -corner[0][2];
+      corner[1][0] = (float)(x + cos(angle) * near);
+      corner[1][1] = (float)(y + sin(angle) * near);
    }
 }
 
@@ -820,9 +857,10 @@ init(void)
          .codeSize = stages[s].size,
          .pCode = stages[s].code,
       };
-      if (!(have & NEED_MESH) && stages[s].stage == VK_SHADER_STAGE_MESH_BIT_EXT)
+      if (!(have & NEED_MESH) &&
+          stages[s].stage == VK_SHADER_STAGE_MESH_BIT_EXT)
          continue;
-      if (!(have & NEED_XFB) && s == VERT_XFB)
+      if (!(have & NEED_XFB) && (s == VERT_XFB || s == VERT_XFB_EMPTY))
          continue;
       VK(vkCreateShaderModule(dev, &info, NULL, &modules[s]));
    }
@@ -889,14 +927,16 @@ main(void)
             sum.moved += r.moved;
             sum.depth += r.depth;
             sum.captured += r.captured;
+            sum.ordinary += r.ordinary;
             worst = fmax(worst, r.worst);
          }
          if (viewport_wrong)
             printf("%s, %s: %u of %u wrong: %u pixels missing, %u too many, %u "
-                   "with a wrong position, %u with a wrong depth, %u captured "
-                   "vertices\n",
+                   "with a wrong position, %u with a wrong depth (%u of all "
+                   "these in the ordinary viewports), %u captured vertices\n",
                    mode->name, viewports[v].name, viewport_wrong, SHAPES,
-                   sum.missing, sum.extra, sum.moved, sum.depth, sum.captured);
+                   sum.missing, sum.extra, sum.moved, sum.depth, sum.ordinary,
+                   sum.captured);
          mode_wrong += viewport_wrong;
          for (unsigned i = 0; i < 2; ++i)
             vkDestroyPipeline(dev, pipelines[i], NULL);

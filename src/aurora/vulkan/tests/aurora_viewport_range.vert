@@ -22,6 +22,15 @@ layout(xfb_buffer = 0, xfb_stride = 16) out gl_PerVertex
 };
 #endif
 
+#ifdef XFB_EMPTY
+/* A feedback buffer, but nothing goes there. */
+layout(xfb_buffer = 0, xfb_stride = 16) out gl_PerVertex
+{
+   vec4 gl_Position;
+   float gl_PointSize;
+};
+#endif
+
 void
 main()
 {
