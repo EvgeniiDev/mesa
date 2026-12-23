@@ -25,6 +25,10 @@ jobs:
           mkdir -p out; cp -r recipes/pkgbuilds/mesa-aurora-fex-guest w
           sed -i -e "s/^_commit=.*/_commit=$SOURCE/" -e 's/^pkgver=.*/pkgver=27.0.0_devel.20261224.244432.5c3e8bc2f18/' -e 's/^pkgrel=.*/pkgrel=0.1/' \
             -e 's#git+https://github.com/omacom/mesa.git\#commit=#git+file:///mesa\#commit=#' w/PKGBUILD
+          sed -i 's/libdisplay-info\.so\.3/libdisplay-info.so.4/g' w/PKGBUILD w/check-fex-guest-payload.py w/tests/test_fex_guest_payload.py w/README.md
+          sum=$(sha256sum w/check-fex-guest-payload.py | cut -d' ' -f1)
+          sed -i "s/5896fb2f5769d1b5691334e5ebfc96df04339c76b5940d15b002d5cd060e7e69/$sum/" w/PKGBUILD
+          grep -q "$sum" w/PKGBUILD
           grep -nE '^(_commit|pkgver|pkgrel|source)' w/PKGBUILD
           grep -q 'git+file:///mesa' w/PKGBUILD
           cat > run.sh <<'S'
