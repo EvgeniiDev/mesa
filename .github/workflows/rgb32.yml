@@ -29,7 +29,7 @@ jobs:
           t=$(ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)agx_tests$'); g=$(ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '(^|/)agx3_graphics_compile_test$'); echo "$t $g"
           ninja -C build $t $g 2>&1 | grep -E "warning|error|FAILED" | head -20 || true
           echo "=== whole change"; build/$t --gtest_filter='*TexelBuffer*' 2>&1 | tail -20; build/$g > /dev/null 2>&1 && echo "graphics compile test OK" || echo "graphics compile test FAILS"
-          echo "=== all compiler tests"; build/$t --gtest_brief=1 2>&1 | tail -6 || true
+          echo "=== all compiler tests"; build/$t --gtest_brief=1 2>&1 | grep -E "SKIPPED|FAILED|PASSED|ran\." | sort -u
           echo "=== without the change"; f=src/aurora/compiler/agx_nir_lower_texture.c; cp $f keep.c; sed -i 's/   } else if (options \&\& options->gen10) {$/   } else if (false) {/' $f; git diff -U0 -- $f | tail -3
           ninja -C build $t 2>&1 | grep -E "warning|error|FAILED" | head || true
-          build/$t --gtest_filter='*TexelBuffer*' > out.txt 2>&1 || true; grep -E "^\[ +(OK|FAILED|PASSED)|Which|Expected|  [0-9a-z_.]+: |address=" out.txt | head -30; grep -E "^\[ +(OK|FAILED|PASSED)" out.txt | tail -8
+          build/$t --gtest_filter='*TexelBuffer*' > out.txt 2>&1 || true; grep -E "^\[ +(OK|FAILED|PASSED)|Which|Expected|  [0-9a-z_.]+: |address=" out.txt | head -12 || true; grep -E "^\[ +(OK|FAILED|PASSED)" out.txt | tail -8
