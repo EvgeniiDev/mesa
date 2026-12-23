@@ -10,7 +10,9 @@
  * single pixels. So a pixel is right if the other picture has one there or next
  * to it.
  *
- * With the name of a case, it draws only that one. "list" prints the names.
+ * With the name of a case, it draws only that one. "list" prints the names. If
+ * a directory comes after the name, it saves the pictures there if they are
+ * wrong.
  *
  * Exit status: 0 pass, 1 fail, 2 error, 77 skipped (no OpenGL 3.2 with
  * compatibility).
@@ -345,8 +347,32 @@ compare(picture a, picture b, unsigned *count)
    return alone;
 }
 
+static void
+save(const char *directory, unsigned samples, const char *name,
+     const char *which, picture pixels)
+{
+   char path[4096], file[64];
+   snprintf(file, sizeof(file), "%ux-%s-%s", samples, name, which);
+   for (char *c = file; *c; ++c) {
+      if (*c == ' ' || *c == ',')
+         *c = '_';
+   }
+   snprintf(path, sizeof(path), "%s/%s.ppm", directory, file);
+   FILE *f = fopen(path, "wb");
+   if (!f) {
+      perror(path);
+      return;
+   }
+   fprintf(f, "P6 %u %u 255\n", SIZE, SIZE);
+   for (int y = SIZE - 1; y >= 0; --y) {
+      for (unsigned x = 0; x < SIZE; ++x)
+         fwrite(pixels[y][x], 1, 3, f);
+   }
+   fclose(f);
+}
+
 static bool
-test(unsigned i, unsigned samples)
+test(unsigned i, unsigned samples, const char *directory)
 {
    static picture want, got;
    draw(i, samples, true, want);
@@ -363,6 +389,10 @@ test(unsigned i, unsigned samples)
           ok ? "PASS" : "FAIL", samples, cases[i].name, drawn, expected,
           missing, extra);
    fflush(stdout);
+   if (!ok && directory) {
+      save(directory, samples, cases[i].name, "expected", want);
+      save(directory, samples, cases[i].name, "drawn", got);
+   }
    return ok;
 }
 
@@ -415,7 +445,7 @@ main(int argc, char **argv)
       for (unsigned i = 0; i < num_cases; ++i) {
          if (only && strcmp(only, cases[i].name))
             continue;
-         failed += !test(i, samples);
+         failed += !test(i, samples, argc > 2 ? argv[2] : NULL);
          ++count;
       }
    }
