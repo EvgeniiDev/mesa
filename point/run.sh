@@ -1,7 +1,7 @@
 #!/bin/bash
 # Are points right that read gl_PointCoord?
 #   ./run.sh          mesa#4108 and #4120. About a minute.
-#   ./run.sh risk     Point sprites and mesa#4121. Needs its own yes on M5 and M6: a GPU fault is possible (README.txt). A few seconds.
+#   ./run.sh risk     Point sprites and mesa#4116. Needs its own yes on M5: a GPU fault is possible (README.txt). A few seconds.
 # Brings its own Mesa in three builds: before, after, origin. Installs nothing. No root, window or sound.
 # Stops by itself at the first GPU event in the kernel log and at the first program that hangs. Writes only out-point/.
 # Exit: 0 right   1 a picture is wrong   2 STOPPED (please don't repeat it)   4 couldn't start
@@ -74,7 +74,7 @@ if [[ $mode = normal ]]; then
 else
    # New on M5: a point coordinate with 3 or 4 components
    group after "OpenGL sprites, lower left origin" gl "${lowernew[@]}"
-   # New on M5 and M6: the object type 2. Only the driver "origin" can write it there.
+   # New on M5: the object type 2. Only the driver "origin" writes it there.
    group origin "OpenGL, default origin" gl "${upper[@]}"; group origin "OpenGL sprites, default origin" gl "${uppernew[@]}"
 fi
 sleep 2; e=$(events | head -3); [[ -z $e ]] || { say "STOPPED: a GPU event in the kernel log after the last case. Please don't repeat it."; say "$e"; exit 2; }
@@ -82,7 +82,7 @@ rm -f "$o/case.txt"
 wrong() { say "END: a picture of \"$1\" is $2"; exit 1; }
 if [[ $mode = normal ]]; then
    row Vulkan 8 before after; row "OpenGL, lower left origin" 8 before after; row "OpenGL, default origin" 8 before after
-   say "LEFT OUT: point sprites and mesa#4121. They need their own yes on M5 and M6 (README.txt)"
+   say "LEFT OUT: point sprites and mesa#4116. They need their own yes on M5 (README.txt)"
    ! grep -q '^after|.*|wrong$' "$o/cases.txt" || wrong after WRONG
    ! grep -q '^after|.*lower left.*|upside down$' "$o/cases.txt" || wrong after "upside down"
    if grep -q '^after|.*|upside down$' "$o/cases.txt"; then

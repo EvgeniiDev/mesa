@@ -8,7 +8,7 @@ permissions:
 env:
   BEFORE: f84f03801db342d39e6f7297b4ccba018be15cd4
   AFTER: d26292c70df5b72b329ffd9f4015a4492fbd6fee
-  ORIGIN: c18d59068aad4a37cff600166bbce780157ac467
+  ORIGIN: 51b5c948664f20ef4f08de796a6b00cedcdedb6b
 jobs:
   driver:
     strategy:
@@ -81,11 +81,11 @@ jobs:
           echo "a plain run: $(log soft normal | grep -c '^###') cases"; if log soft normal | grep -E '^### origin|^###.*GL_COORD_REPLACE'; then echo "a plain run draws what it must leave out"; exit 1; else echo "it leaves out the third driver and the sprites"; fi
           shim=$PWD/../parts/point-driver-after/shim/libasahi_noop_drm_shim.so
           sim() {   # chip, mode
-            local n=$1${2:+-$2} d; cp -r $k $n; sed -i "s|env LD_LIBRARY_PATH|env LD_PRELOAD=$shim ASAHI_SHIM_CHIP=$1 ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 LD_LIBRARY_PATH|" $n/run.sh
+            local n=$1${2:+-$2} d; cp -r $k $n; sed -i "s|env LD_LIBRARY_PATH|env LD_PRELOAD=$shim ASAHI_SHIM_CHIP=$1 ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 LD_LIBRARY_PATH|; s/^   env LD_PRELOAD.*2>&1$/& | grep -v '^shim:'; return \${PIPESTATUS[0]}/" $n/run.sh; grep -c "grep -v '^shim:'; return" $n/run.sh
             { echo "=== simulated $n: no picture, but the draws of the fixed drivers must go out"; $n/run.sh ${2:-} | grep 'POINT' | grep -v WRONG: | head -4 || true
               for d in before after origin; do echo "$d: $(cat $n/out-point/*/*/log.txt | grep -c "^### $d,") cases, refused $(cat $n/out-point/*/*/log.txt | awk -v d="### $d," 'index($0, "###") == 1 {on = index($0, d) == 1; h = $0} on && /exceeds the native|refused|FEATURE_NOT_PRESENT/ {if (h != p) n++; p = h} END {print n + 0}')"; done; } > $n.txt 2>&1
           }
-          for g in g15s g17p g17s g18g; do sim $g & sim $g risk & done; wait; cat g*.txt
+          for g in g15s g16g g17p g17s g18g; do sim $g & sim $g risk & done; wait; cat g*.txt
           cd ..; ls -la $k.tar.zst; sha256sum $k.tar.zst; cat kit/$k/README.txt; ls kit/$k kit/$k/lib
       - uses: actions/upload-artifact@v4
         with: { name: pointcoord-kit, path: pointcoord.tar.zst, compression-level: 0, retention-days: 90 }

@@ -1,22 +1,23 @@
 Points that read gl_PointCoord. For M5, and also for M3, M4, A18 Pro and M6.
 
   ./run.sh        About a minute. Shaders that read gl_PointCoord: the fixes of mesa#4108 and mesa#4120.
-  ./run.sh risk   A few seconds. ON M5 AND M6 ONLY WITH ITS OWN YES, as the last thing of the visit.
+  ./run.sh risk   A few seconds. ON M5 ONLY WITH ITS OWN YES, as the last thing of the visit.
 
 Each case draws three points of 16 x 16 pixels into an offscreen image and checks every pixel.
 
 THE RISK: a GPU fault or a hang is possible with "./run.sh risk". It draws two things that no M5 has seen, in this order:
   1. Point sprites with GL_COORD_REPLACE (mesa#4120). gl_TexCoord then takes up to 4 components from the point coordinate.
      Until now M5 got at most 2.
-  2. The object type 2 in the draw record (mesa#4121). M1 to M4 know that value. No M5 or M6 has ever seen it.
+  2. The object type 2 in the draw record (mesa#4116). M1 to M4 know that value, and an M6 has drawn with it. No M5 has.
+     aurora-wip writes it since December 23, 20:27 UTC, for the points of every OpenGL program that draws into an image.
 A plain ./run.sh draws neither. It never loads the driver of the second one, and says at the end that both were left out.
 
 before/  Mesa aurora-wip @BEFORE@
 after/   the same with two fixes, @AFTER@:
          mesa#4108  shaders that read only gl_PointCoord.y (OpenGL and Vulkan, all chips)
          mesa#4120  OpenGL on M5 drops points that read gl_PointCoord and another input, and point sprites
-origin/  the same with a third fix, @ORIGIN@:
-         mesa#4121  OpenGL on M5 and M6: gl_PointCoord.y is upside down in offscreen images
+origin/  a newer aurora-wip with the same two fixes, @ORIGIN@. New in it:
+         mesa#4116  OpenGL on M5 and M6: gl_PointCoord.y is upside down in offscreen images
 lib/     the libraries that Mesa needs, from Fedora 44 (glibc @GLIBC@ or newer)
 gl, vk   the test programs. Sources: src/
 
