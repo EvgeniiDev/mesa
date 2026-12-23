@@ -36,7 +36,6 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
-#include "compiler/nir/nir_xfb_info.h"
 #include "util/blob.h"
 #include "util/disk_cache.h"
 #include "vk_graphics_state.h"
@@ -503,27 +502,9 @@ check_viewport(struct fixture *f, bool deserialized)
    twin = hk_viewport_twin(f->dev, object);
    CHECK(twin && !twin->viewport_source && twin->sw_vs_source);
 
-   /* A feedback buffer that nothing is captured to: the hardware draws with the
-    * shader itself, and not with a geometry shader. */
-   nir_shader *nir = build_sampling_vs(0.0625f);
-   nir->xfb_info = rzalloc_size(nir, nir_xfb_info_size(0));
-   nir->xfb_info->buffers_written = 1;
-   nir->xfb_info->streams_written = 1;
-   nir->xfb_info->buffers[0].stride = 16;
-   struct hk_api_shader *no_output =
-      compile_vs_nir(f, &state, nir, VK_SHADER_STAGE_FRAGMENT_BIT);
-   if (deserialized) {
-      struct hk_api_shader *copy = round_trip(f, no_output);
-      destroy(f, no_output);
-      no_output = copy;
-   }
-   CHECK(no_output->viewport_source);
-   twin = hk_viewport_twin(f->dev, no_output);
-   CHECK(twin && twin->viewport_remap);
-
    /* A shader that cannot move its positions says so, and then its draws keep
     * the viewports of the application (hk_flush_viewport_twin()). */
-   nir = build_sampling_vs(0.0625f);
+   nir_shader *nir = build_sampling_vs(0.0625f);
    nir->info.internal = true;
    struct hk_api_shader *fixed =
       compile_vs_nir(f, &state, nir, VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -531,7 +512,6 @@ check_viewport(struct fixture *f, bool deserialized)
    CHECK(!hk_can_remap_viewport(NULL));
 
    destroy(f, fixed);
-   destroy(f, no_output);
    destroy(f, object);
    destroy(f, dynamic);
    destroy(f, moves);

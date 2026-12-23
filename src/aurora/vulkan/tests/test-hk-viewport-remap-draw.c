@@ -372,7 +372,8 @@ main(void)
    };
    VK(vk.AllocateCommandBuffers(dev, &cmd_info, &cmd));
 
-   /* The second one differs only in its feedback buffer, to be a new shader. */
+   /* The second one differs only in its feedback buffer, to be a new shader.
+    * Nothing is captured there, so it must be able to move its positions too. */
    VkPipeline pipelines[] = {
       create_pipeline(viewport_range_vert, sizeof(viewport_range_vert)),
       create_pipeline(viewport_range_vert_xfb_empty,
