@@ -109,6 +109,38 @@ TEST(ShaderProfile, MaterialReadSpacing)
    }
 }
 
+TEST(ShaderProfile, G18GSpacesMaterialReads)
+{
+   for (bool light : {false, true}) {
+      SCOPED_TRACE(light);
+      G18GProgram p(light ? MESA_SHADER_COMPUTE : MESA_SHADER_FRAGMENT,
+                    light ? light_module : opaque_module);
+      agx_builder *b = p.b;
+      agx_index x = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index index = agx_iadd(b, x, agx_immediate(9), 0);
+      agx_index sum = x;
+      for (unsigned i = 0; i < 12; ++i)
+         sum = agx_iadd(b, sum, agx_immediate(i + 1), 0);
+      agx_instr *load = agx_device_load_to(
+         b, agx_temp(p.ctx, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64), index,
+         AGX_FORMAT_I32, 1, 2, false);
+      agx_export(b, agx_iadd(b, sum, load->dest[0], 0), 8);
+      agx_stop(b);
+
+      agx3_space_reads_before_ra(p.ctx);
+      unsigned before = 0;
+      agx_foreach_instr_global(p.ctx, I) {
+         if (I == load)
+            break;
+         before += I->op == AGX_OPCODE_IADD;
+      }
+      EXPECT_EQ(before, 13u - (light ? 6u : 9u));
+
+      ASSERT_NO_FATAL_FAILURE(p.allocate());
+      p.encode();
+   }
+}
+
 TEST(ShaderProfile, LightingRequiresPrivateElectionAndIdleAccumulator)
 {
    enum variant { valid, const_lod, shared_ballot, shared_index, changed_skip };

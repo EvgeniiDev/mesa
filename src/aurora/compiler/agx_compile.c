@@ -19938,7 +19938,7 @@ agx3_space_reads_before_ra(agx_context *ctx)
    const bool light = ctx->stage == MESA_SHADER_COMPUTE &&
                       profile->kind == AGX_PROFILE_LIGHT;
 
-   if ((opaque || light) && !agx_is_g18g(&ctx->key->dev))
+   if (opaque || light)
       AGX_PASS(ctx, agx3_space_material_reads, opaque ? 9 : 6);
 
    if (opaque && !agx_is_g18g(&ctx->key->dev))
