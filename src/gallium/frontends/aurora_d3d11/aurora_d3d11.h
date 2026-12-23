@@ -637,6 +637,9 @@ struct aurora_device {
    bool is_dwm;
    UINT64 last_qpc_timestamp;
    bool predication_active;
+   /* Immediate-context draw/dispatch counter for periodic amortized processing
+    * in offscreen loops that rarely call Flush() or Present(). */
+   uint32_t amortized_ops;
 
    /* Deferred unbound RTV/DSV clears folded into the next matching FB bind. */
    struct aurora_pending_clear pending_clears[AURORA_MAX_PENDING_CLEARS];
@@ -678,6 +681,14 @@ void aurora_set_error_at(struct aurora_device *dev, HRESULT hr,
                          const char *func, int line);
 #define aurora_set_error(dev, hr) aurora_set_error_at((dev), (hr), __func__, __LINE__)
 void aurora_flush_and_wait(struct aurora_device *dev);
+/* Must ONLY be called on immediate-context DDI entrypoints with NO locks held. */
+void aurora_perform_amortized_processing(struct aurora_device *dev);
+static inline void
+aurora_maybe_amortized_processing(struct aurora_device *dev)
+{
+   if (dev && (++dev->amortized_ops & 0xFFu) == 0u)
+      aurora_perform_amortized_processing(dev);
+}
 void aurora_ensure_present_context(struct aurora_device *dev);
 void aurora_video_preopen_avd(void);
 HRESULT APIENTRY aurora_RetrieveSubObject(

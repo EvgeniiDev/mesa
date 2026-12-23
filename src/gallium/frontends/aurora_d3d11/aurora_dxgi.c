@@ -199,6 +199,7 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
       LeaveCriticalSection(&dev->km_ctx_lock);
 
    InterlockedDecrement(&dev->present_in_flight);
+   aurora_perform_amortized_processing(dev);
    LONG n = InterlockedIncrement(&log_count);
    if (FAILED(hr)) {
       aurora_log_err("present(%s) #%ld alloc=%u dst=%u flags=0x%x %ux%u direct=%u hr=0x%08lx", tag,
@@ -499,6 +500,8 @@ dxgi_blt_common(DXGI_DDI_HDEVICE hDevice, DXGI_DDI_HRESOURCE hDst,
    if (flags.Present)
       aurora_flush_locked(dev, NULL);
    aurora_unlock(dev);
+   if (flags.Present)
+      aurora_perform_amortized_processing(dev);
    return S_OK;
 }
 
@@ -751,6 +754,7 @@ submit_mpo(struct aurora_device *dev, struct aurora_resource *res,
       LeaveCriticalSection(&dev->km_ctx_lock);
 
    InterlockedDecrement(&dev->present_in_flight);
+   aurora_perform_amortized_processing(dev);
    LONG n = InterlockedIncrement(&mpo_log_count);
    if (n <= 8 || FAILED(hr)) {
       aurora_log("present(MPO) #%ld enabled=%u alloc=%u %ux%u direct=%u hr=0x%08lx",
