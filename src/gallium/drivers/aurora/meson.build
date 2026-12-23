@@ -1328,8 +1328,6 @@ if with_tests and with_tools.contains('drm-shim')
   asahi_multisample_off_test = executable(
     'asahi-multisample-off',
     files('tests/test-agx-multisample-off.c'),
-    link_args : ['-Wl,--wrap=agx_hal200_draw_state_pack_bind_group',
-                 '-Wl,--wrap=agx_ppp_hal300_graphics_core_pack'],
     include_directories : [
       inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
       inc_virtio_gpu, inc_virtio_vdrm,
