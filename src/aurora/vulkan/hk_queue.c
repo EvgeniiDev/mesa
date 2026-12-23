@@ -2952,6 +2952,18 @@ struct hk_queue_done_cache {
    uint64_t point;
 };
 
+/* The queue timeline's completed point from the mapped progress page, without
+ * an ioctl. False where that page does not say it. */
+static bool
+hk_queue_peek_done(struct hk_device *dev, const struct hk_queue *queue,
+                   uint64_t signalled, uint64_t *done_out)
+{
+   const uint32_t qid = p_atomic_read(&queue->drm.id);
+   return qid != UINT32_MAX && !p_atomic_read(&queue->sib.used) &&
+          p_atomic_read(&queue->drm.non_kick_timeline_point) <= signalled &&
+          agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, done_out);
+}
+
 static bool
 hk_queue_query_done(struct hk_device *dev, struct hk_queue *queue,
                     struct hk_queue_done_cache *cache, uint64_t *done_out)
@@ -2963,12 +2975,7 @@ hk_queue_query_done(struct hk_device *dev, struct hk_queue *queue,
    }
 
    uint64_t done = 0;
-   const uint32_t qid = p_atomic_read(&queue->drm.id);
-   const bool use_progress =
-      qid != UINT32_MAX && !p_atomic_read(&queue->sib.used) &&
-      p_atomic_read(&queue->drm.non_kick_timeline_point) <= signalled;
-   if (use_progress &&
-       agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, &done)) {
+   if (hk_queue_peek_done(dev, queue, signalled, &done)) {
       done = MAX2(done, signalled);
    } else if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) != 0) {
       return false;
@@ -3047,6 +3054,179 @@ hk_sibling_packed_atomic_busy(struct hk_device *dev, struct hk_queue *queue,
       return false;
    }
    return true;
+}
+
+/* Whether work of the queue up to `point` may still run. Asks the kernel
+ * nothing: work not known to be complete counts as running. */
+static bool
+hk_queue_maybe_in_flight(struct hk_device *dev, struct hk_queue *queue,
+                         uint64_t point)
+{
+   const uint64_t signalled = p_atomic_read_u64(&queue->drm.signalled_value);
+   if (point <= signalled)
+      return false;
+
+   uint64_t done = 0;
+   if (!hk_queue_peek_done(dev, queue, signalled, &done))
+      return true;
+   hk_queue_note_signalled(queue, done);
+   return done < point;
+}
+
+/* Whether the next submission's compute work, on kernel queue `sib_target` of
+ * the queue (hk_queue::sib), has to start with the flush in front of its
+ * streams. Work of this device that still runs may have read cache lines before
+ * the host last wrote them, and new compute work would find them. Completed
+ * work leaves none. `prior_point` is the queue's last point before the
+ * submission. Runs on every submission: what is not known costs a flush and not
+ * a query. */
+static bool
+hk_queue_host_writes_need_flush(struct hk_device *dev, struct hk_queue *queue,
+                                unsigned sib_target, uint64_t prior_point)
+{
+   if (!dev->cdm_host_write_flush)
+      return false;
+
+   /* Where only another kernel queue's work matters, the primary has that of
+    * the siblings beside it. */
+   const bool all = sib_target || agx_chip_host_write_flush(dev->dev.chip) ==
+                                     AGX_HOST_WRITE_FLUSH_ANY_QUEUE;
+   const uint64_t own = all               ? prior_point
+                        : queue->sib.used ? queue->sib.last_point
+                                          : 0;
+   if (hk_queue_maybe_in_flight(dev, queue, own))
+      return true;
+
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *other = container_of(iter, struct hk_queue, vk);
+      if (other != queue && !vk_queue_is_emulated(iter) &&
+          hk_queue_maybe_in_flight(
+             dev, other, p_atomic_read_u64(&other->drm.timeline_value)))
+         return true;
+   }
+   return false;
+}
+
+/* Starts compute command number `index` of a submission at the flush in front
+ * of its stream, unless it waits for a compute command that did. `flushed` is
+ * the first one that did, UINT32_MAX before it. A stream without a launch
+ * reads nothing, and a flush alone may not complete
+ * (hk_cdm_host_flush_needed()). */
+static void
+hk_queue_flush_host_writes(const struct hk_device *dev, const struct hk_cs *cs,
+                           uint16_t cdm_barrier, uint32_t index,
+                           uint32_t *flushed,
+                           struct drm_asahi_cmd_compute *cmd)
+{
+   if (!cs->host_write_flush || !cs->stats.cmds ||
+       (cdm_barrier != DRM_ASAHI_BARRIER_NONE && cdm_barrier > *flushed))
+      return;
+
+   /* Whoever copies a stream has to bring the flush along. */
+   assert(cmd->cdm_ctrl_stream_base == cs->addr && !cs->rt_stack_replay);
+   assert(agx3_cmdstream_load_le32((const uint8_t *)cs->start -
+                                   HK_HOST_WRITE_FLUSH_SIZE) ==
+          dev->cdm_host_write_flush);
+   /* A stream that opens with this very flush needs no second one. Only AGX3
+    * keeps the marker. */
+   if ((!cs->leading_barrier_end && agx_chip_native_agx3(dev->dev.chip)) ||
+       agx3_cmdstream_load_le32(cs->start) != dev->cdm_host_write_flush)
+      cmd->cdm_ctrl_stream_base -= HK_HOST_WRITE_FLUSH_SIZE;
+   *flushed = MIN2(*flushed, index);
+}
+
+/* Wait for a point of another queue's timeline. The kernel refuses two points
+ * of one timeline in a submission, so a second wait raises the first. */
+static void
+hk_drm_insert_timeline_wait(struct drm_asahi_sync *syncs, unsigned *wait_count,
+                            unsigned tail, uint32_t syncobj, uint64_t point)
+{
+   for (unsigned i = 0; i < *wait_count; ++i) {
+      if (syncs[i].sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ &&
+          syncs[i].handle == syncobj) {
+         syncs[i].timeline_value = MAX2(syncs[i].timeline_value, point);
+         return;
+      }
+   }
+
+   memmove(&syncs[*wait_count + 1], &syncs[*wait_count], tail * sizeof(*syncs));
+   syncs[(*wait_count)++] = (struct drm_asahi_sync){
+      .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+      .handle = syncobj,
+      .timeline_value = point,
+   };
+}
+
+/* Geometry heap slots across queues.
+ *
+ * All queues share the slots, and a recording keeps the slots it was given.
+ * Two queues therefore use one slot when a simultaneous-use command buffer is
+ * pending on both, or when the ring hands a slot out again. hk_sync orders
+ * the uses of a slot within one queue. Between queues, a submission waits on
+ * the GPU for the last submission that used any of its slots, unless that
+ * one has completed.
+ *
+ * A submission holds the locks of its slots, taken in ascending order, from
+ * here until the kernel has it and it is recorded as their last user. So two
+ * threads cannot both miss each other's submission, and a recorded point is
+ * always one the kernel can wait for. Waits only name submissions the kernel
+ * already has, so they cannot form a cycle.
+ */
+static void
+hk_heap_slots_lock(struct hk_device *dev, uint8_t slots)
+{
+   u_foreach_bit(s, slots)
+      simple_mtx_lock(&dev->heap_slot_users[s].lock);
+}
+
+static void
+hk_heap_slots_unlock(struct hk_device *dev, uint8_t slots)
+{
+   u_foreach_bit(s, slots)
+      simple_mtx_unlock(&dev->heap_slot_users[s].lock);
+}
+
+/* Append the waits to syncs. Returns whether there are any, and sets
+ * *external if one of them may depend on the host or on external work. */
+static bool
+hk_heap_slots_wait(struct hk_device *dev, const struct hk_queue *queue,
+                   uint8_t slots, struct drm_asahi_sync *syncs,
+                   unsigned *wait_count, bool *external)
+{
+   bool waits = false;
+
+   u_foreach_bit(s, slots) {
+      struct hk_heap_slot_user *user = &dev->heap_slot_users[s];
+      simple_mtx_assert_locked(&user->lock);
+      if (!user->queue || user->queue == queue)
+         continue;
+
+      uint64_t done = 0;
+      if (hk_queue_query_progress(dev, user->queue, user->point, NULL,
+                                  &done) &&
+          done >= user->point)
+         continue;
+
+      hk_drm_insert_timeline_wait(syncs, wait_count, 0,
+                                  user->queue->drm.syncobj, user->point);
+      *external |= user->external;
+      waits = true;
+   }
+
+   return waits;
+}
+
+static void
+hk_heap_slots_set_user(struct hk_device *dev, struct hk_queue *queue,
+                       uint8_t slots, bool external)
+{
+   u_foreach_bit(s, slots) {
+      struct hk_heap_slot_user *user = &dev->heap_slot_users[s];
+      simple_mtx_assert_locked(&user->lock);
+      user->queue = queue;
+      user->point = queue->drm.timeline_value;
+      user->external = external;
+   }
 }
 
 static bool
@@ -5528,7 +5708,7 @@ hk_queue_emit_deferred_heap_reset(
    uint8_t defer_order[HK_HEAP_SLOTS], unsigned *defer_count, unsigned hs,
    bool sib_rewrite, const uint64_t prior_base[HK_SYNC_NUM_SQ],
    const uint64_t kq_base[HK_SYNC_NUM_SQ], bool *sib_earlier,
-   uint32_t nr_vdm, uint32_t *nr_cdm)
+   uint32_t nr_vdm, uint32_t *nr_cdm, uint32_t *flushed_cdm)
 {
    struct hk_cmd_buffer *dcmd = deferred[hs].cmdbuf;
    struct hk_cs *dcs = deferred[hs].cs;
@@ -5594,6 +5774,9 @@ hk_queue_emit_deferred_heap_reset(
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
+   if (flushed_cdm)
+      hk_queue_flush_host_writes(dev, dcs, header.cdm_barrier, *nr_cdm,
+                                 flushed_cdm, &cmd.legacy);
    if (unlikely(anatomy))
       hk_frame_anatomy_compute(anatomy, dev, dcs, &cmd.legacy, di,
                                nr_vdm + *nr_cdm, payload->size);
@@ -7815,6 +7998,9 @@ check_ts_aliases:
          }
       }
    }
+   const bool host_writes =
+      hk_queue_host_writes_need_flush(dev, queue, sib_target, prior_point);
+   uint32_t flushed_cdm = UINT32_MAX;
    const bool sib_rewrite = sib_remap || sib_target != 0;
    uint64_t kq_base[HK_SYNC_NUM_SQ] = {prior_base[0], prior_base[1]};
    if (sib_rewrite) {
@@ -7899,7 +8085,8 @@ check_ts_aliases:
             VkResult res = hk_queue_emit_deferred_heap_reset(
                dev, queue, payload, anatomy, pending, deferred, defer_order,
                &defer_count, defer_order[0], sib_rewrite, prior_base, kq_base,
-               &sib_earlier, nr_vdm, &nr_cdm);
+               &sib_earlier, nr_vdm, &nr_cdm,
+               host_writes ? &flushed_cdm : NULL);
             if (res != VK_SUCCESS) {
                if (host_job)
                   hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -7937,7 +8124,8 @@ check_ts_aliases:
                   VkResult res = hk_queue_emit_deferred_heap_reset(
                      dev, queue, payload, anatomy, pending, deferred,
                      defer_order, &defer_count, hs, sib_rewrite, prior_base,
-                     kq_base, &sib_earlier, nr_vdm, &nr_cdm);
+                     kq_base, &sib_earlier, nr_vdm, &nr_cdm,
+                     host_writes ? &flushed_cdm : NULL);
                   if (res != VK_SUCCESS) {
                      if (host_job)
                         hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -7956,7 +8144,8 @@ check_ts_aliases:
                   VkResult res = hk_queue_emit_deferred_heap_reset(
                      dev, queue, payload, anatomy, pending, deferred,
                      defer_order, &defer_count, hs, sib_rewrite, prior_base,
-                     kq_base, &sib_earlier, nr_vdm, &nr_cdm);
+                     kq_base, &sib_earlier, nr_vdm, &nr_cdm,
+                     host_writes ? &flushed_cdm : NULL);
                   if (res != VK_SUCCESS) {
                      if (host_job)
                         hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -7975,7 +8164,8 @@ check_ts_aliases:
                VkResult res = hk_queue_emit_deferred_heap_reset(
                   dev, queue, payload, anatomy, pending, deferred, defer_order,
                   &defer_count, hs, sib_rewrite, prior_base, kq_base,
-                  &sib_earlier, nr_vdm, &nr_cdm);
+                  &sib_earlier, nr_vdm, &nr_cdm,
+                  host_writes ? &flushed_cdm : NULL);
                if (res != VK_SUCCESS) {
                   if (host_job)
                      hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -8115,6 +8305,9 @@ check_ts_aliases:
                free(syncs_heap);
                return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
             }
+            if (host_writes)
+               hk_queue_flush_host_writes(dev, cs, header.cdm_barrier, nr_cdm,
+                                          &flushed_cdm, &cmd.legacy);
             if (unlikely(cs->rt_stack_replay)) {
                assert(rt_stacks && rt_replay_idx < rt_stacks->count);
                cmd.legacy.cdm_ctrl_stream_base =
@@ -8569,7 +8762,8 @@ check_ts_aliases:
       VkResult res = hk_queue_emit_deferred_heap_reset(
          dev, queue, payload, anatomy, pending, deferred, defer_order,
          &defer_count, defer_order[0], sib_rewrite, prior_base, kq_base,
-         &sib_earlier, nr_vdm, &nr_cdm);
+         &sib_earlier, nr_vdm, &nr_cdm,
+         host_writes ? &flushed_cdm : NULL);
       if (res != VK_SUCCESS) {
          if (host_job)
             hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -11647,7 +11841,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       .max_dispatches = non_m5_hal300 ? HK_G18_BATCH_LAUNCHES
                                       : HK_PACK_MAX_DISPATCHES,
       .overhead =
-         terminate_size + HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH,
+         terminate_size + HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH +
+         (dev->cdm_host_write_flush ? HK_HOST_WRITE_FLUSH_SIZE : 0),
       .max_static_work = hk_pack_max_static_work(dev),
       .m5_window_threads = hk_m5_rt_window_threads(&dev->m5_rt),
    };
@@ -13766,11 +13961,15 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   return false;
                }
                const size_t unique = cs->compute_resources.size;
+               void *copy = cs->current;
                if (!hk_cs_merge_cdm_until(cs, item, emit_end)) {
                   hk_packed_runs_free(dev, out);
                   memset(out, 0, sizeof(*out));
                   return false;
                }
+               if (copy == cs->start && item->leading_barrier_end)
+                  cs->leading_barrier_end =
+                     (uint8_t *)copy + AGX3_CDM_BARRIER_SIZE;
                hk_pack_dedup_resources(&cs->compute_resources, unique);
             }
 
