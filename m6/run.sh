@@ -2,7 +2,14 @@
 # OpenGL in multisampled images on M6: checks mesa#4082, mesa#4083 and mesa#4093.   ./run.sh   See README.md.
 cd "$(dirname "$(readlink -f "$0")")" || exit 4
 o=result; rm -rf "${o:?}"; mkdir $o || exit 4
-say() { echo "$*" | tee -a $o/RESULT.txt; }
+# What must not get into the results: names, home folders, network addresses, serial numbers
+hide=(-E -e 's/\b([0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b/(address)/Ig' -e 's/\b[0-9]{1,3}(\.[0-9]{1,3}){3}\b/(address)/g'
+   -e 's/\b([0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b|\b[0-9a-f]{1,4}(:[0-9a-f]{1,4})*::[0-9a-f:]*/(address)/Ig'
+   -e 's/(serial[a-z _-]*[:= ] *)[^ ,;]+/\1(hidden)/Ig' -e 's,/home/[^/ ]+,(home),g')
+for n in "$(uname -n)" "$(id -un)" "$(tr -d '\0' 2>/dev/null < /proc/device-tree/serial-number)"; do
+   [[ ${#n} -lt 2 || $n = root ]] || hide+=(-e "s/\b$(sed 's/[^A-Za-z0-9_-]/\\&/g' <<< "$n")\b/(name)/g")
+done 2>/dev/null
+say() { sed "${hide[@]}" <<< "$*" | tee -a $o/RESULT.txt; }
 for v in $(env | grep -oE '^(MESA_|GALLIUM_|LIBGL_|EGL_|__EGL|AGX_|ASAHI_|AURORA_|LD_LIBRARY_PATH|LD_PRELOAD)[A-Z_a-z0-9]*'); do unset "$v"; done
 
 # Only lines that name a GPU event, since the start of this run
@@ -19,7 +26,7 @@ group() {   # driver, name of the group, program, cases...: each case is a progr
    for c in "$@"; do
       echo "### $k, $g, $c" | tee -a $o/log.txt; sync $o/log.txt   # before the run: if the Mac hangs, this is the last line
       run $k 20 ./$p "$c" > $o/case.txt; rc=$?
-      { echo "exit $rc"; cat $o/case.txt; } >> $o/log.txt
+      { echo "exit $rc"; sed "${hide[@]}" $o/case.txt; } >> $o/log.txt
       grep -E '^(PASS|FAIL) [24]x' $o/case.txt | sed "s/^/$k $g /" >> $o/cases.txt
       sleep 0.3; e=$(events | head -3)   # the kernel may write a little later
       [[ -z $e ]] || { say "STOPPED: a GPU event in the kernel log with the $k driver in \"$c\" ($g). Please don't repeat it."; say "$e"; stopped=2; return 1; }
