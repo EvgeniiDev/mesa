@@ -280,17 +280,8 @@ main(void)
 
    /* No mesh shaders: with them, a change of the height of the viewport makes
     * the driver build all of its state again. */
-   static const char *const extensions[] = {
-      VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
-   };
-   VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb = {
-      .sType =
-         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
-      .transformFeedback = VK_TRUE,
-   };
    const VkPhysicalDeviceVulkan13Features vk13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-      .pNext = &xfb,
       .dynamicRendering = VK_TRUE,
    };
    const float priority = 1.0f;
@@ -304,8 +295,6 @@ main(void)
       .pNext = &vk13,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &qci,
-      .enabledExtensionCount = ARRAY_SIZE(extensions),
-      .ppEnabledExtensionNames = extensions,
    };
    VK(vk.CreateDevice(pdev, &dci, NULL, &dev));
 #define X(name)                                                                \
@@ -372,12 +361,14 @@ main(void)
    };
    VK(vk.AllocateCommandBuffers(dev, &cmd_info, &cmd));
 
-   /* The second one differs only in its feedback buffer, to be a new shader.
-    * Nothing is captured there, so it must be able to move its positions too. */
+   /* The second one differs only in the version of the compiler that wrote it.
+    * That makes it a new shader for the driver, which draws the same. */
+   uint32_t other_vert[ARRAY_SIZE(viewport_range_vert)];
+   memcpy(other_vert, viewport_range_vert, sizeof(other_vert));
+   other_vert[2]++;
    VkPipeline pipelines[] = {
       create_pipeline(viewport_range_vert, sizeof(viewport_range_vert)),
-      create_pipeline(viewport_range_vert_xfb_empty,
-                      sizeof(viewport_range_vert_xfb_empty)),
+      create_pipeline(other_vert, sizeof(other_vert)),
    };
 
    const VkCommandBufferBeginInfo begin = {

@@ -24666,12 +24666,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
    /* Likewise a stage that the hardware can rasterize, for the draws with a
     * viewport that the hardware cannot take. The NIR is the one of sw_vs_nir.
-    * With transform feedback, a geometry shader draws instead. */
+    * With transform feedback, a geometry shader draws instead, but only if
+    * something is captured (hk_needs_passthrough_gs()). */
    const bool viewport_lazy =
       (features & HK_FEAT_DYNAMIC_VIEWPORT) && !nir->info.internal &&
       (info->stage == MESA_SHADER_VERTEX ||
        info->stage == MESA_SHADER_TESS_EVAL) &&
-      nir->xfb_info == NULL &&
+      !(nir->xfb_info && nir->xfb_info->output_count) &&
       (info->next_stage_mask == 0 ||
        (info->next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT));
    void *viewport_nir = NULL;
