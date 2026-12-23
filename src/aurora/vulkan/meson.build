@@ -2963,6 +2963,7 @@ if with_tests
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
+    install : true,
   )
 
   hk_vulkan_vertex_ray_query_spv = []
@@ -2994,6 +2995,7 @@ if with_tests
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
+    install : true,
   )
 
   hk_vulkan_abs_clamp = executable(
