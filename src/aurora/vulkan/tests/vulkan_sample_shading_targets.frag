@@ -1,4 +1,7 @@
 #version 450
+#ifdef STENCIL
+#extension GL_ARB_shader_stencil_export : require
+#endif
 #ifdef INTERLOCK
 #extension GL_ARB_fragment_shader_interlock : require
 layout(sample_interlock_ordered) in;
@@ -14,6 +17,7 @@ layout(constant_id = 5) const bool WRITES = false;
 layout(constant_id = 6) const bool LOOP = false;
 layout(constant_id = 7) const bool BARRIER = false;
 layout(constant_id = 8) const bool COORDS = false;
+layout(constant_id = 9) const bool KILL_SAMPLE = false;
 #ifdef EARLY
 layout(early_fragment_tests) in;
 #endif
@@ -73,6 +77,9 @@ void main()
       seen[slot] = 1;
    if (KILL && (int(gl_FragCoord.x) + gl_SampleID) % 3 == 0)
       discard;
+   /* Known once the samples have a copy each: one copy is dead. */
+   if (KILL_SAMPLE && gl_SampleID == 1)
+      discard;
    if (WRITES)
       seen[slot + 1] = 1;
 #ifdef INTERLOCK
@@ -127,6 +134,9 @@ void main()
    }
 #ifdef DEPTH
    gl_FragDepth = v.x * 0.125;
+#endif
+#ifdef STENCIL
+   gl_FragStencilRefARB = int(v.y);
 #endif
 #ifdef MASK
    gl_SampleMask[0] = int(b.x * 16.0);

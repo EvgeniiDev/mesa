@@ -11,8 +11,10 @@
  * Creates a pipeline and records a draw for each case. Submits nothing: this
  * checks that the driver accepts the draws, not what they render.
  *
- * Usage: vulkan-sample-shading-targets SAMPLES [CASE]
- * With CASE, only runs the cases whose names contain it.
+ * Usage: vulkan-sample-shading-targets SAMPLES [CASE [may-refuse]]
+ * With CASE, only runs the cases whose names contain it. With may-refuse, the
+ * driver may also refuse them with VK_ERROR_FEATURE_NOT_PRESENT, for draws that
+ * the hardware has no room for.
  * Exit status 0 = pass.
  */
 #include <stdbool.h>
@@ -81,6 +83,10 @@ enum {
    /* Colours of coordinates, with two components in the last two targets of
     * eight. Its payloads and image coordinates compete for registers. */
    COORDS = 1 << 27,
+   /* Discards one sample of every pixel. */
+   KILL_SAMPLE = 1 << 28,
+   /* With DEPTH: exports stencil, too. */
+   STENCIL = 1 << 29,
 };
 
 static const struct {
@@ -147,6 +153,25 @@ static const struct {
    {"interlock, last one x", LAST_X | INTERLOCK},
    {"discard, early tests, last one x", LAST_X | KILL | EARLY_TESTS},
    {"loop, depth, layers, last one x", LAST_X | LOOP | DEPTH | LAYERED},
+   /* The unrolled shader has no code for the discarded sample, but the depth
+    * test of a shader with side effects still has a write for each sample. */
+   {"sample discard", KILL_SAMPLE},
+   {"writes, sample discard", WRITES | KILL_SAMPLE},
+   {"writes, sample discard, sample mask output",
+    WRITES | KILL_SAMPLE | MASK_OUTPUT},
+   {"writes, sample discard, last one x", LAST_X | WRITES | KILL_SAMPLE},
+   {"writes, sample discard, depth, last one x",
+    LAST_X | WRITES | KILL_SAMPLE | DEPTH},
+   {"writes, sample discard, sample mask output, last one x",
+    LAST_X | WRITES | KILL_SAMPLE | MASK_OUTPUT},
+   {"early tests, alpha to coverage", EARLY_TESTS | ALPHA_TO_COVERAGE},
+   {"early tests, alpha to coverage, last one x",
+    LAST_X | EARLY_TESTS | ALPHA_TO_COVERAGE},
+   {"writes, early tests, alpha to coverage, last one x",
+    LAST_X | WRITES | EARLY_TESTS | ALPHA_TO_COVERAGE},
+   {"writes, sample discard, early tests, alpha to coverage, last one x",
+    LAST_X | WRITES | KILL_SAMPLE | EARLY_TESTS | ALPHA_TO_COVERAGE},
+   {"blend, depth, stencil", BLEND | DEPTH | STENCIL},
 };
 
 static const struct {
@@ -179,8 +204,8 @@ static VkCommandPool pool;
 static VkPipelineLayout layout;
 static VkDescriptorSet set;
 static VkShaderModule vs, vs_cull, vs_layered;
-static VkShaderModule fs, fs_depth, fs_early, fs_mask, fs_interlock;
-static VkImageView depth_view, layered_depth_view;
+static VkShaderModule fs, fs_depth, fs_stencil, fs_early, fs_mask, fs_interlock;
+static VkImageView depth_view, layered_depth_view, depth_stencil_view;
 static VkQueryPool queries;
 static VkSampleCountFlagBits samples;
 static PFN_vkCmdSetRasterizationSamplesEXT set_samples;
@@ -360,10 +385,11 @@ create_device(void)
                .shaderCullDistance = VK_TRUE,
                .fragmentStoresAndAtomics = VK_TRUE,
             },
-         .enabledExtensionCount = 2,
+         .enabledExtensionCount = 3,
          .ppEnabledExtensionNames =
             (const char *[]){VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
-                             VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME},
+                             VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME,
+                             VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME},
          .queueCreateInfoCount = 1,
          .pQueueCreateInfos =
             &(VkDeviceQueueCreateInfo){
@@ -485,6 +511,10 @@ create_objects(void)
    create_image(VK_FORMAT_D32_SFLOAT, samples, LAYERS,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                 VK_IMAGE_ASPECT_DEPTH_BIT, &layered_depth_view);
+   create_image(VK_FORMAT_D32_SFLOAT_S8_UINT, samples, 1,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                &depth_stencil_view);
 
    vs = create_module(sample_shading_targets_vert,
                       sizeof(sample_shading_targets_vert));
@@ -496,6 +526,8 @@ create_objects(void)
                       sizeof(sample_shading_targets_frag));
    fs_depth = create_module(sample_shading_targets_depth_frag,
                             sizeof(sample_shading_targets_depth_frag));
+   fs_stencil = create_module(sample_shading_targets_stencil_frag,
+                              sizeof(sample_shading_targets_stencil_frag));
    fs_early = create_module(sample_shading_targets_early_frag,
                             sizeof(sample_shading_targets_early_frag));
    fs_mask = create_module(sample_shading_targets_mask_frag,
@@ -544,11 +576,20 @@ create_pipeline(unsigned f, uint32_t targets, uint32_t flags,
 
    const bool dynamic = flags & DYNAMIC_COUNT;
    const uint32_t attachment_count = flags & NO_TARGETS ? 0 : targets;
+   const VkFormat depth_format = flags & STENCIL ? VK_FORMAT_D32_SFLOAT_S8_UINT
+                                 : flags & DEPTH ? VK_FORMAT_D32_SFLOAT
+                                                 : VK_FORMAT_UNDEFINED;
+   const VkStencilOpState stencil = {
+      .passOp = VK_STENCIL_OP_REPLACE,
+      .compareOp = VK_COMPARE_OP_ALWAYS,
+      .compareMask = 0xff,
+      .writeMask = 0xff,
+   };
    const struct {
       uint32_t targets;
       VkBool32 kill, sampled, chain;
       uint32_t last_comps;
-      VkBool32 writes, loop, barrier, coords;
+      VkBool32 writes, loop, barrier, coords, kill_sample;
    } constants = {targets,
                   (flags & KILL) != 0,
                   (flags & SAMPLED) != 0,
@@ -560,13 +601,14 @@ create_pipeline(unsigned f, uint32_t targets, uint32_t flags,
                   (flags & WRITES) != 0,
                   (flags & LOOP) != 0,
                   (flags & BARRIER) != 0,
-                  (flags & COORDS) != 0};
+                  (flags & COORDS) != 0,
+                  (flags & KILL_SAMPLE) != 0};
    const VkSpecializationInfo specialization = {
-      .mapEntryCount = 9,
+      .mapEntryCount = 10,
       .pMapEntries =
          (VkSpecializationMapEntry[]){
             {0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4},
-            {5, 20, 4}, {6, 24, 4}, {7, 28, 4}, {8, 32, 4}},
+            {5, 20, 4}, {6, 24, 4}, {7, 28, 4}, {8, 32, 4}, {9, 36, 4}},
       .dataSize = sizeof(constants),
       .pData = &constants,
    };
@@ -579,8 +621,9 @@ create_pipeline(unsigned f, uint32_t targets, uint32_t flags,
                .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
                .colorAttachmentCount = attachment_count,
                .pColorAttachmentFormats = attachment_formats,
-               .depthAttachmentFormat = flags & DEPTH ? VK_FORMAT_D32_SFLOAT
-                                                      : VK_FORMAT_UNDEFINED,
+               .depthAttachmentFormat = depth_format,
+               .stencilAttachmentFormat =
+                  flags & STENCIL ? depth_format : VK_FORMAT_UNDEFINED,
             },
          .stageCount = 2,
          .pStages =
@@ -596,7 +639,8 @@ create_pipeline(unsigned f, uint32_t targets, uint32_t flags,
                {
                   .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                   .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                  .module = flags & DEPTH         ? fs_depth
+                  .module = flags & STENCIL       ? fs_stencil
+                            : flags & DEPTH       ? fs_depth
                             : flags & EARLY_TESTS ? fs_early
                             : flags & MASK_OUTPUT ? fs_mask
                             : flags & INTERLOCK   ? fs_interlock
@@ -648,6 +692,9 @@ create_pipeline(unsigned f, uint32_t targets, uint32_t flags,
                .depthTestEnable = (flags & DEPTH) != 0,
                .depthWriteEnable = (flags & DEPTH) != 0,
                .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+               .stencilTestEnable = (flags & STENCIL) != 0,
+               .front = stencil,
+               .back = stencil,
             },
          .pColorBlendState =
             &(VkPipelineColorBlendStateCreateInfo){
@@ -687,6 +734,17 @@ draw(VkPipeline pipeline, const VkImageView *views, uint32_t targets,
       };
    }
 
+   const VkRenderingAttachmentInfo depth = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = flags & LAYERED   ? layered_depth_view
+                   : flags & STENCIL ? depth_stencil_view
+                                     : depth_view,
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue.depthStencil.depth = 1,
+   };
+
    VkCommandBuffer cb = begin();
    if (flags & STATISTICS) {
       vkCmdResetQueryPool(cb, queries, 0, 1);
@@ -699,19 +757,8 @@ draw(VkPipeline pipeline, const VkImageView *views, uint32_t targets,
              .layerCount = flags & LAYERED ? LAYERS : 1,
              .colorAttachmentCount = flags & NO_TARGETS ? 0 : targets,
              .pColorAttachments = attachments,
-             .pDepthAttachment =
-                flags & DEPTH
-                   ? &(VkRenderingAttachmentInfo){
-                        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                        .imageView =
-                           flags & LAYERED ? layered_depth_view : depth_view,
-                        .imageLayout =
-                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-                        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                        .clearValue.depthStencil.depth = 1,
-                     }
-                   : NULL,
+             .pDepthAttachment = flags & DEPTH ? &depth : NULL,
+             .pStencilAttachment = flags & STENCIL ? &depth : NULL,
           });
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
    if (flags & DYNAMIC_COUNT)
@@ -733,14 +780,15 @@ int
 main(int argc, char **argv)
 {
    if (argc < 2) {
-      fprintf(stderr, "usage: %s SAMPLES [CASE]\n", argv[0]);
+      fprintf(stderr, "usage: %s SAMPLES [CASE [may-refuse]]\n", argv[0]);
       return 2;
    }
    samples = atoi(argv[1]);
+   const bool may_refuse = argc > 3 && !strcmp(argv[3], "may-refuse");
    create_device();
    create_objects();
 
-   unsigned failed = 0, passed = 0;
+   unsigned failed = 0, refused = 0, passed = 0;
    for (unsigned f = 0; f < ARRAY_SIZE(formats); f++) {
       const VkImageUsageFlags usage =
          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | formats[f].usage;
@@ -783,7 +831,7 @@ main(int argc, char **argv)
                 (mixed && targets != MAX_TARGETS))
                continue;
 
-            char name[96];
+            char name[128];
             snprintf(name, sizeof(name), "%u %s targets, %s", targets,
                      formats[f].name, variants[v].name);
             if (argc > 2 && !strstr(name, argv[2]))
@@ -802,6 +850,8 @@ main(int argc, char **argv)
             }
             if (result == VK_SUCCESS) {
                passed++;
+            } else if (may_refuse && result == VK_ERROR_FEATURE_NOT_PRESENT) {
+               refused++;
             } else {
                printf("FAIL: %u samples, %s: %s returned %d\n", samples, name,
                       call, result);
@@ -811,7 +861,7 @@ main(int argc, char **argv)
          }
       }
    }
-   printf("%u samples: %u draws recorded, %u refused\n", samples, passed,
-          failed);
-   return failed ? 1 : 0;
+   printf("%u samples: %u draws recorded, %u refused, %u failed\n", samples,
+          passed, refused, failed);
+   return failed || passed + refused == 0 ? 1 : 0;
 }

@@ -249,9 +249,12 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   # A fragment shader that runs per sample and writes more colours than fit in
   # the registers between it and its epilog has only one program: every draw
   # must get it.
-  # G18G has no scratch memory for multisampled draws, so it cannot take all.
+  # G18G has no scratch memory for multisampled draws, so it cannot take all. It
+  # must refuse the others without an assertion failure.
   sample_shading_targets = [
     ['g18g', '4', '8 RGBA32F targets, last one'],
+    ['g18g', '4', '7 RGBA32F targets, blend, depth, stencil', 'may-refuse'],
+    ['g18g', '4', 'RG32F targets, writes, sample discard, early tests'],
   ]
   foreach row : [
     ['g15s', '4'], ['g16g', '4'], ['g17p', '4'], ['g17s', '4'], ['g17s', '8'],
@@ -271,6 +274,7 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         vulkan_sample_shading_targets,
         row[1],
         row[2],
+        row.get(3, []),
       ],
       env : [
         'ASAHI_SHIM_CHIP=' + row[0],
