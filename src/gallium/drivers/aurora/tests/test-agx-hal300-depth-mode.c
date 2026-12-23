@@ -65,6 +65,16 @@ static const struct depth_case cases[] = {
    {"memory-early", .memory = true, .early = true, .mode = UNCHANGED,
     .mode_m6 = UNCHANGED},
    {"memory-late", .memory = true, .mode = ANY, .mode_m6 = ANY},
+   /* Late memory writes need the shader to run, whatever the layout says. */
+   {"depth-greater-memory", .depth = true, .memory = true,
+    .layout = FRAG_DEPTH_LAYOUT_GREATER, .mode = ANY, .mode_m6 = ANY},
+   {"depth-less-memory", .depth = true, .memory = true,
+    .layout = FRAG_DEPTH_LAYOUT_LESS, .mode = ANY, .mode_m6 = ANY},
+   /* With early tests the shader's own depth has no effect. */
+   {"depth-early", .depth = true, .early = true, .mode = UNCHANGED,
+    .mode_m6 = UNCHANGED},
+   {"depth-unchanged", .depth = true, .layout = FRAG_DEPTH_LAYOUT_UNCHANGED,
+    .mode = UNCHANGED, .mode_m6 = ANY},
    /* The mode has to come back after a shader that needed another one. */
    {"colour-again", .mode = UNCHANGED, .mode_m6 = UNCHANGED},
 };
