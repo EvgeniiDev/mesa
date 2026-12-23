@@ -1125,18 +1125,29 @@ lower_tests_zs_to_uniform(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
-/* A fragment shader that discards, compiled the way the OpenGL driver does for
- * a multisampled target. M6 refused it: splitting the coverage update into
- * branches dropped its mark, and M6 can only encode the marked one. */
-TEST_F(DemoteEarlyKill, M6CompilesMultisampledDiscard)
+/* Compile a fragment shader that discards the way the OpenGL driver does for a
+ * multisampled target on M6, and expect these forms of coverage updates. */
+static void
+expect_m6_multisampled_discard(bool in_branch, unsigned forms)
 {
    for (unsigned samples : {2u, 4u}) {
       SCOPED_TRACE(samples);
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "multisampled discard");
       nir_def *x = nir_channel(&b, nir_load_pixel_coord(&b), 0);
-      nir_demote_if(&b, nir_ult_imm(&b, x, 8));
-      nir_export_agx(&b, nir_imm_float(&b, 1.0), .base = 8);
+      nir_def *color = nir_imm_float(&b, 1.0);
+      if (in_branch) {
+         /* The load keeps the branch. */
+         nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, x, 64));
+         nir_def *value =
+            nir_load_global(&b, 1, 32, nir_load_preamble(&b, 1, 64, .base = 4));
+         nir_demote_if(&b, nir_flt_imm(&b, value, 0.5));
+         nir_pop_if(&b, nif);
+         color = nir_if_phi(&b, value, color);
+      } else {
+         nir_demote_if(&b, nir_ult_imm(&b, x, 8));
+      }
+      nir_export_agx(&b, color, .base = 8);
       b.shader->info.fs.uses_discard = true;
 
       agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
@@ -1154,9 +1165,24 @@ TEST_F(DemoteEarlyKill, M6CompilesMultisampledDiscard)
       agx_shader_part part = {};
       EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
          << agx_last_compile_refusal();
-      EXPECT_EQ(part.info.g18_sample_mask_forms, AGX_G18_SAMPLE_MASK_FULL);
+      EXPECT_EQ(part.info.g18_sample_mask_forms, forms);
 
       free(part.binary);
       ralloc_free(b.shader);
    }
+}
+
+/* M6 refused this: splitting the coverage update into branches dropped its
+ * mark, and M6 can only encode the marked one. */
+TEST_F(DemoteEarlyKill, M6CompilesMultisampledDiscard)
+{
+   expect_m6_multisampled_discard(false, AGX_G18_SAMPLE_MASK_FULL);
+}
+
+/* The branch only kills. The depth and stencil tests come after it, in an
+ * update that needs a mark of its own. */
+TEST_F(DemoteEarlyKill, M6CompilesMultisampledDiscardInBranch)
+{
+   expect_m6_multisampled_discard(
+      true, AGX_G18_SAMPLE_MASK_FULL | AGX_G18_SAMPLE_MASK_KILL);
 }
