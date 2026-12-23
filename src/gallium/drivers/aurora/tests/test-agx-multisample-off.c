@@ -591,6 +591,15 @@ main(void)
    for (samples = 2; samples <= 4; samples *= 2)
       check_shaders(pctx, fs, rs);
 
+   /* The same shaders compile for a target with one sample, too. */
+   samples = 1;
+   for (unsigned i = 0; i < FS_COUNT; ++i) {
+      context = "shaders for one sample";
+      pctx->bind_fs_state(pctx, fs[i]);
+      compiled(pctx, 0, rs);
+   }
+   printf("\n");
+
    dev->ops.submit = real_submit;
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_fs_state(pctx, NULL);
