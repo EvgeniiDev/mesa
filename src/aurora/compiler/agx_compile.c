@@ -1775,6 +1775,20 @@ agx_possible_zs_samples(nir_def *def)
    return agx_possible_zs_samples_depth(def, 0);
 }
 
+/*
+ * The samples to write a depth/stencil word for, given those that the mask can
+ * reach. Each word names one sample and is empty if that sample is not covered,
+ * as at the edge of a triangle, where it writes nothing. A mask that reaches no
+ * sample is a discarded sample of an unrolled shader. Give it one empty word, no
+ * matter for which sample: the depth transaction stays balanced and has a word
+ * per sample, as if the discard were not a constant.
+ */
+static unsigned
+agx_zs_word_samples(unsigned reach)
+{
+   return reach ? reach : 1;
+}
+
 static agx_instr *
 agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
 {
@@ -1798,9 +1812,8 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
        * The exports share one class-1 transaction. Unlike G17P, the
        * G18 word is not formed by shifting the upper coverage nibble. */
       const unsigned sample_mask = BITFIELD_MASK(b->shader->key->fs.nr_samples);
-      unsigned reach = agx_possible_zs_samples(instr->src[0].ssa) & sample_mask;
-      if (!reach)
-         reach = sample_mask; /* Empty coverage still balances the transaction. */
+      const unsigned reach = agx_zs_word_samples(
+         agx_possible_zs_samples(instr->src[0].ssa) & sample_mask);
 
       agx_index keep = agx_temp(b->shader, AGX_SIZE_16);
       agx_mov_to(b, keep, agx_src_index(&instr->src[0]));
@@ -1972,11 +1985,8 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
        * the former and select one covered sample per payload. The target
        * mask and optional stencil reference are added by the shared word
        * builder, independently of this coverage pair. */
-      unsigned reach = agx_possible_zs_samples(instr->src[0].ssa) &
-                       BITFIELD_MASK(samples);
-      if (!reach)
-         reach = BITFIELD_MASK(samples);
-
+      const unsigned reach = agx_zs_word_samples(
+         agx_possible_zs_samples(instr->src[0].ssa) & BITFIELD_MASK(samples));
       agx_index keep = dynamic_mask
          ? agx_and(b, agx_src_index(&instr->src[0]),
                       agx_immediate(BITFIELD_MASK(samples)))
@@ -1998,9 +2008,11 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
       return last;
    }
    if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
-       samples > 1 && dynamic_mask) {
-      /* A split late shader keeps its discard predicate in a register. Fold
-       * that predicate into the same per-sample words a compile-time mask
+       samples > 1 && !sample_words) {
+      /* A split late shader keeps its discard predicate in a register. In one
+       * program with its epilog, that predicate may be a constant, which can
+       * remove a sample altogether (discard if gl_SampleID == 1). Fold it into
+       * the same per-sample words a compile-time mask of one sample
        * produces below: one DEPTHF per sample, each naming that sample alone
        * in the coverage nibble. Collapsing them into a single word whose
        * coverage nibble names several samples is not a form Apple emits, and
@@ -2009,15 +2021,8 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
        * kept the clear and sample 0 alone held the written value. A sample
        * the predicate excludes gets an empty coverage nibble, exactly as a
        * sample an earlier kill removed from SR39 does. */
-      unsigned reach =
-         agx_possible_zs_samples(instr->src[0].ssa) & BITFIELD_MASK(samples);
-
-      /* A mask that provably reaches nothing still needs a word for the
-       * transaction to stay balanced; every sample's coverage is empty, so
-       * which samples it names does not matter. */
-      if (!reach)
-         reach = BITFIELD_MASK(samples);
-
+      const unsigned reach = agx_zs_word_samples(
+         agx_possible_zs_samples(instr->src[0].ssa) & BITFIELD_MASK(samples));
       agx_index keep = agx_and(b, agx_src_index(&instr->src[0]),
                                agx_immediate(BITFIELD_MASK(samples)));
       agx_instr *last = NULL;
@@ -2037,12 +2042,7 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
       }
       return last;
    }
-   if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && samples == 1)) &&
-       !sample_words) {
-      /* At several samples, only a mask known at compile time has a
-       * witnessed word; any other reads the one-sample coverage, which the
-       * packer refuses there. */
+   if (agx_isa_is_agx3(b->shader->key->dev.encoding) && samples == 1) {
       agx_index sr2 = agx_temp(b->shader, AGX_SIZE_16);
       agx_get_coverage_1x_agx3_to(b, sr2);
       agx_index coverage = b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C

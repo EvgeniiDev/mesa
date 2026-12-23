@@ -898,13 +898,15 @@ TEST(MRTTerminalTail, InlineEpilogBehindAnInterlock)
 }
 
 /* The same through the whole backend. Each sample's depth write names only that
- * sample, although its mask is a select and not an AND. The program takes the
- * pixel classes behind its loop or memory write, not at its start. */
+ * sample, although its mask is a select and not an AND. A sample that a constant
+ * discard removes still has its depth write, with an empty mask. The program
+ * takes the pixel classes behind its loop or memory write, not at its start. */
 TEST(MRTTerminalTail, InlineEpilogTakesDepthAndColourInTheTail)
 {
-   enum { STRAIGHT, WRITE, BARRIER, INTERLOCK, LOOP };
+   enum { STRAIGHT, DEAD_SAMPLE, WRITE, BARRIER, INTERLOCK, LOOP };
    for (unsigned samples : {2u, 4u}) {
-      for (unsigned shape : {STRAIGHT, WRITE, BARRIER, INTERLOCK, LOOP}) {
+      for (unsigned shape :
+           {STRAIGHT, DEAD_SAMPLE, WRITE, BARRIER, INTERLOCK, LOOP}) {
          SCOPED_TRACE(samples);
          SCOPED_TRACE(shape);
          nir_builder b = nir_builder_init_simple_shader(
@@ -953,7 +955,10 @@ TEST(MRTTerminalTail, InlineEpilogTakesDepthAndColourInTheTail)
          for (unsigned s = 0; s < samples; ++s) {
             nir_def *mask = nir_bcsel(&b, none, nir_imm_intN_t(&b, 0, 16),
                                       nir_imm_intN_t(&b, 1u << s, 16));
-            nir_store_zs_agx(&b, mask, nir_fadd_imm(&b, value, 0.125 * s),
+            nir_def *depth_mask = shape == DEAD_SAMPLE && s == 1
+                                     ? nir_imm_intN_t(&b, 0, 16) : mask;
+            nir_store_zs_agx(&b, depth_mask,
+                             nir_fadd_imm(&b, value, 0.125 * s),
                              nir_undef(&b, 1, 16), .base = 1);
             for (unsigned rt = 0; rt < 6; ++rt) {
                nir_def *v = nir_fadd_imm(&b, value, rt + 8 * s);
@@ -990,7 +995,7 @@ TEST(MRTTerminalTail, InlineEpilogTakesDepthAndColourInTheTail)
          ASSERT_TRUE(part.info.agx3_colour_link.entry_emitted);
          const uint8_t *entry_end =
             begin + part.info.agx3_colour_link.entry_offset + entry_size;
-         if (shape == STRAIGHT)
+         if (shape == STRAIGHT || shape == DEAD_SAMPLE)
             EXPECT_EQ(first, entry_end);
          else if (shape != INTERLOCK)
             EXPECT_GT(first, entry_end);
