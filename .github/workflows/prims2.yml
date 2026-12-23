@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  REF: 10ca31c652107bf21c06b79c618c4005a5d0389f
+  REF: 43ee089f8452146ed58f4580bf3d21b08a28c517
 jobs:
   tests:
     runs-on: ubuntu-24.04-arm
@@ -30,7 +30,7 @@ jobs:
           ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '/(libasahi_noop_drm_shim\.so|asahi-msaa-primitives)$' | sort -u > want.txt; cat want.txt
           t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|undefined" | head -20 || true
                 meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed 's/.*[:/ ]\(asahi-[a-z0-9-]*\)$/\1/' | grep msaa-primitives | sort -u) 2>&1 | tee t.txt | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true
-                grep -hE "^lost:|test-agx-[a-z0-9-]*.c:[0-9]+:|Assert" build/meson-logs/testlog.txt | sort | uniq -c | sort -rn | head -14 || true; }
+                grep -hE "^lost:|test-agx-[a-z0-9-]*.c:[0-9]+:|Assert|MESA|efus|encod|nhandled" build/meson-logs/testlog.txt | sort | uniq -c | sort -rn | head -14 || true; }
           t "as it is"; grep -qE '^Fail: +0' t.txt && bad=0 || bad=1
           s=src/gallium/drivers/aurora/agx_state.c; cp $s keep.c
           back() { cp keep.c $s; perl -0pi -e "s/(const bool $1 =\n(?:.*\n)*?)(      batch->key\.nr_cbufs == 1 &&)/\$1      batch->reduced_prim == MESA_PRIM_TRIANGLES &&\n\$2/" $s; git diff --no-index -U1 keep.c $s | tail -4 || true; }
