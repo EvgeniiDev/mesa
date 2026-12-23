@@ -38,10 +38,13 @@ agx_ppp_hal300_emit_records(
           program_bytes, AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE);
 }
 
-/* VARYING_COUNTS for 32-bit varyings, as the linker lays it out: perspective
- * inputs count in byte 0 and flat ones in byte 1, with or without a colour
- * attachment. Only a single noperspective mode depends on it here: byte 0
- * beside colour, byte 2 without. */
+/* VARYING_COUNTS for 32-bit varyings. Inputs that all share one mode count
+ * where the linker puts them: perspective ones in byte 0 and flat ones in
+ * byte 1, with or without a colour attachment.
+ *
+ * Noperspective ones count in byte 2 without colour, as in the linker, but in
+ * byte 0 beside colour. Both are from hardware captures. On M5 no driver packs
+ * them without general_varyings. */
 static uint32_t
 agx_ppp_hal300_counts_32(const struct agx_ppp_hal300_graphics_fields *fields)
 {

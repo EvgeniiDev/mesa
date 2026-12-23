@@ -313,7 +313,8 @@ main(void)
     * shadow map. OpenGL packs them in the short form and Vulkan from the
     * linker's counts; both have to give the same record. */
    {
-      const enum agx_chip chips[] = {AGX_CHIP_G17S, AGX_CHIP_G17D,
+      const enum agx_chip chips[] = {AGX_CHIP_G17G, AGX_CHIP_G17S,
+                                     AGX_CHIP_G17C, AGX_CHIP_G17D,
                                      AGX_CHIP_G18G};
       for (unsigned c = 0; c < sizeof(chips) / sizeof(chips[0]); ++c) {
          for (unsigned count = 1; count <= 8; ++count) {
