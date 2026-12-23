@@ -1,12 +1,13 @@
 #!/bin/bash
 # Tries deqp-run.sh with the software renderer: normal | signal | fault | hang | whole
 set -u
-dnf install -y -q mesa-dri-drivers mesa-libEGL libglvnd-egl libglvnd-gles procps-ng python3 zstd > /tmp/dnf 2>&1 || tail -5 /tmp/dnf
+dnf install -y -q mesa-dri-drivers mesa-libEGL libglvnd-egl libglvnd-gles procps-ng python3 zstd libpng > /tmp/dnf 2>&1 || tail -5 /tmp/dnf
 ls /usr/lib64/libEGL.so /usr/lib64/libGLESv2.so 2>&1 | sed 's/^/developer names: /'
 mkdir -p lists old new lib; tar -I zstd -xf deqp-gles-arm64.tar.zst || exit 9
 for s in gles2 gles3 gles31; do zstd -dcf mustpass/$s-main.txt.zst > lists/$s-main.txt; done
 python3 deqp-lists.py lists parts; cat parts/*/*.txt | sha256sum
 cp deqp-run.sh run.sh; chmod +x run.sh deqp-runner modules/*/deqp-gles*
+mv /usr/lib64/libpng16.so.16* /tmp/; cp -L /tmp/libpng16.so.16 lib/   # the kit brings its own
 cp /usr/lib64/libEGL_mesa.so.0 old/; cp /usr/lib64/libEGL_mesa.so.0 new/; echo llvmpipe | tee old/IS > new/IS
 echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > lib/egl.json
 export KLOG=/tmp/klog; : > $KLOG

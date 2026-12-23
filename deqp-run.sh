@@ -35,7 +35,7 @@ end_part() { [[ -z $child ]] || { kill -TERM -- "-$child"; sleep 0.5; kill -KILL
 drive() {   # one driver; returns 0 all parts done, 2 stopped, 3 not finished
    local k=$1 end=$((SECONDS + min * 60)) longest=0 p d t rc want got e
    driver "$k"; "${with[@]}" ./modules/gles2/deqp-gles2 "${args[@]}" '--deqp-case=dEQP-GLES2.info.*' --deqp-log-filename="$o/$k/info.qpa" > "$o/$k/info.txt" 2>&1 || true
-   grep -aqE "$(cat "$k/IS")" "$o/$k/info.qpa" || { say "NOT RUN: $k isn't the driver of this kit, or it didn't start: $(tail -1 "$o/$k/info.txt")"; return 4; }
+   grep -aqE "$(cat "$k/IS")" "$o/$k/info.qpa" 2>/dev/null || { say "NOT RUN: $k isn't the driver of this kit, or it didn't start: $(tail -1 "$o/$k/info.txt")"; return 4; }
    say "$k $(cat "$k/IS"): $(grep -aoE '(Apple M|llvmpipe|AMD )[^<"]*' "$o/$k/info.qpa" | head -1), $jobs at a time, at most $min min, $(date -u +%FT%TZ)"
    for p in $parts; do
       [[ -s $o/$k/$p.csv ]] && continue
