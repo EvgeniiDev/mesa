@@ -1,0 +1,26 @@
+name: OpenGL depth test program
+on:
+  push:
+    branches: [test/gl-depth-program]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri >/dev/null
+          gcc -O2 -Wall -o gldepth gldepth.c -lEGL -lGLESv2 -lm
+          export ALLOW_SOFTWARE=1 LIBGL_ALWAYS_SOFTWARE=1
+          ./gldepth pictures || echo "exit $?"
+          timeout 120 ./gldepth speed 64 || echo "exit $?"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gldepth-${{ matrix.os }}
+          path: gldepth
