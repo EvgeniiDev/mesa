@@ -29,15 +29,25 @@ try() {   # driver, title, seconds, program...: output in case.txt, exit status 
    { echo "exit $rc"; sed "${hide[@]}" $o/case.txt; } >> $o/log.txt
    sleep 0.3; e=$(events | head -3)   # the kernel may write a little later
    [[ -z $e ]] || { say "STOPPED: a GPU event in the kernel log in \"$title\" ($k). Please don't repeat it."; say "$e"; stopped=2; return 1; }
-   [[ $rc != 124 && $rc != 137 ]] || { say "STOPPED: \"$title\" ($k) hung. Please don't repeat it."; stopped=2; return 1; }
+   ! failed || { say "STOPPED: \"$title\" ($k) $how. Please don't repeat it."; stopped=2; return 1; }
 }
+failed() {   # Did the last program end in a way after which nothing more may be drawn? Exit 0 and 1 are results, 77 is "this driver can't do that", 127 is a missing library
+   how=''
+   case $rc in
+      0|1|77|127) ! grep -qE "$lost" $o/case.txt || how="lost the GPU: $(grep -m1 -E "$lost" $o/case.txt)";;
+      124|137) how="hung";;
+      *) how="ended with an error (exit $rc): $(grep -m1 -E "^LOST|^vk[A-Z].*: -[0-9]+$|$lost" $o/case.txt || tail -1 $o/case.txt)";;
+   esac
+   [[ -n $how ]]
+}
+lost='SUBMIT.* failed|batch failed after submission|the kernel refused|no kernel queue|quarantining|wait failed|DEVICE_LOST|GPU abort'   # what the drivers say then
 group() {   # driver, pull request, program, cases...: each case is a program run of its own, so a fault has a name
    local k=$1 g=$2 p=$3 c dir=(); shift 3
    [[ $k != after ]] || dir=("$o/pictures")   # wrong pictures of the new driver are kept
    for c in "$@"; do
       try "$k" "$g, $c" 20 ./$p "$c" "${dir[@]}" || return 1
       grep -E '^(PASS|FAIL) [124]x' $o/case.txt | sed "s/^/$k $g /" >> $o/cases.txt
-      ((rc <= 1)) || say "\"$c\" (mesa#$g, $k) ended early (exit $rc): $(tail -1 $o/case.txt)"
+      ((rc <= 1)) || say "\"$c\" (mesa#$g, $k) was not tested (exit $rc): $(tail -1 $o/case.txt)"
    done
 }
 masks() {   # mesa#4101 alone: is every picture the same as without it?
@@ -45,7 +55,7 @@ masks() {   # mesa#4101 alone: is every picture the same as without it?
    for k in before uniform; do
       try $k "4101, all pictures" 30 ./sample-mask-in || return 1
       grep -E '^[124]x, ' $o/case.txt > $o/masks-$k.txt; masks_end[$k]="$(tail -1 $o/case.txt)"
-      ((rc <= 1)) || { say "\"sample-mask-in\" (mesa#4101, $k) ended early (exit $rc): $(tail -1 $o/case.txt)"; return 0; }
+      ((rc <= 1)) || { say "\"sample-mask-in\" (mesa#4101, $k) was not tested (exit $rc): $(tail -1 $o/case.txt)"; return 0; }
    done
    ! cmp -s $o/masks-before.txt $o/masks-uniform.txt || return 0
    mkdir $o/pictures/{before,uniform}
@@ -66,8 +76,10 @@ mapfile -t wide < <(LD_LIBRARY_PATH=$PWD/lib ./wide-edges list)
 [[ ${#off[@]} = 21 && ${#fill[@]} = 17 && ${#wide[@]} = 6 ]] || { say "NOT RUN: the test programs don't start (${#off[@]}, ${#fill[@]} and ${#wide[@]} cases): $(./multisample-off list 2>&1 | tail -1)"; exit 4; }
 for k in after moved uniform before; do
    run $k 20 ./multisample-off "triangles, on" > $o/case.txt; rc=$?; sleep 0.3; e=$(events | head -3)
-   [[ $rc != 124 && $rc != 137 && -z $e ]] || { say "STOPPED: the first draw (\"triangles, on\", $k) hung or made a GPU event. Please don't repeat it."; [[ -z $e ]] || say "$e"; exit 2; }
+   { echo "### $k, first draw"; echo "exit $rc"; sed "${hide[@]}" $o/case.txt; } >> $o/log.txt
    id=$(grep -m1 'Mesa' $o/case.txt)   # GL_RENDERER and GL_VERSION, which ends with the commit of the build
+   [[ -z $e ]] || { say "STOPPED: the first draw (\"triangles, on\", $k) made a GPU event. Please don't repeat it."; say "$e"; exit 2; }
+   if failed && { [[ -n $id ]] || ((rc != 2)); }; then say "STOPPED: the first draw (\"triangles, on\", $k) $how. Please don't repeat it."; exit 2; fi   # exit 2 without that line: no context, nothing drawn
    [[ $id = *"git-$(cut -c1-10 $k/COMMIT)"* ]] || { say "NOT RUN: the driver \"$k\" didn't start: $(tail -1 $o/case.txt)"; exit 4; }
    say "$k: $id"
 done
@@ -82,7 +94,7 @@ times() {   # three rounds, the drivers in turns, so a change of the clock hits 
       MESA_LOG=null try $k "times, $what" 60 ./$what || return 1
       sed "${hide[@]}" $o/case.txt > "$f"
       if ((rc == 1)); then grep '^FAIL ' "$f" | sed "s/^/$k times /" >> $o/cases.txt
-      elif ((rc)); then say "no times of \"$what\": it ended early with $k (exit $rc): $(tail -1 "$f")"; skip+="$what;"; rm -f $o/times/*-"${what//[ .]/_}".txt; fi
+      elif ((rc)); then say "no times of \"$what\": not tested with $k (exit $rc): $(tail -1 "$f")"; skip+="$what;"; rm -f $o/times/*-"${what//[ .]/_}".txt; fi
    done; done; done
 }
 group after 4082 multisample-off "${off[@]}" && group after 4132 polygon-mode "${fill[@]}" && group after 4142 wide-edges "${wide[@]}" && vulkan after && group moved 4082 multisample-off "${off[@]}" &&
@@ -90,9 +102,15 @@ group after 4082 multisample-off "${off[@]}" && group after 4132 polygon-mode "$
 if ((!stopped)); then sleep 2; e=$(events | head -3); [[ -z $e ]] || { say "STOPPED: a GPU event in the kernel log after the last case. Please don't repeat it."; say "$e"; stopped=2; }; fi
 rm -f $o/case.txt; rmdir $o/pictures/* $o/pictures $o/times 2>/dev/null
 grep -E '^after ([0-9]*|times) FAIL ' $o/cases.txt | sed -e 's/^after times /WRONG: times: /' -e 's/^after /WRONG: mesa#/' | tee -a $o/RESULT.txt
-all=0
+all=0 missing=0
+tested() { grep -cE "^$1 $2 (PASS|FAIL) " $o/cases.txt; }   # driver, pull request
+for n in "after 4082 42" "moved 4082 42" "before 4082 42" "after 4132 51" "before 4132 51" "after 4142 12" "before 4142 12"; do
+   read -r k g n <<< "$n"; [[ $(tested $k $g) = "$n" ]] || { missing=1; say "mesa#$g with \"$k\": only $(tested $k $g) of $n pictures were tested"; }
+done
+[[ $vulkan_ok = 1 ]] || missing=1
+[[ $(find $o/times -type f 2>/dev/null | wc -l) = 27 ]] || { missing=1; say "The times are not complete"; }
 right() { grep -c "^$1 $2 PASS " $o/cases.txt; }   # driver, pull request
-[[ $(right after 4082) = 42 && $(right after 4132) = 51 && $(right after 4142) = 12 && $vulkan_ok = 1 ]] && ! grep -q '^after times FAIL ' $o/cases.txt || all=1
+! grep -qE '^after ([0-9]+|times) FAIL ' $o/cases.txt || all=1
 say "$(printf 'mesa#4082 GL_MULTISAMPLE off   right of 42: before %2d, moved %2d, after %2d' "$(right before 4082)" "$(right moved 4082)" "$(right after 4082)")"
 say "$(printf 'mesa#4132 edges and corners    right of 51: before %2d,           after %2d' "$(right before 4132)" "$(right after 4132)")"
 say "$(printf 'mesa#4142 wide edges, Vulkan   right of 12: before %2d,           after %2d' "$(right before 4142)" "$(right after 4142)")"
@@ -100,7 +118,7 @@ if [[ -s $o/masks-before.txt && -s $o/masks-uniform.txt ]]; then
    n=$(wc -l < $o/masks-before.txt) same=$(grep -cxFf $o/masks-before.txt $o/masks-uniform.txt); [[ $n = "$(wc -l < $o/masks-uniform.txt)" && $n = "$same" ]] || all=1
    say "$(printf 'mesa#4101 gl_SampleMaskIn     same as before: %d of %d pictures.  Checks: before %s; with it %s' "$same" "$n" "${masks_end[before]}" "${masks_end[uniform]}")"
    [[ ${masks_end[before]} = PASS* && ${masks_end[uniform]} = PASS* ]] || all=1
-else all=1; say "mesa#4101 gl_SampleMaskIn     not compared"; fi
+else missing=1; say "mesa#4101 gl_SampleMaskIn     not compared"; fi
 # The middle of the three times of each line
 [[ ! -d $o/times ]] || awk '/ switches +[0-9.]+ ms +[0-9.]+ ms processor/ {
       k = FILENAME; sub(/.*\//, "", k); sub(/-.*/, "", k); l = $0; sub(/ switches .*/, "", l); n = split($0, f, " +"); switches[l] = f[n - 6]
@@ -116,5 +134,5 @@ else all=1; say "mesa#4101 gl_SampleMaskIn     not compared"; fi
 for k in before moved after; do
    ! grep -q "^$k times FAIL " $o/cases.txt || say "The window of widgets is drawn wrong with \"$k\", so its times mean nothing."
 done
-if ((stopped)); then all=$stopped; say "END: stopped early"; elif ((all)); then say "END: something is wrong"; else say "END: everything is right"; fi
+if ((stopped)); then all=$stopped; say "END: stopped early"; elif ((all)); then say "END: something is wrong"; elif ((missing)); then all=3; say "END: not everything was tested"; else say "END: everything is right"; fi
 exit $all

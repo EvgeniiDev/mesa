@@ -1,8 +1,8 @@
-name: second kit for lines and wireframes, with Vulkan
+name: third kit for lines and wireframes, which stops after any lost GPU
 on:
   push:
     branches: [test/gl-depth-program]
-    paths: ['.github/workflows/lineskit2.yml']
+    paths: ['.github/workflows/lineskit3.yml']
 permissions:
   contents: read
   actions: read
@@ -21,7 +21,7 @@ env:
   H4082OLD: 19f083cfb113763b5e79978818af9b66fab32906
   H4082: 31faa3e0f515bac4b6ac500e1ec63e7c9868cf41
   H4132: 83faffd364c834dbf63fec6c0170642e07b5f723
-  KIT: gl-lines-kit-2
+  KIT: gl-lines-kit-3
 jobs:
   programs:
     runs-on: ubuntu-24.04-arm
@@ -36,13 +36,14 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libegl-dev libgl-dev libopengl-dev libgbm-dev libegl-mesa0 libgl1-mesa-dri glslang-tools libvulkan-dev mesa-vulkan-drivers >/dev/null
           t=mesa/src/gallium/drivers/aurora/tests; mkdir -p out/src
           cp $t/aurora_gl_multisample_off.c out/src/multisample-off.c; cp $t/aurora_gl_polygon_mode.c out/src/polygon-mode.c
-          for p in multisample-off polygon-mode; do gcc -O2 -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -o out/$p out/src/$p.c -lEGL; done
-          cp glmsswitch.c glmspaint.c glctx.h lines/sample-mask-in.c out/src/; gcc -O2 -Wall -o out/sample-mask-in out/src/sample-mask-in.c -lEGL -lOpenGL; gcc -O2 -Wall -o out/glmsswitch out/src/glmsswitch.c -lEGL -lOpenGL -lm; gcc -O2 -Wall -o out/glmspaint out/src/glmspaint.c -lEGL -lOpenGL -lgbm -lm
+          cp lines/lost.h out/src/; for p in multisample-off polygon-mode; do gcc -include out/src/lost.h -O2 -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -o out/$p out/src/$p.c -lEGL; done
+          cp glmsswitch.c glmspaint.c glctx.h lines/sample-mask-in.c out/src/; gcc -include out/src/lost.h -O2 -Wall -o out/sample-mask-in out/src/sample-mask-in.c -lEGL -lOpenGL; gcc -include out/src/lost.h -O2 -Wall -o out/glmsswitch out/src/glmsswitch.c -lEGL -lOpenGL -lm; gcc -include out/src/lost.h -O2 -Wall -o out/glmspaint out/src/glmspaint.c -lEGL -lOpenGL -lgbm -lm
           cp lines/wide-edges.{c,vert,frag} out/src/; (cd out/src; glslangValidator -V --vn vs -o vs.h wide-edges.vert; glslangValidator -V --vn fs -o fs.h wide-edges.frag; gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -o ../wide-edges wide-edges.c -lvulkan)
           echo "=== the whole script with the software renderer: everything must be right"
           cp -r out try; mkdir -p try/{before,moved,uniform,after,lib}; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json try/lib/egl.json; echo 2.30 > try/lib/GLIBC; echo x | tee try/{before,moved,uniform,after}/COMMIT; for d in before after; do cp /usr/share/vulkan/icd.d/lvp_icd*.json try/$d/icd.json; done
-          sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/; s/= 51/= 34/; s/right of 51/right of 34/; s/sleep 0.3/sleep 0/; s/\(glmsswitch\|image\|window\) 0\.4/\1 0/g' lines/run.sh > try/run.sh; chmod +x try/run.sh
-          try/run.sh | grep -v "^###" && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }; ls try/result
+          sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/; s/4132 51/4132 34/g; s/right of 51/right of 34/; s/sleep 0.3/sleep 0/; s/\(glmsswitch\|image\|window\) 0\.4/\1 0/g' lines/run.sh > try/run.sh; chmod +x try/run.sh
+          try/run.sh | grep -v "^###" && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }; ls try/result; tail -1 try/result/RESULT.txt | grep -x "END: everything is right"
+          echo "=== stand-in programs that hang, crash or lose the GPU: nothing may be started after that, and only without a fault may the end be right"; JOBS=8 lines/test-run.sh
           grep -E "^4x" try/result/masks-before.txt | cut -c1-120
           echo "=== a sample mask that a shader sees wrongly in one of the masks must be noticed, and only there"
           sed 's/^         glUseProgram(programs\[i\]);/         glUseProgram(programs[m == 3 \&\& i == 1 ? 0 : i]);/' lines/sample-mask-in.c > glspoil.c; diff lines/sample-mask-in.c glspoil.c || true
@@ -100,6 +101,25 @@ jobs:
             for d in "before, 4082" "moved, 4082" "after, 4082" "before, 4132" "after, 4132" "before, 4142" "after, 4142" "before, 4101" "uniform, 4101"; do echo "$d, refused draws: $(awk -v d="### $d," 'index($0, "###") == 1 {on = index($0, d) == 1} on' try-$g/result/log.txt | grep -cE 'exceeds the native|cannot encode|dropping work|refused|^vk.*: -[0-9]+$|^exit ([2-9]|1[0-9])' || true)"; done
             grep -E 'MESA: error|refused|encode' try-$g/result/log.txt | cut -c1-160 | sort | uniq -c | sort -rn | head -4 || true
           done
+          ! grep -n 'pictures were tested\|not complete\|not compared' out-*.txt
+          echo "=== the kernel refuses all work of a program: with the real drivers, each program must end with 3 (OpenGL) or 2 (Vulkan), and the kit must stop"
+          cc -O2 -Wall -shared -fPIC -o fail-submit.so lines/fail-submit.c -ldl; bad=0
+          lose() {   # chip, driver, submissions that still work, exit status, program...
+            local g=$1 d=$2 n=$3 want=$4 rc=0; shift 4
+            (cd $k; env LD_PRELOAD="$PWD/../fail-submit.so $shim" FAIL_IN=$d FAIL_AFTER=$n ASAHI_SHIM_CHIP=$g ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 LD_LIBRARY_PATH=$PWD/$d:$PWD/lib GBM_BACKENDS_PATH=$PWD/$d __EGL_VENDOR_LIBRARY_FILENAMES=$PWD/lib/egl.json VK_DRIVER_FILES=$PWD/$d/icd.json VK_LOADER_LAYERS_DISABLE='~implicit~' MESA_SHADER_CACHE_DISABLE=true NODE=/dev/dri/renderD128 timeout -k 5 60 "$@") > lose.txt 2>&1 || rc=$?
+            if [ $rc = $want ]; then echo "ok    $g $d after $n, $*: exit $rc, $(grep -aE '^LOST|^vk' lose.txt | head -1)"; else echo "WRONG $g $d after $n, $*: exit $rc instead of $want"; tail -3 lose.txt; bad=1; fi
+          }
+          for g in g17s g15s g13g g18g; do
+            for d in after before moved uniform; do
+              lose $g $d 0 3 ./multisample-off "triangles, on"; lose $g $d 0 3 ./polygon-mode "corners"; lose $g $d 1 3 ./sample-mask-in; lose $g $d 0 3 ./glmsswitch 0; lose $g $d 0 3 ./glmspaint image 0; lose $g $d 0 3 ./glmspaint window 0
+            done
+            for d in after before; do lose $g $d 0 2 ./wide-edges "3 pixels"; lose $g $d 1 2 ./wide-edges "3 pixels"; done
+          done
+          for w in "after multisample-off" "before polygon-mode" "before wide-edges" "uniform sample-mask-in" "before glmspaint"; do
+            read -r d p <<< "$w"; rc=0; sed "s|LD_PRELOAD=|FAIL_IN=$d FAIL_PROGRAM=$p LD_PRELOAD=$PWD/fail-submit.so:|" try-g17s/run.sh > try-g17s/lose.sh; chmod +x try-g17s/lose.sh; try-g17s/lose.sh > lose.txt || rc=$?
+            echo "--- lost in $w: exit $rc"; grep -E '^STOPPED|^END' lose.txt; [ $rc = 2 ] && tail -1 lose.txt | grep -qx "END: stopped early" || [[ $w = "after multisample-off" && $rc = 2 ]] || bad=1
+          done
+          [ $bad = 0 ]
           mv try-g18g try; ls try/result/pictures | wc -l; ls try/result/pictures | sed -n 1,3p; ls try/result/times | wc -l; du -sh try/result
           echo "=== does mesa#4101 change the shaders of its pictures? Lines of their dumps that differ:"
           for g in g17s g17p g15s g13g; do
@@ -117,4 +137,4 @@ jobs:
           (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
           tar -I 'zstd -12 -T0' --owner=0 --group=0 --numeric-owner -cf $k.tar.zst $k; ls -la $k $k/lib; du -sh $k; ls -la $k.tar.zst; sha256sum $k.tar.zst; cat $k/README.md
       - uses: actions/upload-artifact@v4
-        with: { name: gl-lines-kit-2, path: gl-lines-kit-2.tar.zst, compression-level: 0, retention-days: 90 }
+        with: { name: gl-lines-kit-3, path: gl-lines-kit-3.tar.zst, compression-level: 0, retention-days: 90 }

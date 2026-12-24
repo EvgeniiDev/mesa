@@ -23,13 +23,15 @@ static struct gbm_bo *shown;
 
 static double now(clockid_t c) { struct timespec t; clock_gettime(c, &t); return t.tv_sec * 1e3 + t.tv_nsec * 1e-6; }
 
+// Nothing is drawn yet, so this only means that there is no such window: exit 77
+#define NO(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); exit(77); } while (0)
 static void window(void) {
    const char *node = getenv("NODE") ?: "/dev/dri/renderD128";
    int fd = open(node, O_RDWR | O_CLOEXEC);
    struct gbm_device *dev = fd < 0 ? NULL : gbm_create_device(fd);
-   if (!dev) DIE("no GBM device for %s", node);
+   if (!dev) NO("no GBM device for %s", node);
    dpy = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, dev, NULL);
-   if (!eglInitialize(dpy, NULL, NULL) || !eglBindAPI(EGL_OPENGL_API)) DIE("no EGL display for GBM");
+   if (!eglInitialize(dpy, NULL, NULL) || !eglBindAPI(EGL_OPENGL_API)) NO("no EGL display for GBM");
    const EGLint want[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
                           EGL_BLUE_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8, EGL_SAMPLES, 4, EGL_NONE};
    EGLConfig configs[256], config = NULL; EGLint n = 0, format = 0;
@@ -38,15 +40,15 @@ static void window(void) {
       eglGetConfigAttrib(dpy, configs[i], EGL_NATIVE_VISUAL_ID, &format);
       if (format == GBM_FORMAT_XRGB8888 || format == GBM_FORMAT_ARGB8888) config = configs[i];
    }
-   if (!config) DIE("no EGL window with 4 samples");
+   if (!config) NO("no EGL window with 4 samples");
    gbm = gbm_surface_create(dev, W, H, format, GBM_BO_USE_RENDERING);
    surface = eglCreatePlatformWindowSurface(dpy, config, gbm, NULL);
    const EGLint a[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 0, EGL_CONTEXT_OPENGL_PROFILE_MASK,
                        EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT, EGL_NONE};
    EGLContext c = eglCreateContext(dpy, config, EGL_NO_CONTEXT, a);
-   if (!surface || !c || !eglMakeCurrent(dpy, surface, surface, c)) DIE("no window: EGL 0x%x", eglGetError());
+   if (!surface || !c || !eglMakeCurrent(dpy, surface, surface, c)) NO("no window: EGL 0x%x", eglGetError());
    GLint samples = 0; glGetIntegerv(GL_SAMPLES, &samples);
-   if (samples != 4) DIE("the window has %d samples", samples);
+   if (samples != 4) NO("the window has %d samples", samples);
    printf("%s, %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
 }
 

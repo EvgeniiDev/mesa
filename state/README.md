@@ -13,7 +13,7 @@ Takes a few seconds. No root, no window, no sound. It installs and changes nothi
 
 **Needs:** 64-bit Arm Linux with the Aurora GPU driver in the kernel and glibc @GLIBC@ or newer. It brings its own Mesa and also checks the installed one.
 
-It only draws a few triangles, lines and points in ordinary ways, 47 pictures of 128 x 64 pixels for each driver. For the hardware, "after" does nothing new. "before" draws corners of triangles up to 16 pixels wide, as the driver did for every program until mesa#4175. The script still stops at the first GPU event in the kernel log and if a program hangs. If your user can't read the kernel log, the script says so.
+It only draws a few triangles, lines and points in ordinary ways, 47 pictures of 128 x 64 pixels for each driver. For the hardware, "after" does nothing new. "before" draws corners of triangles up to 16 pixels wide, as the driver did for every program until mesa#4175. The script still stops at the first GPU event in the kernel log, and also if the program hangs, crashes, loses the GPU, waits 10 seconds for a picture or ends with any other error after it began to draw. Then it doesn't start the next driver. If your user can't read the kernel log, the script says so.
 
 ## Or only the program, with your own Mesa
 
@@ -48,7 +48,7 @@ If mesa#4183 is RIGHT with "before" on an M1 or M2, then the fault can't be seen
 
 **Please send back the folder `result/`.** `RESULT.txt` and `log.txt` hold the kernel version, the name of the GPU, the Mesa version, the results and, if it stopped, the kernel's lines about the GPU. The folders in it hold the pictures that are wrong. The names of the computer and the user, addresses and serial numbers are taken out.
 
-Exit status: 0 "after" is right, 1 "after" is wrong, 2 stopped, 3 "after" could not be judged, 4 couldn't start.
+Exit status: 0 "after" is right, 1 "after" is wrong, 2 stopped, 3 "before" or "after" could not be judged, 4 couldn't start.
 
 ## What is in it
 
@@ -57,4 +57,5 @@ Exit status: 0 "after" is right, 1 "after" is wrong, 2 stopped, 3 "after" could 
 - `lib/`: the libraries that Mesa needs, from Fedora 44
 - `vk-draw-state` and its source in `src/`
 
-Built on GitHub: @RUN@
+Built on GitHub: @BUILT@
+Packed and checked there: @RUN@

@@ -22,7 +22,7 @@ Takes about four minutes. No root, no window, no sound. It installs and changes 
 - **M5:** OpenGL draws triangles as lines and points for the first time. Vulkan already sends the same field. New altogether: such edges and corners from a geometry shader.
 - **M6:** the same, and edges wider than one pixel, in OpenGL and Vulkan. No driver has sent that there yet.
 
-Please save your work first. The script stops at the first GPU event in the kernel log and at the first case that hangs. Please don't repeat it then. The result is useful as it is.
+Please save your work first. The script stops at the first GPU event in the kernel log, and at the first program that hangs, crashes, loses the GPU or ends with any other error. No other driver is started then. Please don't repeat it. The result is useful as it is.
 
 If nothing new appears for a minute, please restart the Mac and tell us the last lines of `result/log.txt`.
 
@@ -48,7 +48,7 @@ If your user can't read the kernel log, the script says so. Then please look for
 
 **Please send back the whole folder `result/`.** `RESULT.txt`, `log.txt`, `cases.txt`, `masks-*.txt` and `times/` hold the kernel version, the name of the GPU, the Mesa version, the results and, if it stopped, the kernel's lines about the GPU. If something is wrong with "after" or mesa#4101, `pictures/` holds what was drawn: only the test's own triangles, lines and points. The names of the computer and the user, addresses and serial numbers are taken out.
 
-Exit status: 0 everything is right, 1 something is wrong, 2 stopped early, 4 couldn't start.
+Exit status: 0 everything is right, 1 something is wrong, 2 stopped early, 3 not everything was tested, 4 couldn't start.
 
 ## What is in it
 
@@ -57,6 +57,6 @@ Exit status: 0 everything is right, 1 something is wrong, 2 stopped early, 4 cou
 - `after/`: `aurora-wip` of the evening of 2026-12-23, `@WIP@`, with mesa#4082, mesa#4132 and mesa#4142 as named at the top, `@AFTER@`. That `aurora-wip` is newer than the one in `before/`: it already has mesa#4101 and seven other merged changes, mostly for Vulkan, but two of them in the shader compiler. So a small difference in the times needn't come from the changes tested here. `after/` also has the repair for RGB32 textures from a buffer object ([mesa#4144](https://github.com/aurora-silicon/mesa/issues/4144)), which this kit doesn't test.
 - `uniform/`: `before` with only mesa#4101, `@UNIFORM@`
 - `lib/`: the libraries that Mesa needs and the Vulkan loader, from Fedora 44
-- `multisample-off`, `polygon-mode`: the test programs from mesa#4082 and mesa#4132. `wide-edges`: the pictures for mesa#4142. `sample-mask-in`: the pictures for mesa#4101. `glmsswitch`, `glmspaint`: the times. Sources: `src/`
+- `multisample-off`, `polygon-mode`: the test programs from mesa#4082 and mesa#4132. `wide-edges`: the pictures for mesa#4142. `sample-mask-in`: the pictures for mesa#4101. `glmsswitch`, `glmspaint`: the times. Sources: `src/`. The OpenGL programs are built with `cc -include lost.h`, so that they notice a lost GPU context
 
 Built on GitHub: @RUN@ (`after`: @OLDRUN4@, `moved`: @OLDRUN@, `uniform`: @OLDRUN2@, `before`: @OLDRUN3@)

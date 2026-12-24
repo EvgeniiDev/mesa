@@ -5,11 +5,13 @@ on:
     paths: ['.github/workflows/statekit.yml']
 permissions:
   contents: read
+  actions: read
 env:
   BEFORE: ecde395ac9423bb33e7acbe877fceda40ce3f4d3
   WIP: da01e73e2af78368d548b6d9c09c0318123520c0
   AFTER: e2e4196f7cc7ff8c67fef7c693bb54cd255f20d2
   KIT: vk-state-kit
+  BUILT: 51475082754   # the run that built the drivers and the program. Take them from there, unchanged
 jobs:
   program:
     runs-on: ubuntu-24.04-arm
@@ -25,59 +27,23 @@ jobs:
           echo "=== the whole script with the software renderer: everything must be right"
           cp -r out try; mkdir -p try/{before,after,lib}; echo 2.30 > try/lib/GLIBC; for d in before after; do echo x > try/$d/COMMIT; cp "$(find /usr/lib -name libvulkan_lvp.so | head -1)" try/$d/libvulkan_aurora.so; done
           sed 's/git-\$(cut[^)]*)/Mesa/' state/run.sh > try/run.sh; chmod +x try/run.sh; try/run.sh; find try/result | sort
-      - uses: actions/upload-artifact@v4
-        with: { name: state-program, path: out, retention-days: 7 }
-  driver:
-    strategy:
-      fail-fast: false
-      matrix: { name: [before, after] }
-    name: driver ${{ matrix.name }}
-    runs-on: ubuntu-24.04-arm
-    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: "${{ matrix.name == 'before' && env.BEFORE || env.AFTER }}", path: src, persist-credentials: false }
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ~/.cache/ccache
-          key: ccache-overlay-fc44-${{ runner.arch }}-${{ github.run_id }}
-          restore-keys: ccache-overlay-fc44-${{ runner.arch }}-
-      - shell: bash
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "$PWD/src"
-          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD/src"
-          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=2G CCACHE_NAMESPACE=mesa-overlay
-          meson setup build src --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc --buildtype=release \
-            -Db_ndebug=true -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11 >/dev/null
-          t=$SECONDS; ninja -C build src/aurora/vulkan/libvulkan_aurora.so | tail -1; echo "compile: $((SECONDS - t)) s"; ccache -s | head -4
-          d=dist/${{ matrix.name }}; mkdir -p $d dist/lib; cp -L build/src/aurora/vulkan/libvulkan_aurora.so $d/
-          git -C src rev-parse HEAD > $d/COMMIT
-          ldd $d/*.so | awk '$2 == "=>" && $3 ~ /^\/(usr\/)?lib64\// {print $3}' | sort -u | grep -vE '/(ld-linux.*|lib(c|m|dl|rt|pthread|resolv)\.so\..*)$' | xargs -I{} cp -L {} dist/lib/
-          if [ ${{ matrix.name }} = after ]; then
-            meson setup shim src -Dgallium-drivers=aurora -Dvulkan-drivers= -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim >/dev/null
-            ninja -C shim src/aurora/drm-shim/libasahi_noop_drm_shim.so | tail -1; mkdir dist/shim; cp shim/src/aurora/drm-shim/libasahi_noop_drm_shim.so dist/shim/
-          fi
-          ls -la dist/*
-      - uses: actions/upload-artifact@v4
-        with: { name: 'state-driver-${{ matrix.name }}', path: dist/, retention-days: 7 }
+          echo "=== a stand-in program that fails in different ways: nothing may be started after a hang"; state/test-run.sh
   kit:
-    needs: [program, driver]
+    needs: [program]
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { pattern: 'state-*', path: parts }
+        with: { pattern: 'state-*', path: parts, run-id: "${{ env.BUILT }}", github-token: "${{ github.token }}" }
       - shell: bash
         run: |
           set -euo pipefail
           k=$KIT; mkdir $k; cp -r parts/state-program/* $k/; for d in before after; do cp -r parts/state-driver-$d/{$d,lib} $k/; done; cp state/run.sh state/README.md $k/
-          [ "$(cat $k/before/COMMIT) $(cat $k/after/COMMIT)" = "$BEFORE $AFTER" ]; chmod +x $k/run.sh $k/vk-draw-state; dnf install -y -q binutils zstd systemd >/dev/null 2>&1 || true
+          [ "$(cat $k/before/COMMIT) $(cat $k/after/COMMIT)" = "$BEFORE $AFTER" ]; chmod +x $k/run.sh $k/vk-draw-state; for f in vk-draw-state.c draw-state.glsl; do [ "$(sha256sum < state/$f)" = "$(sha256sum < $k/src/$f)" ]; done; dnf install -y -q binutils zstd systemd >/dev/null 2>&1 || true
           readelf -V $k/*/*.so* $k/vk-draw-state | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1 | cut -d_ -f2 > $k/lib/GLIBC; echo "glibc $(cat $k/lib/GLIBC)"
-          sed -i "s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@WIP@|$WIP|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.md; ! grep -n '@[A-Z0-9]*@' $k/README.md
+          sed -i "s|@BEFORE@|$BEFORE|; s|@AFTER@|$AFTER|; s|@WIP@|$WIP|; s|@GLIBC@|$(cat $k/lib/GLIBC)|; s|@BUILT@|https://github.com/${{ github.repository }}/actions/runs/$BUILT|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" $k/README.md; ! grep -n '@[A-Z0-9]*@' $k/README.md
           shim=$PWD/parts/state-driver-after/shim/libasahi_noop_drm_shim.so; bad=0
           for g in g13g g14g g15g g15s g16g g17p g17s g17d g18g; do
             echo "=== simulated $g: nothing is drawn there. No draw may be refused"

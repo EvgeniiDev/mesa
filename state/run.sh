@@ -32,7 +32,12 @@ check() {   # name, folder with the driver or - for the installed one, which has
    { sed "${hide[@]}" $o/case.txt; echo "exit ${rc[$k]}"; } >> $o/log.txt
    sleep 0.5; e=$(events | head -3)   # the kernel may write a little later
    [[ -z $e ]] || { say "STOPPED: a GPU event in the kernel log with \"$k\". Please don't repeat it."; say "$e"; exit 2; }
-   [[ ${rc[$k]} != 124 && ${rc[$k]} != 137 ]] || { say "STOPPED: \"$k\" hung. Please don't repeat it."; exit 2; }
+   # The program ends itself if a picture takes 10 seconds or the device is lost. After that, or any other error once the
+   # GPU is in use, nothing more may be drawn. Without the line "GPU: " the driver didn't start and nothing was drawn.
+   if ((rc[$k] >= 124 && rc[$k] != 126 && rc[$k] != 127)); then say "STOPPED: \"$k\" hung or crashed (exit ${rc[$k]}). Please don't repeat it."; exit 2; fi
+   if [[ ${rc[$k]} != 0 && ${rc[$k]} != 1 && ${rc[$k]} != 77 ]] && grep -qE '^GPU: |^ERROR: .*: -4$' $o/case.txt; then
+      say "STOPPED: \"$k\" ended with an error, the GPU may hang. Please don't repeat it."; say "$(grep -m1 '^ERROR: ' $o/case.txt) (exit ${rc[$k]})"; exit 2
+   fi
    say "$k: $(grep -m1 '^GPU: ' $o/case.txt)"
    if grep -q '^mesa#' $o/case.txt; then grep '^mesa#' $o/case.txt | while IFS= read -r l; do say "   $l"; done
    else say "   $(tail -1 $o/case.txt) (exit ${rc[$k]})"; fi
@@ -41,8 +46,6 @@ own() { grep -q "git-$(cut -c1-10 "$1/COMMIT")" $o/case.txt || { say "NOT RUN: t
 check before before; own before
 check after after; own after
 check installed -
-case ${rc[after]} in
-   0) say "END: with \"after\" everything is right"; exit 0;;
-   1) say "END: something is wrong with \"after\""; exit 1;;
-   *) say "END: \"after\" could not be judged"; exit 3;;
-esac
+if ((rc[after] == 1)); then say "END: something is wrong with \"after\""; exit 1
+elif ((rc[after] != 0 || rc[before] > 1)); then say "END: not everything could be tested"; exit 3
+else say "END: with \"after\" everything is right"; exit 0; fi
