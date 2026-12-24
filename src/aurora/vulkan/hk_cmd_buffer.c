@@ -4088,7 +4088,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    /* Everything below tells barriers apart by their scopes, and a stage it does
     * not know costs a full flush. */
-   if (hk_dependency_reads_preprocess(pDependencyInfo)) {
+   const bool allow_elide =
+      (!cmd->current_cs.cs || !cmd->current_cs.cs->unflushed_avail) &&
+      !(cmd->state.render_stores & HK_RENDER_STORES_AVAILABLE);
+   if (hk_dependency_reads_preprocess(pDependencyInfo) ||
+       (allow_elide &&
+        hk_dependency_has_noop_preprocess_write(pDependencyInfo))) {
       const VkDependencyInfo *dep = pDependencyInfo;
       STACK_ARRAY(VkMemoryBarrier2, memory, dep->memoryBarrierCount);
       STACK_ARRAY(VkBufferMemoryBarrier2, buffers,
@@ -4098,8 +4103,22 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
       if (lowered) {
          VkDependencyInfo info;
-         hk_dependency_lower_preprocess(dep, &info, memory, buffers, images);
-         hk_CmdPipelineBarrier2(commandBuffer, &info);
+         bool elided_indirect_read = false;
+         hk_dependency_lower_preprocess(dep, &info, memory, buffers, images,
+                                        allow_elide, &elided_indirect_read);
+         if (elided_indirect_read && cmd->current_cs.cs &&
+             (cmd->current_cs.cs->pending_ssbo_image_flush ||
+              cmd->current_cs.cs->pending_xfer_visibility_flush))
+            cmd->current_cs.cs->pending_indirect_arg_flush = true;
+         if (!info.pNext && !info.memoryBarrierCount &&
+             !info.bufferMemoryBarrierCount && !info.imageMemoryBarrierCount) {
+            if (dep->bufferMemoryBarrierCount)
+               hk_cmd_note_alias_fd_dep(cmd, dep);
+            if (unlikely(cmd->state.render_stores))
+               hk_render_stores_barrier(cmd, dep);
+         } else {
+            hk_CmdPipelineBarrier2(commandBuffer, &info);
+         }
       }
 
       STACK_ARRAY_FINISH(memory);

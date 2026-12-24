@@ -405,6 +405,53 @@ lower_preprocess_scope(VkPipelineStageFlags2 *stages, VkAccessFlags2 *access)
       lower_preprocess_scope(&(b)->dstStageMask, &(b)->dstAccessMask);         \
    } while (0)
 
+static bool
+scope_is_noop_preprocess_write(VkPipelineStageFlags2 src_stage,
+                               VkAccessFlags2 src_access,
+                               VkPipelineStageFlags2 dst_stage,
+                               VkAccessFlags2 dst_access)
+{
+   const VkPipelineStageFlags2 pre_stage =
+      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+   const VkPipelineStageFlags2 allowed_src_stages =
+      pre_stage | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   const VkPipelineStageFlags2 allowed_dst_stages =
+      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+
+   return (src_stage & pre_stage) != 0 &&
+          (src_stage & ~allowed_src_stages) == 0 &&
+          src_access == VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT &&
+          (dst_stage & ~allowed_dst_stages) == 0 &&
+          (dst_access & ~VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) == 0;
+}
+
+static bool
+memory_barrier_is_noop_preprocess_write(const VkMemoryBarrier2 *b)
+{
+   return b->pNext == NULL &&
+          scope_is_noop_preprocess_write(b->srcStageMask, b->srcAccessMask,
+                                         b->dstStageMask, b->dstAccessMask);
+}
+
+static bool
+buffer_barrier_is_noop_preprocess_write(const VkBufferMemoryBarrier2 *b)
+{
+   if (b->pNext != NULL)
+      return false;
+   if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex &&
+       b->srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED &&
+       b->dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED)
+      return false;
+   if (b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+       b->dstQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+       b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+       b->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
+      return false;
+   return scope_is_noop_preprocess_write(b->srcStageMask, b->srcAccessMask,
+                                         b->dstStageMask, b->dstAccessMask);
+}
+
 bool
 hk_dependency_reads_preprocess(const VkDependencyInfo *dep)
 {
@@ -423,19 +470,58 @@ hk_dependency_reads_preprocess(const VkDependencyInfo *dep)
    return false;
 }
 
+bool
+hk_dependency_has_noop_preprocess_write(const VkDependencyInfo *dep)
+{
+   if ((dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
+      return false;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      if (memory_barrier_is_noop_preprocess_write(&dep->pMemoryBarriers[i]))
+         return true;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      if (buffer_barrier_is_noop_preprocess_write(
+             &dep->pBufferMemoryBarriers[i]))
+         return true;
+   }
+   return false;
+}
+
 void
 hk_dependency_lower_preprocess(const VkDependencyInfo *in,
                                VkDependencyInfo *out, VkMemoryBarrier2 *memory,
                                VkBufferMemoryBarrier2 *buffers,
-                               VkImageMemoryBarrier2 *images)
+                               VkImageMemoryBarrier2 *images,
+                               bool elide_noop_writes,
+                               bool *elided_indirect_read)
 {
+   const bool can_elide =
+      elide_noop_writes &&
+      (in->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) == 0;
+   bool saw_elided_indirect_read = false;
+   uint32_t mem_count = 0;
+   uint32_t buf_count = 0;
+
    for (uint32_t i = 0; i < in->memoryBarrierCount; ++i) {
-      memory[i] = in->pMemoryBarriers[i];
-      LOWER_PREPROCESS(&memory[i]);
+      VkMemoryBarrier2 b = in->pMemoryBarriers[i];
+      LOWER_PREPROCESS(&b);
+      if (can_elide && memory_barrier_is_noop_preprocess_write(&b)) {
+         if (b.dstAccessMask & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT)
+            saw_elided_indirect_read = true;
+         continue;
+      }
+      memory[mem_count++] = b;
    }
    for (uint32_t i = 0; i < in->bufferMemoryBarrierCount; ++i) {
-      buffers[i] = in->pBufferMemoryBarriers[i];
-      LOWER_PREPROCESS(&buffers[i]);
+      VkBufferMemoryBarrier2 b = in->pBufferMemoryBarriers[i];
+      LOWER_PREPROCESS(&b);
+      if (can_elide && buffer_barrier_is_noop_preprocess_write(&b)) {
+         if (b.dstAccessMask & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT)
+            saw_elided_indirect_read = true;
+         continue;
+      }
+      buffers[buf_count++] = b;
    }
    for (uint32_t i = 0; i < in->imageMemoryBarrierCount; ++i) {
       images[i] = in->pImageMemoryBarriers[i];
@@ -443,9 +529,13 @@ hk_dependency_lower_preprocess(const VkDependencyInfo *in,
    }
 
    *out = *in;
-   out->pMemoryBarriers = memory;
-   out->pBufferMemoryBarriers = buffers;
-   out->pImageMemoryBarriers = images;
+   out->memoryBarrierCount = mem_count;
+   out->pMemoryBarriers = mem_count ? memory : NULL;
+   out->bufferMemoryBarrierCount = buf_count;
+   out->pBufferMemoryBarriers = buf_count ? buffers : NULL;
+   out->pImageMemoryBarriers = in->imageMemoryBarrierCount ? images : NULL;
+   if (elided_indirect_read)
+      *elided_indirect_read = saw_elided_indirect_read;
 }
 
 #undef READS_PREPROCESS

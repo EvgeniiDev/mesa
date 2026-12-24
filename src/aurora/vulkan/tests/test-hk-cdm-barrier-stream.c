@@ -9375,6 +9375,310 @@ test_agx3_preprocess_reads_are_indirect(void)
    assert(failures == 0);
 }
 
+/* hk_CmdPreprocessGeneratedCommandsEXT() does no GPU work (preprocessSize == 0).
+ * Pure COMMAND_PREPROCESS_WRITE -> DRAW_INDIRECT barriers (memory or same-QF
+ * buffer barriers) are no-ops and elided without flushing the compute stream,
+ * while non-indirect destinations, combined source stages/writes, QFOT,
+ * image barriers, device-group flags, and unflushed availability still flush. */
+static void
+test_agx3_noop_preprocess_write_elision(void)
+{
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 ind = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkPipelineStageFlags2 pre =
+      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+   const VkAccessFlags2 pre_write =
+      VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT;
+   const VkAccessFlags2 pre_read = VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+   const VkAccessFlags2 ind_read = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 src_stage;
+      VkAccessFlags2 src_access;
+      VkPipelineStageFlags2 dst_stage;
+      VkAccessFlags2 dst_access;
+      bool elided;
+   } cases[] = {
+      {"preprocess write to indirect read", pre, pre_write, ind, ind_read,
+       true},
+      {"preprocess write to indirect exec", pre, pre_write, ind, 0, true},
+      {"preprocess write to none", pre, pre_write, VK_PIPELINE_STAGE_2_NONE, 0,
+       true},
+      {"preprocess write to preprocess read", pre, pre_write, pre, pre_read,
+       true},
+      {"preprocess+top to indirect+bottom",
+       pre | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, pre_write,
+       ind | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, ind_read, true},
+
+      {"preprocess write to transfer", pre, pre_write,
+       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false},
+      {"preprocess write to compute", pre, pre_write, comp,
+       VK_ACCESS_2_SHADER_READ_BIT, false},
+      {"preprocess write to vertex", pre, pre_write,
+       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+       false},
+      {"preprocess write to fragment", pre, pre_write,
+       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+       false},
+      {"preprocess write to indirect memory read", pre, pre_write, ind,
+       VK_ACCESS_2_MEMORY_READ_BIT, false},
+      {"compute+preprocess write to indirect", comp | pre, pre_write, ind,
+       ind_read, false},
+      {"preprocess shader+preprocess write to indirect", pre,
+       pre_write | VK_ACCESS_2_SHADER_WRITE_BIT, ind, ind_read, false},
+   };
+   static const unsigned buffer_counts[] = {0, 1, 20};
+
+   for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
+      const enum agx_chip chip = alias_copy_chips[c].chip;
+      const unsigned gen = alias_copy_chips[c].gen;
+      const unsigned clusters = alias_copy_chips[c].clusters;
+
+      /* 1. Positive and negative scope combinations (memory & buffer barriers). */
+      for (unsigned n = 0; n < ARRAY_SIZE(cases); ++n) {
+         for (unsigned k = 0; k < ARRAY_SIZE(buffer_counts); ++k) {
+            const VkMemoryBarrier2 mb = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = cases[n].src_stage,
+               .srcAccessMask = cases[n].src_access,
+               .dstStageMask = cases[n].dst_stage,
+               .dstAccessMask = cases[n].dst_access,
+            };
+            VkBufferMemoryBarrier2 bufs[20];
+            for (unsigned i = 0; i < ARRAY_SIZE(bufs); ++i) {
+               bufs[i] = (VkBufferMemoryBarrier2){
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                  .srcStageMask = cases[n].src_stage,
+                  .srcAccessMask = cases[n].src_access,
+                  .dstStageMask = cases[n].dst_stage,
+                  .dstAccessMask = cases[n].dst_access,
+                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                  .size = VK_WHOLE_SIZE,
+               };
+            }
+            const VkDependencyInfo dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = buffer_counts[k] ? 0 : 1,
+               .pMemoryBarriers = &mb,
+               .bufferMemoryBarrierCount = buffer_counts[k],
+               .pBufferMemoryBarriers = bufs,
+            };
+
+            struct fixture f;
+            alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+            record_app_launch(&f, false);
+            f.cs.app_dispatch_end = f.cs.current;
+            f.cs.overlap_precomp_end = f.cs.current;
+            hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+            if (cases[n].elided) {
+               assert(f.cs.stats.flushes == 0);
+               assert(f.cs.app_dispatch_end == f.cs.current);
+               assert(f.cs.overlap_precomp_end == f.cs.current);
+            } else {
+               assert(f.cs.stats.flushes == 1);
+               assert(f.cs.app_dispatch_end == NULL);
+               assert(f.cs.overlap_precomp_end == NULL);
+            }
+            alias_copy_fixture_fini(&f);
+         }
+      }
+
+      /* Host visibility barriers are never classified as no-op preprocess
+       * writes (HOST_BIT has no GPU destination stage class in hk_sync). */
+      {
+         const VkMemoryBarrier2 host_mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = pre,
+            .srcAccessMask = pre_write,
+            .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+            .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+         };
+         const VkDependencyInfo dep_host = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &host_mb,
+         };
+         assert(!hk_dependency_has_noop_preprocess_write(&dep_host));
+      }
+
+      /* 2. Unflushed availability disables elision so a split visibility
+       *    barrier still flushes the earlier available writes. */
+      {
+         const VkMemoryBarrier2 mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = pre,
+            .srcAccessMask = pre_write,
+            .dstStageMask = ind,
+            .dstAccessMask = ind_read,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &mb,
+         };
+         struct fixture f;
+         alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+         record_app_launch(&f, false);
+         f.cs.unflushed_avail = true;
+         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+         assert(f.cs.stats.flushes == 1);
+         assert(!f.cs.unflushed_avail);
+         alias_copy_fixture_fini(&f);
+      }
+
+      /* 3. Deferred SSBO flush + elided preprocess-write -> indirect-read
+       *    arms pending_indirect_arg_flush without flushing immediately. */
+      {
+         const VkMemoryBarrier2 ssbo = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = comp,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .dstStageMask = comp,
+            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+         };
+         const VkDependencyInfo dep_ssbo = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &ssbo,
+         };
+         const VkMemoryBarrier2 pre_mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = pre,
+            .srcAccessMask = pre_write,
+            .dstStageMask = ind,
+            .dstAccessMask = ind_read,
+         };
+         const VkDependencyInfo dep_pre = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &pre_mb,
+         };
+         struct fixture f;
+         alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+         record_app_launch(&f, false);
+         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep_ssbo);
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.pending_ssbo_image_flush);
+         assert(!f.cs.pending_indirect_arg_flush);
+         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep_pre);
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.pending_indirect_arg_flush);
+         alias_copy_fixture_fini(&f);
+      }
+
+      /* 4. QFOT buffer barrier, device-group flag, and image barrier are never
+       *    elided. */
+      {
+         const VkBufferMemoryBarrier2 qfot = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask = pre,
+            .srcAccessMask = pre_write,
+            .dstStageMask = ind,
+            .dstAccessMask = ind_read,
+            .srcQueueFamilyIndex = 0,
+            .dstQueueFamilyIndex = 1,
+            .size = VK_WHOLE_SIZE,
+         };
+         const VkDependencyInfo dep_qfot = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .bufferMemoryBarrierCount = 1,
+            .pBufferMemoryBarriers = &qfot,
+         };
+         struct fixture f;
+         alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+         record_app_launch(&f, false);
+         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep_qfot);
+         assert(f.cs.stats.flushes == 1);
+         alias_copy_fixture_fini(&f);
+
+         const VkMemoryBarrier2 mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = pre,
+            .srcAccessMask = pre_write,
+            .dstStageMask = ind,
+            .dstAccessMask = ind_read,
+         };
+         const VkDependencyInfo dep_dg = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .dependencyFlags = VK_DEPENDENCY_DEVICE_GROUP_BIT,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &mb,
+         };
+         alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+         record_app_launch(&f, false);
+         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep_dg);
+         assert(f.cs.stats.flushes == 1);
+         alias_copy_fixture_fini(&f);
+
+         struct hk_image plain_img = {
+            .vk = {
+               .base = {.type = VK_OBJECT_TYPE_IMAGE},
+               .tiling = VK_IMAGE_TILING_OPTIMAL,
+            },
+            .plane_count = 1,
+            .planes = {{.addr = 0x1000000}},
+         };
+         const VkImageMemoryBarrier2 img_bar = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = pre,
+            .srcAccessMask = pre_write,
+            .dstStageMask = ind,
+            .dstAccessMask = ind_read,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .image = hk_image_to_handle(&plain_img),
+         };
+         const VkDependencyInfo dep_img = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &img_bar,
+         };
+         alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+         record_app_launch(&f, false);
+         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep_img);
+         assert(f.cs.stats.flushes == 1);
+         alias_copy_fixture_fini(&f);
+      }
+
+      /* 5. Batched VkDependencyInfo compacts the no-op preprocess-write
+       *    barrier out and still applies the remaining weak SSBO barrier. */
+      {
+         const VkMemoryBarrier2 mbs[2] = {
+            {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = comp,
+               .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+               .dstStageMask = comp,
+               .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            },
+            {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = pre,
+               .srcAccessMask = pre_write,
+               .dstStageMask = ind,
+               .dstAccessMask = ind_read,
+            },
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 2,
+            .pMemoryBarriers = mbs,
+         };
+         struct fixture f;
+         alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+         record_app_launch(&f, false);
+         f.cs.app_dispatch_end = f.cs.current;
+         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.pending_ssbo_image_flush);
+         assert(f.cs.app_dispatch_end == NULL);
+         alias_copy_fixture_fini(&f);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -9433,6 +9737,7 @@ main(void)
    test_agx3_optimal_image_and_buffer_only_barriers();
    test_agx3_read_only_first_scope();
    test_agx3_preprocess_reads_are_indirect();
+   test_agx3_noop_preprocess_write_elision();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

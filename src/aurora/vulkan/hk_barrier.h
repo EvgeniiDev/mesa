@@ -140,18 +140,29 @@ hk_local_read_zs_aspect_read(bool active, bool mapped, unsigned index,
  * INDIRECT_COMMAND_READ. vkd3d-proton names both in every transition to or from
  * indirect arguments as soon as the extension is there.
  *
- * A scope that may stand for preprocess writes (COMMAND_PREPROCESS_WRITE,
- * MEMORY_WRITE) stays as it is. */
+ * A barrier whose source scope is purely COMMAND_PREPROCESS_BIT_EXT +
+ * COMMAND_PREPROCESS_WRITE_BIT_EXT and whose destination scope reaches only
+ * DRAW_INDIRECT (with optional INDIRECT_COMMAND_READ) publishes no GPU writes
+ * here (hk_CmdPreprocessGeneratedCommandsEXT() is a no-op with preprocessSize
+ * == 0) and is elided when safe (no unflushed availability on the open compute
+ * stream). Any scope combining preprocess writes with other stages or accesses,
+ * or targeting non-indirect stages, stays as it is. */
 bool hk_dependency_reads_preprocess(const VkDependencyInfo *dep);
+bool hk_dependency_has_noop_preprocess_write(const VkDependencyInfo *dep);
 
-/* The same dependency without the scopes that
- * hk_dependency_reads_preprocess() looks for. The arrays have room for the
- * barriers of in, and *out points to them. */
+/* Lower preprocess-read scopes and optionally elide pure no-op
+ * COMMAND_PREPROCESS_WRITE -> DRAW_INDIRECT barriers. The arrays have room for
+ * the barriers of in, and *out points to them. When elide_noop_writes is true,
+ * any elided barrier naming INDIRECT_COMMAND_READ sets *elided_indirect_read
+ * (if non-NULL) so split availability/visibility chains still arm
+ * pending_indirect_arg_flush on the open compute stream. */
 void hk_dependency_lower_preprocess(const VkDependencyInfo *in,
                                     VkDependencyInfo *out,
                                     VkMemoryBarrier2 *memory,
                                     VkBufferMemoryBarrier2 *buffers,
-                                    VkImageMemoryBarrier2 *images);
+                                    VkImageMemoryBarrier2 *images,
+                                    bool elide_noop_writes,
+                                    bool *elided_indirect_read);
 
 /* Whether a sync2 dependency declares only local compute-to-compute storage
  * buffer ordering (no image barriers, no queue-family ownership transfer, no
