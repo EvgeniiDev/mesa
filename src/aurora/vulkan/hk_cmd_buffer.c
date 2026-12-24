@@ -833,21 +833,26 @@ hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
 }
 
 void
-hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
-                                  struct hk_lazy_twin_site *site,
-                                  const struct hk_descriptor_state *desc,
-                                  uint16_t minmax_set_mask)
+hk_cmd_lazy_twin_site_init_needs(struct hk_cmd_buffer *cmd,
+                                 struct hk_lazy_twin_site *site,
+                                 const struct hk_descriptor_state *desc,
+                                 const struct hk_lazy_twin_needs *needs)
 {
+   const uint16_t minmax_set_mask = needs->minmax_set_mask;
+
+   site->needs_border = needs->border;
+   site->needs_minmax = false;
+   site->lod_bias_trigger_mask = needs->lod_bias_trigger_mask;
+   site->long_texel_trigger_mask = needs->long_texel_trigger_mask;
+   site->min_lod_unemulated_mask = needs->min_lod_unemulated_mask;
    site->minmax_scoped = true;
    site->minmax_desc_buf = false;
    site->patched_minmax = false;
    site->minmax_uab_count = 0;
    site->minmax_uab_first = 0;
 
-   if (!site->needs_minmax || !minmax_set_mask) {
-      site->needs_minmax = false;
+   if (!minmax_set_mask)
       return;
-   }
 
    const uint16_t non_embedded_buf =
       ((uint16_t)desc->buffer_active & (uint16_t)~desc->embedded_samplers_mask) &
@@ -876,8 +881,19 @@ hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
       site->minmax_uab_count = count;
    }
 
-   if (!site->minmax_desc_buf && !site->minmax_uab_count)
-      site->needs_minmax = false;
+   site->needs_minmax = site->minmax_desc_buf || site->minmax_uab_count;
+}
+
+void
+hk_cmd_lazy_twin_site_init_shader(struct hk_cmd_buffer *cmd,
+                                  struct hk_lazy_twin_site *site,
+                                  const struct hk_descriptor_state *desc,
+                                  const struct hk_api_shader *api)
+{
+   const struct hk_lazy_twin_needs needs = hk_api_shader_lazy_twin_needs(api);
+
+   site->ref = api->lazy_twin_ref;
+   hk_cmd_lazy_twin_site_init_needs(cmd, site, desc, &needs);
 }
 
 uint32_t

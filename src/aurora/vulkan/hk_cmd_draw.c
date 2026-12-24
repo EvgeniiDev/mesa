@@ -17917,17 +17917,8 @@ hk_cmd_note_fs_lazy_twin_site(
       gfx->fs_root != 0;
    struct hk_lazy_twin_site site = {
       .kind = kind,
-      .ref = api->lazy_twin_ref,
       .cs = cs,
       .record = record,
-      .needs_border = api->border_source != NULL,
-      .needs_minmax = api->minmax_source != NULL,
-      .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-      .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
-      .min_lod_unemulated_mask =
-         api->min_lod_source
-            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
-            : 0,
       .root_gpu = use_lazy_fs_root ? gfx->lazy_fs_root_gpu
                                    : (use_fs_root ? gfx->fs_root : gfx->root),
       .root_cpu = use_lazy_fs_root
@@ -17968,8 +17959,7 @@ hk_cmd_note_fs_lazy_twin_site(
    }
    if (hal200_fields)
       site.fs.hal200_fields = *hal200_fields;
-   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
-                                     api->minmax_set_mask);
+   hk_cmd_lazy_twin_site_init_shader(cmd, &site, &gfx->descriptors, api);
    hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
 }
 
@@ -21847,17 +21837,8 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct hk_lazy_twin_site site = {
       .kind = kind,
-      .ref = api->lazy_twin_ref,
       .cs = cs,
       .record = record,
-      .needs_border = api->border_source != NULL,
-      .needs_minmax = api->minmax_source != NULL,
-      .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-      .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
-      .min_lod_unemulated_mask =
-         api->min_lod_source
-            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
-            : 0,
       .root_gpu = gfx->root,
       .root_cpu = gfx->root_cpu,
       .root_size = gfx->root_size,
@@ -21886,8 +21867,7 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       site.vs.selector_valid = key->selector_valid;
       site.vs.selector = key->selector;
    }
-   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
-                                     api->minmax_set_mask);
+   hk_cmd_lazy_twin_site_init_shader(cmd, &site, &gfx->descriptors, api);
    hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
 }
 
@@ -21901,25 +21881,13 @@ hk_gfx_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_lazy_twin_site site = {
       .kind = kind,
-      .ref = api->lazy_twin_ref,
       .cs = cs,
       .record = record,
-      .needs_border = api->border_source != NULL,
-      .needs_minmax = api->minmax_source != NULL,
-      .lod_bias_trigger_mask =
-         api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-      .long_texel_trigger_mask =
-         api->long_texel_source ? api->long_texel_trigger_mask : 0,
-      .min_lod_unemulated_mask =
-         api->min_lod_source
-            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
-            : 0,
       .root_gpu = gfx->root,
       .root_cpu = gfx->root_cpu,
       .root_size = gfx->root_size,
    };
-   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
-                                     api->minmax_set_mask);
+   hk_cmd_lazy_twin_site_init_shader(cmd, &site, &gfx->descriptors, api);
    return site;
 }
 
