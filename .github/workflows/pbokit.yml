@@ -10,7 +10,8 @@ env:
   BEFORE_RUN: 51449547839
   AFTER_RUN: 51451679306
   RGB32: e8d61446d7aaafd7e8e1202fb9d90a3de998f2e4
-  KIT: gl-pbo-kit
+  SHIM_RUN: 51458897985
+  KIT: gl-pbo-kit-2
 jobs:
   kit:
     runs-on: ubuntu-24.04-arm
@@ -25,6 +26,8 @@ jobs:
         with: { name: lines-driver-before, run-id: '${{ env.BEFORE_RUN }}', github-token: '${{ github.token }}', path: drivers/lines-driver-before }
       - uses: actions/download-artifact@v4
         with: { name: lines-driver-after, run-id: '${{ env.AFTER_RUN }}', github-token: '${{ github.token }}', path: drivers/lines-driver-after }
+      - uses: actions/download-artifact@v4
+        with: { name: lines-driver-after, run-id: '${{ env.SHIM_RUN }}', github-token: '${{ github.token }}', path: drivers/shim }
       - shell: bash
         run: |
           set -euo pipefail
@@ -37,15 +40,19 @@ jobs:
           echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' > $k/lib/egl.json
           for s in gles3 gles31; do zstd -dcf deqp/mustpass/$s-main.txt.zst | grep -E '\.functional\.texture\.(specification\.[a-z0-9_]*pbo[a-z0-9_]*|texture_buffer)\.' > $k/parts/01/$s.txt; echo "$s: $(wc -l < $k/parts/01/$s.txt), rgb32: $(grep -c rgb32 $k/parts/01/$s.txt)"; done
           sed -E 's/\.[^.]*$//' $k/parts/01/*.txt | sort | uniq -c
-          # the script of the earlier kit, with another title and without GLES 2 cases
-          sed -e '2s/.*/# Textures from a buffer object (mesa#4144): dEQP-GLES 3 and 3.1 with two OpenGL drivers. What differs?/' \
-            -e 's/^      for s in gles2 gles3 gles31; do$/      for s in gles3 gles31; do/' \
-            -e '/^rc=0$\|; rc=0$/,$ s/^for k in old new; do \(.*\) drive "$k"; r=$?;/for k in new old; do \1 drive "$k"; r=$?; ((r)) || say "$k: $(grep -c "rgb32.*,Pass" "$o\/$k\/01.csv") of $(grep -c rgb32 "$o\/$k\/01.csv") rgb32 cases pass";/' \
-            -e 's/^   for _ in 1 2 3; do for k in old new; do driver/   for _ in 1 2 3; do for k in new old; do driver/' deqp-run.sh > $k/run.sh; [ "$(grep -c 'for k in new old' $k/run.sh)" = 2 ]; chmod +x $k/run.sh; diff deqp-run.sh $k/run.sh || true
+          cp pbo/run.sh $k/run.sh; chmod +x $k/run.sh
           sed -i "s|@BEFORE@|$b|; s|@AFTER@|$a|; s|@RGB32@|$RGB32|; s|@COUNT@|$(cat $k/parts/01/*.txt | wc -l)|; s|@RUN@|https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|" pbo/README.txt; cp pbo/README.txt $k/; ! grep -n '@[A-Z0-9]*@' $k/README.txt
           echo "=== the whole script with the software renderer: nothing may differ"
           cp -r $k try; for d in old new; do rm try/$d/*.so*; cp /usr/lib64/libEGL_mesa.so.0 try/$d/; echo llvmpipe > try/$d/IS; done; : > klog
-          KLOG=$PWD/klog try/run.sh both 8 && echo "exit 0" || echo "exit $?"
+          KLOG=$PWD/klog try/run.sh both 8; echo "exit 0"
+          echo "=== stand-ins that crash, hang or lose the GPU: nothing may be started after that"; pbo/test-run.sh
+          echo "=== real drivers on simulated chips, where nothing is drawn. Then the kernel refuses all work: the script must see that in what the driver prints, and start nothing more"
+          shim=$PWD/$(find drivers/shim -name libasahi_noop_drm_shim.so); cc -O2 -Wall -shared -fPIC -o fail-submit.so lines/fail-submit.c -ldl; : > klog3
+          for g in g17s g13g; do for f in none new; do
+            rm -rf lost; cp -r $k lost; sed -i "s|with=(env |with=(env LD_PRELOAD=$PWD/fail-submit.so:$shim FAIL_IN=$f FAIL_AFTER=0 ASAHI_SHIM_CHIP=$g ASAHI_GL_NOOP_SHIM=1 |" lost/run.sh
+            KLOG=$PWD/klog3 lost/run.sh both 8 > lost.txt && e=0 || e=$?; echo "--- $g, refused with: $f, exit $e"; cat lost.txt | cut -c1-400; [ $e = 2 ]
+            if [ $f = new ]; then grep -q "STOPPED: the driver lost the GPU" lost.txt; else grep "STOPPED" lost.txt | grep -qv "the driver lost the GPU"; fi; ! ls lost/out-deqp/*/old/info.txt
+          done; done
           echo "=== a made-up GPU fault as soon as the old driver runs: the new one must be complete"
           cp -r try fault; rm -r fault/out-deqp; : > klog2
           (until ls -d fault/out-deqp/*/old/part >/dev/null 2>&1; do sleep 0.2; done; echo 'agx: GPU fault (made up)' >> klog2) &
@@ -56,4 +63,4 @@ jobs:
           (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
           tar -I 'zstd -12 -T0' --owner=0 --group=0 --numeric-owner -cf $k.tar.zst $k; du -sh $k; ls $k $k/lib; ls -la $k.tar.zst; sha256sum $k.tar.zst; cat $k/README.txt
       - uses: actions/upload-artifact@v4
-        with: { name: gl-pbo-kit, path: gl-pbo-kit.tar.zst, compression-level: 0, retention-days: 90 }
+        with: { name: gl-pbo-kit-2, path: gl-pbo-kit-2.tar.zst, compression-level: 0, retention-days: 90 }

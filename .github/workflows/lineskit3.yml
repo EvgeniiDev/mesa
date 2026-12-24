@@ -1,4 +1,5 @@
 name: third kit for lines and wireframes, which stops after any lost GPU
+# built again: lost.h no longer includes unistd.h
 on:
   push:
     branches: [test/gl-depth-program]

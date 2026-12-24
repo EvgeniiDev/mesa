@@ -3,7 +3,6 @@
 #define GL_GLEXT_PROTOTYPES
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GL/gl.h>
@@ -16,7 +15,7 @@ static void lost_check(void) {
    if (finish) finish();
    const GLenum s = status ? status() : ~0u;
    if (!s) return;
-   fflush(NULL); fprintf(stderr, "LOST: the GPU context was lost (0x%x)\n", s); _exit(3);
+   fflush(NULL); fprintf(stderr, "LOST: the GPU context was lost (0x%x)\n", s); _Exit(3);
 }
 
 static EGLContext lost_create(EGLDisplay d, EGLConfig c, EGLContext share, const EGLint *a) {
