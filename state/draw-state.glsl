@@ -41,7 +41,7 @@ void main()
       gl_Position = gl_in[i].gl_Position;
       o = v[i];
 #ifdef TO_POINTS
-      gl_PointSize = 8.0;
+      gl_PointSize = 4.0;
 #endif
       EmitVertex();
    }
@@ -75,7 +75,7 @@ void main()
    vec3 c = vec3(1.0 - gl_TessCoord.x, gl_TessCoord.x, 0.0);
 #else
    vec3 c = gl_TessCoord;
-   gl_PointSize = 8.0;
+   gl_PointSize = 4.0;
 #endif
    gl_Position = c.x * gl_in[0].gl_Position + c.y * gl_in[1].gl_Position + c.z * gl_in[2].gl_Position;
    o = c.x * w[0] + c.y * w[1] + c.z * w[2];

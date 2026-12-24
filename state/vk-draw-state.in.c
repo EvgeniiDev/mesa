@@ -539,9 +539,9 @@ draw_alone(unsigned group, unsigned k, const char *how, VkPipeline pipeline, pic
 {
    render(&(struct draw){pipeline, TWO_TRIANGLES, 6}, 1, false, alone);
    const unsigned behind = drawn(alone, 0, 0, 32, 32), front = drawn(alone, 32, 32, 64, 64);
-   /* 22 x 22 / 2 pixels, two edges of 22 pixels (one with tessellation), three points of 8 x 8 pixels. Not all GPUs draw the
-    * same number. */
-   static const unsigned least[GROUPS][KINDS] = {{200, 35, 150}, {200, 17, 150}}, most[GROUPS][KINDS] = {{280, 60, 230}, {280, 30, 230}};
+   /* 22 x 22 / 2 pixels, two edges of 22 pixels (one with tessellation), three points of 4 x 4 pixels. Not all GPUs draw the
+    * same number, and a diagonal line can cover two pixels in each row. */
+   static const unsigned least[GROUPS][KINDS] = {{200, 35, 40}, {200, 17, 40}}, most[GROUPS][KINDS] = {{280, 80, 60}, {280, 30, 60}};
    const bool ok = front >= least[group][k] && front <= most[group][k] && (k == TRIANGLES ? behind == front : !behind);
    printf("%s  %s, %s alone, %s: %u pixels, and %u with the help of the depth bias%s\n", ok ? "ok   " : "WRONG", groups[group], kinds[k], how, front, behind, ok ? "" : ". So the rest can't be judged");
    if (ok)

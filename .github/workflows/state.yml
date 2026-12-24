@@ -41,7 +41,7 @@ jobs:
           fault() { local name=$1 status=$2 text=$3; shift 3; echo "=== imitated: $name"; sed "$@" vk-draw-state.c > f.c; cmp -s f.c vk-draw-state.c && note "nothing changed"
                     gcc -O2 -w -o f f.c -ldl -lm || { note "doesn't compile"; return; }; rm -rf pictures; mkdir pictures
                     want $status ./f - pictures; grep "^WRONG" out.txt | head -14; grep -qE "$text" out.txt || note "no \"$text\""; echo "pictures: $(ls pictures | wc -l)"; }
-          fault "corners take another size" 1 "4166.*WRONG: corners are 1, 1, 1, 1, 1 pixels.*they are 9, 9, 9, 9, 9$" 's/m5.polygonModePointSize;/false;/; s/SHADER(vert), .mode = VK_POLYGON/SHADER(vert_size), .mode = VK_POLYGON/'
+          fault "corners take another size" 1 "4166.*WRONG: corners are 9, 9, 9, 9, 9 pixels at line width 1, 2, 5, 8, 16" 's/m5.polygonModePointSize;/false;/; s/SHADER(vert), .mode = VK_POLYGON/SHADER(vert_size), .mode = VK_POLYGON/'
           fault "triangles lose the depth bias" 1 "4183.*WRONG: 8 of 24 pairs of draws are wrong; triangles after others lost [0-9]+ of" \
             -e 's/^draw_pair(/draw_pair_(/' -e 's/{pipeline\[second\], TWO_TRIANGLES, 6, 0}/{second == TRIANGLES ? no_bias() : pipeline[second], TWO_TRIANGLES, 6, 0}/' \
             -e 's/^static enum result$/#define draw_pair draw_pair_\nstatic enum result/' -e 's/^enum { TRIANGLES, LINES, POINTS, KINDS };/&\nstatic VkPipeline no_bias(void) { const struct state s = {SHADER(vert), .line_width = 1}; return create_pipeline(\&s, 0, NULL); }/'
