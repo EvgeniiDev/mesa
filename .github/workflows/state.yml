@@ -1,0 +1,50 @@
+name: the Vulkan program for state after a change
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/state.yml', 'state/**']
+permissions:
+  contents: read
+jobs:
+  software:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04-arm, ubuntu-24.04] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, sparse-checkout: state }
+      - run: sudo apt-get update -q >/dev/null; sudo apt-get install -qy gcc clang libvulkan-dev mesa-vulkan-drivers glslang-tools spirv-tools vulkan-validationlayers >/dev/null
+      - shell: bash
+        run: |
+          cd state; bad=0
+          note() { echo "NOT AS EXPECTED: $*"; bad=1; }
+          gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -Werror -o prog vk-draw-state.c -ldl -lm || note warnings
+          clang -O2 -Wall -Wextra -Wno-missing-field-initializers -o prog-clang vk-draw-state.c -ldl -lm || note clang
+          gcc -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o prog-san vk-draw-state.c -ldl -lm || note sanitizers
+          # want STATUS PROGRAM ARGUMENTS
+          want() { local s=$1; shift; "$@" > out.txt 2>&1; local r=$?; tail -n "${LINES_SHOWN:-2}" out.txt; [ $r = $s ] || { note "exit $r instead of $s"; head -60 out.txt; }; }
+          echo "=== as it is"; time LINES_SHOWN=90 want 0 ./prog
+          echo "=== clang"; want 0 ./prog-clang
+          echo "=== with address and undefined sanitizers"; ASAN_OPTIONS=detect_leaks=0 want 0 ./prog-san
+          echo "=== with the validation layer"
+          VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT want 0 ./prog
+          VK_LOADER_DEBUG=layer VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation ./prog 2>&1 | grep -c "Insert.*VK_LAYER_KHRONOS_validation\|VK_LAYER_KHRONOS_validation" || note "the layer wasn't loaded"
+          grep -iE "validation|VUID" out.txt | sort | uniq -c | sort -rn | head -20; grep -qiE "VUID|validation error" out.txt && note "validation errors"
+          echo "=== with the driver in a folder, without the loader"
+          mkdir -p folder/usr/lib pictures; cp "$(find /usr/lib -name libvulkan_lvp.so | head -1)" folder/usr/lib/libvulkan_aurora.so
+          want 0 ./prog folder; head -2 out.txt; want 0 ./prog folder/usr/lib; want 2 ./prog pictures; want 2 ./prog --help
+          echo "=== the shaders compiled again here"
+          bash generate.sh again.c >/dev/null && gcc -O2 -o again again.c -ldl -lm && want 0 ./again || note again
+          # fault NAME WHAT-MUST-APPEAR SED...
+          fault() { local name=$1 status=$2 text=$3; shift 3; echo "=== imitated: $name"; sed "$@" vk-draw-state.c > f.c; cmp -s f.c vk-draw-state.c && note "nothing changed"
+                    gcc -O2 -w -o f f.c -ldl -lm || { note "doesn't compile"; return; }; rm -rf pictures; mkdir pictures
+                    want $status ./f - pictures; grep "^WRONG" out.txt | head -14; grep -qE "$text" out.txt || note "no \"$text\""; echo "pictures: $(ls pictures | wc -l)"; }
+          fault "corners take another size" 1 "4166.*WRONG: corners are 1, 1, 1, 1, 1 pixels.*they are 9, 9, 9, 9, 9$" 's/m5.polygonModePointSize;/false;/; s/SHADER(vert), .mode = VK_POLYGON/SHADER(vert_size), .mode = VK_POLYGON/'
+          fault "triangles lose the depth bias" 1 "4183.*WRONG: 8 of 24 pairs of draws are wrong; triangles after others lost [0-9]+ of" \
+            -e 's/^draw_pair(/draw_pair_(/' -e 's/{pipeline\[second\], TWO_TRIANGLES, 6, 0}/{second == TRIANGLES ? no_bias() : pipeline[second], TWO_TRIANGLES, 6, 0}/' \
+            -e 's/^static enum result$/#define draw_pair draw_pair_\nstatic enum result/' -e 's/^enum { TRIANGLES, LINES, POINTS, KINDS };/&\nstatic VkPipeline no_bias(void) { const struct state s = {SHADER(vert), .line_width = 1}; return create_pipeline(\&s, 0, NULL); }/'
+          fault "lines come out as points" 1 "4183.*WRONG: 8 of 24" 's/{pipeline\[second\], TWO_TRIANGLES, 6, 0}/{pipeline[second == LINES ? POINTS : second], TWO_TRIANGLES, 6, 0}/'
+          fault "nothing is drawn" 77 "4166.*NOT TESTED: nothing was drawn" 's/vkCmdDraw(cb, draws\[i\].count,/vkCmdDraw(cb, 0,/'
+          exit $bad
