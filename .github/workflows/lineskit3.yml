@@ -1,5 +1,5 @@
 name: third kit for lines and wireframes, which stops after any lost GPU
-# built again: lost.h no longer includes unistd.h
+# built again: no window in the checks on GitHub
 on:
   push:
     branches: [test/gl-depth-program]
@@ -42,7 +42,7 @@ jobs:
           cp lines/wide-edges.{c,vert,frag} out/src/; (cd out/src; glslangValidator -V --vn vs -o vs.h wide-edges.vert; glslangValidator -V --vn fs -o fs.h wide-edges.frag; gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -o ../wide-edges wide-edges.c -lvulkan)
           echo "=== the whole script with the software renderer: everything must be right"
           cp -r out try; mkdir -p try/{before,moved,uniform,after,lib}; cp /usr/share/glvnd/egl_vendor.d/50_mesa.json try/lib/egl.json; echo 2.30 > try/lib/GLIBC; echo x | tee try/{before,moved,uniform,after}/COMMIT; for d in before after; do cp /usr/share/vulkan/icd.d/lvp_icd*.json try/$d/icd.json; done
-          sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/; s/4132 51/4132 34/g; s/right of 51/right of 34/; s/sleep 0.3/sleep 0/; s/\(glmsswitch\|image\|window\) 0\.4/\1 0/g' lines/run.sh > try/run.sh; chmod +x try/run.sh
+          sed 's/git-\$(cut[^)]*)/Mesa/; s/env LD_LIBRARY_PATH/env LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH/; s/4132 51/4132 34/g; s/right of 51/right of 34/; s/ "glmspaint window 0\.4"//; s/| wc -l) = 27 /| wc -l) = 18 /; s/sleep 0.3/sleep 0/; s/\(glmsswitch\|image\|window\) 0\.4/\1 0/g' lines/run.sh > try/run.sh; chmod +x try/run.sh
           try/run.sh | grep -v "^###" && echo "exit 0" || { echo "exit $?"; tail -30 try/result/log.txt; }; ls try/result; tail -1 try/result/RESULT.txt | grep -x "END: everything is right"
           echo "=== stand-in programs that hang, crash or lose the GPU: nothing may be started after that, and only without a fault may the end be right"; JOBS=8 lines/test-run.sh
           grep -E "^4x" try/result/masks-before.txt | cut -c1-120
@@ -92,7 +92,7 @@ jobs:
           shim=$PWD/parts/lines-driver-after/shim/libasahi_noop_drm_shim.so
           one() {   # a simulated chip; no waiting, one frame for each line of times
             rm -rf try-$1; cp -r $k try-$1
-            sed -i "s|env LD_LIBRARY_PATH|env LD_PRELOAD=$shim ASAHI_SHIM_CHIP=$1 ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 LD_LIBRARY_PATH|; s/sleep 0.3/sleep 0/; s/\(glmsswitch\|image\|window\) 0\.4/\1 0/g" try-$1/run.sh
+            sed -i "s|env LD_LIBRARY_PATH|env LD_PRELOAD=$shim ASAHI_SHIM_CHIP=$1 ASAHI_GL_NOOP_SHIM=1 ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1 LD_LIBRARY_PATH|; s/sleep 0.3/sleep 0/; s/ \"glmspaint window 0\.4\"//; s/| wc -l) = 27 /| wc -l) = 18 /; s/\(glmsswitch\|image\) 0\.4/\1 0/g" try-$1/run.sh; [ "$(grep -c '= 18 ' try-$1/run.sh)" = 1 ]   # there is no window here
             local t=$SECONDS; try-$1/run.sh > out-$1.txt && echo "exit 0" >> out-$1.txt || echo "exit $?" >> out-$1.txt; echo "$((SECONDS - t)) s" >> out-$1.txt
           }
           for g in g13g g15s g16g g17p g17s g18g; do one $g & (($(jobs -r | wc -l) < 3)) || wait -n; done; wait
@@ -112,7 +112,7 @@ jobs:
           }
           for g in g17s g15s g13g g18g; do
             for d in after before moved uniform; do
-              lose $g $d 0 3 ./multisample-off "triangles, on"; lose $g $d 0 3 ./polygon-mode "corners"; lose $g $d 1 3 ./sample-mask-in; lose $g $d 0 3 ./glmsswitch 0; lose $g $d 0 3 ./glmspaint image 0; lose $g $d 0 3 ./glmspaint window 0
+              lose $g $d 0 3 ./multisample-off "triangles, on"; lose $g $d 0 3 ./polygon-mode "corners"; lose $g $d 1 3 ./sample-mask-in; lose $g $d 0 3 ./glmsswitch 0; lose $g $d 0 3 ./glmspaint image 0
             done
             for d in after before; do lose $g $d 0 2 ./wide-edges "3 pixels"; lose $g $d 1 2 ./wide-edges "3 pixels"; done
           done
