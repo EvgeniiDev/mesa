@@ -14058,22 +14058,32 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
    const uint32_t base_array_layer = ranges[0].baseArrayLayer;
 
    /* Flush earlier deferred clears if this clear aliases a different deferred
-    * image or partially overlaps an earlier entry's aspects on the same
-    * subresource, so clear order and untouched aspects are preserved. */
+    * image, partially overlaps an earlier entry's aspects on the same
+    * subresource, or needs a new slot in a full queue, BEFORE noting this
+    * clear's zclear write so flushed older clears stay strictly ordered before
+    * it. */
+   int replace_idx = -1;
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
       const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
       if (e->image != image && hk_images_va_overlap_exact(e->image, image)) {
          hk_flush_deferred_clears(cmd);
+         replace_idx = -1;
          break;
       }
       if (e->image == image && e->base_mip_level == base_mip_level &&
-          e->base_array_layer == base_array_layer &&
-          (aspects & e->aspects) != 0 &&
-          (aspects & e->aspects) != e->aspects) {
-         hk_flush_deferred_clears(cmd);
-         break;
+          e->base_array_layer == base_array_layer) {
+         if ((aspects & e->aspects) == e->aspects) {
+            replace_idx = (int)i;
+         } else if ((aspects & e->aspects) != 0) {
+            hk_flush_deferred_clears(cmd);
+            replace_idx = -1;
+            break;
+         }
       }
    }
+   if (replace_idx < 0 &&
+       cmd->state.deferred_clear_count == HK_MAX_DEFERRED_CLEARS)
+      hk_flush_deferred_clears(cmd);
 
    /* The clear is recorded here, whenever it is emitted. */
    hk_zclear_write_image(cmd, image);
@@ -14090,31 +14100,24 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
 
    /* A later clear covering all aspects of the same subresource replaces the
     * earlier one. */
-   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
-      struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
-      if (e->image == image && e->base_mip_level == base_mip_level &&
-          e->base_array_layer == base_array_layer &&
-          (aspects & e->aspects) == e->aspects) {
-         struct hk_cs *old_vdm = e->vdm_cs;
-         e->aspects = aspects;
-         e->format = format;
-         e->value = *value;
-         e->from_gfx = from_gfx;
-         e->non_att_visible = false;
-         e->storage_layout_hidden = storage_layout_hidden;
-         e->vdm_cs = vdm_cs;
-         if (from_gfx && gfx_dep)
-            memcpy(e->gfx_dep, gfx_dep, sizeof(e->gfx_dep));
-         else
-            memset(e->gfx_dep, 0, sizeof(e->gfx_dep));
-         if (old_vdm && old_vdm != vdm_cs)
-            hk_drop_deferred_clear_vdm(cmd, old_vdm);
-         return true;
-      }
+   if (replace_idx >= 0) {
+      struct hk_deferred_clear *e = &cmd->state.deferred_clear[replace_idx];
+      struct hk_cs *old_vdm = e->vdm_cs;
+      e->aspects = aspects;
+      e->format = format;
+      e->value = *value;
+      e->from_gfx = from_gfx;
+      e->non_att_visible = false;
+      e->storage_layout_hidden = storage_layout_hidden;
+      e->vdm_cs = vdm_cs;
+      if (from_gfx && gfx_dep)
+         memcpy(e->gfx_dep, gfx_dep, sizeof(e->gfx_dep));
+      else
+         memset(e->gfx_dep, 0, sizeof(e->gfx_dep));
+      if (old_vdm && old_vdm != vdm_cs)
+         hk_drop_deferred_clear_vdm(cmd, old_vdm);
+      return true;
    }
-
-   if (cmd->state.deferred_clear_count == HK_MAX_DEFERRED_CLEARS)
-      hk_flush_deferred_clears(cmd);
 
    struct hk_deferred_clear *slot =
       &cmd->state.deferred_clear[cmd->state.deferred_clear_count++];
@@ -14556,6 +14559,16 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool prev_zclear_ok = cmd->state.deferred_clear_flushing_zclear_ok;
+   /* Only record depth clear values via hk_zclear_set() when flushing at
+    * vkEndCommandBuffer() or from a clean top-level point (no active transfer,
+    * open render pass, meta op, internal clear, or layout-transition init)
+    * where no caller has pre-noted a write of the command being recorded. */
+   cmd->state.deferred_clear_flushing_zclear_ok =
+      cmd->state.deferred_clear_flushing_at_end ||
+      (!cmd->sync.xfer_depth && !cmd->in_meta && !cmd->sync.in_pass &&
+       !cmd->sync.as_build && !cmd->zclear.pass_depth &&
+       !cmd->zclear.internal_depth && !cmd->sync.brl_transition_active);
    cmd->state.deferred_clear_flushing = true;
    bool any_xfer = false, any_gfx = false;
    unsigned gfx_batch[HK_MAX_DEFERRED_CLEARS];
@@ -14674,6 +14687,7 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
       if (any_gfx)
          hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_ALL);
    }
+   cmd->state.deferred_clear_flushing_zclear_ok = prev_zclear_ok;
    cmd->state.deferred_clear_flushing = false;
 }
 

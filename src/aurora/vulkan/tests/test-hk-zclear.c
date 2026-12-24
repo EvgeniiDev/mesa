@@ -510,6 +510,98 @@ test_non_qualifying_render_passes_rejected(void)
    assert(cb.zclear.pending.use == HK_ZCLEAR_USE_NONE);
 }
 
+static void
+test_mid_cb_deferred_clear_flush_zclear(void)
+{
+   struct test_fixture f;
+   init_fixture(&f);
+
+   struct hk_cmd_buffer cb;
+   struct hk_cs pass;
+   VkRenderingAttachmentInfo z_att;
+   VkRenderingInfo info =
+      make_depth_rendering_info(&z_att, &f.views[0], 4096, 4096);
+
+   /* 1. Nested deferred-clear flush (e.g. inside transfer/meta/pass, where
+    * deferred_clear_flushing_zclear_ok is false) stays rejected. */
+   init_cmd(&cb, &f.dev, true);
+   cb.state.deferred_clear_flushing = true;
+   cb.state.deferred_clear_flushing_zclear_ok = false;
+   record_fast_clear(&cb, &f.img, 0, 1, 0x3f800000u);
+   assert(cb.zclear.layer_count == 0);
+
+   /* 2. Clean top-level mid-CB deferred-clear flush
+    * (deferred_clear_flushing_zclear_ok) records the clear value; a following
+    * app compute dispatch marks it exposed so a dedicated depth buffer still
+    * elides its load while a buffer-aliased depth image rejects elision. */
+   cb.state.deferred_clear_flushing_zclear_ok = true;
+   record_fast_clear(&cb, &f.img, 0, 1, 0x3f800000u);
+   cb.state.deferred_clear_flushing_zclear_ok = false;
+   cb.state.deferred_clear_flushing = false;
+   assert(cb.zclear.layer_count == 1);
+   assert(cb.zclear.layers[0].value == 0x3f800000u);
+   assert(!cb.zclear.layers[0].exposed);
+
+   hk_zclear_write_shader(&cb);
+   assert(cb.zclear.layer_count == 1);
+   assert(cb.zclear.layers[0].exposed);
+
+   /* Dedicated depth image: still elides load even after app compute shader. */
+   hk_zclear_begin_rendering(&cb, &info);
+   assert(cb.zclear.pending.use == HK_ZCLEAR_USE_LOCAL);
+   assert(cb.zclear.pending.layer.value == 0x3f800000u);
+   assert(cb.zclear.pending.layer.exposed);
+   attach_vdm_pass(&cb, &pass, &f, 0);
+   cb.zclear.pass_depth--;
+
+   struct vk_command_buffer *submit[1] = {&cb.vk};
+   hk_zclear_resolve_mode(&f.dev, submit, 1, true);
+   assert(pass.zclear.start_from_value);
+   assert(pass.zclear.value == 0x3f800000u);
+   assert(hk_zclear_stream_starts(&pass));
+
+   /* Buffer-aliased depth image: exposed layer must NOT elide load. */
+   const uint64_t l0_meta_off = f.img.planes[0].layout.metadata_offset_B;
+   hk_device_memory_note_binding(&f.mem, l0_meta_off, l0_meta_off + 4096,
+                                 false);
+   hk_zclear_resolve_mode(&f.dev, submit, 1, true);
+   assert(!pass.zclear.start_from_value);
+
+   /* 3. Mid-CB flush followed by unknown/driver compute write invalidates it. */
+   init_fixture(&f);
+   init_cmd(&cb, &f.dev, true);
+   cb.state.deferred_clear_flushing = true;
+   cb.state.deferred_clear_flushing_zclear_ok = true;
+   record_fast_clear(&cb, &f.img, 0, 1, 0x3f800000u);
+   cb.state.deferred_clear_flushing_zclear_ok = false;
+   cb.state.deferred_clear_flushing = false;
+   hk_zclear_write_all(&cb, HK_ZCLEAR_STAT_ALL_COMPUTE);
+   assert(cb.zclear.layer_count == 0);
+
+   /* 4. Mid-CB flush also feeds a cross-CB pass in the same submission. */
+   struct hk_cmd_buffer cb0, cb1;
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   cb0.state.deferred_clear_flushing = true;
+   cb0.state.deferred_clear_flushing_zclear_ok = true;
+   record_fast_clear(&cb0, &f.img, 0, 1, 0x3f800000u);
+   cb0.state.deferred_clear_flushing_zclear_ok = false;
+   cb0.state.deferred_clear_flushing = false;
+   hk_zclear_write_shader(&cb0);
+   assert(cb0.zclear.layer_count == 1);
+   assert(cb0.zclear.layers[0].exposed);
+
+   hk_zclear_begin_rendering(&cb1, &info);
+   assert(cb1.zclear.pending.use == HK_ZCLEAR_USE_ENTRY);
+   attach_vdm_pass(&cb1, &pass, &f, 0);
+   cb1.zclear.pass_depth--;
+
+   struct vk_command_buffer *submit2[2] = {&cb0.vk, &cb1.vk};
+   hk_zclear_resolve_mode(&f.dev, submit2, 2, true);
+   assert(pass.zclear.start_from_value);
+   assert(pass.zclear.value == 0x3f800000u);
+}
+
 int
 main(void)
 {
@@ -519,6 +611,7 @@ main(void)
    test_pre_gfx_and_stream_starts_guards();
    test_set_guards_events_duplicates_and_sparse();
    test_non_qualifying_render_passes_rejected();
+   test_mid_cb_deferred_clear_flush_zclear();
    printf("test-hk-zclear: PASS\n");
    return 0;
 }

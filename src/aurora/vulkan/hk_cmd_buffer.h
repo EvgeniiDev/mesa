@@ -5712,6 +5712,10 @@ struct hk_cmd_buffer {
       /* Flushing deferred clears at vkEndCommandBuffer(), where no subsequent
        * commands can interleave writes before the emitted fast clear. */
       bool deferred_clear_flushing_at_end;
+      /* Flushing deferred clears from a clean top-level point (outside any
+       * transfer, render pass, meta operation, or layout-transition init),
+       * before the following command notes its own zclear writes. */
+      bool deferred_clear_flushing_zclear_ok;
       /* Recording a buffer-only command that does not touch their memory. */
       bool deferred_clear_hold;
 
@@ -7795,6 +7799,13 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
        cmd->current_cs.gfx->sync.dep[HK_SYNC_CDM].cut == *ptr)
       hk_cmd_buffer_end_compute(cmd);
 
+   /* Any recorded work may read an image with a deferred clear, or the
+    * depth image of a pending store. Flush before noting this command's own
+    * zclear writes so a flushed depth clear is ordered strictly before them. */
+   if (unlikely(cmd->state.deferred_clear_count) &&
+       !cmd->state.deferred_clear_flushing && !cmd->state.deferred_clear_hold)
+      hk_flush_deferred_clears(cmd);
+
    /* Compute work may write anything unless its caller says what it writes:
     * a transfer with a known destination noted that range when it began. */
    if (compute && !cmd->zclear.internal_depth &&
@@ -7814,11 +7825,6 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (unlikely(cmd->undef_contents.count))
       cmd->undef_contents.count = 0;
 
-   /* Any recorded work may read an image with a deferred clear, or the
-    * depth image of a pending store. */
-   if (unlikely(cmd->state.deferred_clear_count) &&
-       !cmd->state.deferred_clear_flushing && !cmd->state.deferred_clear_hold)
-      hk_flush_deferred_clears(cmd);
    if (unlikely(cmd->state.pending_z_store.cs) &&
        !cmd->state.deferred_clear_hold)
       cmd->state.pending_z_store.cs = NULL;
