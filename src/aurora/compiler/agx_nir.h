@@ -236,6 +236,7 @@ bool agx_nir_opt_coarse_ubo_bounds_ex(struct nir_shader *s,
                                       unsigned *main_instrs_out);
 bool agx_nir_opt_ubo_granule_zero_page(struct nir_shader *s);
 bool agx_nir_opt_batch_raymarch_tex(struct nir_shader *s, unsigned batch_size);
+bool agx_nir_opt_batch_guarded_txf(struct nir_shader *nir);
 bool agx_nir_opt_16bit_tex_returns(struct nir_shader *nir, bool agx3b, bool m5);
 bool agx_nir_fold_field_offsets(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
@@ -628,6 +629,8 @@ bool agx_nir_reassoc_const_offsets(struct nir_shader *shader);
 bool agx_nir_fold_aligned_masks(struct nir_shader *shader);
 bool agx_nir_guard_uniform_blend(struct nir_shader *shader);
 bool agx_nir_opt_guard_mix(struct nir_shader *shader);
+bool agx_nir_opt_guard_zero_blend(struct nir_shader *shader);
+bool agx_nir_opt_preamble_flag_ifs(struct nir_shader *shader);
 bool agx_nir_join_volume_writes(struct nir_shader *shader);
 bool agx_nir_opt_shared_tile_bounds(struct nir_shader *shader);
 bool agx_nir_opt_guard_selected_loads(struct nir_shader *shader);

@@ -1799,6 +1799,9 @@ void hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                    struct hk_cs *from);
+void hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
+                              struct hk_cs *const *hoisted, unsigned count,
+                              struct hk_cs *c);
 
 /* M5: merging compute stream from into the adjacent stream into would make
  * the work into already holds wait for a render it does not wait for. */
@@ -2162,6 +2165,21 @@ unsigned hk_sync_strip_host_qcopies(
    const uint64_t prior_base[HK_SYNC_NUM_SQ], uint32_t *sq_cdm_count,
    struct hk_sync_resolved *resolved, unsigned stream_count,
    const bool *strip_mask, struct hk_sync_cdm_remap *map);
+
+/* Strip VDM streams marked in strip_vdm_mask[] (fullscreen copy passes fused
+ * into the immediately preceding producer render's dual_store_rt0 EOT) from an
+ * exact-prior submission after hk_sync_resolve_submit_ex() /
+ * hk_sync_resolve_host_qcopies(). Hoists each stripped copy pass's pre-producer
+ * VDM and CDM dependencies onto the producer's fragment half (splitting TA/frag
+ * so tiling is not stalled), remaps remaining VDM barriers/priors, updates
+ * queue->sync VDM ordinals (including recent_vdm_att and retired[] under undo),
+ * and updates *sq_vdm_count. The caller supplies *sq_vdm_count + 1 entries in
+ * vdm_map[]. Returns the number of stripped VDM streams. */
+unsigned hk_sync_strip_fused_copy_vdms(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, const uint64_t prior_base[HK_SYNC_NUM_SQ],
+   uint32_t *sq_vdm_count, struct hk_sync_resolved *resolved,
+   unsigned stream_count, const bool *strip_vdm_mask, uint32_t *vdm_map);
 
 /* Per-stream absorbed end timestamps attached at submit time: up to 1 primary
  * end-timestamp slot (ts.end / ts_frag.end) plus 8 kernel end-timestamp copy

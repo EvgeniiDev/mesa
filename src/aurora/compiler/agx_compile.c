@@ -34625,6 +34625,14 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }
+
+      bool guarded_zero = false;
+      NIR_PASS(guarded_zero, nir, agx_nir_opt_guard_zero_blend);
+      if (guarded_zero) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
    }
 
    if (!nir->info.internal && !key->is_helper) {
@@ -34670,6 +34678,14 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             NIR_PASS(_, nir, nir_opt_dce);
             nir_divergence_analysis(nir);
          }
+      }
+
+      bool batched_guarded_txf = false;
+      NIR_PASS(batched_guarded_txf, nir, agx_nir_opt_batch_guarded_txf);
+      if (batched_guarded_txf) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
       }
 
       /* Rewrite fast-math clamped sqrt/max(sqrt, sqrt) endpoint guards to
@@ -34931,6 +34947,15 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
        agx3_native_compute && !key->is_helper && agx_nir_fold_coord_mode(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
+   }
+
+   if (!nir->info.internal && !key->is_helper) {
+      bool folded_preamble_ifs = false;
+      NIR_PASS(folded_preamble_ifs, nir, agx_nir_opt_preamble_flag_ifs);
+      if (folded_preamble_ifs) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
    }
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
