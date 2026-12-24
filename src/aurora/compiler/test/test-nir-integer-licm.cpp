@@ -1391,6 +1391,333 @@ TEST(NirIntegerLicm, Agx3SinkToLcaSinksReorderableLoads)
    }
 }
 
+TEST(NirIntegerLicm, Agx3SinkToLcaSplitsWideReadonlyLoadsAcrossHotPeak)
+{
+   const auto reorder =
+      (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   const auto writable = ACCESS_CAN_REORDER;
+   const auto coherent =
+      (enum gl_access_qualifier)(reorder | ACCESS_COHERENT);
+
+   const struct {
+      const char *name;
+      enum gl_access_qualifier access;
+      unsigned num_components;
+      bool constant_memory;
+      bool pack_base;
+      bool two_late_blocks;
+      bool late_in_loop;
+      bool sink_loads;
+      bool expects_split;
+   } cases[] = {
+      {"vec4 load_agx with packed base", reorder, 4, false, true, false, false,
+       true, true},
+      {"vec3 load_agx with two late blocks", reorder, 3, false, false, true,
+       false, true, true},
+      {"vec4 load_constant_agx", reorder, 4, true, false, false, false, true,
+       true},
+      {"vec4 load_agx late in deeper loop lifts to preheader", reorder, 4,
+       false, false, false, true, true, true},
+      {"no split without sink_loads", reorder, 4, false, true, false, false,
+       false, false},
+      {"no split for writable load_agx", writable, 4, false, false, false,
+       false, true, false},
+      {"no split for coherent load_agx", coherent, 4, false, false, false,
+       false, true, false},
+      {"no split for narrow scalar load_agx", reorder, 1, false, false, false,
+       false, true, false},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.name);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3-split-hot-ro-loads");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.io_lowered = true;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      nir_def *cond2 =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 6), 0);
+      nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+
+      /* Divergent address kept live across the hot region (either as a single
+       * 64-bit value or as two 32-bit halves packed with pack_64_2x32_split). */
+      nir_def *lo = nir_load_agx(&b, 1, 32, ptr, x, .access = reorder,
+                                 .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *hi = nir_load_agx(&b, 1, 32, ptr, nir_iadd_imm(&b, x, 1),
+                                 .access = reorder, .base = 2,
+                                 .format = PIPE_FORMAT_R32_UINT);
+      nir_def *base = nir_pack_64_2x32_split(&b, lo, hi);
+      nir_def *row =
+         c.constant_memory
+            ? nir_load_constant_agx(&b, c.num_components, 32, base, x,
+                                    .access = c.access, .base = 2,
+                                    .format = PIPE_FORMAT_R32_UINT)
+            : nir_load_agx(&b, c.num_components, 32, base, x,
+                           .access = c.access, .base = 2,
+                           .format = PIPE_FORMAT_R32_UINT);
+      nir_block *entry = nir_def_instr(row)->block;
+
+      /* Early use in entry keeps the original load anchored in entry. */
+      nir_store_global(&b, nir_channel(&b, row, 0), ptr, .align_mul = 4);
+
+      /* Intervening high-pressure region (>= 128 halves). */
+      nir_push_if(&b, cond);
+      nir_store_global(
+         &b, nir_f2u32(&b, emit_readonly_pressure_chain(&b, ptr, x, 64)),
+         nir_iadd_imm(&b, ptr, 16), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      /* Post-hot merge / preheader block (expected LCA for all late uses). */
+      nir_block *late_lca = nir_cursor_current_block(b.cursor);
+      nir_block *loop_body = NULL;
+
+      unsigned late_comp = c.num_components > 1 ? 1 : 0;
+      if (c.two_late_blocks) {
+         nir_push_if(&b, cond2);
+         nir_def *u1 = nir_iadd(&b, nir_channel(&b, row, late_comp),
+                                c.pack_base ? lo : nir_iadd(&b, lo, hi));
+         nir_store_global(&b, u1, nir_iadd_imm(&b, ptr, 32), .align_mul = 4);
+         nir_push_else(&b, NULL);
+         nir_def *u2 = nir_iadd(&b, nir_channel(&b, row, c.num_components - 1),
+                                hi);
+         nir_store_global(&b, u2, nir_iadd_imm(&b, ptr, 48), .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      } else if (c.late_in_loop) {
+         nir_loop *loop = nir_push_loop(&b);
+         nir_def *u = nir_iadd(&b, nir_channel(&b, row, late_comp),
+                               nir_iadd(&b, lo, hi));
+         loop_body = nir_def_instr(u)->block;
+         nir_store_global(&b, u, nir_iadd_imm(&b, ptr, 32), .align_mul = 4);
+         nir_jump(&b, nir_jump_break);
+         nir_pop_loop(&b, loop);
+      } else {
+         nir_def *u = nir_iadd(&b, nir_channel(&b, row, late_comp),
+                               nir_iadd(&b, lo, hi));
+         nir_store_global(&b, u, nir_iadd_imm(&b, ptr, 32), .align_mul = 4);
+      }
+
+      /* When !pack_base, also keep `base` itself live past the hot region. */
+      if (!c.pack_base)
+         nir_store_global(&b, x, base, .align_mul = 4);
+
+      nir_divergence_analysis(b.shader);
+      nir_validate_shader(b.shader, "agx3-split-hot-ro-loads pre");
+      agx_nir_opt_sink_to_lca_ex(b.shader, AGX_ISA_ENCODING_AGX3B,
+                                 c.sink_loads);
+      nir_validate_shader(b.shader, "agx3-split-hot-ro-loads post");
+
+      auto count_wide_loads = [&](nir_block *blk) {
+         unsigned n = 0;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_load_agx ||
+                 intr->intrinsic == nir_intrinsic_load_constant_agx) &&
+                intr->def.num_components == c.num_components)
+               n++;
+         }
+         return n;
+      };
+      auto count_packs = [](nir_block *blk) {
+         unsigned n = 0;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_pack_64_2x32_split)
+               n++;
+         }
+         return n;
+      };
+
+      EXPECT_EQ(nir_def_instr(row)->block, entry);
+      EXPECT_EQ(count_wide_loads(late_lca), c.expects_split ? 1u : 0u);
+      if (c.pack_base)
+         EXPECT_EQ(count_packs(late_lca), c.expects_split ? 1u : 0u);
+      if (loop_body)
+         EXPECT_EQ(count_wide_loads(loop_body), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(NirIntegerLicm, Agx3SinkToLcaRematsHotFanoutUnpack)
+{
+   const auto reorder =
+      (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
+   /* Case 2B: narrow 32-bit packed word unpacked into 8 live-out floats across
+    * an immediately following if with a hot peak, used in a post-peak then
+    * tail and inside a post-merge loop (which must lift to the merge block). */
+   for (bool sink_loads : {false, true}) {
+      SCOPED_TRACE(sink_loads ? "case2b-enabled" : "case2b-disabled");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3-remat-fanout-2b");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.io_lowered = true;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      nir_def *cond2 =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 6), 0);
+      nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+
+      nir_def *packed = nir_load_agx(&b, 1, 32, ptr, x, .access = reorder,
+                                     .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      nir_block *pre_blk = nir_def_instr(packed)->block;
+
+      /* Unpack 4 bytes from `packed` into 8 live-out divergent floats (16h). */
+      nir_def *outs[8];
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *byte = nir_iand_imm(&b, nir_ushr_imm(&b, packed, i * 8), 0xff);
+         nir_def *f = nir_fmul_imm(&b, nir_u2f32(&b, byte), 1.0f / 255.0f);
+         outs[i] = nir_fadd_imm(&b, f, (float)(i + 1) * 0.1f);
+         outs[i + 4] = nir_ffma(&b, f, nir_imm_float(&b, 0.96f),
+                                nir_imm_float(&b, 0.04f));
+      }
+
+      nir_push_if(&b, cond);
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, x, 64);
+      nir_store_global(&b, hot, nir_iadd_imm(&b, ptr, 16), .align_mul = 4);
+      nir_push_if(&b, cond2);
+      nir_def *t_acc = nir_imm_float(&b, 0.0f);
+      for (unsigned i = 0; i < 8; ++i)
+         t_acc = nir_fadd(&b, t_acc, outs[i]);
+      nir_block *then_tail = nir_def_instr(t_acc)->block;
+      nir_store_global(&b, t_acc, nir_iadd_imm(&b, ptr, 32), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      nir_push_else(&b, NULL);
+      nir_store_global(&b, x, nir_iadd_imm(&b, ptr, 48), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_block *merge_blk = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *l_acc = nir_imm_float(&b, 0.0f);
+      for (unsigned i = 0; i < 8; ++i)
+         l_acc = nir_fadd(&b, l_acc, outs[i]);
+      nir_block *loop_body = nir_def_instr(l_acc)->block;
+      nir_store_global(&b, l_acc, nir_iadd_imm(&b, ptr, 64), .align_mul = 4);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, loop);
+
+      nir_divergence_analysis(b.shader);
+      nir_validate_shader(b.shader, "agx3-remat-fanout-2b pre");
+      bool changed = agx_nir_opt_sink_to_lca_ex(
+         b.shader, AGX_ISA_ENCODING_AGX3B, sink_loads);
+      nir_validate_shader(b.shader, "agx3-remat-fanout-2b post");
+
+      auto count_u2f32 = [](nir_block *blk) {
+         unsigned n = 0;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_u2f32)
+               n++;
+         }
+         return n;
+      };
+
+      if (sink_loads) {
+         EXPECT_TRUE(changed);
+         EXPECT_EQ(count_u2f32(pre_blk), 0u);
+         EXPECT_EQ(count_u2f32(then_tail), 4u);
+         EXPECT_EQ(count_u2f32(merge_blk), 4u);
+         EXPECT_EQ(count_u2f32(loop_body), 0u);
+      } else {
+         EXPECT_EQ(count_u2f32(pre_blk), 4u);
+         EXPECT_EQ(count_u2f32(then_tail), 0u);
+         EXPECT_EQ(count_u2f32(merge_blk), 0u);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2A: single post-hot LCA group sharing a narrow SFU seed and a
+    * uniform constant load moves the whole group once without duplicating the
+    * constant load or cloning SFU instructions. */
+   {
+      SCOPED_TRACE("case2a-single-lca-with-uniform-ldc");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3-remat-fanout-2a");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.io_lowered = true;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+
+      nir_def *seed = nir_fexp2(&b, nir_u2f32(&b, x));
+      nir_def *con_vec = nir_load_constant_agx(
+         &b, 4, 32, ptr, nir_imm_int(&b, 0),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      nir_block *pre_blk = nir_def_instr(seed)->block;
+
+      nir_def *outs[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *m = nir_fmul(&b, seed, nir_channel(&b, con_vec, i));
+         outs[i] = nir_ffma(&b, m, nir_imm_float(&b, 1.25f),
+                            nir_imm_float(&b, (float)i));
+      }
+
+      nir_loop *hot_loop = nir_push_loop(&b);
+      nir_store_global(
+         &b, emit_readonly_pressure_chain(&b, ptr, x, 64),
+         nir_iadd_imm(&b, ptr, 16), .align_mul = 4);
+      nir_break_if(&b, cond);
+      nir_pop_loop(&b, hot_loop);
+
+      nir_def *sum = nir_fadd(&b, nir_fadd(&b, outs[0], outs[1]),
+                              nir_fadd(&b, outs[2], outs[3]));
+      nir_block *late_blk = nir_def_instr(sum)->block;
+      nir_store_global(&b, sum, nir_iadd_imm(&b, ptr, 32), .align_mul = 4);
+
+      nir_divergence_analysis(b.shader);
+      nir_validate_shader(b.shader, "agx3-remat-fanout-2a pre");
+      bool changed =
+         agx_nir_opt_sink_to_lca_ex(b.shader, AGX_ISA_ENCODING_AGX3B, true);
+      nir_validate_shader(b.shader, "agx3-remat-fanout-2a post");
+
+      auto count_op = [](nir_block *blk, nir_op op) {
+         unsigned n = 0;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == op)
+               n++;
+         }
+         return n;
+      };
+      auto count_ldc = [](nir_block *blk) {
+         unsigned n = 0;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_constant_agx)
+               n++;
+         }
+         return n;
+      };
+
+      EXPECT_TRUE(changed);
+      EXPECT_EQ(count_op(pre_blk, nir_op_fexp2), 1u);
+      EXPECT_EQ(count_op(late_blk, nir_op_fexp2), 0u);
+      EXPECT_EQ(count_ldc(pre_blk), 0u);
+      EXPECT_EQ(count_ldc(late_blk), 1u);
+      EXPECT_EQ(count_op(pre_blk, nir_op_ffma), 0u);
+      EXPECT_EQ(count_op(late_blk, nir_op_ffma), 4u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(NirIntegerLicm, Agx3SinkConvIfConstLoads)
 {
    for (bool divergent_cond : {false, true}) {

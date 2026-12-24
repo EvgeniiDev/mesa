@@ -31920,6 +31920,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          } else if (pi == 1) {
             changed = agx_nir_opt_sink_to_lca_ex(cand_nir, key->dev.encoding,
                                                  is_spilling);
+            if (changed)
+               nir_opt_dce(cand_nir);
          } else if (pi == 2) {
             changed = agx_nir_opt_hoist_fanin_alu(cand_nir);
          } else {
@@ -31986,9 +31988,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              info.stats.texture_operations <= out->stats.texture_operations) {
             unsigned carrier_slack = agx3b_main ? 2u : 0u;
             if (is_spilling) {
-               /* The carrier count does not say which carriers are in loops, so
-                * only straight-line shaders trade spills for them. */
-               if (!agx_nir_has_loop(cand_nir))
+               /* Trade spills for extra wait carriers only when they cannot
+                * land inside loops (either no loops, or AGX3 loop_carriers did
+                * not increase). */
+               if (!agx_nir_has_loop(cand_nir) ||
+                   (agx3_main && info.loop_carriers <= out->loop_carriers))
                   carrier_slack = MAX2(carrier_slack,
                                        agx_spill_saving_wait_slack(out, &info));
 
@@ -32265,6 +32269,55 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          selected_sampled_cap, selected_sched_mode, hoist_window,
          selected_hoist_ra_cap, &hoist_max_dist, &selected_budget,
          winner.ra_file_alignment, &snap);
+   }
+
+   /* If NIR pressure reduction cut spills into the bounded step-up window
+    * without becoming completely spill-free (for example 144-half RT shaders
+    * whose spills dropped from ~24 ops to a handful), re-run the RT budget
+    * step-up ladder (128 / 136 / 112 / 104) under the same
+    * agx_m5_rt_step_up_worthwhile gate used on initial compile. */
+   if (nir_pressure_improved && retry_rt_budgets && out->uses_ray_traversal &&
+       !post_nir_rt_clean && !post_nir_rt_fixed_frame && out->nr_gprs > 0 &&
+       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+       out->ra_spill_ops <= AGX_M5_RT_640_SPILL_OPS) {
+      bool kept = true;
+      for (unsigned step = agx_m5_rt_next_step_up_budget(selected_budget, true);
+           step != 0; step = agx_m5_rt_next_step_up_budget(step, kept)) {
+         if (agx_occupancy_for_register_count(out->nr_gprs).max_threads >=
+             agx_occupancy_for_register_count(step).max_threads) {
+            if (kept)
+               selected_budget = step;
+            continue;
+         }
+         struct util_dynarray trial = {0};
+         char refusal[AGX_REFUSAL_SIZE];
+         if (!agx_begin_trial(&trial, binary, prefix, refusal))
+            break;
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         unsigned offset = 0;
+         bool shifted = false;
+         unsigned trial_hoist_dist = 0;
+         bool ok = agx_compile_function_nir_ex(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            selected_sampled_cap, step, opt_select_shifted_half, &shifted, 0,
+            false, selected_sched_mode, hoist_window, selected_hoist_ra_cap, 0,
+            0, 0, &trial_hoist_dist, NULL, &snap, NULL);
+         kept = ok && agx_m5_rt_step_up_worthwhile(out, &info);
+         if (kept) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            hoist_max_dist = trial_hoist_dist;
+            selected_budget = step;
+         } else {
+            agx_drop_trial(&trial, refusal);
+         }
+      }
    }
 
    /* Allow one follow-up occupancy step when a tier-lift trial succeeds. On
