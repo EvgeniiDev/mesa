@@ -753,6 +753,19 @@ if with_tests
     suite : ['asahi'],
   )
 
+  # Includes the OpenCL source, which reads memory through several types.
+  test(
+    'hk_gen1_as_copy',
+    executable(
+      'hk_gen1_as_copy_test',
+      files('tests/test-hk-gen1-as-copy.c'),
+      include_directories : [inc_include, inc_src],
+      c_args : [c_msvc_compat_args, no_override_init_args,
+                '-fno-strict-aliasing'],
+    ),
+    suite : ['asahi'],
+  )
+
   test(
     'hk_agx3c_as_precomp',
     executable(
@@ -2531,6 +2544,12 @@ if with_tests and ld_args_gc_sections.length() > 0
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args]), suite : ['asahi'])
+  test('hk_cover_note', executable('hk_cover_note_test',
+    files('tests/test-hk-cover-note.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps, dep_thread, dep_m], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'], timeout : 60)
   test('hk_rt_on_demand', executable('hk_rt_on_demand_test',
     files('tests/test-hk-rt-on-demand.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -4502,7 +4521,7 @@ if with_tests
   foreach chip : ['g13g', 'g16g', 'g17p', 'full_g15g', 'full_g16g',
                   'full_g17p', 'full_g17g', 'full_g18g', 'narrow_g15g',
                   'narrow_g16g', 'narrow_g17p', 'narrow_g17g', 'narrow_g18g',
-                  'shared_g13g', 'shared_g17p', 'shared_g17g',
+                  'shared_g13g', 'shared_g17p', 'shared_g17g', 'shared_g18g',
                   'stream_query_g13g', 'stream_query_g17p',
                   'stream_query_g17g']
     test('hk_conservative_xfb_' + chip, hk_conservative_xfb_test,
