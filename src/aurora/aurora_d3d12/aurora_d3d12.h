@@ -48,8 +48,9 @@
 #define AURORA_AGXW_ALLOC_NO_CPU_MAP     (1u << 4)
 #define AURORA_AGXW_ALLOC_PRIMARY        (1u << 5)
 #define AURORA_AGXW_ALLOC_PITCH_ALIGN128 (1u << 6)
-#define AURORA_AGXW_ALLOC_DIRECT_SCANOUT (1u << 9)
-#define AURORA_AGXW_ALLOC_LINEAR_TIGHT   (1u << 10)
+#define AURORA_AGXW_ALLOC_DIRECT_SCANOUT   (1u << 9)
+#define AURORA_AGXW_ALLOC_LINEAR_TIGHT     (1u << 10)
+#define AURORA_AGXW_ALLOC_EXPLICIT_CPU_SYNC (1u << 11)
 
 #define AURORA_AGXW_STD_DESC_TAG        UINT64_C(0xa7)
 #define AURORA_AGXW_STD_DESC_BUF_TAG    UINT64_C(0xa8)
@@ -426,6 +427,9 @@ struct aurora_d3d12_device {
    /* Resource & heap lookup tables (GPU VA -> resource/heap, plus lock). */
    SRWLOCK res_lock;
    SRWLOCK desc_lock;
+   SRWLOCK cmdalloc_list_lock;
+   struct aurora_d3d12_cmdalloc *cmdalloc_list;
+   volatile LONG64 cmdalloc_gen_seq;
    struct aurora_d3d12_resource *res_list;
    struct aurora_d3d12_va_entry *res_va_entries;
    uint32_t res_va_count;
@@ -433,6 +437,13 @@ struct aurora_d3d12_device {
    bool res_va_overflow;
    struct aurora_d3d12_heap *heap_list;
    struct aurora_d3d12_desc_heap *desc_heap_list;
+   struct aurora_d3d12_desc_heap_span *desc_heap_spans;
+   uint32_t desc_heap_span_count;
+   uint32_t desc_heap_span_cap;
+   struct aurora_d3d12_padded_srwlock {
+      SRWLOCK lock;
+      uint8_t pad[64 - sizeof(SRWLOCK)];
+   } desc_slot_locks[128];
 
    /* Acceleration structure lookup table (GPU VA -> VkAccelerationStructureKHR). */
    SRWLOCK as_lock;
@@ -480,6 +491,7 @@ struct aurora_d3d12_heap {
    uint64_t gpu_va;
    uint64_t size;
    uint32_t kmd_flags;
+   uint32_t linear_row_pitch;
    bool owns_km_alloc;
    bool is_primary;
    bool track_external_map;
@@ -529,6 +541,7 @@ struct aurora_d3d12_resource {
    bool is_buffer;
    bool is_placed;
    bool is_reserved;
+   bool owns_reserved_heap;
    bool is_rt_as;
    /* Linear image in a CPU-visible custom heap; CheckSubresourceInfo reports
     * Honeykrisp's real layout for it. */
@@ -604,6 +617,22 @@ _Static_assert(sizeof(struct aurora_d3d12_descriptor) == AURORA_D3D12_DESCRIPTOR
 
 #define AURORA_DESC_CHUNK_SHIFT 6u
 #define AURORA_DESC_CHUNK_SIZE  (1u << AURORA_DESC_CHUNK_SHIFT)
+#define AURORA_DESC_SHARD_SHIFT 11u
+#define AURORA_DESC_SHARD_BYTES (1u << AURORA_DESC_SHARD_SHIFT)
+#define AURORA_DESC_LOCK_SHARDS 128u
+
+static inline uint32_t
+aurora_d3d12_desc_slot_shard(const void *slot)
+{
+   return (uint32_t)(((uintptr_t)slot >> AURORA_DESC_SHARD_SHIFT) &
+                     (AURORA_DESC_LOCK_SHARDS - 1u));
+}
+
+struct aurora_d3d12_desc_heap_span {
+   uintptr_t start;
+   uintptr_t end;
+   struct aurora_d3d12_desc_heap *heap;
+};
 
 struct aurora_d3d12_bindless_entry;
 
@@ -614,6 +643,7 @@ struct aurora_d3d12_desc_heap {
    uint32_t num_descriptors;
    struct aurora_d3d12_descriptor *slots;
    uint64_t gpu_base;
+   SRWLOCK gen_lock;
    uint32_t max_written_plus1;
    uint64_t write_gen;
    uint64_t *chunk_gens;
@@ -623,6 +653,7 @@ struct aurora_d3d12_desc_heap {
     * re-uploads large bindless tables every frame. */
    SRWLOCK bindless_lock;
    SRWLOCK bindless_mat_lock;
+   SRWLOCK retire_lock;
    VkDescriptorPool *bindless_pools;
    uint32_t bindless_pool_count;
    uint32_t bindless_pool_cap;
@@ -915,12 +946,17 @@ struct aurora_d3d12_cmd_sig {
 struct aurora_d3d12_alloc_cmdbuf {
    VkCommandBuffer cb;
    uint32_t qclass;
+   uint32_t retire_idx;
+   uint64_t retire_seq;
+   bool detached;
 };
 
 struct aurora_d3d12_cmdalloc {
    struct aurora_d3d12_device *dev;
+   struct aurora_d3d12_cmdalloc *dev_next;
    D3D12DDI_COMMAND_LIST_TYPE type;
    SRWLOCK lock;
+   uint64_t reset_gen;
 
    /* Per-queue-class Vulkan command pools (lazily created for 0040 pools) */
    VkCommandPool vk_pools[AURORA_QCLASS_COUNT];
@@ -1140,7 +1176,11 @@ struct aurora_d3d12_cmdlist {
    D3D12DDI_COMMAND_LIST_TYPE type;
    enum aurora_d3d12_qclass qclass;
    struct aurora_d3d12_cmdalloc *alloc;
+   uint64_t alloc_reset_gen;
    VkCommandBuffer vk_cmd;
+   uint32_t last_retire_idx;
+   uint64_t last_retire_seq;
+   bool multi_queue_submitted;
    bool recording;
    bool in_render_pass;
    bool in_explicit_render_pass;
@@ -1304,6 +1344,12 @@ void APIENTRY aurora_d3d12_CheckFormatSupport(D3D12DDI_HDEVICE hDevice,
 void APIENTRY aurora_d3d12_CheckMultisampleQualityLevels(
    D3D12DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT SampleCount,
    D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAGS Flags, UINT *pNumQualityLevels);
+void aurora_d3d12_tile_shape(D3D12DDI_RESOURCE_TYPE res_type,
+                             DXGI_FORMAT fmt,
+                             uint32_t sample_count,
+                             uint32_t *out_w,
+                             uint32_t *out_h,
+                             uint32_t *out_d);
 void APIENTRY aurora_d3d12_GetMipPacking(D3D12DDI_HDEVICE hDevice,
                                          D3D12DDI_HRESOURCE hTiledResource,
                                          UINT *pNumPackedMips,

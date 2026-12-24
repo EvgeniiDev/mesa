@@ -11,6 +11,9 @@
 
 #include "aurora_d3d12.h"
 #include "hk_cmd_buffer.h"
+#include "hk_syncobj.h"
+#include "vk_semaphore.h"
+#include "vk_drm_syncobj.h"
 #include "aurora_d3d12_uav_clear_spv.h"
 #include "aurora_d3d12_query_spv.h"
 
@@ -52,15 +55,211 @@ ensure_cmd_pool(struct aurora_d3d12_cmdalloc *alloc, enum aurora_d3d12_qclass qc
    return pool;
 }
 
-static VkCommandBuffer
-alloc_fresh_cmdbuf(struct aurora_d3d12_cmdalloc *alloc, enum aurora_d3d12_qclass qc)
+static bool
+query_retire_timeline_no_flush(struct aurora_d3d12_device *dev,
+                               VkSemaphore sem, uint64_t *val_out)
 {
+   if (!dev || !sem || !val_out)
+      return false;
+   if (dev->vk_device) {
+      struct hk_device *hk_dev = hk_device_from_handle(dev->vk_device);
+      struct vk_semaphore *vk_sem = vk_semaphore_from_handle(sem);
+      if (hk_dev && vk_sem) {
+         struct vk_sync *sync = vk_semaphore_get_active_sync(vk_sem);
+         struct vk_drm_syncobj *sobj =
+            sync ? vk_sync_as_drm_syncobj(sync) : NULL;
+         if (sobj) {
+            uint32_t handle = sobj->syncobj;
+            uint64_t pt = 0u;
+            if (hk_syncobj_query(hk_dev, &handle, &pt, 1,
+                                 HK_SYNCOBJ_QUERY_NO_FLUSH) == 0) {
+               *val_out = pt;
+               return true;
+            }
+            return false;
+         }
+      }
+   }
+   return dev->vkt->GetSemaphoreCounterValue(dev->vk_device, sem, val_out) ==
+          VK_SUCCESS;
+}
+
+static void
+reclaim_detached_cmdbufs_locked(struct aurora_d3d12_cmdalloc *alloc,
+                                enum aurora_d3d12_qclass reuse_qc,
+                                VkCommandBuffer *reuse_out)
+{
+   if (reuse_out)
+      *reuse_out = VK_NULL_HANDLE;
+   if (!alloc || !alloc->dev || !alloc->dev->hk_ready || !alloc->dev->vkt ||
+       alloc->cmdbuf_count == 0u)
+      return;
+
+   struct aurora_d3d12_device *dev = alloc->dev;
+   if (dev->vk_device) {
+      struct hk_device *hk_dev = hk_device_from_handle(dev->vk_device);
+      if (hk_dev && vk_device_is_lost_no_report(&hk_dev->vk))
+         return;
+   }
+
+   bool any_detached = false;
+   for (uint32_t i = 0; i < alloc->cmdbuf_count; i++) {
+      if (alloc->cmdbufs[i].detached) {
+         any_detached = true;
+         break;
+      }
+   }
+   if (!any_detached)
+      return;
+
+   uint64_t tl_completed[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   bool tl_queried[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   memset(tl_queried, 0, sizeof(tl_queried));
+
+   uint32_t write_i = 0;
+   for (uint32_t i = 0; i < alloc->cmdbuf_count; i++) {
+      struct aurora_d3d12_alloc_cmdbuf e = alloc->cmdbufs[i];
+      bool retired = false;
+      if (e.detached && e.cb) {
+         if (e.retire_seq == 0u) {
+            retired = true;
+         } else if (e.retire_idx < dev->retire_timeline_count &&
+                    e.retire_idx < ARRAY_SIZE(tl_queried) &&
+                    dev->retire_timelines[e.retire_idx].sem) {
+            if (!tl_queried[e.retire_idx]) {
+               uint64_t val = 0u;
+               if (query_retire_timeline_no_flush(
+                      dev, dev->retire_timelines[e.retire_idx].sem, &val)) {
+                  tl_completed[e.retire_idx] = val;
+               } else {
+                  tl_completed[e.retire_idx] = 0u;
+               }
+               tl_queried[e.retire_idx] = true;
+            }
+            if (tl_completed[e.retire_idx] >= e.retire_seq)
+               retired = true;
+         }
+      }
+
+      if (retired) {
+         if (reuse_out && *reuse_out == VK_NULL_HANDLE &&
+             reuse_qc < AURORA_QCLASS_COUNT &&
+             e.qclass == (uint32_t)reuse_qc &&
+             dev->vkt->ResetCommandBuffer(e.cb, 0) == VK_SUCCESS) {
+            e.detached = false;
+            e.retire_idx = 0u;
+            e.retire_seq = 0u;
+            *reuse_out = e.cb;
+            alloc->cmdbufs[write_i++] = e;
+            continue;
+         }
+         if (e.qclass < AURORA_QCLASS_COUNT && alloc->vk_pools[e.qclass]) {
+            dev->vkt->FreeCommandBuffers(dev->vk_device,
+                                         alloc->vk_pools[e.qclass], 1, &e.cb);
+         }
+         continue;
+      }
+
+      alloc->cmdbufs[write_i++] = e;
+   }
+   alloc->cmdbuf_count = write_i;
+}
+
+static void
+detach_cmdbuf_from_alloc(struct aurora_d3d12_device *dev,
+                         struct aurora_d3d12_cmdalloc *old_alloc,
+                         uint64_t old_reset_gen,
+                         VkCommandBuffer vk_cmd,
+                         uint32_t retire_idx,
+                         uint64_t retire_seq,
+                         bool multi_queue_submitted)
+{
+   if (!dev || !old_alloc || !vk_cmd || old_reset_gen == 0u ||
+       multi_queue_submitted)
+      return;
+
+   /* Metadata-only mark under old_alloc->lock: NEVER touch old_alloc's
+    * VkCommandPool here because another thread may be actively recording a
+    * different command list on old_alloc without holding old_alloc->lock.
+    * The device-wide monotonic reset_gen prevents pointer-reuse ABA if
+    * old_alloc was reset or destroyed+recreated since vk_cmd was allocated. */
+   AcquireSRWLockShared(&dev->cmdalloc_list_lock);
+   bool live = false;
+   for (struct aurora_d3d12_cmdalloc *a = dev->cmdalloc_list; a; a = a->dev_next) {
+      if (a == old_alloc) {
+         live = true;
+         break;
+      }
+   }
+   if (live) {
+      AcquireSRWLockExclusive(&old_alloc->lock);
+      if (old_alloc->reset_gen == old_reset_gen) {
+         for (uint32_t i = 0; i < old_alloc->cmdbuf_count; i++) {
+            if (old_alloc->cmdbufs[i].cb == vk_cmd) {
+               old_alloc->cmdbufs[i].detached = true;
+               old_alloc->cmdbufs[i].retire_idx = retire_idx;
+               old_alloc->cmdbufs[i].retire_seq = retire_seq;
+               break;
+            }
+         }
+      }
+      ReleaseSRWLockExclusive(&old_alloc->lock);
+   }
+   ReleaseSRWLockShared(&dev->cmdalloc_list_lock);
+}
+
+static void
+register_cmdalloc(struct aurora_d3d12_device *dev,
+                  struct aurora_d3d12_cmdalloc *alloc)
+{
+   if (!dev || !alloc)
+      return;
+   AcquireSRWLockExclusive(&dev->cmdalloc_list_lock);
+   alloc->dev_next = dev->cmdalloc_list;
+   dev->cmdalloc_list = alloc;
+   ReleaseSRWLockExclusive(&dev->cmdalloc_list_lock);
+}
+
+static void
+unregister_cmdalloc(struct aurora_d3d12_device *dev,
+                    struct aurora_d3d12_cmdalloc *alloc)
+{
+   if (!dev || !alloc)
+      return;
+   AcquireSRWLockExclusive(&dev->cmdalloc_list_lock);
+   struct aurora_d3d12_cmdalloc **pp = &dev->cmdalloc_list;
+   while (*pp) {
+      if (*pp == alloc) {
+         *pp = alloc->dev_next;
+         alloc->dev_next = NULL;
+         break;
+      }
+      pp = &(*pp)->dev_next;
+   }
+   ReleaseSRWLockExclusive(&dev->cmdalloc_list_lock);
+}
+
+static VkCommandBuffer
+alloc_fresh_cmdbuf(struct aurora_d3d12_cmdalloc *alloc,
+                   enum aurora_d3d12_qclass qc,
+                   uint64_t *out_reset_gen)
+{
+   if (out_reset_gen)
+      *out_reset_gen = 0u;
    VkCommandPool pool = ensure_cmd_pool(alloc, qc);
    if (!pool)
       return VK_NULL_HANDLE;
 
    AcquireSRWLockExclusive(&alloc->lock);
    VkCommandBuffer cb = VK_NULL_HANDLE;
+   reclaim_detached_cmdbufs_locked(alloc, qc, &cb);
+   if (cb) {
+      if (out_reset_gen)
+         *out_reset_gen = alloc->reset_gen;
+      ReleaseSRWLockExclusive(&alloc->lock);
+      return cb;
+   }
+
    VkCommandBufferAllocateInfo cbai = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
       .commandPool = pool,
@@ -82,8 +281,13 @@ alloc_fresh_cmdbuf(struct aurora_d3d12_cmdalloc *alloc, enum aurora_d3d12_qclass
       if (alloc->cmdbuf_count < alloc->cmdbuf_cap) {
          alloc->cmdbufs[alloc->cmdbuf_count].cb = cb;
          alloc->cmdbufs[alloc->cmdbuf_count].qclass = (uint32_t)qc;
+         alloc->cmdbufs[alloc->cmdbuf_count].retire_idx = 0u;
+         alloc->cmdbufs[alloc->cmdbuf_count].retire_seq = 0u;
+         alloc->cmdbufs[alloc->cmdbuf_count].detached = false;
          alloc->cmdbuf_count++;
       }
+      if (out_reset_gen)
+         *out_reset_gen = alloc->reset_gen;
    }
    ReleaseSRWLockExclusive(&alloc->lock);
    return cb;
@@ -698,6 +902,8 @@ reset_cmdalloc_internal(struct aurora_d3d12_cmdalloc *alloc, bool destroying)
    alloc->temp_image_count = 0;
    alloc->cmdbuf_count = 0;
    alloc->pred_scratch_slot = 0;
+   alloc->reset_gen = dev ? (uint64_t)InterlockedIncrement64(&dev->cmdalloc_gen_seq)
+                          : (alloc->reset_gen + 1u);
 
    if (destroying) {
       free(alloc->cmdbufs); alloc->cmdbufs = NULL; alloc->cmdbuf_cap = 0;
@@ -2138,13 +2344,22 @@ materialize_table_binding_range(struct aurora_d3d12_device *dev,
       VkDescriptorImageInfo *ii = (cnt <= 64) ? stack_ii
          : (VkDescriptorImageInfo *)calloc(cnt, sizeof(*ii));
       if (!ii) return;
-      AcquireSRWLockShared(&dev->desc_lock);
+      int cur_shard = -1;
       for (uint32_t k = 0; k < cnt; k++) {
          struct aurora_d3d12_descriptor *slot = heap
             ? aurora_d3d12_resolve_gpu_desc(
                  heap, table_gpu_va + (uint64_t)(base_off + k) *
                                          AURORA_D3D12_DESCRIPTOR_SIZE)
             : NULL;
+         if (slot) {
+            int shard = (int)aurora_d3d12_desc_slot_shard(slot);
+            if (shard != cur_shard) {
+               if (cur_shard >= 0)
+                  ReleaseSRWLockShared(&dev->desc_slot_locks[cur_shard].lock);
+               AcquireSRWLockShared(&dev->desc_slot_locks[shard].lock);
+               cur_shard = shard;
+            }
+         }
          if (slot && slot->vk_sampler) {
             ii[k].sampler = slot->vk_sampler;
             alloc_retain_view(alloc, slot->view_ref);
@@ -2152,7 +2367,8 @@ materialize_table_binding_range(struct aurora_d3d12_device *dev,
             ii[k].sampler = dev->default_sampler;
          }
       }
-      ReleaseSRWLockShared(&dev->desc_lock);
+      if (cur_shard >= 0)
+         ReleaseSRWLockShared(&dev->desc_slot_locks[cur_shard].lock);
       w.descriptorCount = cnt;
       w.pImageInfo = ii;
       dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
@@ -2165,13 +2381,22 @@ materialize_table_binding_range(struct aurora_d3d12_device *dev,
       if (!bi) return;
       bool any_valid = false;
       AcquireSRWLockShared(&dev->res_lock);
-      AcquireSRWLockShared(&dev->desc_lock);
+      int cur_shard = -1;
       for (uint32_t k = 0; k < cnt; k++) {
          struct aurora_d3d12_descriptor *slot = heap
             ? aurora_d3d12_resolve_gpu_desc(
                  heap, table_gpu_va + (uint64_t)(base_off + k) *
                                          AURORA_D3D12_DESCRIPTOR_SIZE)
             : NULL;
+         if (slot) {
+            int shard = (int)aurora_d3d12_desc_slot_shard(slot);
+            if (shard != cur_shard) {
+               if (cur_shard >= 0)
+                  ReleaseSRWLockShared(&dev->desc_slot_locks[cur_shard].lock);
+               AcquireSRWLockShared(&dev->desc_slot_locks[shard].lock);
+               cur_shard = shard;
+            }
+         }
          struct aurora_d3d12_resource *res = NULL;
          uint64_t off = 0, range = VK_WHOLE_SIZE;
          if (slot) {
@@ -2208,7 +2433,8 @@ materialize_table_binding_range(struct aurora_d3d12_device *dev,
             any_valid = true;
          }
       }
-      ReleaseSRWLockShared(&dev->desc_lock);
+      if (cur_shard >= 0)
+         ReleaseSRWLockShared(&dev->desc_slot_locks[cur_shard].lock);
       if (any_valid) {
          w.descriptorCount = cnt;
          w.pBufferInfo = bi;
@@ -2233,13 +2459,22 @@ materialize_table_binding_range(struct aurora_d3d12_device *dev,
          memset(vrs, 0, cnt * sizeof(*vrs));
       bool any_valid = false;
       AcquireSRWLockShared(&dev->res_lock);
-      AcquireSRWLockShared(&dev->desc_lock);
+      int cur_shard = -1;
       for (uint32_t k = 0; k < cnt; k++) {
          struct aurora_d3d12_descriptor *slot = heap
             ? aurora_d3d12_resolve_gpu_desc(
                  heap, table_gpu_va + (uint64_t)(base_off + k) *
                                          AURORA_D3D12_DESCRIPTOR_SIZE)
             : NULL;
+         if (slot) {
+            int shard = (int)aurora_d3d12_desc_slot_shard(slot);
+            if (shard != cur_shard) {
+               if (cur_shard >= 0)
+                  ReleaseSRWLockShared(&dev->desc_slot_locks[cur_shard].lock);
+               AcquireSRWLockShared(&dev->desc_slot_locks[shard].lock);
+               cur_shard = shard;
+            }
+         }
          struct aurora_d3d12_resource *res =
             slot ? aurora_d3d12_res_ref_live(slot->res_ref) : NULL;
          if (slot && res && slot->vk_image_view) {
@@ -2260,7 +2495,8 @@ materialize_table_binding_range(struct aurora_d3d12_device *dev,
             any_valid = true;
          }
       }
-      ReleaseSRWLockShared(&dev->desc_lock);
+      if (cur_shard >= 0)
+         ReleaseSRWLockShared(&dev->desc_slot_locks[cur_shard].lock);
       if (any_valid) {
          for (uint32_t k = 0; k < cnt; k++) {
             if (ii[k].imageView && vrs[k]) {
@@ -2283,13 +2519,22 @@ materialize_table_binding_range(struct aurora_d3d12_device *dev,
       if (!bv) return;
       bool any_valid = false;
       AcquireSRWLockShared(&dev->res_lock);
-      AcquireSRWLockShared(&dev->desc_lock);
+      int cur_shard = -1;
       for (uint32_t k = 0; k < cnt; k++) {
          struct aurora_d3d12_descriptor *slot = heap
             ? aurora_d3d12_resolve_gpu_desc(
                  heap, table_gpu_va + (uint64_t)(base_off + k) *
                                          AURORA_D3D12_DESCRIPTOR_SIZE)
             : NULL;
+         if (slot) {
+            int shard = (int)aurora_d3d12_desc_slot_shard(slot);
+            if (shard != cur_shard) {
+               if (cur_shard >= 0)
+                  ReleaseSRWLockShared(&dev->desc_slot_locks[cur_shard].lock);
+               AcquireSRWLockShared(&dev->desc_slot_locks[shard].lock);
+               cur_shard = shard;
+            }
+         }
          struct aurora_d3d12_resource *res =
             slot ? aurora_d3d12_res_ref_live(slot->res_ref) : NULL;
          if (slot && res && slot->vk_buffer_view) {
@@ -2304,7 +2549,8 @@ materialize_table_binding_range(struct aurora_d3d12_device *dev,
             any_valid = true;
          }
       }
-      ReleaseSRWLockShared(&dev->desc_lock);
+      if (cur_shard >= 0)
+         ReleaseSRWLockShared(&dev->desc_slot_locks[cur_shard].lock);
       if (any_valid) {
          w.descriptorCount = cnt;
          w.pTexelBufferView = bv;
@@ -2325,13 +2571,22 @@ materialize_table_binding_range(struct aurora_d3d12_device *dev,
          if (as_vas && as_vas != stack_va) free(as_vas);
          return;
       }
-      AcquireSRWLockShared(&dev->desc_lock);
+      int cur_shard = -1;
       for (uint32_t k = 0; k < cnt; k++) {
          struct aurora_d3d12_descriptor *slot = heap
             ? aurora_d3d12_resolve_gpu_desc(
                  heap, table_gpu_va + (uint64_t)(base_off + k) *
                                          AURORA_D3D12_DESCRIPTOR_SIZE)
             : NULL;
+         if (slot) {
+            int shard = (int)aurora_d3d12_desc_slot_shard(slot);
+            if (shard != cur_shard) {
+               if (cur_shard >= 0)
+                  ReleaseSRWLockShared(&dev->desc_slot_locks[cur_shard].lock);
+               AcquireSRWLockShared(&dev->desc_slot_locks[shard].lock);
+               cur_shard = shard;
+            }
+         }
          /* Only RTAS SRVs: a heap-indexed AS binding (local root table,
           * ResourceDescriptorHeap) also sees buffer views' addresses. */
          as_vas[k] = (slot && slot->gpu_va && slot->kind == AURORA_DESC_SRV &&
@@ -2339,7 +2594,8 @@ materialize_table_binding_range(struct aurora_d3d12_device *dev,
                          D3D12DDI_RD_RAYTRACING_ACCELERATION_STRUCTURE_0042)
             ? slot->gpu_va : 0u;
       }
-      ReleaseSRWLockShared(&dev->desc_lock);
+      if (cur_shard >= 0)
+         ReleaseSRWLockShared(&dev->desc_slot_locks[cur_shard].lock);
       for (uint32_t k = 0; k < cnt; k++) {
          as_arr[k] = as_vas[k]
             ? aurora_d3d12_find_accel_struct_by_va(dev, as_vas[k])
@@ -2401,12 +2657,12 @@ materialize_bindless_entry(struct aurora_d3d12_device *dev,
       return;
    }
 
-   AcquireSRWLockShared(&dev->desc_lock);
+   AcquireSRWLockShared(&heap->gen_lock);
    uint64_t cur_gen = heap->write_gen;
    uint32_t max_w = heap->max_written_plus1;
 
    if (copy.materialized && copy.materialized_gen == cur_gen) {
-      ReleaseSRWLockShared(&dev->desc_lock);
+      ReleaseSRWLockShared(&heap->gen_lock);
       ReleaseSRWLockExclusive(&heap->bindless_mat_lock);
       return;
    }
@@ -2483,7 +2739,7 @@ materialize_bindless_entry(struct aurora_d3d12_device *dev,
             dirty_runs[dirty_run_count].count = run_end - run_start;
             dirty_run_count++;
          }
-         ReleaseSRWLockShared(&dev->desc_lock);
+         ReleaseSRWLockShared(&heap->gen_lock);
 
          for (uint32_t r = 0; r < dirty_run_count; r++) {
             materialize_table_binding_range(
@@ -2495,10 +2751,10 @@ materialize_bindless_entry(struct aurora_d3d12_device *dev,
          }
 
          if (c <= last_chunk)
-            AcquireSRWLockShared(&dev->desc_lock);
+            AcquireSRWLockShared(&heap->gen_lock);
       }
    } else {
-      ReleaseSRWLockShared(&dev->desc_lock);
+      ReleaseSRWLockShared(&heap->gen_lock);
       if (write_cnt > 0) {
          materialize_table_binding_range(
             dev, alloc, copy.dset, 0u,
@@ -3507,12 +3763,14 @@ aurora_d3d12_CreateCommandAllocator(
    InitializeSRWLock(&alloc->lock);
    alloc->dev = dev;
    alloc->type = pArgs->Type;
+   alloc->reset_gen = (uint64_t)InterlockedIncrement64(&dev->cmdalloc_gen_seq);
 
    if (dev->hk_ready && pArgs->Type != D3D12DDI_COMMAND_LIST_TYPE_BUNDLE) {
       enum aurora_d3d12_qclass qc = aurora_d3d12_queue_flags_to_qclass(pArgs->QueueFlags);
       if (!ensure_cmd_pool(alloc, qc))
          return E_OUTOFMEMORY;
    }
+   register_cmdalloc(dev, alloc);
    return S_OK;
 }
 
@@ -3520,8 +3778,12 @@ static VOID APIENTRY
 aurora_d3d12_DestroyCommandAllocator(D3D12DDI_HDEVICE hDevice,
                                      D3D12DDI_HCOMMANDALLOCATOR hAlloc)
 {
-   (void)hDevice;
-   reset_cmdalloc_internal((struct aurora_d3d12_cmdalloc *)hAlloc.pDrvPrivate, true);
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
+   struct aurora_d3d12_cmdalloc *alloc =
+      (struct aurora_d3d12_cmdalloc *)hAlloc.pDrvPrivate;
+   unregister_cmdalloc(dev, alloc);
+   reset_cmdalloc_internal(alloc, true);
 }
 
 static VOID APIENTRY
@@ -3555,6 +3817,8 @@ aurora_d3d12_CreateCommandPool_0040(
    memset(alloc, 0, sizeof(*alloc));
    InitializeSRWLock(&alloc->lock);
    alloc->dev = dev;
+   alloc->reset_gen = (uint64_t)InterlockedIncrement64(&dev->cmdalloc_gen_seq);
+   register_cmdalloc(dev, alloc);
    return S_OK;
 }
 
@@ -3562,8 +3826,12 @@ static VOID APIENTRY
 aurora_d3d12_DestroyCommandPool_0040(D3D12DDI_HDEVICE hDevice,
                                      D3D12DDI_HCOMMANDPOOL_0040 hPool)
 {
-   (void)hDevice;
-   reset_cmdalloc_internal((struct aurora_d3d12_cmdalloc *)hPool.pDrvPrivate, true);
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
+   struct aurora_d3d12_cmdalloc *alloc =
+      (struct aurora_d3d12_cmdalloc *)hPool.pDrvPrivate;
+   unregister_cmdalloc(dev, alloc);
+   reset_cmdalloc_internal(alloc, true);
 }
 
 static VOID APIENTRY
@@ -3688,6 +3956,23 @@ begin_cmdlist_recording(struct aurora_d3d12_cmdlist *cmd,
    if (!dev)
       return;
 
+   struct aurora_d3d12_cmdalloc *old_alloc = cmd->alloc;
+   uint64_t old_reset_gen = cmd->alloc_reset_gen;
+   VkCommandBuffer old_vk_cmd = cmd->vk_cmd;
+   uint32_t old_retire_idx = cmd->last_retire_idx;
+   uint64_t old_retire_seq = cmd->last_retire_seq;
+   bool old_multi_queue = cmd->multi_queue_submitted;
+
+   cmd->vk_cmd = VK_NULL_HANDLE;
+   cmd->alloc_reset_gen = 0u;
+   cmd->last_retire_idx = 0u;
+   cmd->last_retire_seq = 0u;
+   cmd->multi_queue_submitted = false;
+   if (old_vk_cmd && old_alloc) {
+      detach_cmdbuf_from_alloc(dev, old_alloc, old_reset_gen, old_vk_cmd,
+                               old_retire_idx, old_retire_seq, old_multi_queue);
+   }
+
    cmd->alloc = alloc;
    reset_cmdlist_state(cmd);
 
@@ -3700,9 +3985,18 @@ begin_cmdlist_recording(struct aurora_d3d12_cmdlist *cmd,
    if (!dev->hk_ready || !alloc)
       return;
 
+   /* Never allocate or record fresh command buffers on a lost Honeykrisp
+    * device: doing so quarantines every command slab into cmd_lost_* on reset
+    * and spirals into multi-GB kernel UMA slab exhaustion. */
+   if (dev->vk_device) {
+      struct hk_device *hk_dev = hk_device_from_handle(dev->vk_device);
+      if (hk_dev && vk_device_is_lost_no_report(&hk_dev->vk))
+         return;
+   }
+
    /* Always allocate a FRESH VkCommandBuffer on every ResetCommandList so we
     * NEVER overwrite an in-flight submitted command buffer (fixes fence tests)! */
-   cmd->vk_cmd = alloc_fresh_cmdbuf(alloc, cmd->qclass);
+   cmd->vk_cmd = alloc_fresh_cmdbuf(alloc, cmd->qclass, &cmd->alloc_reset_gen);
    if (!cmd->vk_cmd)
       return;
 
@@ -3830,7 +4124,17 @@ aurora_d3d12_DestroyCommandList(D3D12DDI_HDEVICE hDevice,
    cmd->rp_resolves = NULL;
    cmd->rp_resolve_count = 0;
    cmd->rp_resolve_cap = 0;
+   if (cmd->vk_cmd && cmd->alloc && cmd->dev) {
+      detach_cmdbuf_from_alloc(cmd->dev, cmd->alloc, cmd->alloc_reset_gen,
+                               cmd->vk_cmd, cmd->last_retire_idx,
+                               cmd->last_retire_seq, cmd->multi_queue_submitted);
+   }
+   cmd->alloc = NULL;
+   cmd->alloc_reset_gen = 0u;
    cmd->vk_cmd = VK_NULL_HANDLE;
+   cmd->last_retire_idx = 0u;
+   cmd->last_retire_seq = 0u;
+   cmd->multi_queue_submitted = false;
 }
 
 static VOID APIENTRY
@@ -3857,8 +4161,33 @@ aurora_d3d12_CloseCommandList(D3D12DDI_HCOMMANDLIST hCmd)
       cmd->dev->vkt->CmdEndConditionalRenderingEXT(cmd->vk_cmd);
       cmd->conditional_active = false;
    }
-   cmd->dev->vkt->EndCommandBuffer(cmd->vk_cmd);
+   VkResult end_vr = cmd->dev->vkt->EndCommandBuffer(cmd->vk_cmd);
    cmd->recording = false;
+   if (end_vr != VK_SUCCESS) {
+      struct hk_cmd_buffer *hk_cb = hk_cmd_buffer_from_handle(cmd->vk_cmd);
+      const char *rfile = (hk_cb && hk_cb->vk.record_result_file)
+                             ? hk_cb->vk.record_result_file
+                             : "?";
+      int rline = hk_cb ? hk_cb->vk.record_result_line : 0;
+      aurora_d3d12_log("CloseCommandList EndCommandBuffer failed vr=%d (%s:%d)",
+                       (int)end_vr, rfile, rline);
+      char dbg[256];
+      snprintf(dbg, sizeof(dbg),
+               "AuroraD3D12: EndCommandBuffer failed vr=%d (%s:%d)\n",
+               (int)end_vr, rfile, rline);
+      OutputDebugStringA(dbg);
+      /* Never submit a failed command buffer to QueueSubmit2 (which would
+       * permanently lose the entire VkDevice). Report OOM to D3D12Core. */
+      cmd->has_commands = false;
+      if (cmd->dev->rt_callbacks.pfnSetCommandListErrorCb) {
+         HRESULT err_hr =
+            (end_vr == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+             end_vr == VK_ERROR_OUT_OF_HOST_MEMORY)
+               ? E_OUTOFMEMORY
+               : E_FAIL;
+         cmd->dev->rt_callbacks.pfnSetCommandListErrorCb(cmd->rt_cmdlist, err_hr);
+      }
+   }
 }
 
 static VOID APIENTRY
@@ -5067,13 +5396,14 @@ aurora_d3d12_ClearRenderTargetView(D3D12DDI_HCOMMANDLIST hCmd,
    end_render_pass_if_active(cmd);
 
    AcquireSRWLockShared(&cmd->dev->res_lock);
-   AcquireSRWLockShared(&cmd->dev->desc_lock);
+   uint32_t rtv_shard = aurora_d3d12_desc_slot_shard(slot);
+   AcquireSRWLockShared(&cmd->dev->desc_slot_locks[rtv_shard].lock);
    struct aurora_d3d12_descriptor snap = *slot;
    if (snap.view_ref)
       alloc_retain_view(cmd->alloc, snap.view_ref);
    if (snap.res_ref)
       alloc_retain_res_ref(cmd->alloc, snap.res_ref);
-   ReleaseSRWLockShared(&cmd->dev->desc_lock);
+   ReleaseSRWLockShared(&cmd->dev->desc_slot_locks[rtv_shard].lock);
 
    struct aurora_d3d12_descriptor *d = &snap;
    struct aurora_d3d12_resource *rt_res = aurora_d3d12_res_ref_live(d->res_ref);
@@ -5216,13 +5546,14 @@ aurora_d3d12_ClearDepthStencilView(D3D12DDI_HCOMMANDLIST hCmd,
    end_render_pass_if_active(cmd);
 
    AcquireSRWLockShared(&cmd->dev->res_lock);
-   AcquireSRWLockShared(&cmd->dev->desc_lock);
+   uint32_t dsv_shard = aurora_d3d12_desc_slot_shard(slot);
+   AcquireSRWLockShared(&cmd->dev->desc_slot_locks[dsv_shard].lock);
    struct aurora_d3d12_descriptor snap = *slot;
    if (snap.view_ref)
       alloc_retain_view(cmd->alloc, snap.view_ref);
    if (snap.res_ref)
       alloc_retain_res_ref(cmd->alloc, snap.res_ref);
-   ReleaseSRWLockShared(&cmd->dev->desc_lock);
+   ReleaseSRWLockShared(&cmd->dev->desc_slot_locks[dsv_shard].lock);
 
    struct aurora_d3d12_descriptor *d = &snap;
    struct aurora_d3d12_resource *ds_res = aurora_d3d12_res_ref_live(d->res_ref);
@@ -6926,18 +7257,19 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
  * driver's implicit render pass ends first; inside an application render pass
  * (BeginRenderPass) the query is used as is. */
 static bool
-query_reset_before_use(struct aurora_d3d12_cmdlist *cmd,
-                       struct aurora_d3d12_query_heap *qh, UINT Index)
+query_reset_range_before_use(struct aurora_d3d12_cmdlist *cmd,
+                             struct aurora_d3d12_query_heap *qh,
+                             UINT First, UINT Count)
 {
-   if (cmd->in_explicit_render_pass)
+   if (cmd->in_explicit_render_pass || Count == 0)
       return false;
    end_render_pass_if_active(cmd);
    flush_pending_clears(cmd);
    flush_pending_uav_barrier_all(cmd);
-   cmd->dev->vkt->CmdResetQueryPool(cmd->vk_cmd, qh->vk_pool, Index, 1);
+   cmd->dev->vkt->CmdResetQueryPool(cmd->vk_cmd, qh->vk_pool, First, Count);
    if (qh->vk_mesh_prims_pool)
       cmd->dev->vkt->CmdResetQueryPool(cmd->vk_cmd, qh->vk_mesh_prims_pool,
-                                       Index, 1);
+                                       First, Count);
    return true;
 }
 
@@ -6954,7 +7286,10 @@ aurora_d3d12_BeginQuery(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HQUERYHEAP hQH,
    if (Type == D3D12DDI_QUERY_TYPE_TIMESTAMP)
       return;
 
-   query_reset_before_use(cmd, qh, Index);
+   /* Always record a GPU-side query reset before BeginQuery so reusable
+    * command lists (executed multiple times) and command lists submitted out
+    * of recording order always start from a clean, zeroed query slot. */
+   query_reset_range_before_use(cmd, qh, Index, 1);
    if (Type >= D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM0 &&
        Type <= D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM3) {
       if (qh->vk_type != VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)
@@ -6987,13 +7322,21 @@ aurora_d3d12_EndQuery(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HQUERYHEAP hQH,
       return;
 
    if (Type == D3D12DDI_QUERY_TYPE_TIMESTAMP) {
-      query_reset_before_use(cmd, qh, Index);
+      /* CreateQueryHeap already host-reset all slots and Honeykrisp
+       * CmdWriteTimestamp2 unconditionally overwrites the 64-bit timestamp
+       * cell (with no separate availability word and supporting in-render-pass
+       * stamps natively), so avoid breaking the active TBDR render pass or
+       * dispatching a redundant compute reset. */
+      if (!cmd->dev->vk_caps.host_query_reset)
+         query_reset_range_before_use(cmd, qh, Index, 1);
       cmd->dev->vkt->CmdWriteTimestamp2(cmd->vk_cmd,
                                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                         qh->vk_pool, Index);
    } else {
-      /* The query began outside the driver's implicit render pass
-       * (BeginQuery ended it), so it must end outside one as well. */
+      /* BeginQuery ended any implicit render pass to reset the query slot, so
+       * EndQuery must also end any implicit render pass opened in between so
+       * Begin/EndQuery always execute at the same render-pass nesting level
+       * (explicit BeginRenderPass scopes remain untouched). */
       end_render_pass_if_active(cmd);
       if (Type >= D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM0 &&
           Type <= D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM3) {
@@ -7426,16 +7769,18 @@ aurora_d3d12_BeginRenderPass_0053(
    memset(colors, 0, sizeof(colors));
 
    AcquireSRWLockShared(&cmd->dev->res_lock);
-   AcquireSRWLockShared(&cmd->dev->desc_lock);
    for (uint32_t i = 0; i < n; i++) {
       const struct aurora_d3d12_descriptor *slot =
          (const struct aurora_d3d12_descriptor *)(uintptr_t)pRTs[i].cpuDescriptor.ptr;
       if (slot) {
+         uint32_t shard = aurora_d3d12_desc_slot_shard(slot);
+         AcquireSRWLockShared(&cmd->dev->desc_slot_locks[shard].lock);
          cmd->rtvs[i] = *slot;
          if (slot->view_ref)
             alloc_retain_view(cmd->alloc, slot->view_ref);
          if (slot->res_ref)
             alloc_retain_res_ref(cmd->alloc, slot->res_ref);
+         ReleaseSRWLockShared(&cmd->dev->desc_slot_locks[shard].lock);
       } else {
          memset(&cmd->rtvs[i], 0, sizeof(cmd->rtvs[i]));
       }
@@ -7444,14 +7789,16 @@ aurora_d3d12_BeginRenderPass_0053(
    if (pDS && pDS->cpuDescriptor.ptr) {
       const struct aurora_d3d12_descriptor *slot =
          (const struct aurora_d3d12_descriptor *)(uintptr_t)pDS->cpuDescriptor.ptr;
+      uint32_t shard = aurora_d3d12_desc_slot_shard(slot);
+      AcquireSRWLockShared(&cmd->dev->desc_slot_locks[shard].lock);
       cmd->dsv = *slot;
       if (slot->view_ref)
          alloc_retain_view(cmd->alloc, slot->view_ref);
       if (slot->res_ref)
          alloc_retain_res_ref(cmd->alloc, slot->res_ref);
+      ReleaseSRWLockShared(&cmd->dev->desc_slot_locks[shard].lock);
       cmd->has_dsv = true;
    }
-   ReleaseSRWLockShared(&cmd->dev->desc_lock);
    cmd->gfx_dirty |= AURORA_GFX_DIRTY_PIPE | AURORA_GFX_DIRTY_DEPTH_BIAS |
                      AURORA_GFX_DIRTY_DS_MASKS;
 
@@ -8258,7 +8605,6 @@ aurora_d3d12_OMSetRenderTargets(
    memset(new_rtvs, 0, sizeof(new_rtvs));
    memset(&new_dsv, 0, sizeof(new_dsv));
 
-   AcquireSRWLockShared(&cmd->dev->desc_lock);
    for (UINT i = 0; i < n; i++) {
       const struct aurora_d3d12_descriptor *src = NULL;
       if (pRTVs) {
@@ -8273,22 +8619,29 @@ aurora_d3d12_OMSetRenderTargets(
          }
       }
       if (src) {
+         uint32_t shard = aurora_d3d12_desc_slot_shard(src);
+         AcquireSRWLockShared(&cmd->dev->desc_slot_locks[shard].lock);
          new_rtvs[i] = *src;
          if (src->view_ref)
             alloc_retain_view(cmd->alloc, src->view_ref);
          if (src->res_ref)
             alloc_retain_res_ref(cmd->alloc, src->res_ref);
+         ReleaseSRWLockShared(&cmd->dev->desc_slot_locks[shard].lock);
       }
    }
    if (pDSV && pDSV->ptr) {
-      new_dsv = *(const struct aurora_d3d12_descriptor *)(uintptr_t)pDSV->ptr;
+      const struct aurora_d3d12_descriptor *src =
+         (const struct aurora_d3d12_descriptor *)(uintptr_t)pDSV->ptr;
+      uint32_t shard = aurora_d3d12_desc_slot_shard(src);
+      AcquireSRWLockShared(&cmd->dev->desc_slot_locks[shard].lock);
+      new_dsv = *src;
       if (new_dsv.view_ref)
          alloc_retain_view(cmd->alloc, new_dsv.view_ref);
       if (new_dsv.res_ref)
          alloc_retain_res_ref(cmd->alloc, new_dsv.res_ref);
+      ReleaseSRWLockShared(&cmd->dev->desc_slot_locks[shard].lock);
       new_has_dsv = true;
    }
-   ReleaseSRWLockShared(&cmd->dev->desc_lock);
 
    /* Avoid splitting an active TBDR render pass when the application re-binds
     * the exact same render targets and depth/stencil view. */
@@ -8476,13 +8829,343 @@ aurora_d3d12_DiscardResource(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HRESOURCE hRes
                              CONST D3D12DDIARG_DISCARD_RESOURCE_0003 *pArgs)
 { (void)hCmd; (void)hRes; (void)pArgs; }
 
+static void
+flush_tile_copy_batch(struct aurora_d3d12_cmdlist *cmd,
+                      struct aurora_d3d12_resource *res,
+                      struct aurora_d3d12_resource *buf,
+                      bool buf_to_res,
+                      VkBufferImageCopy *batch,
+                      uint32_t *batch_count)
+{
+   if (*batch_count == 0)
+      return;
+   if (buf_to_res) {
+      cmd->dev->vkt->CmdCopyBufferToImage(
+         cmd->vk_cmd, buf->vk_buffer, res->vk_image,
+         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, *batch_count, batch);
+   } else {
+      cmd->dev->vkt->CmdCopyImageToBuffer(
+         cmd->vk_cmd, res->vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         buf->vk_buffer, *batch_count, batch);
+   }
+   *batch_count = 0;
+}
+
+static void
+emit_one_tile_copy(struct aurora_d3d12_cmdlist *cmd,
+                   struct aurora_d3d12_resource *res,
+                   struct aurora_d3d12_resource *buf,
+                   bool buf_to_res,
+                   uint32_t subresource,
+                   uint32_t tx, uint32_t ty, uint32_t tz,
+                   uint32_t tw, uint32_t th, uint32_t td,
+                   uint32_t bdim, uint32_t bbytes,
+                   uint64_t buf_off,
+                   VkBufferImageCopy *batch,
+                   uint32_t *batch_count,
+                   uint32_t batch_cap)
+{
+   uint32_t mip = 0, layer = 0, plane = 0;
+   VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+   decompose_subresource(res, subresource, &mip, &layer, &plane, &aspect);
+
+   const bool is_3d = res->desc.ResourceType == D3D12DDI_RT_TEXTURE3D;
+   const uint32_t mw = mip_dim(res->desc.Width, mip);
+   const uint32_t mh = mip_dim(res->desc.Height, mip);
+   const uint32_t md = is_3d ? mip_dim(res->desc.DepthOrArraySize, mip) : 1u;
+
+   const uint64_t ox = (uint64_t)tx * tw;
+   const uint64_t oy = (uint64_t)ty * th;
+   const uint64_t oz = is_3d ? ((uint64_t)tz * td) : 0u;
+   if (ox >= mw || oy >= mh || oz >= md)
+      return;
+
+   uint32_t ew = (mw - (uint32_t)ox < tw) ? (mw - (uint32_t)ox) : tw;
+   uint32_t eh = (mh - (uint32_t)oy < th) ? (mh - (uint32_t)oy) : th;
+   uint32_t ed = (md - (uint32_t)oz < td) ? (md - (uint32_t)oz) : td;
+   if (ew == 0 || eh == 0 || ed == 0)
+      return;
+
+   uint32_t tile_bdim = bdim;
+   uint32_t tile_bbytes = bbytes;
+   if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
+      tile_bdim = 1u;
+      tile_bbytes = 1u;
+   } else if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+      tile_bdim = 1u;
+      tile_bbytes = (res->vk_format == VK_FORMAT_D16_UNORM) ? 2u : 4u;
+   }
+   if (tile_bbytes == 0)
+      tile_bbytes = 4u;
+
+   const uint64_t pitch_bytes = (uint64_t)(tw / tile_bdim) * tile_bbytes;
+   const uint64_t slice_bytes = pitch_bytes * (uint64_t)(th / tile_bdim);
+   const uint64_t row_blocks = (ew + tile_bdim - 1u) / tile_bdim;
+   const uint64_t rows = (eh + tile_bdim - 1u) / tile_bdim;
+   const uint64_t need_bytes =
+      (uint64_t)(ed - 1u) * slice_bytes +
+      (rows > 0 ? (rows - 1u) * pitch_bytes : 0u) +
+      row_blocks * tile_bbytes;
+   if (buf_off > buf->vk_buffer_size ||
+       need_bytes > buf->vk_buffer_size - buf_off)
+      return;
+
+   VkBufferImageCopy bic = {
+      .bufferOffset = buf_off,
+      .bufferRowLength = tw,
+      .bufferImageHeight = th,
+      .imageSubresource = {
+         .aspectMask = aspect,
+         .mipLevel = mip,
+         .baseArrayLayer = layer,
+         .layerCount = 1,
+      },
+      .imageOffset = { (int32_t)ox, (int32_t)oy, (int32_t)oz },
+      .imageExtent = { ew, eh, ed },
+   };
+
+   if (res_depth_is_emulated_d24(res, aspect)) {
+      flush_tile_copy_batch(cmd, res, buf, buf_to_res, batch, batch_count);
+      if (buf_to_res) {
+         VkBuffer copy_src = buf->vk_buffer;
+         VkBuffer tmp = alloc_temp_buf_usage(
+            cmd->dev, cmd->alloc, need_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+               VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+         if (tmp) {
+            emit_full_memory_barrier(cmd);
+            VkBufferCopy bc = {
+               .srcOffset = buf_off, .dstOffset = 0, .size = need_bytes,
+            };
+            cmd->dev->vkt->CmdCopyBuffer(cmd->vk_cmd, buf->vk_buffer, tmp, 1, &bc);
+            if (d24_convert_region(cmd, tmp, 0, ew, (uint32_t)pitch_bytes, eh,
+                                   (uint32_t)slice_bytes, ed, false)) {
+               copy_src = tmp;
+               bic.bufferOffset = 0;
+            }
+            transition_image(cmd, res, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+         }
+         cmd->dev->vkt->CmdCopyBufferToImage(
+            cmd->vk_cmd, copy_src, res->vk_image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+      } else {
+         cmd->dev->vkt->CmdCopyImageToBuffer(
+            cmd->vk_cmd, res->vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            buf->vk_buffer, 1, &bic);
+         d24_convert_region(cmd, buf->vk_buffer, buf_off, ew,
+                            (uint32_t)pitch_bytes, eh, (uint32_t)slice_bytes,
+                            ed, true);
+      }
+      return;
+   }
+
+   batch[(*batch_count)++] = bic;
+   if (*batch_count == batch_cap)
+      flush_tile_copy_batch(cmd, res, buf, buf_to_res, batch, batch_count);
+}
+
 static VOID APIENTRY
 aurora_d3d12_CopyTiles(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HRESOURCE hRes,
                        const D3D12DDI_TILED_RESOURCE_COORDINATE *pCoord,
                        const D3D12DDI_TILE_REGION_SIZE *pSize,
                        D3D12DDI_HRESOURCE hBuf, UINT64 Off,
                        D3D12DDI_TILE_COPY_FLAGS Flags)
-{ (void)hCmd; (void)hRes; (void)pCoord; (void)pSize; (void)hBuf; (void)Off; (void)Flags; }
+{
+   struct aurora_d3d12_cmdlist *cmd =
+      (struct aurora_d3d12_cmdlist *)hCmd.pDrvPrivate;
+   struct aurora_d3d12_resource *res =
+      (struct aurora_d3d12_resource *)hRes.pDrvPrivate;
+   struct aurora_d3d12_resource *buf =
+      (struct aurora_d3d12_resource *)hBuf.pDrvPrivate;
+   if (!cmd || !cmd->vk_cmd || !res || !buf || !buf->vk_buffer)
+      return;
+
+   const bool buf_to_res =
+      (Flags & D3D12DDI_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE) != 0;
+   const bool res_to_buf =
+      (Flags & D3D12DDI_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER) != 0;
+   if (buf_to_res == res_to_buf)
+      return;
+
+   if (buf_to_res) {
+      if (buf->heap)
+         aurora_d3d12_heap_promote_cpu_write(buf->heap);
+      if (res->heap)
+         aurora_d3d12_heap_disable_write_watch(res->heap);
+   } else {
+      if (res->heap)
+         aurora_d3d12_heap_promote_cpu_write(res->heap);
+      if (buf->heap)
+         aurora_d3d12_heap_disable_write_watch(buf->heap);
+   }
+
+   end_render_pass_if_active(cmd);
+   flush_pending_clears_for_res(cmd, res);
+   flush_pending_uav_barrier_all(cmd);
+
+   /* Buffer tiled resource: 64 KiB linear tiles */
+   if (res->is_buffer) {
+      if (!res->vk_buffer)
+         return;
+      const uint64_t tile_x = pCoord ? (uint64_t)pCoord->X : 0u;
+      const uint64_t res_off = tile_x * 65536u;
+      if (res_off >= res->vk_buffer_size || Off >= buf->vk_buffer_size)
+         return;
+      uint64_t num_tiles = 0;
+      if (!pSize) {
+         uint64_t total_tiles = (res->desc.Width + 65535u) / 65536u;
+         num_tiles = (total_tiles > tile_x) ? (total_tiles - tile_x) : 0u;
+      } else if (pSize->UseBox) {
+         num_tiles = (uint64_t)pSize->Width;
+      } else {
+         num_tiles = (uint64_t)pSize->NumTiles;
+      }
+      if (num_tiles == 0)
+         return;
+      uint64_t copy_bytes = num_tiles * 65536u;
+      if (copy_bytes > res->vk_buffer_size - res_off)
+         copy_bytes = res->vk_buffer_size - res_off;
+      if (copy_bytes > buf->vk_buffer_size - Off)
+         copy_bytes = buf->vk_buffer_size - Off;
+      if (copy_bytes == 0)
+         return;
+
+      VkBufferCopy region;
+      if (buf_to_res) {
+         region = (VkBufferCopy){
+            .srcOffset = Off, .dstOffset = res_off, .size = copy_bytes,
+         };
+         cmd->dev->vkt->CmdCopyBuffer(cmd->vk_cmd, buf->vk_buffer,
+                                      res->vk_buffer, 1, &region);
+         cmdlist_note_buffer_copy(cmd, res, res_off, buf, Off, copy_bytes);
+      } else {
+         region = (VkBufferCopy){
+            .srcOffset = res_off, .dstOffset = Off, .size = copy_bytes,
+         };
+         cmd->dev->vkt->CmdCopyBuffer(cmd->vk_cmd, res->vk_buffer,
+                                      buf->vk_buffer, 1, &region);
+         cmdlist_note_buffer_copy(cmd, buf, Off, res, res_off, copy_bytes);
+      }
+      cmd->has_commands = true;
+      return;
+   }
+
+   /* Texture tiled resource (1D / 2D / 3D / Array) */
+   if (!res->vk_image)
+      return;
+   if (res->desc.SampleDesc.Count > 1u) {
+      aurora_d3d12_log("CopyTiles: MSAA texture (samples=%u) unsupported by VkBufferImageCopy",
+                       (unsigned)res->desc.SampleDesc.Count);
+      return;
+   }
+
+   transition_image(cmd, res,
+                    buf_to_res ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                               : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+   uint32_t tw = 1u, th = 1u, td = 1u;
+   aurora_d3d12_tile_shape(res->desc.ResourceType, res->desc.Format, 1u,
+                           &tw, &th, &td);
+   const uint32_t bdim = aurora_d3d12_format_block_dim(res->desc.Format);
+   const uint32_t bbytes = aurora_d3d12_format_block_bytes(res->desc.Format);
+   const bool is_3d = res->desc.ResourceType == D3D12DDI_RT_TEXTURE3D;
+   const uint32_t mips = res->desc.MipLevels ? res->desc.MipLevels : 1u;
+   const uint32_t arr = is_3d
+      ? 1u : (res->desc.DepthOrArraySize ? res->desc.DepthOrArraySize : 1u);
+   const uint32_t planes = aurora_d3d12_format_plane_count(res->desc.Format);
+   const uint32_t total_subs = mips * arr * planes;
+
+   const uint32_t base_sub = pCoord ? pCoord->Subresource : 0u;
+   const uint32_t base_x = pCoord ? pCoord->X : 0u;
+   const uint32_t base_y = pCoord ? pCoord->Y : 0u;
+   const uint32_t base_z = pCoord ? pCoord->Z : 0u;
+
+   VkBufferImageCopy batch[64];
+   uint32_t batch_count = 0;
+
+   if (pSize && pSize->UseBox) {
+      const uint32_t bw = pSize->Width ? pSize->Width : 1u;
+      const uint32_t bh = pSize->Height ? pSize->Height : 1u;
+      const uint32_t bd = pSize->Depth ? pSize->Depth : 1u;
+      uint32_t base_mip = 0, base_layer = 0, base_plane = 0;
+      VkImageAspectFlags unused_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+      decompose_subresource(res, base_sub, &base_mip, &base_layer,
+                            &base_plane, &unused_aspect);
+
+      uint64_t tile_idx = 0;
+      for (uint32_t dz = 0; dz < bd; dz++) {
+         uint32_t cur_sub = base_sub;
+         uint32_t cur_tz = base_z;
+         bool slice_valid = true;
+         if (is_3d) {
+            cur_tz = base_z + dz;
+         } else {
+            uint32_t cur_layer = base_layer + dz;
+            if (cur_layer >= arr)
+               slice_valid = false;
+            else
+               cur_sub = base_mip + cur_layer * mips + base_plane * mips * arr;
+         }
+         for (uint32_t dy = 0; dy < bh; dy++) {
+            for (uint32_t dx = 0; dx < bw; dx++) {
+               if (slice_valid && cur_sub < total_subs) {
+                  emit_one_tile_copy(cmd, res, buf, buf_to_res, cur_sub,
+                                     base_x + dx, base_y + dy, cur_tz,
+                                     tw, th, td, bdim, bbytes,
+                                     Off + tile_idx * 65536u,
+                                     batch, &batch_count, ARRAY_SIZE(batch));
+               }
+               tile_idx++;
+            }
+         }
+      }
+   } else {
+      uint32_t sub = base_sub;
+      uint32_t tx = base_x;
+      uint32_t ty = base_y;
+      uint32_t tz = is_3d ? base_z : 0u;
+      const uint64_t avail_bytes =
+         (Off < buf->vk_buffer_size) ? (buf->vk_buffer_size - Off) : 0u;
+      const uint64_t max_tiles = pSize ? (uint64_t)pSize->NumTiles : UINT64_MAX;
+      for (uint64_t tile_idx = 0; tile_idx < max_tiles && sub < total_subs;
+           tile_idx++) {
+         if (tile_idx > UINT64_MAX / 65536u || tile_idx * 65536u >= avail_bytes)
+            break;
+         uint32_t mip = 0, layer = 0, plane = 0;
+         VkImageAspectFlags unused_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+         decompose_subresource(res, sub, &mip, &layer, &plane, &unused_aspect);
+         const uint32_t mw = mip_dim(res->desc.Width, mip);
+         const uint32_t mh = mip_dim(res->desc.Height, mip);
+         const uint32_t md = is_3d ? mip_dim(res->desc.DepthOrArraySize, mip) : 1u;
+         const uint32_t tiles_x = (mw + tw - 1u) / tw;
+         const uint32_t tiles_y = (mh + th - 1u) / th;
+         const uint32_t tiles_z = is_3d ? ((md + td - 1u) / td) : 1u;
+
+         emit_one_tile_copy(cmd, res, buf, buf_to_res, sub,
+                            tx, ty, tz, tw, th, td, bdim, bbytes,
+                            Off + tile_idx * 65536u,
+                            batch, &batch_count, ARRAY_SIZE(batch));
+
+         tx++;
+         if (tx >= tiles_x) {
+            tx = 0;
+            ty++;
+            if (ty >= tiles_y) {
+               ty = 0;
+               tz++;
+               if (tz >= tiles_z) {
+                  tz = 0;
+                  sub++;
+               }
+            }
+         }
+      }
+   }
+
+   flush_tile_copy_batch(cmd, res, buf, buf_to_res, batch, &batch_count);
+   cmd->has_commands = true;
+}
 
 static VOID APIENTRY
 aurora_d3d12_Blt(D3D12DDI_HCOMMANDLIST hCmd, CONST D3D12DDIARG_BLT *pArgs)
