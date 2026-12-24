@@ -731,10 +731,10 @@ TEST(GlobalAtomic64, LockRmwNeedsSwitch)
                                  .atomic_op = nir_atomic_op_umax);
       } else if (c == LOAD) {
          val =
-            nir_load_global(&b, 1, 64, addr, .align_mul = 8, .access = access);
+            nir_load_global(&b, 1, 64, addr, .access = access, .align_mul = 8);
       } else {
-         nir_store_global(&b, one, addr, .write_mask = 1, .align_mul = 8,
-                          .access = access);
+         nir_store_global(&b, one, addr, .write_mask = 1, .access = access,
+                          .align_mul = 8);
       }
       if (val)
          nir_store_global(&b, val, out, .write_mask = 1, .align_mul = 8);
