@@ -5312,10 +5312,13 @@ hk_host_qcopy_wait_conflicts(struct hk_device *dev, struct hk_queue *self_queue,
                              const bool *self_strip_mask, unsigned stream_count)
 {
    if (!dev->host_qcopy_enabled ||
-       likely(p_atomic_read(&dev->host_qcopy_inflight) == 0) || !count)
+       likely(__atomic_load_n(&dev->host_qcopy_inflight, __ATOMIC_SEQ_CST) ==
+              0) ||
+       !count)
       return;
 
-   const uint32_t alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
+   const uint32_t alias_gen =
+      __atomic_load_n(&dev->qcopy_alias_gen, __ATOMIC_SEQ_CST);
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *q = container_of(iter, struct hk_queue, vk);
       struct hk_host_qcopy_worker *w = &q->host_qcopy;
@@ -6877,7 +6880,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          memset(combined_strip_mask, 0,
                 stream_count * sizeof(*combined_strip_mask));
          if (dev->host_qcopy_enabled && has_host_qcopy_candidates) {
-            host_alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
+            host_alias_gen =
+               __atomic_load_n(&dev->qcopy_alias_gen, __ATOMIC_SEQ_CST);
             stripped_qcopy = hk_host_qcopy_select_streams_ex(
                (struct hk_cmd_buffer *const *)submit->command_buffers,
                submit->command_buffer_count, host_alias_gen, strip_mask,
@@ -7127,7 +7131,8 @@ check_ts_aliases:
 
    bool conflict_skipped_stripped = stripped_qcopy > 0;
    if (dev->host_qcopy_enabled &&
-       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0) &&
+       unlikely(__atomic_load_n(&dev->host_qcopy_inflight, __ATOMIC_SEQ_CST) >
+                0) &&
        submit->command_buffer_count > 0) {
       hk_host_qcopy_wait_conflicts(
          dev, queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
@@ -7199,7 +7204,8 @@ check_ts_aliases:
             }
             stripped_total = stripped_qreset;
             if (conflict_skipped_stripped &&
-                unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+                unlikely(__atomic_load_n(&dev->host_qcopy_inflight,
+                                         __ATOMIC_SEQ_CST) > 0)) {
                hk_host_qcopy_wait_conflicts(
                   dev, queue,
                   (struct hk_cmd_buffer *const *)submit->command_buffers,
@@ -7416,7 +7422,8 @@ check_ts_aliases:
       }
       stripped_total = stripped_qreset;
       if (conflict_skipped_stripped &&
-          unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+          unlikely(__atomic_load_n(&dev->host_qcopy_inflight,
+                                   __ATOMIC_SEQ_CST) > 0)) {
          hk_host_qcopy_wait_conflicts(
             dev, queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
             submit->command_buffer_count, NULL, 0);
@@ -7509,7 +7516,8 @@ check_ts_aliases:
          }
          stripped_total = stripped_qreset;
          if (conflict_skipped_stripped &&
-             unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+             unlikely(__atomic_load_n(&dev->host_qcopy_inflight,
+                                      __ATOMIC_SEQ_CST) > 0)) {
             hk_host_qcopy_wait_conflicts(
                dev, queue,
                (struct hk_cmd_buffer *const *)submit->command_buffers,

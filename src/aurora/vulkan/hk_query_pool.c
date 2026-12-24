@@ -3936,6 +3936,7 @@ hk_qcopy_snapshot_dst_safe(struct hk_device *dev,
 {
    if (!dev->host_qcopy_enabled || !dst_buffer ||
        !dst_buffer->qcopy_dst_mem_safe || !dst_buffer->qcopy_dst_mem ||
+       (dst_buffer->vk.create_flags & HK_QCOPY_EAGER_CREATE_FLAGS) != 0 ||
        (dst_buffer->vk.usage & ~HK_QCOPY_LAZY_GPU_USAGES) != 0 ||
        dst_buffer->va != NULL || dst_buffer->storage_backing_handle == 0)
       return false;

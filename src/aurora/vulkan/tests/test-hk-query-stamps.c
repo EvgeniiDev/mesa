@@ -6271,11 +6271,18 @@ check_host_qcopy_lazy_gpu_readable(void)
       VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR;
    assert(!hk_qcopy_snapshot_dst_safe(&env.dev, &buf_disallowed, &gen));
 
-   /* Sparse / alternate VA fails snapshot cleanly. */
+   /* Sparse / alternate VA and capture-replay create flags fail snapshot cleanly. */
    struct agx_va sparse_va = {.addr = UINT64_C(0x88880000)};
    struct hk_buffer buf_sparse = buf_ok;
    buf_sparse.va = &sparse_va;
    assert(!hk_qcopy_snapshot_dst_safe(&env.dev, &buf_sparse, &gen));
+   struct hk_buffer buf_replay = buf_ok;
+   buf_replay.vk.create_flags =
+      VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+   assert(!hk_qcopy_snapshot_dst_safe(&env.dev, &buf_replay, &gen));
+   buf_replay.vk.create_flags =
+      VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+   assert(!hk_qcopy_snapshot_dst_safe(&env.dev, &buf_replay, &gen));
 
    /* 2. Poisoning memory that never recorded a host_qcopy candidate marks it
     *    DONE and drops WAW tracking without bumping dev.qcopy_alias_gen. */

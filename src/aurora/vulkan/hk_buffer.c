@@ -1000,6 +1000,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
 
          if (dev->host_qcopy_enabled) {
             if (buffer->va != NULL ||
+                (buffer->vk.create_flags & HK_QCOPY_EAGER_CREATE_FLAGS) != 0 ||
                 (buffer->vk.usage & ~HK_QCOPY_LAZY_GPU_USAGES) != 0) {
                hk_mem_note_qcopy_alias(dev, mem, false, true);
             } else if (buffer->vk.usage & VK_BUFFER_USAGE_2_TRANSFER_DST_BIT) {

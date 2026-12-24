@@ -137,6 +137,16 @@ hk_cover_buffer_write(const struct hk_buffer *buffer, enum hk_cover_write_cause 
     VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |                      \
     VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT)
 
+/* Buffer create flags that always poison backing memory eagerly at bind time
+ * (sparse/residency/capture-replay buffers may alias VAs or replay fixed
+ * addresses). */
+#define HK_QCOPY_EAGER_CREATE_FLAGS                                            \
+   (VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |                       \
+    VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT |                \
+    VK_BUFFER_CREATE_SPARSE_BINDING_BIT |                                      \
+    VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |                                    \
+    VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)
+
 enum hk_qcopy_alias_state {
    HK_QCOPY_ALIAS_NONE = 0,
    HK_QCOPY_ALIAS_BUMPED = 1,

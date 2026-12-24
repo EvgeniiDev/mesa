@@ -628,24 +628,58 @@ end_host_stamps(void)
    dev->host_qcopy_enabled = saved_host_qcopy;
 }
 
+enum copy_poison {
+   COPY_POISON_NONE,
+   COPY_POISON_BDA,
+   COPY_POISON_TRANSFER_SRC,
+   COPY_POISON_DESCRIPTOR,
+   COPY_POISON_IMAGE,
+};
+
 /* Copy timestamps to a buffer of the given usage, whose memory another buffer
- * of usage alias also is bound to. The worker of the queue may only take the
- * copy if nothing on the GPU can read the memory: a later submission may, with
- * nothing but a barrier in between. In every case the copy must have a table
- * to take the values of other queries from, up to the largest one. */
+ * of usage alias also is bound to. Lazy GPU-readable tracking keeps private,
+ * non-sparse, host-coherent TRANSFER_DST buffers host-copyable until their
+ * backing memory is actually made GPU-readable or transfer-source-readable
+ * (BDA query, descriptor update, transfer-src copy, image bind, etc.). In
+ * every case the copy must have a table to take the values of other queries
+ * from, up to the largest one. */
 static void
 check_timestamp_copy(const char *name, VkBufferUsageFlags usage,
-                     VkBufferUsageFlags alias, uint32_t count,
-                     VkQueryResultFlags flags, bool host, bool table)
+                     VkBufferUsageFlags alias, enum copy_poison poison,
+                     uint32_t count, VkQueryResultFlags flags, bool host,
+                     bool table)
 {
    begin_host_stamps();
    VkBuffer dst = create_buffer(usage), other = VK_NULL_HANDLE;
+   VkImage alias_img = VK_NULL_HANDLE;
    VkMemoryRequirements req;
    PROC(GetBufferMemoryRequirements)(device, dst, &req);
+   uint32_t type_bits = req.memoryTypeBits;
+   VkDeviceSize alloc_size = req.size;
+   if (poison == COPY_POISON_IMAGE) {
+      const VkImageCreateInfo img_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_LINEAR,
+         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      CHECK(PROC(CreateImage)(device, &img_info, NULL, &alias_img) ==
+            VK_SUCCESS);
+      VkMemoryRequirements img_req;
+      PROC(GetImageMemoryRequirements)(device, alias_img, &img_req);
+      type_bits &= img_req.memoryTypeBits;
+      alloc_size = MAX2(alloc_size, img_req.size);
+   }
    const struct hk_physical_device *pdev = hk_device_physical(dev);
    uint32_t type = 0;
    while (type < pdev->mem_type_count &&
-          !((req.memoryTypeBits & BITFIELD_BIT(type)) &&
+          !((type_bits & BITFIELD_BIT(type)) &&
             (pdev->mem_types[type].propertyFlags &
              VK_MEMORY_PROPERTY_HOST_CACHED_BIT)))
       ++type;
@@ -657,7 +691,7 @@ check_timestamp_copy(const char *name, VkBufferUsageFlags usage,
    const VkMemoryAllocateInfo mai = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &alloc_flags,
-      .allocationSize = req.size,
+      .allocationSize = alloc_size,
       .memoryTypeIndex = type,
    };
    VkDeviceMemory memory;
@@ -666,6 +700,78 @@ check_timestamp_copy(const char *name, VkBufferUsageFlags usage,
    if (alias) {
       other = create_buffer(alias);
       CHECK(PROC(BindBufferMemory)(device, other, memory, 0) == VK_SUCCESS);
+   }
+   VkBuffer target = other ? other : dst;
+   if (poison == COPY_POISON_BDA) {
+      const VkBufferDeviceAddressInfo bda = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+         .buffer = target,
+      };
+      CHECK(PROC(GetBufferDeviceAddress)(device, &bda) != 0);
+   } else if (poison == COPY_POISON_TRANSFER_SRC) {
+      VkCommandBuffer pcb = begin(name);
+      const VkBufferCopy region = {
+         .srcOffset = 0,
+         .dstOffset = 0,
+         .size = 64,
+      };
+      PROC(CmdCopyBuffer)(pcb, target, buffer, 1, &region);
+      CHECK(PROC(EndCommandBuffer)(pcb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &pcb);
+   } else if (poison == COPY_POISON_DESCRIPTOR) {
+      const VkDescriptorSetLayoutBinding binding = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      const VkDescriptorSetLayoutCreateInfo dsl_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &binding,
+      };
+      VkDescriptorSetLayout dsl;
+      CHECK(PROC(CreateDescriptorSetLayout)(device, &dsl_info, NULL, &dsl) ==
+            VK_SUCCESS);
+      const VkDescriptorPoolSize pool_size = {
+         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1,
+      };
+      const VkDescriptorPoolCreateInfo dp_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1,
+         .poolSizeCount = 1,
+         .pPoolSizes = &pool_size,
+      };
+      VkDescriptorPool dp;
+      CHECK(PROC(CreateDescriptorPool)(device, &dp_info, NULL, &dp) ==
+            VK_SUCCESS);
+      const VkDescriptorSetAllocateInfo ds_alloc = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &dsl,
+      };
+      VkDescriptorSet ds;
+      CHECK(PROC(AllocateDescriptorSets)(device, &ds_alloc, &ds) == VK_SUCCESS);
+      const VkDescriptorBufferInfo buf_info = {
+         .buffer = target,
+         .offset = 0,
+         .range = 256,
+      };
+      const VkWriteDescriptorSet write = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &buf_info,
+      };
+      PROC(UpdateDescriptorSets)(device, 1, &write, 0, NULL);
+      PROC(DestroyDescriptorPool)(device, dp, NULL);
+      PROC(DestroyDescriptorSetLayout)(device, dsl, NULL);
+   } else if (poison == COPY_POISON_IMAGE) {
+      CHECK(PROC(BindImageMemory)(device, alias_img, memory, 0) == VK_SUCCESS);
    }
 
    const VkQueryPoolCreateInfo info = {
@@ -704,15 +810,115 @@ check_timestamp_copy(const char *name, VkBufferUsageFlags usage,
 
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
    PROC(DestroyQueryPool)(device, q, NULL);
+   if (alias_img)
+      PROC(DestroyImage)(device, alias_img, NULL);
    PROC(DestroyBuffer)(device, dst, NULL);
    PROC(DestroyBuffer)(device, other, NULL);
    PROC(FreeMemory)(device, memory, NULL);
    end_host_stamps();
 }
 
-/* Occlusion queries and timestamps resolved at the end of a frame. The command
- * buffer joins both copies into one stream, and the timestamps of other
- * commands must still find a table there. */
+/* Recording a GPU read / BDA query after a host-copyable timestamp copy must
+ * bump qcopy_alias_gen and disqualify the recorded stream from host execution
+ * so it runs on the GPU before any later consumer. */
+static void
+check_timestamp_copy_late_poison(const char *name, enum copy_poison poison)
+{
+   begin_host_stamps();
+   VkBuffer dst = create_buffer(VKD3D_USAGE);
+   VkMemoryRequirements req;
+   PROC(GetBufferMemoryRequirements)(device, dst, &req);
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   uint32_t type = 0;
+   while (type < pdev->mem_type_count &&
+          !((req.memoryTypeBits & BITFIELD_BIT(type)) &&
+            (pdev->mem_types[type].propertyFlags &
+             VK_MEMORY_PROPERTY_HOST_CACHED_BIT)))
+      ++type;
+   CHECK(type < pdev->mem_type_count);
+   const VkMemoryAllocateFlagsInfo alloc_flags = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+   };
+   const VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &alloc_flags,
+      .allocationSize = req.size,
+      .memoryTypeIndex = type,
+   };
+   VkDeviceMemory memory;
+   CHECK(PROC(AllocateMemory)(device, &mai, NULL, &memory) == VK_SUCCESS);
+   CHECK(PROC(BindBufferMemory)(device, dst, memory, 0) == VK_SUCCESS);
+
+   const VkQueryPoolCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP,
+      .queryCount = 80,
+   };
+   VkQueryPool q;
+   CHECK(PROC(CreateQueryPool)(device, &info, NULL, &q) == VK_SUCCESS);
+
+   VkCommandBuffer cb = begin(name);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   PROC(CmdCopyQueryPoolResults)(
+      cb, q, 8, 72, dst, 256, 8,
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+   const struct hk_cs *copy_cs = NULL;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->host_qcopies.size) {
+         CHECK(!copy_cs);
+         copy_cs = cs;
+      }
+   }
+   const uint32_t gen_before =
+      __atomic_load_n(&dev->qcopy_alias_gen, __ATOMIC_SEQ_CST);
+   const bool pure_before =
+      copy_cs && hk_cs_is_pure_host_qcopy(copy_cs, gen_before);
+
+   if (poison == COPY_POISON_BDA) {
+      const VkBufferDeviceAddressInfo bda = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+         .buffer = dst,
+      };
+      CHECK(PROC(GetBufferDeviceAddress)(device, &bda) != 0);
+   } else {
+      CHECK(poison == COPY_POISON_TRANSFER_SRC);
+      VkCommandBuffer pcb = begin(name);
+      const VkBufferCopy region = {
+         .srcOffset = 256,
+         .dstOffset = 0,
+         .size = 72 * 8,
+      };
+      PROC(CmdCopyBuffer)(pcb, dst, buffer, 1, &region);
+      CHECK(PROC(EndCommandBuffer)(pcb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &pcb);
+   }
+
+   const uint32_t gen_after =
+      __atomic_load_n(&dev->qcopy_alias_gen, __ATOMIC_SEQ_CST);
+   const bool pure_after =
+      copy_cs && hk_cs_is_pure_host_qcopy(copy_cs, gen_after);
+   const bool ok =
+      pure_before && gen_after == gen_before + 1 && !pure_after;
+   printf("%s %-24s gen %u -> %u, pure %u -> %u\n", ok ? "ok  " : "FAIL", name,
+          gen_before, gen_after, (unsigned)pure_before, (unsigned)pure_after);
+   failed |= !ok;
+
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyQueryPool)(device, q, NULL);
+   PROC(DestroyBuffer)(device, dst, NULL);
+   PROC(FreeMemory)(device, memory, NULL);
+   end_host_stamps();
+}
+
+/* Occlusion queries and timestamps resolved at the end of a frame. When the
+ * destination is GPU-readable (BDA queried), both copies execute on the GPU
+ * and the command buffer joins them into one stream, where the timestamps of
+ * other commands must still find a redirect table. When the destination is an
+ * unpoisoned host-coherent readback buffer, the timestamp copy splits into its
+ * own pure host_qcopy stream so the host worker can execute it independently. */
 static void
 check_joined_copies(void)
 {
@@ -729,6 +935,12 @@ check_joined_copies(void)
       CHECK(PROC(CreateQueryPool)(device, &info, NULL, &q[i]) == VK_SUCCESS);
    }
    VK_FROM_HANDLE(hk_query_pool, timestamps, q[1]);
+
+   const VkBufferDeviceAddressInfo bda = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+      .buffer = buffer,
+   };
+   CHECK(PROC(GetBufferDeviceAddress)(device, &bda) != 0);
 
    VkCommandBuffer cb = begin("copies in one stream");
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
@@ -752,7 +964,8 @@ check_joined_copies(void)
    }
    CHECK(found);
    const struct hk_stamp_redirect *r = only_table(found);
-   const bool ok = found->stats.query_copy_dispatches == 2 && r &&
+   const bool ok = found->stats.query_copy_dispatches == 2 &&
+                   !found->host_qcopies.size && r &&
                    r->handle == timestamps->handle && r->count == 72 &&
                    table_usable(found, r);
    printf("%s %-24s %u copies joined\n", ok ? "ok  " : "FAIL", case_name,
@@ -761,6 +974,68 @@ check_joined_copies(void)
 
    watch_lo = watch_hi = 0;
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+
+   /* Same sequence targeting an unpoisoned readback buffer isolates the
+    * timestamp copy into a pure host_qcopy stream while keeping its table. */
+   VkBuffer host_dst = create_buffer(VKD3D_USAGE);
+   VkMemoryRequirements req;
+   PROC(GetBufferMemoryRequirements)(device, host_dst, &req);
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   uint32_t type = 0;
+   while (type < pdev->mem_type_count &&
+          !((req.memoryTypeBits & BITFIELD_BIT(type)) &&
+            (pdev->mem_types[type].propertyFlags &
+             VK_MEMORY_PROPERTY_HOST_CACHED_BIT)))
+      ++type;
+   CHECK(type < pdev->mem_type_count);
+   const VkMemoryAllocateFlagsInfo alloc_flags = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+   };
+   const VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &alloc_flags,
+      .allocationSize = req.size,
+      .memoryTypeIndex = type,
+   };
+   VkDeviceMemory host_mem;
+   CHECK(PROC(AllocateMemory)(device, &mai, NULL, &host_mem) == VK_SUCCESS);
+   CHECK(PROC(BindBufferMemory)(device, host_dst, host_mem, 0) == VK_SUCCESS);
+
+   cb = begin("copies split for host");
+   cmd = hk_cmd_buffer_from_handle(cb);
+   begin_rendering(cb, 0);
+   PROC(CmdBeginQuery)(cb, q[0], 0, 0);
+   draw_with_helper(cmd);
+   PROC(CmdEndQuery)(cb, q[0], 0);
+   PROC(CmdEndRendering)(cb);
+   PROC(CmdCopyQueryPoolResults)(cb, q[0], 0, 1, buffer, 0, 8, wait);
+   PROC(CmdCopyQueryPoolResults)(cb, q[1], 0, 72, host_dst, 4096, 8, wait);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+   found = NULL;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->stamp_redirects.size) {
+         CHECK(!found);
+         found = cs;
+      }
+   }
+   CHECK(found);
+   r = only_table(found);
+   const uint32_t alias_gen =
+      __atomic_load_n(&dev->qcopy_alias_gen, __ATOMIC_SEQ_CST);
+   const bool split_ok = found->stats.query_copy_dispatches == 1 &&
+                         hk_cs_is_pure_host_qcopy(found, alias_gen) && r &&
+                         r->handle == timestamps->handle && r->count == 72 &&
+                         table_usable(found, r);
+   printf("%s %-24s %u copy split for host\n", split_ok ? "ok  " : "FAIL",
+          case_name, (unsigned)found->stats.query_copy_dispatches);
+   failed |= !split_ok;
+
+   watch_lo = watch_hi = 0;
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyBuffer)(device, host_dst, NULL);
+   PROC(FreeMemory)(device, host_mem, NULL);
    for (unsigned i = 0; i < 2; ++i)
       PROC(DestroyQueryPool)(device, q[i], NULL);
    end_host_stamps();
@@ -771,24 +1046,60 @@ check_timestamp_copies(void)
 {
    const VkBufferUsageFlags dst = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
    const VkBufferUsageFlags src = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+   const VkBufferUsageFlags bda = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+   const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
    const VkQueryResultFlags wait =
       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
 
-   check_timestamp_copy("copy to private", dst, 0, 72, wait, true, true);
-   check_timestamp_copy("copy, no wait", dst, 0, 72, VK_QUERY_RESULT_64_BIT,
+   /* Unpoisoned lazy-tracked buffers stay host-copyable until actually made
+    * GPU-readable or transfer-source-readable, while still carrying redirect
+    * tables up to HK_STAMP_REDIRECT_MAX_QUERIES. */
+   check_timestamp_copy("copy to private", dst, 0, COPY_POISON_NONE, 72, wait,
                         true, true);
-   check_timestamp_copy("copy to source", dst | src, 0, 72, wait, false, true);
-   check_timestamp_copy("copy to address",
-                        dst | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, 0, 72,
+   check_timestamp_copy("copy, no wait", dst, 0, COPY_POISON_NONE, 72,
+                        VK_QUERY_RESULT_64_BIT, true, true);
+   check_timestamp_copy("copy to source", dst | src, 0, COPY_POISON_NONE, 72,
+                        wait, true, true);
+   check_timestamp_copy("copy to address", dst | bda, 0, COPY_POISON_NONE, 72,
+                        wait, true, true);
+   check_timestamp_copy("copy to vkd3d", VKD3D_USAGE, 0, COPY_POISON_NONE, 72,
+                        wait, true, true);
+   check_timestamp_copy("copy to shared", dst, src, COPY_POISON_NONE, 72, wait,
+                        true, true);
+   check_timestamp_copy("copy to shared vkd3d", dst, VKD3D_USAGE,
+                        COPY_POISON_NONE, 72, wait, true, true);
+   check_timestamp_copy("copy of a heap", VKD3D_USAGE, 0, COPY_POISON_NONE,
+                        HK_STAMP_REDIRECT_MAX_QUERIES, wait, true, true);
+   check_timestamp_copy("copy of too many", VKD3D_USAGE, 0, COPY_POISON_NONE,
+                        HK_STAMP_REDIRECT_MAX_QUERIES + 1, wait, true, false);
+
+   /* Once the destination or an aliased buffer/image on the same memory is
+    * actually used on the GPU, host_qcopy is disabled while redirect tables
+    * still cover up to HK_STAMP_REDIRECT_MAX_QUERIES. */
+   check_timestamp_copy("copy to used source", dst | src, 0,
+                        COPY_POISON_TRANSFER_SRC, 72, wait, false, true);
+   check_timestamp_copy("copy to queried address", dst | bda, 0,
+                        COPY_POISON_BDA, 72, wait, false, true);
+   check_timestamp_copy("copy to queried vkd3d", VKD3D_USAGE, 0,
+                        COPY_POISON_BDA, 72, wait, false, true);
+   check_timestamp_copy("copy to bound storage", dst | storage, 0,
+                        COPY_POISON_DESCRIPTOR, 72, wait, false, true);
+   check_timestamp_copy("copy to shared source", dst, src,
+                        COPY_POISON_TRANSFER_SRC, 72, wait, false, true);
+   check_timestamp_copy("copy to shared queried", dst, VKD3D_USAGE,
+                        COPY_POISON_BDA, 72, wait, false, true);
+   check_timestamp_copy("copy to image memory", dst, 0, COPY_POISON_IMAGE, 72,
                         wait, false, true);
-   check_timestamp_copy("copy to vkd3d", VKD3D_USAGE, 0, 72, wait, false, true);
-   check_timestamp_copy("copy to shared", dst, src, 72, wait, false, true);
-   check_timestamp_copy("copy to shared vkd3d", dst, VKD3D_USAGE, 72, wait,
-                        false, true);
-   check_timestamp_copy("copy of a heap", VKD3D_USAGE, 0,
+   check_timestamp_copy("copy of queried heap", VKD3D_USAGE, 0, COPY_POISON_BDA,
                         HK_STAMP_REDIRECT_MAX_QUERIES, wait, false, true);
-   check_timestamp_copy("copy of too many", VKD3D_USAGE, 0,
-                        HK_STAMP_REDIRECT_MAX_QUERIES + 1, wait, false, false);
+   check_timestamp_copy("copy of queried too many", VKD3D_USAGE, 0,
+                        COPY_POISON_BDA, HK_STAMP_REDIRECT_MAX_QUERIES + 1,
+                        wait, false, false);
+
+   /* Late GPU read / BDA query after recording must invalidate host_qcopy. */
+   check_timestamp_copy_late_poison("copy then transfer src",
+                                    COPY_POISON_TRANSFER_SRC);
+   check_timestamp_copy_late_poison("copy then query address", COPY_POISON_BDA);
 }
 
 int
