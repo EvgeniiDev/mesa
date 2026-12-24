@@ -18,7 +18,7 @@ jobs:
       - run: sudo apt-get update -q >/dev/null; sudo apt-get install -qy gcc clang libvulkan-dev mesa-vulkan-drivers glslang-tools spirv-tools vulkan-validationlayers >/dev/null
       - shell: bash
         run: |
-          cd state; bad=0
+          set +e +o pipefail; cd state; bad=0
           note() { echo "NOT AS EXPECTED: $*"; bad=1; }
           gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -Werror -o prog vk-draw-state.c -ldl -lm || note warnings
           clang -O2 -Wall -Wextra -Wno-missing-field-initializers -o prog-clang vk-draw-state.c -ldl -lm || note clang
