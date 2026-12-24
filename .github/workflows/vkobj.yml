@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  REF: 8badea372817dcafe6d9cb80e0ff3082d1a711e6
+  REF: 2612b30262fdb709d164f69af459980a028be680
   OLD: 97eb33134fac195fb8d76d78bb7d20d4d2178778
 jobs:
   tests:
@@ -32,7 +32,7 @@ jobs:
           ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '/(libasahi_noop_drm_shim\.so|hk_line_width_device_test|hk_object_type_device_test)$' | sort -u | tee want.txt
           t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|undefined" | head -20 || true
                 meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed -n 's/.*[:/ ]\(hk[-_][a-z0-9_-]*\)$/\1/p' | grep -E "$2" | sort -u) 2>&1 | tee t.txt | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true
-                grep -hE "^FAIL|cannot|refused|exceeds|DEBUG" build/meson-logs/testlog.txt | head -70 || true; }
+                grep -hE "^FAIL|cannot|refused|exceeds" build/meson-logs/testlog.txt | head -70 || true; }
           t "as it is" 'line-width|object-type'; grep -qE '^Fail: +0' t.txt && bad=0 || bad=1
           grep -hE "^G1" build/meson-logs/testlog.txt | sort | uniq -c || true
           s=src/aurora/vulkan/hk_cmd_draw.c; cp $s keep.c
@@ -41,3 +41,16 @@ jobs:
           sed -i 's/ || linked_fs_dirty || object_dirty,/ || linked_fs_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY),/' $s; no; t "only the type is not sent again" object-type; cp keep.c $s
           sed -i 's/IS_DIRTY(DS_STENCIL_TEST_ENABLE) || object_dirty ||/IS_DIRTY(DS_STENCIL_TEST_ENABLE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||/' $s; no; t "only the fragment control is not sent again" object-type; cp keep.c $s
           exit $bad
+  all:
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.REF }}', persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - run: bash .github/ci/mesa-arm64.sh
