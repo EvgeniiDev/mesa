@@ -1234,13 +1234,37 @@ impl_has_mix_candidate(nir_function_impl *impl)
 }
 
 static bool
+is_tile_or_zs_intrinsic(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_local_pixel_agx:
+   case nir_intrinsic_store_local_pixel_agx:
+   case nir_intrinsic_load_sample_groups_agx:
+   case nir_intrinsic_store_zs_agx:
+   case nir_intrinsic_zs_transaction_agx:
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 try_guard_mix_in_block(nir_builder *b, nir_block *block)
 {
    if (!block_has_mix_candidate(block))
       return false;
 
-   nir_foreach_instr(instr, block)
+   nir_instr *first_tile_op = NULL;
+   nir_foreach_instr(instr, block) {
       instr->pass_flags = 0;
+      if (!first_tile_op && is_tile_or_zs_intrinsic(instr))
+         first_tile_op = instr;
+   }
 
    unsigned groups_tried = 0;
 
@@ -1324,6 +1348,12 @@ try_guard_mix_in_block(nir_builder *b, nir_block *block)
          continue;
 
       nir_instr *last_root = &channels[num_channels - 1].root->instr;
+      /* Keep tile/ZS intrinsics together in the final reconverged block so
+       * hardware pixel-interlock blend protocol stays intact; zero-scale
+       * guarding hoists inline-blended guards ahead of the first tile op. */
+      if (first_tile_op && first_tile_op->index < last_root->index)
+         continue;
+
       struct slice_cost cost_a =
          can_skip_a ? collect_exclusive_slice(block, last_root, channels,
                                               num_channels, true)
