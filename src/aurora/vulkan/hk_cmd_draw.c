@@ -26923,6 +26923,8 @@ hk_end_graphics_for_draw(struct hk_cmd_buffer *cmd,
    }
    if (batch)
       hk_flush_robust_index_batch(cmd, batch);
+   if (unlikely(cmd->state.generated.active))
+      hk_generated_flush_roots(cmd);
    hk_cmd_buffer_end_graphics(cmd);
 }
 
@@ -32968,13 +32970,6 @@ hk_agx3_vdm_chunk_compact_base(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 /* Where the records of one indirect-count draw start in the VDM stream, as
  * runs of evenly spaced addresses. Starts in the caller's stack array and
  * moves to the heap when that is full. */
-struct hk_vdm_span_list {
-   struct libagx_vdm_draw_span *spans;
-   struct libagx_vdm_draw_span *stack_spans;
-   uint32_t cap;
-   uint32_t count;
-};
-
 static bool
 hk_vdm_span_list_grow(struct hk_cmd_buffer *cmd, struct hk_vdm_span_list *list)
 {
@@ -35070,11 +35065,15 @@ hk_agx2_emit_indirect_multi(struct hk_cmd_buffer *cmd, uint64_t base,
  * Returns true if this path handled the command (including on command-buffer
  * error), or false to fall back to the generic libagx_predicate_indirect path.
  */
+/* Check all invariants required to record draws directly against the
+ * application's indirect buffer and truncate the VDM stream at runtime with a
+ * non-returning VDM_STREAM_LINK. On success, returns the open graphics control
+ * stream in *cs_out (or NULL if the command buffer entered an error state). */
 static bool
-hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
-                                    uint64_t in_size_B, uint64_t count_addr,
-                                    uint32_t maxDrawCount, uint32_t stride,
-                                    bool indexed)
+hk_vdm_truncate_prepare(struct hk_cmd_buffer *cmd, uint64_t in,
+                        uint64_t in_size_B, uint32_t max_count,
+                        uint32_t min_count, uint32_t stride, bool indexed,
+                        struct hk_cs **cs_out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -35084,20 +35083,25 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    /* Reusable command buffers patch the VDM stream in place across serial
     * submissions (saving/restoring the previously patched 8 bytes). Concurrent
     * submissions of the same command buffer would race on that state. */
-   if (maxDrawCount <= 1 || !agx_chip_vdm_stream_link_supported(dev->dev.chip) ||
+   if (max_count < min_count || !max_count ||
+       !agx_chip_vdm_stream_link_supported(dev->dev.chip) ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
-       stride < out_stride || !in)
+       stride < out_stride || (stride & 3u) || !in || (in & 3u))
       return false;
 
    /* Require every recorded indirect-command address to lie within the bound
     * buffer (in_size_B bytes from in) so no VDM record references
     * out-of-range GPU addresses. */
-   if ((uint64_t)stride * (maxDrawCount - 1) + out_stride > in_size_B)
+   if ((uint64_t)stride * (max_count - 1) + out_stride > in_size_B)
       return false;
 
    /* The flush of draw 0 would swap these shaders after the checks below. */
    if (hk_gfx_needs_late_emulation_upgrade(hk_device_physical(dev), gfx))
       hk_flush_gfx_late_emulation_slow(cmd);
+   if (vk_command_buffer_has_error(&cmd->vk)) {
+      *cs_out = NULL;
+      return true;
+   }
 
    /* Exclude draws that dispatch per-draw pre-graphics compute work, split the
     * graphics control stream, use multiview, or emit transform feedback. The
@@ -35116,6 +35120,10 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
       return false;
 
    hk_flush_viewport_twin(cmd);
+   if (vk_command_buffer_has_error(&cmd->vk)) {
+      *cs_out = NULL;
+      return true;
+   }
 
    if (indexed) {
       struct hk_addr_range ib = gfx->index.buffer;
@@ -35172,7 +35180,94 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    if (hk_next_draw_may_split_for_input(cmd, existing))
       return false;
 
-   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+   *cs_out = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+   return true;
+}
+
+static void
+hk_vdm_truncate_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                       struct hk_vdm_span_list *spans, uint64_t count_addr,
+                       uint32_t max_count)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (vk_command_buffer_has_error(&cmd->vk) || !spans->count)
+      return;
+
+   /* Ensure end_vdm_addr sits at a clean top-level VDM boundary with room for
+    * subsequent commands or VDM_STREAM_TERMINATE (never chunk tail padding). */
+   hk_ensure_cs_has_space(cmd, cs, HK_GFX_DRAW_RESERVATION);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   const uint64_t end_vdm_addr = hk_cs_current_addr(cs);
+
+   uint32_t link_words[2] = {0, 0};
+   static_assert(sizeof(link_words) == AGX_VDM_STREAM_LINK_LENGTH,
+                 "VDM stream link must be 8 bytes");
+   void *link_end =
+      hk_cmd_buffer_emit_cs_jump(cmd, link_words, end_vdm_addr, true);
+   if ((uint8_t *)link_end != (uint8_t *)link_words + sizeof(link_words) ||
+       vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   /* Packing the jump on the stack marks its target but misses the patch
+    * site. All spans in a stream_only BO share the first span's BO.
+    * hk_ensure_cs_has_space() allocates continuations from the main pool,
+    * which already publishes their full used extent.
+    */
+   if (hk_g17p_cached_cmd_memory(&dev->dev))
+      hk_cmd_buffer_mark_stream_linked_gpu(cmd, spans->spans[0].base_addr);
+   cs->stream_linked = true;
+
+   struct agx_ptr state =
+      hk_pool_alloc(cmd, sizeof(struct libagx_vdm_truncate_state), 8);
+   if (!state.cpu)
+      return;
+   memset(state.cpu, 0, sizeof(struct libagx_vdm_truncate_state));
+
+   uint64_t spans_gpu =
+      hk_pool_upload(cmd, spans->spans,
+                     (size_t)spans->count * sizeof(*spans->spans), 8);
+   if (!spans_gpu)
+      return;
+
+   const bool overlap = hk_cmd_dgc_pregfx_overlap(cmd);
+   const enum agx_barrier barrier =
+      (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
+   const bool saved_dgc = cmd->state.dgc_pregfx_recording;
+   cmd->state.dgc_pregfx_recording = overlap;
+   libagx_patch_vdm_indirect_count(cmd, agx_1d(1), barrier, state.gpu,
+                                   spans_gpu, count_addr, spans->count,
+                                   max_count, link_words[0], link_words[1]);
+   cmd->state.dgc_pregfx_recording = saved_dgc;
+   if (overlap && cmd->current_cs.pre_gfx)
+      cmd->current_cs.pre_gfx->pending_dgc_flush = true;
+
+   /* When *countBuffer == 0, VDM jumps straight over draw 0 and any graphics
+    * state draw 0 flushed. Invalidate all cached VDM state so any subsequent
+    * draw in this render pass re-emits complete state at end_vdm_addr. */
+   hk_cmd_buffer_dirty_all(cmd);
+   cs->restart_index_set = false;
+   cs->g17p_bind_tail.valid = false;
+   cs->m5_ppp_emitted_valid = false;
+   hk_cs_invalidate_vdm_vertex_state(cs);
+}
+
+static bool
+hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
+                                    uint64_t in_size_B, uint64_t count_addr,
+                                    uint32_t maxDrawCount, uint32_t stride,
+                                    bool indexed)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   struct hk_cs *cs = NULL;
+   if (!hk_vdm_truncate_prepare(cmd, in, in_size_B, maxDrawCount, 2, stride,
+                                indexed, &cs))
+      return false;
    if (!cs)
       return true;
 
@@ -35443,63 +35538,80 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
       }
    }
 
-   /* Ensure end_vdm_addr sits at a clean top-level VDM boundary with room for
-    * subsequent commands or VDM_STREAM_TERMINATE (never chunk tail padding). */
-   hk_ensure_cs_has_space(cmd, cs, HK_GFX_DRAW_RESERVATION);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      goto out;
-
-   const uint64_t end_vdm_addr = hk_cs_current_addr(cs);
-
-   uint32_t link_words[2] = {0, 0};
-   static_assert(sizeof(link_words) == AGX_VDM_STREAM_LINK_LENGTH,
-                 "VDM stream link must be 8 bytes");
-   void *link_end =
-      hk_cmd_buffer_emit_cs_jump(cmd, link_words, end_vdm_addr, true);
-   if ((uint8_t *)link_end != (uint8_t *)link_words + sizeof(link_words) ||
-       vk_command_buffer_has_error(&cmd->vk))
-      goto out;
-
-   /* Packing the jump on the stack marks its target but misses the patch
-    * site. All spans in a stream_only BO share the first span's BO.
-    * hk_ensure_cs_has_space() allocates continuations from the main pool,
-    * which already publishes their full used extent.
-    */
-   assert(spans.count > 0);
-   if (hk_g17p_cached_cmd_memory(&dev->dev))
-      hk_cmd_buffer_mark_stream_linked_gpu(cmd, spans.spans[0].base_addr);
-   cs->stream_linked = true;
-
-   struct agx_ptr state =
-      hk_pool_alloc(cmd, sizeof(struct libagx_vdm_truncate_state), 8);
-   if (!state.cpu)
-      goto out;
-   memset(state.cpu, 0, sizeof(struct libagx_vdm_truncate_state));
-
-   uint64_t spans_gpu =
-      hk_pool_upload(cmd, spans.spans,
-                     (size_t)spans.count * sizeof(*spans.spans), 8);
-   if (!spans_gpu)
-      goto out;
-
-   libagx_patch_vdm_indirect_count(cmd, agx_1d(1),
-                                   AGX_BARRIER_ALL | AGX_PREGFX, state.gpu,
-                                   spans_gpu, count_addr, spans.count,
-                                   maxDrawCount, link_words[0], link_words[1]);
-
-   /* When *countBuffer == 0, VDM jumps straight over draw 0 and any graphics
-    * state draw 0 flushed. Invalidate all cached VDM state so any subsequent
-    * draw in this render pass re-emits complete state at end_vdm_addr. */
-   hk_cmd_buffer_dirty_all(cmd);
-   cs->restart_index_set = false;
-   cs->g17p_bind_tail.valid = false;
-   cs->m5_ppp_emitted_valid = false;
-   hk_cs_invalidate_vdm_vertex_state(cs);
+   hk_vdm_truncate_finish(cmd, cs, &spans, count_addr, maxDrawCount);
 
 out:
    if (spans.spans != stack_spans)
       free(spans.spans);
    return true;
+}
+
+bool
+hk_cmd_generated_vdm_truncate_begin(struct hk_cmd_buffer *cmd,
+                                    struct hk_generated_vdm_truncate *trunc,
+                                    uint64_t in, uint64_t in_size_B,
+                                    uint32_t stride, uint32_t max_count,
+                                    bool indexed)
+{
+   struct hk_cs *cs = NULL;
+   if (!hk_vdm_truncate_prepare(cmd, in, in_size_B, max_count, 1, stride,
+                                indexed, &cs))
+      return false;
+   if (!cs)
+      return true;
+
+   trunc->cs = cs;
+   trunc->spans = (struct hk_vdm_span_list){
+      .spans = trunc->stack_spans,
+      .stack_spans = trunc->stack_spans,
+      .cap = ARRAY_SIZE(trunc->stack_spans),
+   };
+   trunc->active = true;
+   return true;
+}
+
+bool
+hk_cmd_generated_vdm_truncate_draw(struct hk_cmd_buffer *cmd,
+                                   struct hk_generated_vdm_truncate *trunc,
+                                   uint32_t seq, uint64_t args, bool indexed)
+{
+   struct hk_cs *cs = trunc->cs;
+   hk_ensure_cs_has_space(cmd, cs, HK_GFX_DRAW_RESERVATION);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   const uint64_t draw_addr = hk_cs_current_addr(cs);
+   const uint64_t chunk_before = cs->chunk.gpu;
+   const uint8_t *cur_before = cs->current;
+
+   hk_cmd_draw_generated(cmd, args, indexed);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   if (unlikely(!libagx_vdm_draw_site_valid(cs, cmd->current_cs.gfx,
+                                            chunk_before, cs->chunk.gpu,
+                                            cur_before, cs->current))) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+
+   return hk_vdm_span_list_append(cmd, &trunc->spans, seq, draw_addr);
+}
+
+void
+hk_cmd_generated_vdm_truncate_end(struct hk_cmd_buffer *cmd,
+                                  struct hk_generated_vdm_truncate *trunc,
+                                  uint64_t count_addr, uint32_t max_count)
+{
+   if (!trunc->active)
+      return;
+
+   hk_vdm_truncate_finish(cmd, trunc->cs, &trunc->spans, count_addr, max_count);
+   if (trunc->spans.spans != trunc->stack_spans)
+      free(trunc->spans.spans);
+   trunc->spans = (struct hk_vdm_span_list){0};
+   trunc->cs = NULL;
+   trunc->active = false;
 }
 
 /*

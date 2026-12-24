@@ -155,11 +155,87 @@ hk_CmdPreprocessGeneratedCommandsEXT(
 {
 }
 
+static bool hk_generated_reserve_roots(struct hk_cmd_buffer *cmd,
+                                       uint32_t views, uint32_t sequences_left);
+
+static void
+hk_generated_launch_patch_roots(struct hk_cmd_buffer *cmd, uint64_t roots_gpu,
+                                uint32_t count)
+{
+   struct hk_generated_commands_state *gen = &cmd->state.generated;
+   if (!count)
+      return;
+
+   if (gen->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+      const bool overlap = hk_cmd_dgc_pregfx_overlap(cmd);
+      const enum agx_barrier barrier =
+         (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
+      const bool saved = cmd->state.dgc_pregfx_recording;
+      cmd->state.dgc_pregfx_recording = overlap;
+      libagx_dgc_patch_roots(cmd, agx_1d(count), barrier, gen->desc, roots_gpu);
+      cmd->state.dgc_pregfx_recording = saved;
+      if (overlap && cmd->current_cs.pre_gfx)
+         cmd->current_cs.pre_gfx->pending_dgc_flush = true;
+   } else {
+      libagx_dgc_patch_roots(cmd, agx_1d(count), AGX_BARRIER_ALL, gen->desc,
+                             roots_gpu);
+   }
+}
+
+static void
+hk_generated_launch_select_actions(struct hk_cmd_buffer *cmd, bool graphics,
+                                   uint32_t count, uint64_t selected,
+                                   uint64_t args, uint64_t count_addr,
+                                   uint32_t stride_words, uint32_t action_words)
+{
+   if (graphics) {
+      const bool overlap = hk_cmd_dgc_pregfx_overlap(cmd);
+      const enum agx_barrier barrier =
+         (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
+      const bool saved = cmd->state.dgc_pregfx_recording;
+      cmd->state.dgc_pregfx_recording = overlap;
+      libagx_dgc_select_actions(cmd, agx_1d(count), barrier, selected, args,
+                                count_addr, stride_words, action_words);
+      cmd->state.dgc_pregfx_recording = saved;
+      if (overlap && cmd->current_cs.pre_gfx)
+         cmd->current_cs.pre_gfx->pending_dgc_flush = true;
+   } else {
+      libagx_dgc_select_actions(cmd, agx_1d(count), AGX_BARRIER_ALL, selected,
+                                args, count_addr, stride_words, action_words);
+   }
+}
+
+void
+hk_generated_flush_roots(struct hk_cmd_buffer *cmd)
+{
+   struct hk_generated_commands_state *gen = &cmd->state.generated;
+   if (gen->bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS || !gen->roots)
+      return;
+
+   const uint64_t roots_gpu = gen->roots_gpu;
+   const uint32_t root_count = gen->root_count;
+   gen->roots = NULL;
+   gen->roots_gpu = 0;
+   gen->root_count = 0;
+   gen->root_capacity = 0;
+
+   if (root_count && !vk_command_buffer_has_error(&cmd->vk))
+      hk_generated_launch_patch_roots(cmd, roots_gpu, root_count);
+}
+
 struct libagx_dgc_root *
 hk_cmd_reserve_generated_root(struct hk_cmd_buffer *cmd)
 {
    struct hk_generated_commands_state *gen = &cmd->state.generated;
    assert(gen->active);
+
+   if (unlikely(!gen->roots) &&
+       gen->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+      /* A mid-sequence render split flushed the prior chunk into the closed
+       * pre-graphics stream; open a fresh chunk for the new stream. */
+      if (!hk_generated_reserve_roots(cmd, MAX2(gen->views, 1u), 1))
+         return NULL;
+   }
 
    if (unlikely(gen->root_count >= gen->root_capacity)) {
       mesa_loge("generated commands: a sequence uploads too many root tables");
@@ -197,23 +273,30 @@ hk_cmd_note_generated_root(struct hk_cmd_buffer *cmd, uint64_t address,
    return true;
 }
 
-/* Make room for the root tables of the next sequence. The kernel that patches
- * them is launched here: whatever reads the tables is recorded after it, and
- * the entries are only complete once the command buffer is. */
+/* Make room for the root tables of the next sequence. For compute, the kernel
+ * that patches them is launched here ahead of the sequence dispatches in the
+ * same stream. For graphics, the kernel runs in pre_gfx and its launch is
+ * deferred until the chunk fills, a render split ends pre_gfx, or the call
+ * finishes, so exact root_count threads are dispatched without wasted tail
+ * lanes or geometric relaunches. */
 static bool
 hk_generated_reserve_roots(struct hk_cmd_buffer *cmd, uint32_t views,
                            uint32_t sequences_left)
 {
    struct hk_generated_commands_state *gen = &cmd->state.generated;
    const uint32_t needed = HK_DGC_ROOTS_PER_VIEW * views;
-   if (gen->root_capacity - gen->root_count >= needed)
+   if (gen->roots && gen->root_capacity - gen->root_count >= needed)
       return true;
+
+   if (gen->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      hk_generated_flush_roots(cmd);
 
    static_assert(HK_DGC_ROOTS_PER_VIEW * 32 <= HK_DGC_ROOTS_PER_LAUNCH,
                  "a sequence of every view fits");
+   const uint32_t per_seq = MAX2(gen->roots_per_seq, views);
    const uint32_t capacity =
       MIN2((uint64_t)HK_DGC_ROOTS_PER_LAUNCH,
-           needed + (uint64_t)(sequences_left - 1) * views);
+           needed + (uint64_t)(sequences_left - 1) * per_seq);
    const uint32_t size_B = capacity * sizeof(struct libagx_dgc_root);
 
    struct agx_ptr roots =
@@ -223,15 +306,12 @@ hk_generated_reserve_roots(struct hk_cmd_buffer *cmd, uint32_t views,
    memset(roots.cpu, 0, size_B);
 
    gen->roots = roots.cpu;
+   gen->roots_gpu = roots.gpu;
    gen->root_count = 0;
    gen->root_capacity = capacity;
 
-   libagx_dgc_patch_roots(
-      cmd, agx_1d(capacity),
-      gen->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS
-         ? AGX_BARRIER_ALL | AGX_PREGFX
-         : AGX_BARRIER_ALL,
-      gen->desc, roots.gpu);
+   if (gen->bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS)
+      hk_generated_launch_patch_roots(cmd, roots.gpu, capacity);
    return true;
 }
 
@@ -320,7 +400,8 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
                              const struct hk_generated_action_info *action,
                              const VkGeneratedCommandsInfoEXT *info,
                              uint32_t count, uint64_t args,
-                             uint32_t args_stride_B)
+                             uint32_t args_stride_B,
+                             struct hk_generated_vdm_truncate *vdm_trunc)
 {
    const bool graphics = action->action != HK_GENERATED_DISPATCH;
    const bool indices = layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_IB);
@@ -347,6 +428,11 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
    if (graphics)
       hk_generated_begin_gfx_tokens(cmd, layout, &saved);
 
+   struct hk_descriptor_state *descriptors =
+      graphics ? &cmd->state.gfx.descriptors : &cmd->state.cs.descriptors;
+   const uint32_t views =
+      graphics ? MAX2(util_bitcount(cmd->state.gfx.render.view_mask), 1) : 1;
+
    *gen = (struct hk_generated_commands_state){
       .active = true,
       .bind_point = graphics ? VK_PIPELINE_BIND_POINT_GRAPHICS
@@ -355,16 +441,18 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
       .vertex_bindings = layout->vertex_bindings,
       .index_token_is_dxgi = layout->index_mode_is_dx,
       .desc = desc_ptr.gpu,
+      .views = views,
+      .roots_per_seq = graphics ? MIN2(4u * views, HK_DGC_ROOTS_PER_VIEW * views)
+                                : 1u,
    };
 
-   struct hk_descriptor_state *descriptors =
-      graphics ? &cmd->state.gfx.descriptors : &cmd->state.cs.descriptors;
-   const uint32_t views =
-      graphics ? MAX2(util_bitcount(cmd->state.gfx.render.view_mask), 1) : 1;
-
+   const bool indexed = action->action == HK_GENERATED_DRAW_INDEXED;
    for (uint32_t i = 0; i < count; ++i) {
       if (!hk_generated_reserve_roots(cmd, views, count - i))
          break;
+
+      const struct libagx_dgc_root *roots_before_ptr = gen->roots;
+      const uint32_t roots_before = gen->root_count;
 
       gen->sequence = i;
       if (indices) {
@@ -374,12 +462,27 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
       }
 
       hk_root_mark_dirty(descriptors);
-      hk_generated_action(cmd, action->action,
-                          args + (uint64_t)i * args_stride_B);
+      if (vdm_trunc->active) {
+         if (!hk_cmd_generated_vdm_truncate_draw(
+                cmd, vdm_trunc, i, args + (uint64_t)i * args_stride_B,
+                indexed))
+            break;
+      } else {
+         hk_generated_action(cmd, action->action,
+                             args + (uint64_t)i * args_stride_B);
+      }
       if (vk_command_buffer_has_error(&cmd->vk))
          break;
+
+      if (gen->roots == roots_before_ptr && gen->root_count > roots_before) {
+         const uint32_t seq_roots = gen->root_count - roots_before;
+         if (seq_roots > gen->roots_per_seq)
+            gen->roots_per_seq = seq_roots;
+      }
    }
 
+   if (graphics)
+      hk_generated_flush_roots(cmd);
    *gen = (struct hk_generated_commands_state){0};
 
    /* The root tables number attributes as the shader the draws ran reads
@@ -442,16 +545,29 @@ hk_CmdExecuteGeneratedCommandsEXT(
           action.action == HK_GENERATED_DRAW_INDEXED))
       return;
 
-   if (info->sequenceCountAddress) {
+   struct hk_generated_vdm_truncate vdm_trunc = {0};
+   const bool try_vdm_truncate =
+      graphics && info->sequenceCountAddress &&
+      !(layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_IB)) &&
+      (action.action == HK_GENERATED_DRAW ||
+       action.action == HK_GENERATED_DRAW_INDEXED) &&
+      action.offset_B + args_size_B <= info->indirectAddressSize;
+
+   if (try_vdm_truncate &&
+       hk_cmd_generated_vdm_truncate_begin(
+          cmd, &vdm_trunc, args, args_size_B, args_stride_B, count,
+          action.action == HK_GENERATED_DRAW_INDEXED)) {
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   } else if (info->sequenceCountAddress) {
       const uint64_t selected =
          hk_pool_alloc(cmd, count * action.words * 4, 4).gpu;
       if (!selected)
          return;
 
-      libagx_dgc_select_actions(
-         cmd, agx_1d(count),
-         graphics ? AGX_BARRIER_ALL | AGX_PREGFX : AGX_BARRIER_ALL, selected,
-         args, info->sequenceCountAddress, args_stride_B / 4, action.words);
+      hk_generated_launch_select_actions(
+         cmd, graphics, count, selected, args, info->sequenceCountAddress,
+         args_stride_B / 4, action.words);
 
       args = selected;
       args_stride_B = action.words * 4;
@@ -459,14 +575,26 @@ hk_CmdExecuteGeneratedCommandsEXT(
 
    if (!action.only) {
       hk_generated_token_sequences(cmd, layout, &action, info, count, args,
-                                   args_stride_B);
+                                   args_stride_B, &vdm_trunc);
+      hk_cmd_generated_vdm_truncate_end(cmd, &vdm_trunc,
+                                        info->sequenceCountAddress, count);
       return;
    }
 
+   const bool indexed = action.action == HK_GENERATED_DRAW_INDEXED;
    for (uint32_t i = 0; i < count; ++i) {
-      hk_generated_action(cmd, action.action,
-                          args + (uint64_t)i * args_stride_B);
+      if (vdm_trunc.active) {
+         if (!hk_cmd_generated_vdm_truncate_draw(
+                cmd, &vdm_trunc, i, args + (uint64_t)i * args_stride_B,
+                indexed))
+            break;
+      } else {
+         hk_generated_action(cmd, action.action,
+                             args + (uint64_t)i * args_stride_B);
+      }
       if (vk_command_buffer_has_error(&cmd->vk))
          break;
    }
+   hk_cmd_generated_vdm_truncate_end(cmd, &vdm_trunc,
+                                     info->sequenceCountAddress, count);
 }

@@ -1076,6 +1076,121 @@ command_memory(struct hk_cmd_buffer *cmd)
    return size;
 }
 
+/* Counted graphics DGC with push constants + DrawIndexed should use VDM
+ * truncation (skipping libagx_dgc_select_actions), launch libagx_dgc_patch_roots
+ * once per call with exact root count, and overlap pre_gfx launches on AGX3
+ * with a single visibility flush at stream close and zero inline strong tails. */
+static void
+check_counted_vdm_truncate_and_overlap(void)
+{
+   name = "counted vdm truncate and pregfx overlap";
+   const struct test t = {
+      name,
+      DRAW_INDEXED,
+      .push = true,
+      .index = true,
+      .counted = true,
+   };
+
+   fill_sequences(&t);
+   pipeline = create_pipeline(&t);
+   VkIndirectCommandsLayoutEXT commands = create_commands_layout(&t);
+   const bool vdm_link = agx_chip_vdm_stream_link_supported(dev->dev.chip);
+   const bool agx3_overlap =
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+      hk_cdm_flush_recorded(dev);
+
+   /* 1. Multi-call counted DGC batch in one render pass (BeamNG shape). */
+   keep_uploads = false;
+   {
+      VkCommandBuffer cb = begin(&t, 7);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkGeneratedCommandsPipelineInfoEXT pipeline_info = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT,
+         .pipeline = pipeline,
+      };
+      const VkGeneratedCommandsInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+         .pNext = &pipeline_info,
+         .shaderStages = STAGES,
+         .indirectCommandsLayout = commands,
+         .indirectAddress = address + SEQUENCES_B,
+         .indirectAddressSize = sizeof(struct sequence) * SEQUENCES,
+         .maxSequenceCount = SEQUENCES,
+         .sequenceCountAddress = address + COUNT_B,
+      };
+      for (unsigned call = 0; call < 4; ++call)
+         PROC(CmdExecuteGeneratedCommandsEXT)(cb, false, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      end(&t, cb);
+
+      unsigned gfx_count = 0, cdm_count = 0;
+      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+         if (cs->type == HK_CS_VDM) {
+            gfx_count++;
+            CHECK(cs->stream_linked == vdm_link);
+         } else if (cs->type == HK_CS_CDM) {
+            cdm_count++;
+            /* Each call launches 1 patch_roots + 1 patch_vdm_indirect_count
+             * (or select_actions on chips without VDM stream links). */
+            CHECK(cs->stats.cmds == 8);
+            if (agx3_overlap) {
+               CHECK(cs->anatomy_strong_tails == 0);
+               CHECK(cs->anatomy_m5_strong_tails == 0);
+               CHECK(cs->stats.flushes == 1);
+            }
+         }
+      }
+      CHECK(gfx_count == 1 && cdm_count == 1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   /* 2. Single-sequence counted DGC (maxSequenceCount == 1) also truncates. */
+   {
+      VkCommandBuffer cb = begin(&t, 9);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkGeneratedCommandsPipelineInfoEXT pipeline_info = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT,
+         .pipeline = pipeline,
+      };
+      const VkGeneratedCommandsInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+         .pNext = &pipeline_info,
+         .shaderStages = STAGES,
+         .indirectCommandsLayout = commands,
+         .indirectAddress = address + SEQUENCES_B,
+         .indirectAddressSize = sizeof(struct sequence),
+         .maxSequenceCount = 1,
+         .sequenceCountAddress = address + COUNT_B,
+      };
+      PROC(CmdExecuteGeneratedCommandsEXT)(cb, false, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      end(&t, cb);
+
+      unsigned gfx_count = 0, cdm_count = 0;
+      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+         if (cs->type == HK_CS_VDM) {
+            gfx_count++;
+            CHECK(cs->stream_linked == vdm_link);
+         } else if (cs->type == HK_CS_CDM) {
+            cdm_count++;
+            CHECK(cs->stats.cmds == 2);
+            if (agx3_overlap) {
+               CHECK(cs->anatomy_strong_tails == 0);
+               CHECK(cs->anatomy_m5_strong_tails == 0);
+               CHECK(cs->stats.flushes == 1);
+            }
+         }
+      }
+      CHECK(gfx_count == 1 && cdm_count == 1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   PROC(DestroyIndirectCommandsLayoutEXT)(device, commands, NULL);
+   PROC(DestroyPipeline)(device, pipeline, NULL);
+   printf("ok   %s\n", name);
+}
+
 /* More sequences than one launch patches, and the largest count there is. */
 static void
 check_many(void)
@@ -1353,6 +1468,7 @@ main(void)
    printf("%s\n", agx_chip_name(dev->dev.chip));
    for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i)
       check(&tests[i]);
+   check_counted_vdm_truncate_and_overlap();
    check_many();
 
    PROC(DestroyPipelineLayout)(device, layout, NULL);

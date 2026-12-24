@@ -3142,6 +3142,10 @@ struct hk_cs {
     * indirect VDM build launch; materialized before any non-indirect-VDM
     * dispatch on pre_gfx or at stream close. */
    bool pending_indirect_vdm_flush;
+   /* Deferred device-scoped strong CDM visibility flush after an overlapping
+    * pre-graphics DGC/VDM-truncate launch; materialized before any non-DGC
+    * dispatch on pre_gfx or at stream close. */
+   bool pending_dgc_flush;
    /* Render stream: a draw runs programs from hk_cmd_buffer::state.
     * indirect_ioto_block. Pre-graphics stream: it waits for the renders whose
     * programs its builders overwrite there. */
@@ -5543,10 +5547,29 @@ struct hk_generated_commands_state {
    /* The struct libagx_dgc_desc that every job below shares. */
    uint64_t desc;
    /* The root tables of the current libagx_dgc_patch_roots() launch, filled in
-    * as they are uploaded. */
+    * as they are uploaded. For graphics, the launch is deferred until the chunk
+    * is full, the stream ends, or the execute call finishes so the exact
+    * root_count is dispatched with no wasted padding threads. */
    struct libagx_dgc_root *roots;
+   uint64_t roots_gpu;
    uint32_t root_count;
    uint32_t root_capacity;
+   uint32_t views;
+   uint32_t roots_per_seq;
+};
+
+struct hk_vdm_span_list {
+   struct libagx_vdm_draw_span *spans;
+   struct libagx_vdm_draw_span *stack_spans;
+   uint32_t cap;
+   uint32_t count;
+};
+
+struct hk_generated_vdm_truncate {
+   struct hk_cs *cs;
+   struct libagx_vdm_draw_span stack_spans[64];
+   struct hk_vdm_span_list spans;
+   bool active;
 };
 
 struct hk_cmd_buffer {
@@ -5761,6 +5784,9 @@ struct hk_cmd_buffer {
       bool robust_index_recording;
       /* Adding to the pre-graphics stream's GPU indirect-VDM build. */
       bool indirect_vdm_recording;
+      /* Adding to the pre-graphics stream's overlapping DGC / VDM-truncate
+       * helpers (disjoint root/select/VDM writes consumed only by gfx). */
+      bool dgc_pregfx_recording;
       /* Adding to the pre-graphics stream's pending G17P mesh skip jobs. */
       bool g17p_mesh_skip_recording;
       /* Adding to the pre-graphics stream's lazy Gen9 storage decompression. */
@@ -8494,6 +8520,13 @@ bool hk_cmd_note_generated_root(struct hk_cmd_buffer *cmd, uint64_t address,
 /* An entry for a copy that is only made at submission, if at all. */
 struct libagx_dgc_root *hk_cmd_reserve_generated_root(struct hk_cmd_buffer *cmd);
 
+/* Launch any buffered graphics libagx_dgc_patch_roots() chunk into pre_gfx. */
+void hk_generated_flush_roots(struct hk_cmd_buffer *cmd);
+
+/* Whether pre-graphics DGC/VDM-truncate helpers may overlap via weak barriers
+ * and defer their visibility flush to stream close or non-DGC pre_gfx work. */
+bool hk_cmd_dgc_pregfx_overlap(const struct hk_cmd_buffer *cmd);
+
 static inline struct hk_shader *
 hk_bound_fs(struct hk_cmd_buffer *cmd)
 {
@@ -10217,6 +10250,18 @@ bool hk_cmd_multi_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
                                  uint64_t args_size_B, uint32_t stride_B,
                                  uint32_t max_count, uint64_t count,
                                  bool indexed);
+bool hk_cmd_generated_vdm_truncate_begin(struct hk_cmd_buffer *cmd,
+                                         struct hk_generated_vdm_truncate *trunc,
+                                         uint64_t in, uint64_t in_size_B,
+                                         uint32_t stride, uint32_t max_count,
+                                         bool indexed);
+bool hk_cmd_generated_vdm_truncate_draw(struct hk_cmd_buffer *cmd,
+                                        struct hk_generated_vdm_truncate *trunc,
+                                        uint32_t seq, uint64_t args,
+                                        bool indexed);
+void hk_cmd_generated_vdm_truncate_end(struct hk_cmd_buffer *cmd,
+                                       struct hk_generated_vdm_truncate *trunc,
+                                       uint64_t count_addr, uint32_t max_count);
 void hk_cmd_dispatch_generated(struct hk_cmd_buffer *cmd, uint64_t args);
 
 /* Likewise for a launch geometry the GPU wrote, {global threads[3], workgroup
