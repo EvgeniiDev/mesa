@@ -1161,6 +1161,21 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    dev->vk.enabled_features.sparseImageFloat32AtomicAdd = false;
    dev->vk.enabled_features.sparseImageFloat32AtomicMinMax = false;
 
+   /* Of the 16-bit single-channel storage images, only R16_SFLOAT is
+    * compressed (hk_m5_storage_compression_eligible()). */
+   static const VkFormat r16_formats[] = {
+      VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM,
+      VK_FORMAT_R16_UINT,   VK_FORMAT_R16_SINT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(r16_formats); ++i) {
+      VkImageCreateInfo r16 = r32f;
+      r16.format = r16_formats[i];
+      assert(hk_CreateImage(device, &r16, NULL, &image) == VK_SUCCESS);
+      assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+             (expect_m5 && r16.format == VK_FORMAT_R16_SFLOAT));
+      hk_DestroyImage(device, image, NULL);
+   }
+
    vk_object_base_finish(&dev->vk.base);
    vk_object_base_finish(&instance.vk.base);
    pdev->vk.instance = NULL;
