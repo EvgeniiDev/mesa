@@ -111,6 +111,7 @@ bool agx_nir_opt_merge_nested_early_exits(struct nir_shader *shader);
 bool agx_nir_opt_tail_merge_if(struct nir_shader *shader);
 bool agx_nir_opt_tail_merge_loop_pair(struct nir_shader *shader);
 bool agx_nir_opt_hoist_if_common_alu(struct nir_shader *shader);
+bool agx_nir_opt_hoist_if_loads(struct nir_shader *shader);
 bool agx_nir_opt_sink_phi_bcsel(struct nir_shader *shader);
 bool agx_nir_hoist_loop_invariant_guard_bits(struct nir_shader *shader);
 bool agx_nir_opt_guard_chains(struct nir_shader *shader);
@@ -123,6 +124,7 @@ bool agx_nir_opt_affine_iv_sr(struct nir_shader *shader);
 bool agx_nir_opt_affine_iv_sr_for_budget(struct nir_shader *shader,
                                          unsigned max_regs);
 bool agx_nir_opt_uniform_matmul(struct nir_shader *shader, bool preserve_scalar_dma);
+bool agx_nir_opt_matrix_chain(struct nir_shader *shader);
 bool agx_nir_opt_loop_accumulators(struct nir_shader *shader);
 bool agx_nir_opt_unobserved_phis(struct nir_shader *shader);
 void agx_nir_mark_unobserved_phi_srcs(struct nir_function_impl *impl);

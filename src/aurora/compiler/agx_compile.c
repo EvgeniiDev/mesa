@@ -12997,6 +12997,7 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
       stats->cf_drains = agx3_native_stats.cf_drains;
       stats->loop_cf_drains = agx3_native_stats.loop_cf_drains;
       stats->staging_copies = agx3_native_stats.staging_copies;
+      ctx->out->loop_carriers = MIN2(ctx->agx3_loop_carriers, UINT16_MAX);
    }
 }
 
@@ -22551,6 +22552,9 @@ struct agx_pre_ilp_snapshot {
 
 struct agx_pack_gate {
    bool ray_trial;
+
+   /* Compile with agx3_split_image_writes(), failing if it does nothing. */
+   bool split_image_writes;
    unsigned cur_gprs;
    unsigned cur_threads;
    unsigned cur_spills;
@@ -23567,6 +23571,7 @@ after_schedule:
       out->nonloop_sample_overlaps = ov.nonloop_overlaps;
       out->nonloop_sample_issue_dist = ov.nonloop_issue_dist;
       out->loop_sample_overlaps = ov.loop_overlaps;
+      out->has_sample_overlaps = true;
       out->nonloop_mem_overlaps = ov.nonloop_mem_overlaps;
       out->has_dense_sample_block = ov.has_nonloop_multi_sample;
    }
@@ -23579,6 +23584,7 @@ after_schedule:
       out->nonloop_sample_overlaps = ov.nonloop_overlaps;
       out->nonloop_sample_issue_dist = ov.nonloop_issue_dist;
       out->loop_sample_overlaps = ov.loop_overlaps;
+      out->has_sample_overlaps = true;
       out->nonloop_mem_overlaps = ov.nonloop_mem_overlaps;
       out->has_dense_sample_block = ov.has_nonloop_multi_sample;
    }
@@ -23654,6 +23660,20 @@ after_schedule:
         agx_isa_is_agx3(ctx->key->dev.encoding)) &&
        agx_opt_collect_split(ctx)) {
       agx_validate(ctx, "collect/split folding");
+      AGX_PASS(ctx, agx_dce, true);
+   }
+
+   /* After folding, so a store of a vector that already exists (a whole
+    * sample result) keeps reading it in place. */
+   if (pack_gate && pack_gate->split_image_writes) {
+      if (!agx3_split_image_writes(ctx)) {
+         /* The same program as the one the caller has. */
+         pack_gate->rejected = true;
+         binary->size = initial_binary_size;
+         ralloc_free(ctx);
+         return false;
+      }
+      agx_validate(ctx, "split image writes");
       AGX_PASS(ctx, agx_dce, true);
    }
 
@@ -29273,6 +29293,25 @@ agx_occupancy_lift_max_steps(bool agx3b_main)
    return agx3b_main ? 6u : 2u;
 }
 
+/*
+ * Whether waits outside loops are all that a trial adds: nothing else runs more
+ * often, and the samples still overlap. That is only known if it was measured.
+ */
+static bool
+agx_adds_only_straight_line_waits(const struct agx_shader_info *base,
+                                  const struct agx_shader_info *cand)
+{
+   return cand->loop_carriers <= base->loop_carriers &&
+          cand->stats.instrs <= base->stats.instrs &&
+          cand->stats.native <= base->stats.native &&
+          cand->stats.texture_operations <= base->stats.texture_operations &&
+          cand->device_loads <= base->device_loads &&
+          cand->shared_loads <= base->shared_loads &&
+          cand->has_sample_overlaps && base->has_sample_overlaps &&
+          cand->nonloop_sample_overlaps >= base->nonloop_sample_overlaps &&
+          cand->loop_sample_overlaps >= base->loop_sample_overlaps;
+}
+
 unsigned
 agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
                                    bool base_spilling,
@@ -29287,7 +29326,13 @@ agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
        cand->stats.cf_drains > base->stats.cf_drains)
       return 0u;
 
-   return MAX2(2u, MIN2(32u, base->stats.native / 512u));
+   /* A thread reaches a wait outside loops only once, so a lift that costs
+    * nothing else may add twice as many.
+    */
+   const unsigned native_per_wait =
+      agx_adds_only_straight_line_waits(base, cand) ? 256u : 512u;
+
+   return MAX2(2u, MIN2(32u, base->stats.native / native_per_wait));
 }
 
 /*
@@ -29582,6 +29627,51 @@ agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
    const bool fewer_carriers = cand->stats.carriers < base->stats.carriers;
    const bool better_threads = cand_occ.max_threads > base_occ.max_threads;
    return better_overlap || fewer_carriers || better_threads;
+}
+
+/* Splitting image writes only removes copies, so accept nothing in return for
+ * them: no register, spill, wait, load or lost overlap. */
+bool
+agx3_image_write_split_better(const struct agx_shader_info *base,
+                              const struct agx_shader_info *cand)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
+      return false;
+
+   const struct agx2_stats *b = &base->stats, *c = &cand->stats;
+   return cand->nr_gprs <= base->nr_gprs && c->instrs <= b->instrs &&
+          c->native <= b->native &&
+          (cand->nr_gprs < base->nr_gprs || c->native < b->native) &&
+          c->spills <= b->spills && c->fills <= b->fills &&
+          agx_effective_scratch_B(cand) <= agx_effective_scratch_B(base) &&
+          c->carriers <= b->carriers && c->cf_drains <= b->cf_drains &&
+          c->loop_cf_drains <= b->loop_cf_drains &&
+          c->staging_copies <= b->staging_copies &&
+          c->texture_operations == b->texture_operations &&
+          cand->device_loads <= base->device_loads &&
+          cand->shared_loads <= base->shared_loads &&
+          cand->pure_load_stream_overlaps >= base->pure_load_stream_overlaps &&
+          cand->nonloop_sample_overlaps >= base->nonloop_sample_overlaps &&
+          cand->loop_sample_overlaps >= base->loop_sample_overlaps &&
+          cand->nonloop_mem_overlaps >= base->nonloop_mem_overlaps;
+}
+
+static bool
+agx_nir_has_image_store(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_image_store ||
+                op == nir_intrinsic_bindless_image_store)
+               return true;
+         }
+      }
+   }
+   return false;
 }
 
 bool
@@ -30014,6 +30104,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    unsigned selected_remat_cap = 0;
    bool selected_split_remat = false;
    unsigned selected_sampled_cap = AGX_SAMPLED_CAP_DENSE;
+   unsigned selected_dense_cap = 0;
+   bool selected_ray = false;
    unsigned hoist_window = m5_hoist ? AGX_HOIST_WINDOW : 0;
    if (hoist_window && nir->info.stage == MESA_SHADER_VERTEX &&
        agx_shader_profile(nir)->skin_shadow)
@@ -31434,7 +31526,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           * consumers closer to their loads. Allow up to one carrier per 512
           * native instructions (at least 2, at most 32) as long as nothing
           * spills, no control-flow drain is added and memory loads stay
-          * within budget. */
+          * within budget. One per 256 is fine if the lift adds nothing but
+          * waits outside loops. */
          const bool allow_occ_carrier_slack = agx3_main;
          const unsigned agx3b_occ_carrier_slack =
             ok ? agx3b_occupancy_lift_carrier_slack(
@@ -32048,6 +32141,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                *offset_out = offset;
                if (did_select_shifted_half)
                   *did_select_shifted_half = shifted;
+               hoist_window = dense_trials[di].hw;
+               selected_hoist_ra_cap = dense_trials[di].hcap;
+               selected_dense_cap = dense_cap;
             } else {
                util_dynarray_fini(&trial);
                char *buf = agx_refusal_buffer(false);
@@ -32103,6 +32199,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             *offset_out = offset;
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
+            selected_sampled_cap = AGX_SAMPLED_CAP_OFF;
+            selected_remat_cap = target;
+            selected_split_remat = true;
+            selected_sched_mode = AGX_M5_SAMPLE_SCHED_DEFAULT;
+            hoist_window = selected_hoist_ra_cap = selected_dense_cap = 0;
+            selected_ray = true;
             break;
          }
          util_dynarray_fini(&trial);
@@ -32166,8 +32268,68 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             *offset_out = offset;
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
+            selected_sampled_cap = AGX_SAMPLED_CAP_OFF;
+            selected_remat_cap = target;
+            selected_split_remat = true;
+            selected_sched_mode = AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+            hoist_window = schedules[si].hoist ? AGX_HOIST_WINDOW : 0;
+            selected_hoist_ra_cap = 0;
+            selected_dense_cap = target - 4;
+            selected_ray = false;
             break;
          }
+         util_dynarray_fini(&trial);
+         char *buf = agx_refusal_buffer(false);
+         if (buf)
+            memcpy(buf, refusal, strlen(refusal) + 1);
+      }
+   }
+
+   /* Rebuild the selected program with its image writes reading scalars and
+    * uniforms in place. The choices above compare programs by ratio, so
+    * making their inputs shorter moves shaders across those thresholds and
+    * can lose an occupancy step. Choose first, then keep the shorter program
+    * only when it is no worse in anything. */
+   if (m5_compute && retry_remat && can_retry && out->nr_gprs > 0 &&
+       agx_nir_has_image_store(nir)) {
+      struct util_dynarray trial = {0};
+      bool ok = true;
+      if (prefix) {
+         void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+         ok = data != NULL;
+         if (ok)
+            memcpy(data, binary->data, prefix);
+      }
+      char refusal[AGX_REFUSAL_SIZE];
+      snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+      struct agx_shader_info info = initial_out;
+      struct agx_shader_key trial_key = initial_key;
+      unsigned offset = 0;
+      bool shifted = false;
+      struct agx_pack_gate gate = {
+         .split_image_writes = true,
+         .ray_trial = selected_ray,
+         .cur_spills = out->stats.spills,
+         .cur_fills = out->stats.fills,
+         .cur_scratch = agx_effective_scratch_B(out),
+         .max_gprs = out->nr_gprs,
+         .require_no_more_spills = true,
+      };
+      ok = ok && agx_compile_function_nir_ex(
+         nir, impl, &trial_key, &trial, &info, &offset, 0,
+         selected_sampled_cap, selected_budget, opt_select_shifted_half,
+         &shifted, selected_remat_cap, selected_split_remat,
+         selected_sched_mode, hoist_window, selected_hoist_ra_cap, 0, 0,
+         selected_dense_cap, NULL, NULL, &snap, &gate);
+      if (ok && agx3_image_write_split_better(out, &info)) {
+         util_dynarray_fini(binary);
+         *binary = trial;
+         *key = trial_key;
+         *out = info;
+         *offset_out = offset;
+         if (did_select_shifted_half)
+            *did_select_shifted_half = shifted;
+      } else {
          util_dynarray_fini(&trial);
          char *buf = agx_refusal_buffer(false);
          if (buf)
@@ -33523,9 +33685,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    if (!nir->info.internal && !key->is_helper) {
       bool hoisted_if_alu = false;
       NIR_PASS(hoisted_if_alu, nir, agx_nir_opt_hoist_if_common_alu);
+      /* Addresses are lowered by now, so that whole chains match. */
+      bool hoisted_if_loads = false;
+      NIR_PASS(hoisted_if_loads, nir, agx_nir_opt_hoist_if_loads);
       bool sunk_phi_bcsel = false;
       NIR_PASS(sunk_phi_bcsel, nir, agx_nir_opt_sink_phi_bcsel);
-      if (hoisted_if_alu || sunk_phi_bcsel) {
+      if (hoisted_if_alu || hoisted_if_loads || sunk_phi_bcsel) {
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
          if (sunk_phi_bcsel) {

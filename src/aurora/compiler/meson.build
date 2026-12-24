@@ -23,6 +23,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_global_atomic64.c',
   'agx_nir_opt_factor_const_mul.c',
   'agx_nir_opt_hoist_fanin_alu.c',
+  'agx_nir_opt_hoist_if_loads.c',
   'agx_nir_opt_nonneg_idiv.c',
   'agx_nir_opt_half_bitfield_extract.c',
   'agx_nir_opt_flatten_loads.c',
@@ -44,6 +45,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_affine_iv_sr.c',
   'agx_shader_profile.c',
   'agx_nir_opt_uniform_matmul.c',
+  'agx_nir_opt_matrix_chain.c',
   'agx_nir_opt_loop_accumulators.c',
   'agx_nir_opt_unobserved_phis.c',
   'agx_nir_opt_guard_alu.c',
@@ -982,6 +984,7 @@ if with_tests
          'test/test-flrp-contract.cpp',
          'test/test-isfinite-ffma-cancel.cpp',
          'test/test-uniform-matmul.cpp',
+         'test/test-matrix-chain.cpp',
          'test/test-monotonic-bit-insert.cpp',
          'test/test-agx3-feature-matching-opts.cpp',
          'test/test-agx3-byte-lut-extract.cpp',
@@ -996,6 +999,7 @@ if with_tests
          'test/test-spill-fallback.cpp',
          'test/test-spill-repeat-pair.cpp',
          'test/test-spill-far-clean-evict.cpp',
+         'test/test-spill-repeat-varying.cpp',
          'test/test-coarse-ubo-bounds.cpp',
          'test/test-spill-edge-scratch.cpp',
          'test/test-spill-phi-sources.cpp',
@@ -1504,6 +1508,19 @@ if with_tests
     executable(
       'agx_nir_opt_select_load_test',
       files('test/test-opt-select-load.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_opt_hoist_if_loads',
+    executable(
+      'agx_nir_opt_hoist_if_loads_test',
+      files('test/test-opt-hoist-if-loads.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
