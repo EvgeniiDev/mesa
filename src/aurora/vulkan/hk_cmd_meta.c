@@ -11766,8 +11766,20 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
-   if (cmd->used_gfx)
-      cmd->state.gfx.render.copy_1to1.valid = false;
+   if (cmd->used_gfx) {
+      struct hk_rendering_state *r = &cmd->state.gfx.render;
+      r->copy_1to1.valid = false;
+      r->depth_fast_clear.valid = false;
+      if (r->depth_covered_subrect) {
+         r->depth_covered = false;
+         r->depth_covered_subrect = false;
+      }
+      if (cmd->current_cs.gfx &&
+          cmd->current_cs.gfx->cover_draw.depth_subrect) {
+         cmd->current_cs.gfx->cover_draw.depth = false;
+         cmd->current_cs.gfx->cover_draw.depth_subrect = false;
+      }
+   }
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
