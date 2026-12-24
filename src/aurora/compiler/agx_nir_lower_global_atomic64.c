@@ -5,6 +5,7 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_control_flow.h"
 #include "util/u_dynarray.h"
 #include "agx_nir.h"
 
@@ -400,6 +401,19 @@ lower_global_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
       nir_instr_remove(&intr->instr);
 }
 
+static nir_def *
+emit_minmax64_native_cond(nir_builder *b, uint32_t lock_table_root_offset)
+{
+   nir_def *switch_va =
+      nir_iadd_imm(b, build_lock_table_va(b, lock_table_root_offset),
+                   AGX_GLOBAL_ATOMIC64_SWITCH * sizeof(uint32_t));
+   nir_def *switch_val = nir_load_global(
+      b, 1, 32, switch_va, .align_mul = 4,
+      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                ACCESS_CAN_SPECULATE);
+   return nir_ieq_imm(b, switch_val, 0);
+}
+
 /* Native or locked min/max, chosen once per launch from the switch dword behind
  * the lock table. Marked non-writeable and reorderable so preambles and LICM
  * hoist the read out of loops and off the per-atomic path; the driver drains
@@ -409,15 +423,7 @@ lower_switched_minmax64(nir_builder *b, nir_intrinsic_instr *intr,
                         uint32_t lock_table_root_offset)
 {
    b->cursor = nir_before_instr(&intr->instr);
-
-   nir_def *switch_va =
-      nir_iadd_imm(b, build_lock_table_va(b, lock_table_root_offset),
-                   AGX_GLOBAL_ATOMIC64_SWITCH * sizeof(uint32_t));
-   nir_def *switch_val = nir_load_global(
-      b, 1, 32, switch_va, .align_mul = 4,
-      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
-                ACCESS_CAN_SPECULATE);
-   nir_def *native = nir_ieq_imm(b, switch_val, 0);
+   nir_def *native = emit_minmax64_native_cond(b, lock_table_root_offset);
 
    nir_if *nif = nir_push_if(b, native);
    {
@@ -441,6 +447,134 @@ is_native_minmax64(const nir_intrinsic_instr *intr)
           intr->def.bit_size == 64 &&
           is_minmax_atomic_op(nir_intrinsic_atomic_op(intr)) &&
           atomic64_result_unused(&intr->def, 0);
+}
+
+static bool
+can_unswitch_minmax64_loop(nir_loop *loop, unsigned max_instrs)
+{
+   if (nir_loop_has_continue_construct(loop))
+      return false;
+
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   if (nir_block_ends_in_jump(pre))
+      return false;
+
+   unsigned count = 0;
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (++count > max_instrs)
+            return false;
+         switch (instr->type) {
+         case nir_instr_type_jump: {
+            nir_jump_type jt = nir_instr_as_jump(instr)->type;
+            if (jt != nir_jump_break && jt != nir_jump_continue)
+               return false;
+            break;
+         }
+         case nir_instr_type_call:
+         case nir_instr_type_cmat_call:
+            return false;
+         case nir_instr_type_deref:
+            if (!list_is_empty(&nir_instr_as_deref(instr)->def.uses))
+               return false;
+            break;
+         case nir_instr_type_intrinsic:
+            if (nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_decl_reg)
+               return false;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   return true;
+}
+
+static nir_loop *
+outermost_unswitchable_loop(nir_intrinsic_instr *intr, unsigned max_instrs)
+{
+   nir_loop *best = NULL;
+   for (nir_cf_node *cf = intr->instr.block->cf_node.parent; cf;
+        cf = cf->parent) {
+      if (cf->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(cf);
+         if (can_unswitch_minmax64_loop(loop, max_instrs))
+            best = loop;
+      }
+   }
+   return best;
+}
+
+/* Unswitch a small loop containing switched 64-bit min/max atomics on the
+ * dispatch-uniform switch dword before lowering: the fast copy stays loop-free
+ * of spinlocks so runtime loop unrolling and scheduling match the unswitched
+ * native path, while the fallback copy holds the spinlock path. */
+static void
+unswitch_minmax64_loop(nir_function_impl *impl, nir_loop *loop,
+                       uint32_t lock_table_root_offset)
+{
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+   nir_lower_phis_to_regs_block(after, true);
+   nir_foreach_block_in_cf_node(block, &loop->cf_node)
+      nir_lower_phis_to_regs_block(block, true);
+   nir_foreach_block_in_cf_node(block, &loop->cf_node)
+      nir_lower_ssa_defs_to_regs_block(block);
+
+   nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
+   nir_def *native = emit_minmax64_native_cond(&b, lock_table_root_offset);
+   nir_if *nif = nir_push_if(&b, native);
+   nir_pop_if(&b, nif);
+
+   nir_cf_list fast_list, slow_list;
+   nir_cf_extract(&fast_list, nir_before_cf_node(&loop->cf_node),
+                  nir_after_cf_node(&loop->cf_node));
+   struct hash_table *cmap = _mesa_pointer_hash_table_create(NULL);
+   nir_cf_list_clone(&slow_list, &fast_list, &nif->cf_node, cmap);
+   _mesa_hash_table_destroy(cmap, NULL);
+   nir_cf_reinsert(&fast_list, nir_before_cf_list(&nif->then_list));
+   nir_cf_reinsert(&slow_list, nir_before_cf_list(&nif->else_list));
+
+   nir_progress(true, impl, nir_metadata_none);
+   nir_lower_reg_intrinsics_to_ssa_impl(impl);
+
+   foreach_list_typed(nir_cf_node, cf, node, &nif->then_list) {
+      nir_foreach_block_in_cf_node(block, cf) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (is_native_minmax64(intr) &&
+                !(nir_intrinsic_access(intr) & ATOMIC64_MARK)) {
+               nir_intrinsic_set_access(
+                  intr, nir_intrinsic_access(intr) | ATOMIC64_MARK);
+            }
+         }
+      }
+   }
+
+   struct util_dynarray slow_targets = UTIL_DYNARRAY_INIT;
+   foreach_list_typed(nir_cf_node, cf, node, &nif->else_list) {
+      nir_foreach_block_in_cf_node(block, cf) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (is_native_minmax64(intr) &&
+                !(nir_intrinsic_access(intr) & ATOMIC64_MARK))
+               util_dynarray_append(&slow_targets, intr);
+         }
+      }
+   }
+
+   util_dynarray_foreach(&slow_targets, nir_intrinsic_instr *, intr_ptr) {
+      nir_intrinsic_instr *intr = *intr_ptr;
+      b.cursor = nir_before_instr(&intr->instr);
+      emit_locked(&b, intr, lock_table_root_offset, true);
+      nir_instr_remove(&intr->instr);
+   }
+   util_dynarray_fini(&slow_targets);
+   nir_progress(true, impl, nir_metadata_none);
 }
 
 bool
@@ -494,17 +628,61 @@ agx_nir_lower_global_atomic64_ex(nir_shader *shader,
             nir_progress(true, impl, nir_metadata_control_flow);
             progress = true;
          }
-
-         /* The pass runs twice on most shaders, so skip what it has done. */
-         if (minmax64 == AGX_MINMAX64_SWITCHED &&
-             !(nir_intrinsic_access(intr) & ATOMIC64_MARK)) {
-            nir_builder b = nir_builder_create(impl);
-            lower_switched_minmax64(&b, intr, lock_table_root_offset);
-            nir_progress(true, impl, nir_metadata_none);
-            progress = switched = true;
-         }
       }
       util_dynarray_fini(&targets);
+
+      if (minmax64 == AGX_MINMAX64_SWITCHED) {
+         nir_foreach_function_impl(impl, shader) {
+            unsigned unswitches = 0;
+            while (unswitches < 4) {
+               nir_loop *target_loop = NULL;
+               nir_foreach_block(block, impl) {
+                  nir_foreach_instr(instr, block) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (!is_native_minmax64(intr) ||
+                         (nir_intrinsic_access(intr) & ATOMIC64_MARK))
+                        continue;
+                     target_loop = outermost_unswitchable_loop(intr, 256);
+                     if (target_loop)
+                        break;
+                  }
+                  if (target_loop)
+                     break;
+               }
+               if (!target_loop)
+                  break;
+               unswitch_minmax64_loop(impl, target_loop,
+                                      lock_table_root_offset);
+               unswitches++;
+               progress = switched = true;
+            }
+
+            struct util_dynarray rem = UTIL_DYNARRAY_INIT;
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (is_native_minmax64(intr) &&
+                      !(nir_intrinsic_access(intr) & ATOMIC64_MARK))
+                     util_dynarray_append(&rem, intr);
+               }
+            }
+            if (util_dynarray_num_elements(&rem, nir_intrinsic_instr *) > 0) {
+               nir_builder b = nir_builder_create(impl);
+               util_dynarray_foreach(&rem, nir_intrinsic_instr *, intr_ptr) {
+                  lower_switched_minmax64(&b, *intr_ptr,
+                                          lock_table_root_offset);
+               }
+               nir_progress(true, impl, nir_metadata_none);
+               progress = switched = true;
+            }
+            util_dynarray_fini(&rem);
+         }
+      }
+
       if (switched) {
          shader->info.writes_memory = true;
          nir_lower_vars_to_ssa(shader);

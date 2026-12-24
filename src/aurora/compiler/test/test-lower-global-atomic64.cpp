@@ -777,4 +777,263 @@ TEST(GlobalAtomic64, LockRmwNeedsSwitch)
    }
 }
 
+TEST(GlobalAtomic64, SwitchedMinMaxUnswitchesLoop)
+{
+   nir_builder b = make_cs("switched_minmax_loop");
+   nir_def *base = nir_imm_int64(&b, 0x2000000);
+   nir_def *out = nir_imm_int64(&b, 0x3000000);
+   nir_def *limit = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000000),
+                                    .align_mul = 4);
+
+   nir_variable *i_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc_var, nir_imm_int(&b, 7), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, i_var);
+      nir_break_if(&b, nir_uge(&b, i, limit));
+      nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, i, 3)));
+      nir_def *val = nir_u2u64(&b, nir_iadd_imm(&b, i, 1));
+      nir_global_atomic(&b, 64, addr, val, .atomic_op = nir_atomic_op_umax);
+      nir_store_var(&b, acc_var, nir_iadd(&b, nir_load_var(&b, acc_var), i), 1);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, nir_load_var(&b, acc_var), out, .write_mask = 1,
+                    .align_mul = 4);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_validate_shader(b.shader, "before switched loop unswitch");
+
+   ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                AGX_MINMAX64_SWITCHED));
+   nir_validate_shader(b.shader, "after switched loop unswitch");
+
+   /* Expect a top-level uniform switch if whose then_list holds a spinlock-free
+    * native loop and whose else_list holds the locked loop. */
+   nir_if *top_if = NULL;
+   foreach_list_typed(nir_cf_node, cf, node, &b.impl->body) {
+      if (cf->type == nir_cf_node_if) {
+         top_if = nir_cf_node_as_if(cf);
+         break;
+      }
+   }
+   ASSERT_NE(top_if, nullptr);
+
+   unsigned then_native = 0, then_cmpxchg = 0, then_loops = 0;
+   foreach_list_typed(nir_cf_node, cf, node, &top_if->then_list) {
+      if (cf->type == nir_cf_node_loop)
+         then_loops++;
+      nir_foreach_block_in_cf_node(block, cf) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_global_atomic &&
+                intr->def.bit_size == 64)
+               then_native++;
+            if (intr->intrinsic == nir_intrinsic_global_atomic_swap &&
+                intr->def.bit_size == 32)
+               then_cmpxchg++;
+         }
+      }
+   }
+   EXPECT_EQ(then_loops, 1u);
+   EXPECT_EQ(then_native, 1u);
+   EXPECT_EQ(then_cmpxchg, 0u);
+
+   unsigned else_native = 0, else_cmpxchg = 0;
+   foreach_list_typed(nir_cf_node, cf, node, &top_if->else_list) {
+      nir_foreach_block_in_cf_node(block, cf) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_global_atomic &&
+                intr->def.bit_size == 64)
+               else_native++;
+            if (intr->intrinsic == nir_intrinsic_global_atomic_swap &&
+                intr->def.bit_size == 32)
+               else_cmpxchg++;
+         }
+      }
+   }
+   EXPECT_EQ(else_native, 0u);
+   EXPECT_EQ(else_cmpxchg, 1u);
+   EXPECT_FALSE(agx_nir_has_atomic64_lock_rmw(b.shader));
+
+   /* Idempotent on the second pass. */
+   EXPECT_FALSE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                 AGX_MINMAX64_SWITCHED));
+
+   /* Compiles cleanly on M3/M4/M5/M6 after preprocessing and runtime unroll. */
+   nir_shader_intrinsics_pass(b.shader, lower_root_for_compile,
+                              nir_metadata_control_flow, nullptr);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G16G);
+   nir_validate_shader(b.shader, "after preprocess switched loop");
+   ralloc_free(b.shader);
+}
+
+TEST(GlobalAtomic64, SwitchedMinMaxUnswitchesLoopWithBreakPhi)
+{
+   nir_builder b = make_cs("switched_minmax_break_phi");
+   nir_def *base = nir_imm_int64(&b, 0x2000000);
+   nir_def *out = nir_imm_int64(&b, 0x3000000);
+   nir_def *limit = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000000),
+                                    .align_mul = 4);
+
+   nir_variable *i_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *res_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "res");
+   nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, res_var, nir_imm_int(&b, 0), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, i_var);
+      nir_if *done = nir_push_if(&b, nir_uge(&b, i, limit));
+      {
+         nir_store_var(&b, res_var, nir_imm_int(&b, 11), 1);
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_if(&b, done);
+
+      nir_global_atomic(&b, 64, base, nir_u2u64(&b, i),
+                        .atomic_op = nir_atomic_op_umax);
+
+      nir_if *early = nir_push_if(&b, nir_ieq_imm(&b, i, 5));
+      {
+         nir_store_var(&b, res_var, nir_imm_int(&b, 22), 1);
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_if(&b, early);
+
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, nir_load_var(&b, res_var), out, .write_mask = 1,
+                    .align_mul = 4);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+
+   ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                AGX_MINMAX64_SWITCHED));
+   nir_validate_shader(b.shader, "after switched break-phi loop");
+
+   nir_if *top_if = NULL;
+   foreach_list_typed(nir_cf_node, cf, node, &b.impl->body) {
+      if (cf->type == nir_cf_node_if) {
+         top_if = nir_cf_node_as_if(cf);
+         break;
+      }
+   }
+   ASSERT_NE(top_if, nullptr);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 1u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 1u);
+   EXPECT_FALSE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                 AGX_MINMAX64_SWITCHED));
+   ralloc_free(b.shader);
+}
+
+TEST(GlobalAtomic64, SwitchedMinMaxLargeLoopFallsBackPerAtomic)
+{
+   nir_builder b = make_cs("switched_minmax_large_loop");
+   nir_def *base = nir_imm_int64(&b, 0x2000000);
+   nir_def *out = nir_imm_int64(&b, 0x3000000);
+   nir_def *limit = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000000),
+                                    .align_mul = 4);
+
+   nir_variable *i_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc_var, nir_imm_int(&b, 1), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, i_var);
+      nir_break_if(&b, nir_uge(&b, i, limit));
+      nir_def *x = nir_load_var(&b, acc_var);
+      for (unsigned k = 0; k < 270; ++k)
+         x = nir_ixor(&b, nir_iadd_imm(&b, x, k + 1), i);
+      nir_global_atomic(&b, 64, base, nir_u2u64(&b, x),
+                        .atomic_op = nir_atomic_op_umax);
+      nir_store_var(&b, acc_var, x, 1);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, nir_load_var(&b, acc_var), out, .write_mask = 1,
+                    .align_mul = 4);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+
+   ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                AGX_MINMAX64_SWITCHED));
+   nir_validate_shader(b.shader, "after large loop fallback");
+
+   /* Top-level body should still contain the single outer loop (not unswitched). */
+   unsigned top_loops = 0;
+   foreach_list_typed(nir_cf_node, cf, node, &b.impl->body) {
+      if (cf->type == nir_cf_node_loop)
+         top_loops++;
+   }
+   EXPECT_EQ(top_loops, 1u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 1u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 1u);
+   EXPECT_FALSE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                 AGX_MINMAX64_SWITCHED));
+   ralloc_free(b.shader);
+}
+
+TEST(GlobalAtomic64, SwitchedMinMaxFragmentLoopCompiles)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "switched_minmax_fs_loop");
+   nir_def *base = nir_imm_int64(&b, 0x2000000);
+   nir_def *limit = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000000),
+                                    .align_mul = 4);
+   nir_demote_if(&b, nir_ieq_imm(&b, limit, 0));
+
+   nir_variable *i_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, i_var);
+      nir_break_if(&b, nir_uge(&b, i, limit));
+      nir_global_atomic(&b, 64, base, nir_u2u64(&b, i),
+                        .atomic_op = nir_atomic_op_umax);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+
+   ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                AGX_MINMAX64_SWITCHED));
+   nir_validate_shader(b.shader, "after fragment loop unswitch");
+   nir_if *top_if = NULL;
+   foreach_list_typed(nir_cf_node, cf, node, &b.impl->body) {
+      if (cf->type == nir_cf_node_if) {
+         top_if = nir_cf_node_as_if(cf);
+         break;
+      }
+   }
+   ASSERT_NE(top_if, nullptr);
+   nir_shader_intrinsics_pass(b.shader, lower_root_for_compile,
+                              nir_metadata_control_flow, nullptr);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G16G);
+   nir_validate_shader(b.shader, "after fragment preprocess");
+   ralloc_free(b.shader);
+}
+
 } // namespace
