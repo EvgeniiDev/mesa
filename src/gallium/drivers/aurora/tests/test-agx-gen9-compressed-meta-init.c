@@ -1416,6 +1416,18 @@ check_upload_compression_gate(struct pipe_screen *screen,
       CHECK(agx_resource_valid(rsrc, 0));
       CHECK(agx_writer_get(ctx, orig_bo->handle) != NULL);
 
+      /* Binding a writable image in B must not orphan A's pending blit. */
+      const struct pipe_image_view image = {
+         .resource = res,
+         .format = templ.format,
+         .access = PIPE_IMAGE_ACCESS_WRITE,
+         .shader_access = PIPE_IMAGE_ACCESS_WRITE,
+      };
+      pipe_b->set_shader_images(pipe_b, MESA_SHADER_COMPUTE, 0, 1, 0, &image);
+      CHECK(rsrc->bo == orig_bo);
+      CHECK(agx_writer_get(ctx, rsrc->bo->handle) != NULL);
+      pipe_b->set_shader_images(pipe_b, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+
       /* Context B performs 32 uploads -> must NOT swap rsrc->bo! */
       for (unsigned k = 0; k < 32; ++k) {
          pipe_b->texture_subdata(pipe_b, res, 0, PIPE_MAP_WRITE, &box_b, tile,

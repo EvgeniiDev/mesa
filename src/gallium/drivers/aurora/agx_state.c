@@ -276,6 +276,14 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
          if (!rsrc->layout.writeable_image &&
              (image->shader_access & PIPE_IMAGE_ACCESS_WRITE)) {
 
+            /* An unsubmitted blit is tracked by the old BO handle only in
+             * its own context. Keep that handle on chips that can decompress
+             * the image in place, just as for a dma-buf.
+             */
+            if (rsrc->layout.compressed &&
+                p_atomic_read(&pctx->screen->num_contexts) > 1)
+               p_atomic_set(&rsrc->cross_context_image, true);
+
             agx_decompress(ctx, rsrc, "Shader image");
          }
 
@@ -15887,7 +15895,8 @@ agx_batch_init_state(struct agx_batch *batch)
 
          if (agx_gallium_shared_compression_supported(
                 agx_chip_descriptor_generation(dev->chip)) ||
-             agx_resource_is_shared(rsrc)) {
+             agx_resource_is_shared(rsrc) ||
+             agx_resource_decompresses_in_place(rsrc)) {
             agx_decompress_inplace(batch, surf, "Render target spilled");
          } else {
             /* agx_set_framebuffer_state() pre-decompresses spilling private
@@ -19894,7 +19903,7 @@ agx_legalize_feedback_loop_surf(struct agx_context *ctx,
       return;
 
    /* Decompress if we can and shadow if we can't. */
-   if (agx_resource_is_shared(rsrc)) {
+   if (agx_resource_is_shared(rsrc) || agx_resource_decompresses_in_place(rsrc)) {
       struct agx_batch *batch = agx_get_batch(ctx);
       if (unlikely(!batch))
          return;
