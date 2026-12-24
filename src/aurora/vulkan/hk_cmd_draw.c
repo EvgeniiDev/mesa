@@ -16371,6 +16371,7 @@ hk_fs_prolog_uses_root(const struct agx_fs_prolog_key *key)
 static struct hk_linked_shader *
 hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
                 const struct hk_fast_link_key_fs *key,
+                struct agx_shader_part *prolog,
                 struct agx_shader_part *mono, bool uniform_blend,
                 const struct hk_g16_host_prog *host)
 {
@@ -16391,10 +16392,10 @@ hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
       mono_linked = hk_fast_link_fragment_variant(dev, shader, mono,
                                                   &key->epilog);
    else if (layout)
-      mono_linked = hk_fast_link_part(dev, true, layout, NULL, NULL,
+      mono_linked = hk_fast_link_part(dev, true, layout, NULL, prolog,
                                       NULL, 0, NULL);
    else if (!own_layout)
-      mono_linked = hk_fast_link_part(dev, true, shader, mono, NULL,
+      mono_linked = hk_fast_link_part(dev, true, shader, mono, prolog,
                                       NULL, 0, NULL);
    /* The API shader's info describes the uniforms read only when the
     * program runs with its layout and reads no others. */
@@ -16459,7 +16460,7 @@ hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
 
    simple_mtx_lock(&shader->linked.lock);
    struct hk_linked_shader *mono_linked =
-      hk_fs_mono_link(dev, shader, key, mono, job->uniform_blend, &host);
+      hk_fs_mono_link(dev, shader, key, NULL, mono, job->uniform_blend, &host);
    if (mono_linked)
       hk_shader_fast_link_replace_locked(shader, job->split, mono_linked);
    simple_mtx_unlock(&shader->linked.lock);
@@ -16659,7 +16660,8 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
     * compile it here. */
    const bool uniform_blend = hk_fs_mono_uniform_blend(dev, shader, key);
    bool defer_mono = false;
-   if (hk_fs_mono_eligible(dev, shader, key, uniform_blend) && !prolog) {
+   if (hk_fs_mono_eligible(dev, shader, key, uniform_blend) &&
+       (!prolog || shader->info.fs.m5_inline_sample_shading)) {
       const bool defer = mono_compile != HK_FS_MONO_NOW &&
                          dev->fs_mono_queue_ok &&
                          !shader->info.fs.m5_inline_sample_shading;
@@ -16668,7 +16670,8 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
          dev, shader, &key->epilog, g17p_tile_partitions, uniform_blend, &host,
          defer ? &defer_mono : NULL);
       struct hk_linked_shader *mono_linked =
-         mono ? hk_fs_mono_link(dev, shader, key, mono, uniform_blend, &host)
+         mono ? hk_fs_mono_link(dev, shader, key, prolog, mono, uniform_blend,
+                                &host)
               : NULL;
       if (mono_linked) {
          hk_shader_fast_link_publish_locked_hashed(shader, mono_linked, key,
@@ -20835,6 +20838,8 @@ hk_fs_defers_api_sample_mask(const struct hk_device *dev,
                              unsigned discard_rects)
 {
    return has_sample_mask && !nontrivial_force_early &&
+          !(fs && (fs->info.fs.writes_memory ||
+                   fs->b.info.early_fragment_tests)) &&
           (agx_chip_native_agx3(dev->dev.chip) ||
            (agx_chip_hal300_path(dev->dev.chip) &&
             !fs->b.info.writes_sample_mask && !cull_distance_size &&
@@ -21436,8 +21441,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    unsigned api_sample_mask = dyn->ms.sample_mask & tib_sample_mask;
    bool has_sample_mask = api_sample_mask != tib_sample_mask;
    bool nontrivial_force_early =
-      fs && (fs->b.info.early_fragment_tests &&
-             (fs->b.info.writes_sample_mask || fs->info.fs.writes_memory));
+      fs && fs->b.info.early_fragment_tests && fs->b.info.writes_sample_mask;
    bool epilog_discards = hk_fs_epilog_discards(fs, dyn, nontrivial_force_early);
    bool defer_api_sample_mask = hk_fs_defers_api_sample_mask(
       dev, fs, has_sample_mask, nontrivial_force_early, in->cull_distance_size,
@@ -21504,13 +21508,20 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       (has_sample_mask && !defer_api_sample_mask) ||
       key->prolog.cull_distance_size || key->prolog.line_stipple ||
       key->prolog.discard_rects;
-   if (key->prolog.statistics || prolog_discards) {
-      key->prolog.run_zs_tests = !nontrivial_force_early &&
-                                 !fs->b.info.writes_sample_mask &&
-                                 !epilog_discards && prolog_discards;
-      if (key->prolog.cull_distance_size || key->prolog.line_stipple)
-         key->prolog.cf_base = fs->b.info.varyings.fs.nr_cf;
-   }
+   /* When a forced-early main shader relies on hardware ISP early-Z
+    * (!writes_sample_mask), any prolog or epilog discard turns hardware early-Z
+    * off on the linked program. Run Z/S tests once in the prolog ahead of main
+    * (before any memory writes) and suppress epilog re-testing. */
+   const bool early_prolog_zs =
+      fs && fs->b.info.early_fragment_tests && !nontrivial_force_early &&
+      (prolog_discards || epilog_discards);
+   key->prolog.run_zs_tests =
+      early_prolog_zs ||
+      (!nontrivial_force_early && !fs->b.info.writes_sample_mask &&
+       !epilog_discards && prolog_discards);
+   if ((key->prolog.statistics || prolog_discards) &&
+       (key->prolog.cull_distance_size || key->prolog.line_stipple))
+      key->prolog.cf_base = fs->b.info.varyings.fs.nr_cf;
 
    key->epilog = (struct agx_fs_epilog_key){
       .link = fs->info.fs.epilog_key,
@@ -21564,7 +21575,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          api_remap, !inactive_resident, epilog_a2c_needs_rt0, rt);
    }
 
-   key->epilog.link.already_ran_zs |= nontrivial_force_early;
+   key->epilog.link.already_ran_zs |= nontrivial_force_early || early_prolog_zs;
    key->epilog.native_imageblock = in->tib->native_imageblock;
    key->epilog.max_sample_size_B = in->tib->max_sample_size_B;
    key->epilog.resident_mask = in->tib->resident_mask;
@@ -21679,8 +21690,10 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
         agx_g18g_native_mixed_layered_epilog_mask(in->tib) != 0));
 
    /* run_zs_tests is no obstacle: with no statistics, cull distance, line
-    * stipple, discard rectangles or API mask, only a read-only early reject
-    * sets it, and that prolog changes no coverage and exports nothing. */
+    * stipple or discard rectangles, it is either a read-only early reject
+    * prolog or a forced-early API-mask prolog ahead of a !writes_sample_mask
+    * main shader, neither of which exports varyings or collides with the tile
+    * program's layout. */
    /* Late lazy-twin patching cannot split the render pass after recording, so
     * refuse on-chip tile reads if the bound FS is still late-patchable (#4129). */
    if (fs && fs->local_read_nir && hk_local_read_tilebuffer(dev->dev.chip) &&
@@ -21690,7 +21703,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
        !key->epilog.blend.alpha_to_one && !key->epilog.defer_api_sample_mask &&
        !key->prolog.statistics && !key->prolog.cull_distance_size &&
        !key->prolog.line_stipple && !key->prolog.discard_rects &&
-       key->prolog.api_sample_mask == 0xff &&
+       (key->prolog.api_sample_mask == 0xff ||
+        (key->prolog.run_zs_tests && !fs->b.info.writes_sample_mask)) &&
        !key->epilog.link.write_z && !key->epilog.link.write_s &&
        !agx_tilebuffer_spills(in->tib) && in->view_mask == 0 &&
        (key->nr_samples_shaded == 0 ||
@@ -23170,7 +23184,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       const uint16_t force_never_in_shader =
          z_test && dyn->ds.depth.compare_op == VK_COMPARE_OP_NEVER && fs &&
-         fs->info.fs.writes_memory;
+         fs->info.fs.writes_memory && !fs->b.info.early_fragment_tests;
 
       if (desc->root.draw.force_never_in_shader != force_never_in_shader) {
          desc->root.draw.force_never_in_shader = force_never_in_shader;
@@ -23211,8 +23225,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       /* The main shader must not run tests if another linked part will. */
       bool nontrivial_force_early =
-         fs && (fs->b.info.early_fragment_tests &&
-                (fs->b.info.writes_sample_mask || fs->info.fs.writes_memory));
+         fs && fs->b.info.early_fragment_tests && fs->b.info.writes_sample_mask;
 
       bool epilog_discards =
          hk_fs_epilog_discards(fs, dyn, nontrivial_force_early);
