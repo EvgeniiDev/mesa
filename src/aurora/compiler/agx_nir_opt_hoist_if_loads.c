@@ -38,6 +38,7 @@
 #include "compiler/nir/nir_control_flow.h"
 #include "util/hash_table.h"
 #include "util/ralloc.h"
+#include "util/set.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "agx_compile.h"
@@ -50,6 +51,13 @@
 
 /* Registers that a hoisted leading if diamond may export via merge phis. */
 #define MAX_CF_HOIST_OUT_HALVES 8
+
+/* Registers that a hoisted leading if diamond may add via merge phis plus
+ * lead-hoisted defs that remain live into the outer if. */
+#define MAX_CF_HOIST_DIAMOND_HALVES 16
+
+/* Cumulative live halves that leading-if hoisting may add along any path. */
+#define MAX_CF_HOIST_CUMULATIVE_HALVES 32
 
 /* Maximum non-trivial instructions in each arm of a hoisted leading if. */
 #define MAX_CF_HOIST_ARM_INSTRS 32
@@ -941,6 +949,90 @@ has_candidate(struct exec_list *list, bool *has_load)
 }
 
 static bool
+has_any_if(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if)
+         return true;
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (has_any_if(&loop->body) || has_any_if(&loop->continue_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+is_cf_hoist_mem_op(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+   return op == nir_intrinsic_load_constant_agx ||
+          op == nir_intrinsic_load_agx ||
+          op == nir_intrinsic_global_atomic_agx;
+}
+
+/* Whether some divergent if has an inner if containing a load or global
+ * atomic in both arms (necessary for try_hoist_leading_if). */
+static bool
+has_leading_if_candidate(struct exec_list *list, bool *has_if_mem,
+                         bool *has_mem)
+{
+   bool local_if_mem = false;
+   bool local_mem = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         if (!local_mem) {
+            nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+               if (is_cf_hoist_mem_op(instr)) {
+                  local_mem = true;
+                  break;
+               }
+            }
+         }
+         break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool then_if_mem = false, else_if_mem = false;
+         bool then_mem = false, else_mem = false;
+         if (has_leading_if_candidate(&nif->then_list, &then_if_mem,
+                                      &then_mem) ||
+             has_leading_if_candidate(&nif->else_list, &else_if_mem,
+                                      &else_mem))
+            return true;
+         if (then_if_mem && else_if_mem &&
+             nir_src_is_divergent(&nif->condition))
+            return true;
+         if (then_mem || else_mem) {
+            local_if_mem = true;
+            local_mem = true;
+         }
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         bool body_if_mem = false, cont_if_mem = false;
+         bool body_mem = false, cont_mem = false;
+         if (has_leading_if_candidate(&loop->body, &body_if_mem, &body_mem) ||
+             has_leading_if_candidate(&loop->continue_list, &cont_if_mem,
+                                      &cont_mem))
+            return true;
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   *has_if_mem |= local_if_mem;
+   *has_mem |= local_mem;
+   return false;
+}
+
+static bool
 cf_hoist_atomic_op_ok(nir_atomic_op op)
 {
    switch (op) {
@@ -1015,7 +1107,15 @@ cf_hoist_can_cross(const nir_instr *instr)
    return false;
 }
 
+struct cf_arm_map {
+   struct hash_table *t_to_e; /* arm-local nir_def * -> nir_def * */
+   struct hash_table *e_to_t; /* arm-local nir_def * -> nir_def * */
+};
+
 struct cf_val_map {
+   /* Strictly 1-to-1 map of pre-available pairs only: every (dt, de) here
+    * either already dominates `pre` on both sides or is recorded in
+    * hoist_t/hoist_e to be moved/rewritten into `pre`. */
    struct hash_table *t_to_e; /* nir_def * -> nir_def * */
    struct hash_table *e_to_t; /* nir_def * -> nir_def * */
    struct util_dynarray hoist_t; /* nir_instr * from then-side */
@@ -1023,6 +1123,11 @@ struct cf_val_map {
    nir_block *pre;
    nir_block *then_lead;
    nir_block *else_lead;
+};
+
+struct cf_hoist_ctx {
+   struct set *hoisted_ifs;  /* nir_if * already counted in path budget */
+   struct set *hoisted_defs; /* nir_instr * lead defs already counted */
 };
 
 static bool cf_match_def(struct cf_val_map *m, nir_def *dt, nir_def *de);
@@ -1070,11 +1175,11 @@ cf_match_instr_body(struct cf_val_map *m, nir_instr *it, nir_instr *ie)
    }
    case nir_instr_type_intrinsic: {
       nir_intrinsic_instr *at = nir_instr_as_intrinsic(it);
-      const nir_intrinsic_instr *ae = nir_instr_as_intrinsic(ie);
+      nir_intrinsic_instr *ae = nir_instr_as_intrinsic(ie);
       if (at->intrinsic != ae->intrinsic ||
           at->num_components != ae->num_components)
          return false;
-      if (!cf_hoist_intr_ok(at))
+      if (!cf_hoist_intr_ok(at) || !cf_hoist_intr_ok(ae))
          return false;
       const nir_intrinsic_info *info = &nir_intrinsic_infos[at->intrinsic];
       for (unsigned i = 0; i < info->num_index_slots; ++i) {
@@ -1117,6 +1222,10 @@ cf_match_def(struct cf_val_map *m, nir_def *dt, nir_def *de)
    if (!cf_match_instr_body(m, it, ie))
       return false;
 
+   if (_mesa_hash_table_search(m->t_to_e, dt) ||
+       _mesa_hash_table_search(m->e_to_t, de))
+      return false;
+
    _mesa_hash_table_insert(m->t_to_e, dt, de);
    _mesa_hash_table_insert(m->e_to_t, de, dt);
    if (t_lead || e_lead) {
@@ -1127,34 +1236,62 @@ cf_match_def(struct cf_val_map *m, nir_def *dt, nir_def *de)
 }
 
 static bool
-cf_match_arm_src(struct cf_val_map *m, nir_block *bt, nir_block *be,
-                 nir_def *st, nir_def *se,
-                 struct util_dynarray *extra_hoist_t,
-                 struct util_dynarray *extra_hoist_e)
+cf_match_arm_src(struct cf_val_map *m, struct cf_arm_map *arm,
+                 nir_block *bt, nir_block *be, nir_def *st, nir_def *se)
 {
+   if (st == se)
+      return nir_block_dominates(nir_def_block(st), m->pre);
+
+   struct hash_entry *ahe = _mesa_hash_table_search(arm->t_to_e, st);
+   if (ahe)
+      return ahe->data == se;
+   if (_mesa_hash_table_search(arm->e_to_t, se))
+      return false;
+
    if (cf_match_def(m, st, se))
       return true;
+
+   /* Reject if either def is already paired in the pre-available map so a
+    * single instruction in then_lead/else_lead can never be paired twice and
+    * hoisted/removed more than once. */
+   if (_mesa_hash_table_search(m->t_to_e, st) ||
+       _mesa_hash_table_search(m->e_to_t, se))
+      return false;
 
    /* Allow matching a pure movable def located inside bt/be against an equal
     * pure movable def in the other arm, its leading block, or dominating pre.
     * Sources of sit/sie must match via cf_match_def so any hoisted def only
-    * depends on values available in pre. */
+    * depends on pre-available values (never arm-local defs). */
    nir_instr *sit = nir_def_instr(st);
    nir_instr *sie = nir_def_instr(se);
-   const bool t_ok = sit->block == bt || sit->block == m->then_lead ||
-                     nir_block_dominates(sit->block, m->pre);
-   const bool e_ok = sie->block == be || sie->block == m->else_lead ||
-                     nir_block_dominates(sie->block, m->pre);
+   const bool t_arm = sit->block == bt;
+   const bool e_arm = sie->block == be;
+   if (!t_arm && !e_arm)
+      return false;
+
+   const bool t_lead = sit->block == m->then_lead;
+   const bool e_lead = sie->block == m->else_lead;
+   const bool t_ok = t_arm || t_lead || nir_block_dominates(sit->block, m->pre);
+   const bool e_ok = e_arm || e_lead || nir_block_dominates(sie->block, m->pre);
    if (!t_ok || !e_ok ||
        !cf_hoist_is_pure_movable(sit) || !cf_hoist_is_pure_movable(sie) ||
        !cf_match_instr_body(m, sit, sie))
       return false;
 
-   _mesa_hash_table_insert(m->t_to_e, st, se);
-   _mesa_hash_table_insert(m->e_to_t, se, st);
-   if (sit->block == m->then_lead || sie->block == m->else_lead) {
-      util_dynarray_append(extra_hoist_t, sit);
-      util_dynarray_append(extra_hoist_e, sie);
+   if (t_lead || e_lead) {
+      if (_mesa_hash_table_search(m->t_to_e, st) ||
+          _mesa_hash_table_search(m->e_to_t, se))
+         return false;
+      _mesa_hash_table_insert(m->t_to_e, st, se);
+      _mesa_hash_table_insert(m->e_to_t, se, st);
+      util_dynarray_append(&m->hoist_t, sit);
+      util_dynarray_append(&m->hoist_e, sie);
+   } else {
+      /* Neither side is hoisted to `pre`: keep the mapping strictly arm-local
+       * so cf_match_def() cannot use it when matching operands of an
+       * instruction that will be hoisted to `pre`. */
+      _mesa_hash_table_insert(arm->t_to_e, st, se);
+      _mesa_hash_table_insert(arm->e_to_t, se, st);
    }
    return true;
 }
@@ -1178,10 +1315,8 @@ cf_is_lazy_pure_arm_instr(const nir_instr *instr, nir_block *pre)
 
 /* Match a simple single-block arm of two candidate leading ifs. */
 static bool
-cf_match_simple_block(struct cf_val_map *m, nir_block *bt, nir_block *be,
-                      struct util_dynarray *extra_hoist_t,
-                      struct util_dynarray *extra_hoist_e,
-                      bool *has_mem_op)
+cf_match_simple_block(struct cf_val_map *m, struct cf_arm_map *arm,
+                      nir_block *bt, nir_block *be, bool *has_mem_op)
 {
    nir_instr *t_arr[MAX_CF_HOIST_ARM_INSTRS];
    nir_instr *e_arr[MAX_CF_HOIST_ARM_INSTRS];
@@ -1216,10 +1351,10 @@ cf_match_simple_block(struct cf_val_map *m, nir_block *bt, nir_block *be,
 
       if (it->type == nir_instr_type_intrinsic) {
          nir_intrinsic_instr *at = nir_instr_as_intrinsic(it);
-         const nir_intrinsic_instr *ae = nir_instr_as_intrinsic(ie);
+         nir_intrinsic_instr *ae = nir_instr_as_intrinsic(ie);
          if (at->intrinsic != ae->intrinsic ||
              at->num_components != ae->num_components ||
-             !cf_hoist_intr_ok(at))
+             !cf_hoist_intr_ok(at) || !cf_hoist_intr_ok(ae))
             return false;
          if (at->intrinsic == nir_intrinsic_load_constant_agx ||
              at->intrinsic == nir_intrinsic_load_agx ||
@@ -1231,8 +1366,8 @@ cf_match_simple_block(struct cf_val_map *m, nir_block *bt, nir_block *be,
                return false;
          }
          for (unsigned k = 0; k < info->num_srcs; ++k) {
-            if (!cf_match_arm_src(m, bt, be, at->src[k].ssa, ae->src[k].ssa,
-                                  extra_hoist_t, extra_hoist_e))
+            if (!cf_match_arm_src(m, arm, bt, be, at->src[k].ssa,
+                                  ae->src[k].ssa))
                return false;
          }
       } else if (it->type == nir_instr_type_alu) {
@@ -1248,9 +1383,8 @@ cf_match_simple_block(struct cf_val_map *m, nir_block *bt, nir_block *be,
                if (at->src[k].swizzle[c] != ae->src[k].swizzle[c])
                   return false;
             }
-            if (!cf_match_arm_src(m, bt, be, at->src[k].src.ssa,
-                                  ae->src[k].src.ssa, extra_hoist_t,
-                                  extra_hoist_e))
+            if (!cf_match_arm_src(m, arm, bt, be, at->src[k].src.ssa,
+                                  ae->src[k].src.ssa))
                return false;
          }
       } else {
@@ -1259,8 +1393,13 @@ cf_match_simple_block(struct cf_val_map *m, nir_block *bt, nir_block *be,
 
       nir_def *dt = nir_instr_def(it), *de = nir_instr_def(ie);
       if (dt && de) {
-         _mesa_hash_table_insert(m->t_to_e, dt, de);
-         _mesa_hash_table_insert(m->e_to_t, de, dt);
+         if (_mesa_hash_table_search(m->t_to_e, dt) ||
+             _mesa_hash_table_search(m->e_to_t, de) ||
+             _mesa_hash_table_search(arm->t_to_e, dt) ||
+             _mesa_hash_table_search(arm->e_to_t, de))
+            return false;
+         _mesa_hash_table_insert(arm->t_to_e, dt, de);
+         _mesa_hash_table_insert(arm->e_to_t, de, dt);
       }
    }
 
@@ -1303,39 +1442,71 @@ cf_arm_defs_stay_local(nir_block *b, nir_block *after,
    return true;
 }
 
-static void
-cf_hoist_pair_to_pre(nir_block *pre, nir_instr *it, nir_instr *ie)
+static bool
+cf_def_escapes_inner_if(nir_def *def, nir_if *inner, nir_block *inner_t,
+                        nir_block *inner_e, nir_block *inner_after)
 {
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use)) {
+         if (nir_src_use_if(use) != inner)
+            return true;
+         continue;
+      }
+      nir_instr *ui = nir_src_use_instr(use);
+      if (ui->block == inner_t || ui->block == inner_e)
+         continue;
+      if (ui->block == inner_after && ui->type == nir_instr_type_phi)
+         continue;
+      return true;
+   }
+   return false;
+}
+
+static void
+cf_hoist_pair_to_pre(nir_block *pre, nir_instr *it, nir_instr *ie,
+                     struct set *removed)
+{
+   if (it == ie)
+      return;
+
    const bool t_dom = nir_block_dominates(it->block, pre);
    const bool e_dom = nir_block_dominates(ie->block, pre);
 
    if (e_dom && !t_dom) {
-      if (nir_instr_def(it) != nir_instr_def(ie)) {
+      assert(!_mesa_set_search(removed, it));
+      if (!_mesa_set_search(removed, it) &&
+          nir_instr_def(it) != nir_instr_def(ie)) {
          nir_def_rewrite_uses(nir_instr_def(it), nir_instr_def(ie));
          nir_instr_remove(it);
+         _mesa_set_add(removed, it);
       }
       return;
    }
 
    if (!t_dom) {
-      nir_instr_remove(it);
-      nir_instr_insert_after_block(pre, it);
+      assert(!_mesa_set_search(removed, it));
+      if (!_mesa_set_search(removed, it)) {
+         nir_instr_remove(it);
+         nir_instr_insert_after_block(pre, it);
+      }
    }
 
    if (!e_dom && nir_instr_def(ie) != nir_instr_def(it)) {
-      nir_def_rewrite_uses(nir_instr_def(ie), nir_instr_def(it));
-      nir_instr_remove(ie);
+      assert(!_mesa_set_search(removed, ie));
+      if (!_mesa_set_search(removed, ie)) {
+         nir_def_rewrite_uses(nir_instr_def(ie), nir_instr_def(it));
+         nir_instr_remove(ie);
+         _mesa_set_add(removed, ie);
+      }
    }
 }
 
 /* Hoist an identical leading single-block if diamond out of both arms of a
  * divergent outer if. */
 static bool
-try_hoist_leading_if(nir_if *nif)
+try_hoist_leading_if(nir_if *nif, struct cf_hoist_ctx *ctx,
+                     unsigned path_halves, unsigned *out_added_halves)
 {
-   if (!nir_src_is_divergent(&nif->condition))
-      return false;
-
    nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
    if (nir_block_is_unreachable(pre))
       return false;
@@ -1398,16 +1569,19 @@ try_hoist_leading_if(nir_if *nif)
    util_dynarray_init(&m.hoist_t, mem_ctx);
    util_dynarray_init(&m.hoist_e, mem_ctx);
 
-   struct util_dynarray extra_ht, extra_he;
-   util_dynarray_init(&extra_ht, mem_ctx);
-   util_dynarray_init(&extra_he, mem_ctx);
+   struct cf_arm_map arm_then = {
+      .t_to_e = _mesa_pointer_hash_table_create(mem_ctx),
+      .e_to_t = _mesa_pointer_hash_table_create(mem_ctx),
+   };
+   struct cf_arm_map arm_else = {
+      .t_to_e = _mesa_pointer_hash_table_create(mem_ctx),
+      .e_to_t = _mesa_pointer_hash_table_create(mem_ctx),
+   };
 
    bool has_mem_op = false;
    bool ok = cf_match_def(&m, ift->condition.ssa, ife->condition.ssa);
-   ok = ok && cf_match_simple_block(&m, ift_t, ife_t, &extra_ht, &extra_he,
-                                    &has_mem_op);
-   ok = ok && cf_match_simple_block(&m, ift_e, ife_e, &extra_ht, &extra_he,
-                                    &has_mem_op);
+   ok = ok && cf_match_simple_block(&m, &arm_then, ift_t, ife_t, &has_mem_op);
+   ok = ok && cf_match_simple_block(&m, &arm_else, ift_e, ife_e, &has_mem_op);
    ok = ok && has_mem_op;
 
    struct util_dynarray phi_t_arr, phi_e_arr;
@@ -1440,8 +1614,9 @@ try_hoist_leading_if(nir_if *nif)
             else if (s->pred == ife_e)
                ee = s->src.ssa;
          }
-         if (!tt || !te || !et || !ee || !cf_match_def(&m, tt, et) ||
-             !cf_match_def(&m, te, ee)) {
+         if (!tt || !te || !et || !ee ||
+             !cf_match_arm_src(&m, &arm_then, ift_t, ife_t, tt, et) ||
+             !cf_match_arm_src(&m, &arm_else, ift_e, ife_e, te, ee)) {
             ok = false;
             break;
          }
@@ -1456,27 +1631,61 @@ try_hoist_leading_if(nir_if *nif)
          ok = false;
    }
 
-   if (ok && out_halves > MAX_CF_HOIST_OUT_HALVES)
-      ok = false;
-
-   if (ok && (!cf_arm_defs_stay_local(ift_t, ift_after, &extra_ht) ||
-              !cf_arm_defs_stay_local(ift_e, ift_after, &extra_ht) ||
-              !cf_arm_defs_stay_local(ife_t, ife_after, &extra_he) ||
-              !cf_arm_defs_stay_local(ife_e, ife_after, &extra_he)))
-      ok = false;
+   struct util_dynarray escaping_defs;
+   util_dynarray_init(&escaping_defs, mem_ctx);
+   unsigned lead_halves = 0, new_lead_halves = 0;
 
    if (ok) {
       const unsigned nh = util_dynarray_num_elements(&m.hoist_t, nir_instr *);
       nir_instr **ht = util_dynarray_begin(&m.hoist_t);
       nir_instr **he = util_dynarray_begin(&m.hoist_e);
-      for (unsigned i = 0; i < nh; ++i)
-         cf_hoist_pair_to_pre(pre, ht[i], he[i]);
+      for (unsigned i = 0; i < nh; ++i) {
+         if (nir_block_dominates(ht[i]->block, pre) ||
+             nir_block_dominates(he[i]->block, pre))
+            continue;
+         nir_def *dt = nir_instr_def(ht[i]);
+         nir_def *de = nir_instr_def(he[i]);
+         if (dt &&
+             (cf_def_escapes_inner_if(dt, ift, ift_t, ift_e, ift_after) ||
+              (de &&
+               cf_def_escapes_inner_if(de, ife, ife_t, ife_e, ife_after)))) {
+            const unsigned h = def_halves(dt);
+            if (h) {
+               lead_halves += h;
+               if (!_mesa_set_search(ctx->hoisted_defs, ht[i]) &&
+                   !_mesa_set_search(ctx->hoisted_defs, he[i]))
+                  new_lead_halves += h;
+               util_dynarray_append(&escaping_defs, ht[i]);
+            }
+         }
+      }
+   }
 
-      const unsigned nex = util_dynarray_num_elements(&extra_ht, nir_instr *);
-      nir_instr **eht = util_dynarray_begin(&extra_ht);
-      nir_instr **ehe = util_dynarray_begin(&extra_he);
-      for (unsigned i = 0; i < nex; ++i)
-         cf_hoist_pair_to_pre(pre, eht[i], ehe[i]);
+   const unsigned new_out_halves =
+      (_mesa_set_search(ctx->hoisted_ifs, ift) ||
+       _mesa_set_search(ctx->hoisted_ifs, ife))
+         ? 0
+         : out_halves;
+
+   if (ok && (out_halves > MAX_CF_HOIST_OUT_HALVES ||
+              out_halves + lead_halves > MAX_CF_HOIST_DIAMOND_HALVES ||
+              path_halves + new_out_halves + new_lead_halves >
+                 MAX_CF_HOIST_CUMULATIVE_HALVES))
+      ok = false;
+
+   if (ok && (!cf_arm_defs_stay_local(ift_t, ift_after, &m.hoist_t) ||
+              !cf_arm_defs_stay_local(ift_e, ift_after, &m.hoist_t) ||
+              !cf_arm_defs_stay_local(ife_t, ife_after, &m.hoist_e) ||
+              !cf_arm_defs_stay_local(ife_e, ife_after, &m.hoist_e)))
+      ok = false;
+
+   if (ok) {
+      struct set *removed = _mesa_pointer_set_create(mem_ctx);
+      const unsigned nh = util_dynarray_num_elements(&m.hoist_t, nir_instr *);
+      nir_instr **ht = util_dynarray_begin(&m.hoist_t);
+      nir_instr **he = util_dynarray_begin(&m.hoist_e);
+      for (unsigned i = 0; i < nh; ++i)
+         cf_hoist_pair_to_pre(pre, ht[i], he[i], removed);
 
       nir_cf_list extracted;
       nir_cf_extract(&extracted, nir_before_cf_node(&ift->cf_node),
@@ -1500,6 +1709,11 @@ try_hoist_leading_if(nir_if *nif)
       nir_cf_extract(&dead, nir_before_cf_node(&ife->cf_node),
                      nir_after_cf_node(&ife->cf_node));
       nir_cf_delete(&dead);
+
+      _mesa_set_add(ctx->hoisted_ifs, ift);
+      util_dynarray_foreach(&escaping_defs, nir_instr *, di)
+         _mesa_set_add(ctx->hoisted_defs, *di);
+      *out_added_halves = new_out_halves + new_lead_halves;
    }
 
    ralloc_free(mem_ctx);
@@ -1516,36 +1730,78 @@ require_divergence(nir_function_impl *impl)
 }
 
 static bool
-hoist_leading_ifs_in_cf_list(nir_function_impl *impl, struct exec_list *list)
+hoist_leading_ifs_in_cf_list(nir_function_impl *impl, struct exec_list *list,
+                             struct cf_hoist_ctx *ctx, unsigned base_halves,
+                             unsigned *out_added_halves)
 {
    bool progress = false;
+   unsigned list_added = 0;
+
    foreach_list_typed_safe(nir_cf_node, node, node, list) {
       if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         progress |= hoist_leading_ifs_in_cf_list(impl, &nif->then_list);
-         progress |= hoist_leading_ifs_in_cf_list(impl, &nif->else_list);
-         while (try_hoist_leading_if(nif)) {
-            progress = true;
-            nir_progress(true, impl, nir_metadata_none);
-            nir_metadata_require(impl, nir_metadata_dominance);
-            require_divergence(impl);
+         unsigned then_added = 0, else_added = 0;
+         progress |= hoist_leading_ifs_in_cf_list(
+            impl, &nif->then_list, ctx, base_halves + list_added, &then_added);
+         progress |= hoist_leading_ifs_in_cf_list(
+            impl, &nif->else_list, ctx, base_halves + list_added, &else_added);
+         unsigned nif_added = MAX2(then_added, else_added);
+
+         if (nir_src_is_divergent(&nif->condition)) {
+            bool local_prog = false;
+            unsigned diamond_added = 0;
+            while (try_hoist_leading_if(nif, ctx,
+                                        base_halves + list_added + nif_added,
+                                        &diamond_added)) {
+               nif_added += diamond_added;
+               local_prog = true;
+               progress = true;
+               nir_progress(true, impl, nir_metadata_none);
+               nir_metadata_require(impl, nir_metadata_dominance);
+            }
+            if (local_prog)
+               require_divergence(impl);
          }
+         list_added += nif_added;
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |= hoist_leading_ifs_in_cf_list(impl, &loop->body);
-         progress |= hoist_leading_ifs_in_cf_list(impl, &loop->continue_list);
+         unsigned body_added = 0, cont_added = 0;
+         progress |= hoist_leading_ifs_in_cf_list(
+            impl, &loop->body, ctx, base_halves + list_added, &body_added);
+         progress |= hoist_leading_ifs_in_cf_list(
+            impl, &loop->continue_list, ctx,
+            base_halves + list_added + body_added, &cont_added);
+         list_added += body_added + cont_added;
       }
    }
+
+   *out_added_halves = list_added;
    return progress;
 }
 
 static bool
 hoist_impl(nir_function_impl *impl, bool *cfg_changed)
 {
-   require_divergence(impl);
-   nir_metadata_require(impl, nir_metadata_dominance);
+   if (!has_any_if(&impl->body))
+      return false;
 
-   const bool cf_prog = hoist_leading_ifs_in_cf_list(impl, &impl->body);
+   require_divergence(impl);
+
+   bool cf_prog = false;
+   bool has_if_mem = false, has_mem = false;
+   if (has_leading_if_candidate(&impl->body, &has_if_mem, &has_mem)) {
+      nir_metadata_require(impl, nir_metadata_dominance);
+
+      void *cf_ctx_mem = ralloc_context(NULL);
+      struct cf_hoist_ctx cf_ctx = {
+         .hoisted_ifs = _mesa_pointer_set_create(cf_ctx_mem),
+         .hoisted_defs = _mesa_pointer_set_create(cf_ctx_mem),
+      };
+      unsigned path_halves = 0;
+      cf_prog = hoist_leading_ifs_in_cf_list(impl, &impl->body, &cf_ctx, 0,
+                                             &path_halves);
+      ralloc_free(cf_ctx_mem);
+   }
    *cfg_changed = cf_prog;
 
    bool load = false;

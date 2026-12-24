@@ -55,6 +55,15 @@ run(nir_builder *b)
    return progress;
 }
 
+static bool
+run_no_cse(nir_builder *b)
+{
+   nir_validate_shader(b->shader, "before the pass");
+   const bool progress = agx_nir_opt_hoist_if_loads(b->shader);
+   nir_validate_shader(b->shader, "after the pass");
+   return progress;
+}
+
 static nir_def *
 load(nir_builder *b, nir_def *base, nir_def *index, unsigned comps)
 {
@@ -579,6 +588,183 @@ test_leading_if_safety(const char *name, enum cf_neg_kind kind)
    ralloc_free(b->shader);
 }
 
+/* Trigger 1: two distinct load_consts in ift_t / ift_e matching a single
+ * shared load_const in be_lead must not pair the shared instruction twice or
+ * double-remove it. */
+static void
+test_leading_if_no_double_remove(void)
+{
+   nir_builder builder =
+      begin(MESA_SHADER_COMPUTE, "leading if no double remove");
+   nir_builder *b = &builder;
+   nir_def *flag = nir_ine_imm(b, nir_iand_imm(b, lane, 8), 0);
+   nir_def *arm_res[2];
+
+   nir_push_if(b, nir_ult_imm(b, lane, 4));
+   {
+      nir_push_if(b, flag);
+      nir_def *sit1 = nir_imm_int(b, 42);
+      nir_def *vt = nir_load_constant_agx(b, 1, 32, address, sit1, .base = 0,
+                                          .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(b, NULL);
+      nir_def *sit2 = nir_imm_int(b, 42);
+      nir_def *ve = nir_load_constant_agx(b, 1, 32, address, sit2, .base = 1,
+                                          .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(b, NULL);
+      nir_def *phi = nir_if_phi(b, vt, ve);
+      arm_res[0] = nir_iadd_imm(b, phi, 1);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_def *sie = nir_imm_int(b, 42);
+      nir_push_if(b, flag);
+      nir_def *vt = nir_load_constant_agx(b, 1, 32, address, sie, .base = 0,
+                                          .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(b, NULL);
+      nir_def *ve = nir_load_constant_agx(b, 1, 32, address, sie, .base = 1,
+                                          .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(b, NULL);
+      nir_def *phi = nir_if_phi(b, vt, ve);
+      arm_res[1] = nir_imul_imm(b, phi, 5);
+   }
+   nir_pop_if(b, NULL);
+   store(b, nir_if_phi(b, arm_res[0], arm_res[1]));
+
+   const unsigned loads_before = count_loads(b, -1);
+   CHECK(!run_no_cse(b));
+   CHECK(count_loads(b, -1) == loads_before);
+   ralloc_free(b->shader);
+}
+
+/* Trigger 2: arm-local %a matched against pre-dominating %a_pre must not
+ * poison the pre-available map and allow %b = ineg %a (in ift_t) to hoist to
+ * pre when matching %b_lead = ineg %a_pre (in be_lead). */
+static void
+test_leading_if_no_dom_violation(void)
+{
+   nir_builder builder =
+      begin(MESA_SHADER_COMPUTE, "leading if no dom violation");
+   nir_builder *b = &builder;
+   nir_def *flag = nir_ine_imm(b, nir_iand_imm(b, lane, 8), 0);
+   nir_def *a_pre = nir_imm_int(b, 1);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *arm_res[2];
+
+   nir_push_if(b, nir_ult_imm(b, lane, 4));
+   {
+      nir_push_if(b, flag);
+      nir_def *a = nir_imm_int(b, 1);
+      nir_def *b_local = nir_ineg(b, a);
+      nir_def *x1 = load(b, address, a, 1);
+      nir_def *x2 = load(b, address, b_local, 1);
+      nir_def *sum = nir_iadd(b, x1, x2);
+      nir_pop_if(b, NULL);
+      nir_def *phi = nir_if_phi(b, sum, zero);
+      arm_res[0] = nir_iadd_imm(b, phi, 1);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_def *b_lead = nir_ineg(b, a_pre);
+      nir_push_if(b, flag);
+      nir_def *a_e = nir_imm_int(b, 1);
+      nir_def *b_e = nir_ineg(b, a_e);
+      (void)b_e;
+      nir_def *x1 = load(b, address, a_pre, 1);
+      nir_def *x2 = load(b, address, b_lead, 1);
+      nir_def *sum = nir_iadd(b, x1, x2);
+      nir_pop_if(b, NULL);
+      nir_def *phi = nir_if_phi(b, sum, zero);
+      arm_res[1] = nir_imul_imm(b, phi, 5);
+   }
+   nir_pop_if(b, NULL);
+   store(b, nir_if_phi(b, arm_res[0], arm_res[1]));
+
+   const unsigned loads_before = count_loads(b, -1);
+   CHECK(!run_no_cse(b));
+   CHECK(count_loads(b, -1) == loads_before);
+   ralloc_free(b->shader);
+}
+
+/* Defensive guard: if the then-side atomic is unused but the else-side atomic
+ * has a use, cf_hoist_intr_ok(ae) must reject hoisting. */
+static void
+test_leading_if_asymmetric_atomic_used(void)
+{
+   nir_builder builder =
+      begin(MESA_SHADER_COMPUTE, "leading if asymmetric atomic used");
+   nir_builder *b = &builder;
+   nir_def *flag = nir_ine_imm(b, nir_iand_imm(b, lane, 8), 0);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *arm_res[2];
+
+   nir_push_if(b, nir_ult_imm(b, lane, 4));
+   {
+      nir_push_if(b, flag);
+      nir_global_atomic_agx(b, 32, address, lane, nir_imm_int(b, 1),
+                            .atomic_op = nir_atomic_op_iadd);
+      nir_pop_if(b, NULL);
+      nir_def *phi = nir_if_phi(b, zero, zero);
+      arm_res[0] = nir_iadd_imm(b, phi, 1);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_push_if(b, flag);
+      nir_def *ret = nir_global_atomic_agx(b, 32, address, lane,
+                                           nir_imm_int(b, 1),
+                                           .atomic_op = nir_atomic_op_iadd);
+      nir_pop_if(b, NULL);
+      nir_def *phi = nir_if_phi(b, ret, zero);
+      arm_res[1] = nir_imul_imm(b, phi, 5);
+   }
+   nir_pop_if(b, NULL);
+   store(b, nir_if_phi(b, arm_res[0], arm_res[1]));
+
+   const unsigned atomics_before = count_atomics(b, -1);
+   CHECK(!run_no_cse(b));
+   CHECK(count_atomics(b, -1) == atomics_before);
+   ralloc_free(b->shader);
+}
+
+/* Cumulative live halves across consecutive hoisted leading diamonds at an if
+ * are bounded by MAX_CF_HOIST_CUMULATIVE_HALVES (32 = four vec4 diamonds). */
+static void
+test_leading_if_cumulative_budget(void)
+{
+   nir_builder builder =
+      begin(MESA_SHADER_COMPUTE, "leading if cumulative budget");
+   nir_builder *b = &builder;
+   nir_def *flag = nir_ine_imm(b, nir_iand_imm(b, lane, 8), 0);
+   nir_def *zero = nir_imm_ivec4(b, 0, 0, 0, 0);
+   enum { DIAMONDS = 6 };
+   nir_def *arm_res[2];
+
+   nir_push_if(b, nir_ult_imm(b, lane, 4));
+   for (unsigned arm = 0; arm < 2; ++arm) {
+      if (arm)
+         nir_push_else(b, NULL);
+      nir_def *vals[DIAMONDS];
+      for (unsigned i = 0; i < DIAMONDS; ++i) {
+         nir_push_if(b, flag);
+         nir_def *v = load(b, address, nir_iadd_imm(b, lane, 16 * (i + 1)), 4);
+         nir_pop_if(b, NULL);
+         vals[i] = nir_if_phi(b, v, zero);
+      }
+      nir_def *acc = vals[0];
+      for (unsigned i = 1; i < DIAMONDS; ++i)
+         acc = arm ? nir_ixor(b, acc, vals[i]) : nir_iadd(b, acc, vals[i]);
+      arm_res[arm] = nir_channel(b, acc, 0);
+   }
+   nir_pop_if(b, NULL);
+   store(b, nir_if_phi(b, arm_res[0], arm_res[1]));
+
+   CHECK(count_loads(b, -1) == 2 * DIAMONDS);
+   CHECK(run(b));
+   CHECK(count_loads(b, 1) == 4);
+   CHECK(count_loads(b, 2) == 2 * (DIAMONDS - 4));
+   CHECK(count_loads(b, -1) == 4 + 2 * (DIAMONDS - 4));
+   ralloc_free(b->shader);
+}
+
 int
 main(void)
 {
@@ -615,6 +801,10 @@ main(void)
    test_leading_if_safety("leading if writable load", CF_NEG_WRITABLE_LOAD);
    test_leading_if_safety("leading if barrier", CF_NEG_BARRIER);
    test_leading_if_safety("leading if diff cond", CF_NEG_DIFF_COND);
+   test_leading_if_no_double_remove();
+   test_leading_if_no_dom_violation();
+   test_leading_if_asymmetric_atomic_used();
+   test_leading_if_cumulative_budget();
 
    glsl_type_singleton_decref();
 
