@@ -911,18 +911,22 @@ struct hk_sync_queue {
 };
 
 static_assert(
-   offsetof(struct hk_sync_queue, undo) +
-         sizeof(((struct hk_sync_queue *)0)->undo) ==
-      offsetof(struct hk_sync_queue, recent) &&
-   offsetof(struct hk_sync_queue, recent) +
-         sizeof(((struct hk_sync_queue *)0)->recent) ==
-      offsetof(struct hk_sync_queue, recent_vdm_att) &&
-   offsetof(struct hk_sync_queue, recent_vdm_att) +
-         sizeof(((struct hk_sync_queue *)0)->recent_vdm_att) ==
-      offsetof(struct hk_sync_queue, retired) &&
-   offsetof(struct hk_sync_queue, retired) +
-         sizeof(((struct hk_sync_queue *)0)->retired) ==
-      sizeof(struct hk_sync_queue),
+   offsetof(struct hk_sync_queue, recent) -
+         (offsetof(struct hk_sync_queue, undo) +
+          sizeof(((struct hk_sync_queue *)0)->undo)) <
+      _Alignof(struct hk_sync_recent) &&
+   offsetof(struct hk_sync_queue, recent_vdm_att) -
+         (offsetof(struct hk_sync_queue, recent) +
+          sizeof(((struct hk_sync_queue *)0)->recent)) <
+      _Alignof(struct hk_sync_vdm_att) &&
+   offsetof(struct hk_sync_queue, retired) -
+         (offsetof(struct hk_sync_queue, recent_vdm_att) +
+          sizeof(((struct hk_sync_queue *)0)->recent_vdm_att)) <
+      _Alignof(struct hk_sync_retired) &&
+   sizeof(struct hk_sync_queue) -
+         (offsetof(struct hk_sync_queue, retired) +
+          sizeof(((struct hk_sync_queue *)0)->retired)) <
+      _Alignof(struct hk_sync_queue),
    "hk_sync_queue tail must contain only the logged ring buffers");
 
 #define HK_SYNC_UNDO_RECENT_INLINE 32

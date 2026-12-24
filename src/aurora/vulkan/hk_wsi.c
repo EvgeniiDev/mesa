@@ -65,7 +65,7 @@ hk_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
  * never consult a cgroup snapshot. Imports and virtio keep the ordinary
  * allocator.
  */
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 hk_wsi_allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info,
                        const VkAllocationCallbacks *alloc, VkDeviceMemory *out)
 {

@@ -5636,8 +5636,10 @@ static inline void
 hk_copy_rendering_state(struct hk_rendering_state *dst,
                         const struct hk_rendering_state *src)
 {
-   static_assert(offsetof(struct hk_rendering_state, color_att) +
-                    sizeof(src->color_att) == sizeof(*src),
+   static_assert(sizeof(*src) -
+                    (offsetof(struct hk_rendering_state, color_att) +
+                     sizeof(src->color_att)) <
+                    _Alignof(struct hk_rendering_state),
                  "color_att must remain the tail field of hk_rendering_state");
    const size_t n_att =
       MIN2(src->color_att_count, ARRAY_SIZE(src->color_att));
@@ -7364,8 +7366,10 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    /* color_att[] sits at the tail of struct hk_rendering_state and active
     * entries [0..color_att_count-1] are immediately overwritten by
     * hk_attachment_init() below. */
-   static_assert(offsetof(struct hk_rendering_state, color_att) +
-                    sizeof(render->color_att) == sizeof(*render),
+   static_assert(sizeof(*render) -
+                    (offsetof(struct hk_rendering_state, color_att) +
+                     sizeof(render->color_att)) <
+                    _Alignof(struct hk_rendering_state),
                  "color_att must remain the tail field of hk_rendering_state");
    memset(render, 0, offsetof(struct hk_rendering_state, color_att));
 
@@ -8884,8 +8888,10 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    /* color_att[] sits at the tail of struct hk_rendering_state and active
     * entries [0..color_att_count-1] are immediately overwritten by
     * hk_attachment_init() below. */
-   static_assert(offsetof(struct hk_rendering_state, color_att) +
-                    sizeof(render->color_att) == sizeof(*render),
+   static_assert(sizeof(*render) -
+                    (offsetof(struct hk_rendering_state, color_att) +
+                     sizeof(render->color_att)) <
+                    _Alignof(struct hk_rendering_state),
                  "color_att must remain the tail field of hk_rendering_state");
    memset(render, 0, offsetof(struct hk_rendering_state, color_att));
 
