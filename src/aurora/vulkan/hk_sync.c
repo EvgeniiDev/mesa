@@ -1277,6 +1277,46 @@ hk_sync_dependency_chains_cdm_fetch(const struct hk_cs *cs,
    return false;
 }
 
+static bool
+barrier_chains_gfx_to_cdm(enum hk_sync_gfx_stage chain,
+                          VkPipelineStageFlags2 src_stages,
+                          VkPipelineStageFlags2 dst_stages)
+{
+   return (hk_sync_kinds_dst(dst_stages) & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+          barrier_continues_gfx_chain(chain, src_stages);
+}
+
+bool
+hk_sync_dependency_chains_gfx_to_cdm(const struct hk_cs *cs,
+                                     const VkDependencyInfo *info)
+{
+   if (!cs || cs->pending_gfx_chain == HK_SYNC_GFX_STAGE_NONE)
+      return false;
+
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (barrier_chains_gfx_to_cdm(cs->pending_gfx_chain, b->srcStageMask,
+                                    b->dstStageMask))
+         return true;
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (barrier_chains_gfx_to_cdm(cs->pending_gfx_chain, b->srcStageMask,
+                                    b->dstStageMask))
+         return true;
+   }
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      if (barrier_chains_gfx_to_cdm(cs->pending_gfx_chain, b->srcStageMask,
+                                    b->dstStageMask))
+         return true;
+   }
+
+   return false;
+}
+
 /* Vulkan 1.4, 7.1 "Execution and Memory Dependencies": a destination access
  * scope with a host access adds a memory domain operation that makes the
  * memory available in the device domain available to the host domain. That

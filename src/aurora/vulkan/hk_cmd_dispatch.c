@@ -729,6 +729,8 @@ hk_cmd_invalidate_compute_state(struct hk_cmd_buffer *cmd)
    const bool cdm_barrier_full_needed = cmd->state.cs.cdm_barrier_full_needed;
    const bool cdm_barrier_war_only = cmd->state.cs.cdm_barrier_war_only;
    const bool cdm_stream_has_images = cmd->state.cs.cdm_stream_has_images;
+   const bool cdm_stream_images_weak_only =
+      cmd->state.cs.cdm_stream_images_weak_only;
    const bool cdm_stream_has_as_build = cmd->state.cs.cdm_stream_has_as_build;
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
    memcpy(push, cmd->state.cs.descriptors.push, sizeof(push));
@@ -738,6 +740,7 @@ hk_cmd_invalidate_compute_state(struct hk_cmd_buffer *cmd)
    cmd->state.cs.cdm_barrier_full_needed = cdm_barrier_full_needed;
    cmd->state.cs.cdm_barrier_war_only = cdm_barrier_war_only;
    cmd->state.cs.cdm_stream_has_images = cdm_stream_has_images;
+   cmd->state.cs.cdm_stream_images_weak_only = cdm_stream_images_weak_only;
    cmd->state.cs.cdm_stream_has_as_build = cdm_stream_has_as_build;
    for (unsigned i = 0; i < HK_MAX_SETS; i++) {
       if (cmd->state.cs.descriptors.push[i])
@@ -987,6 +990,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          hk_cdm_forget_fs2cs_passes(cs);
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
+            cs->cmd->state.cs.cdm_stream_images_weak_only = false;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
             cs->cmd->state.cs.cdm_barrier_pending = false;
             cs->cmd->state.cs.cdm_barrier_full_needed = false;
@@ -1021,6 +1025,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
             hk_cdm_forget_fs2cs_passes(cs);
             if (cs == cs->cmd->current_cs.cs) {
                cs->cmd->state.cs.cdm_stream_has_images = false;
+               cs->cmd->state.cs.cdm_stream_images_weak_only = false;
                cs->cmd->state.cs.cdm_stream_has_as_build = false;
                cs->cmd->state.cs.cdm_barrier_pending = false;
                cs->cmd->state.cs.cdm_barrier_full_needed = false;
@@ -1069,6 +1074,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->unflushed_avail = false;
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
+            cs->cmd->state.cs.cdm_stream_images_weak_only = false;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
          }
          return;
@@ -1123,6 +1129,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->memory_flush_end = memory_scope ? cs->current : NULL;
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
+            cs->cmd->state.cs.cdm_stream_images_weak_only = false;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
          }
          if (!upgrade_strong)
@@ -1156,6 +1163,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->memory_flush_end = memory_scope ? cs->current : NULL;
       if (cs == cs->cmd->current_cs.cs) {
          cs->cmd->state.cs.cdm_stream_has_images = false;
+         cs->cmd->state.cs.cdm_stream_images_weak_only = false;
          cs->cmd->state.cs.cdm_stream_has_as_build = false;
       }
       /* A barrier that opens the stream is the post-graphics strong flush.
@@ -1309,6 +1317,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    bool barrier_pending = false;
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
+      cmd->state.cs.cdm_stream_images_weak_only = false;
       cmd->state.cs.cdm_stream_has_as_build = false;
       if (cmd->state.cs.cdm_barrier_pending) {
          cmd->state.cs.cdm_barrier_pending = false;
@@ -1728,8 +1737,10 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size,
                                info->stage == MESA_SHADER_COMPUTE);
    if (uses_images && cs == cs->cmd->current_cs.cs &&
-       cs->current != cs->strong_flush_end)
+       cs->current != cs->strong_flush_end) {
       cs->cmd->state.cs.cdm_stream_has_images = true;
+      cs->cmd->state.cs.cdm_stream_images_weak_only = false;
+   }
 }
 
 static bool
@@ -2692,7 +2703,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
-   bool writes_images = false, as_build = false;
+   bool writes_images = false, strong_images = false, as_build = false;
    for (unsigned k = 0; k < count; ++k) {
       struct agx3_compute_dispatch_sink sink = {
          .data = (uint8_t *)cs->current,
@@ -2718,6 +2729,8 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          site->record = sink.data;
       }
       writes_images |= entries[k].writes_images;
+      if (entries[k].writes_images && !entries[k].weak_image_write)
+         strong_images = true;
       as_build |= entries[k].as_build;
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       if (!elide_barrier)
@@ -2727,13 +2740,18 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
    cs->app_dispatch_end = entries[count - 1].can_overlap ? cs->current : NULL;
    cs->overlap_precomp_end = NULL;
-   /* hk_agx3_prepare_cdm_launch() set these when it queued the launch, but a
+   /* hk_agx3_prepare_cdm_launch_ex() set these when it queued the launch, but a
     * strong flush recorded since then cleared them: the G15 one above, or one
     * that a later launch of the batch needed. Both precede the launch in the
     * stream, so its image writes, or the acceleration structure it builds,
-    * still need a flush. */
-   if (writes_images && cs == cmd->current_cs.cs)
+    * still need tracking. */
+   if (writes_images && cs == cmd->current_cs.cs) {
+      if (!cmd->state.cs.cdm_stream_has_images)
+         cmd->state.cs.cdm_stream_images_weak_only = !strong_images;
+      else if (strong_images)
+         cmd->state.cs.cdm_stream_images_weak_only = false;
       cmd->state.cs.cdm_stream_has_images = true;
+   }
    if (as_build && cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_as_build = true;
 }
@@ -2885,6 +2903,12 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
                                         const struct hk_shader *s,
                                         const struct hk_linked_shader *linked)
 {
+   const bool strong_images =
+      cmd->state.cs.cdm_stream_has_images &&
+      !cmd->state.cs.cdm_stream_images_weak_only;
+   if (cmd->in_meta && cmd->state.xfer_global_store_recording)
+      return strong_images || cmd->state.cs.cdm_stream_has_as_build;
+
    const bool meta_blocks =
       cmd->in_meta && !(cmd->state.as_build_recording && !cmd->sync.xfer_depth);
    if (meta_blocks || !s || s->info.stage != MESA_SHADER_COMPUTE ||
@@ -2950,26 +2974,60 @@ hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
           s->info.writes_images;
 }
 
-static bool
-hk_agx3_shader_is_pure_ssbo_for_xfer(const struct hk_cmd_buffer *cmd,
-                                     const struct hk_shader *s,
-                                     const struct hk_linked_shader *linked)
+__attribute__((hot)) bool
+hk_agx3_shader_writes_weak_images_for_cdm(struct hk_cmd_buffer *cmd,
+                                          const struct hk_shader *s)
 {
    if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-       s->info.reads_texel_buffers || s->b.info.uses_ray_traversal)
+       !s->info.writes_images || s->info.reads_texel_buffers)
       return false;
-   const bool accesses_any_image =
-      s->info.writes_images || s->info.reads_images ||
-      s->b.info.texture_state_count != 0 ||
-      s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
-      s->b.info.uses_txf || (linked && linked->b.uses_txf);
-   return !accesses_any_image;
+
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!agx_chip_cdm_pure_ssbo_weak(dev->dev.chip))
+      return false;
+
+   /* Compressed storage images (Gen10 compressed storage PBE, where metadata
+    * writes fail C4bound under weak 0x60000160, and Gen9 lazy-decompressed
+    * storage-RT images whose sampled views read compressed descriptors) and
+    * linear buffer-aliased shader images require a strong visibility flush. */
+   if (p_atomic_read(&dev->live_compressed_storage_images) > 0 ||
+       p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0)
+      return false;
+
+   /* Without host_alias.dynamic, a compressed storage image or linear shader
+    * image created after recording cannot patch previously recorded weak
+    * barrier sites, so stay fail-closed when late-bound descriptors can
+    * introduce one after recording. */
+   if (!dev->host_alias.dynamic) {
+      if (p_atomic_read(&dev->had_linear_shader_image) ||
+          dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
+          dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
+          dev->vk.enabled_extensions.EXT_descriptor_buffer)
+         return false;
+      return true;
+   }
+
+   cmd->linear_img_deferred_ro_tex = true;
+   return true;
+}
+
+static bool
+hk_agx3_shader_is_coherent_for_xfer(struct hk_cmd_buffer *cmd,
+                                    const struct hk_shader *s,
+                                    const struct hk_linked_shader *linked,
+                                    bool weak_image_write)
+{
+   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+       s->info.reads_texel_buffers || s->b.info.uses_ray_traversal ||
+       (s->info.writes_images && !weak_image_write))
+      return false;
+   return !hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked);
 }
 
 void
-hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                           bool needs_flush, bool writes_images,
-                           bool one_address)
+hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                              bool needs_flush, bool writes_images,
+                              bool weak_image_write, bool one_address)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool flush_robust =
@@ -2994,13 +3052,16 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    /* hk_fs2cs_order_in_stream() takes the flag from a pass it let through. */
    hk_cdm_flush_deferred_att(cmd, cs);
    const bool alias_scope = hk_cmd_alias_scope(cmd);
-   const bool pure_ssbo_xfer_can_skip =
+   const bool strong_images =
+      cmd->state.cs.cdm_stream_has_images &&
+      !cmd->state.cs.cdm_stream_images_weak_only;
+   const bool coherent_xfer_can_skip =
       cs->pending_xfer_requires_global_store && !cs->pending_xfer_chain &&
       !cmd->state.xfer_upload_recording && !cmd->in_meta &&
-      !needs_flush && !writes_images &&
+      !needs_flush && (!writes_images || weak_image_write) &&
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) &&
-      !cmd->state.cs.cdm_stream_has_images;
+      !strong_images;
    const bool xfer_can_skip =
       (one_address || !cs->pending_xfer_one_address) &&
       ((cmd->state.xfer_upload_recording &&
@@ -3008,7 +3069,7 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cmd->state.xfer_global_store_recording)) ||
        (cs->pending_xfer_requires_global_store &&
         cmd->state.xfer_global_store_recording && !writes_images) ||
-       pure_ssbo_xfer_can_skip);
+       coherent_xfer_can_skip);
    const bool flush_xfer =
       cs->pending_xfer_visibility_flush && !xfer_can_skip;
    if (flush_xfer ||
@@ -3038,13 +3099,27 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->has_unflushed_xfer_write = true;
    if (cmd->state.as_build_recording && cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_as_build = true;
-   if (writes_images && cs == cmd->current_cs.cs)
+   if (writes_images && cs == cmd->current_cs.cs) {
+      if (!cmd->state.cs.cdm_stream_has_images)
+         cmd->state.cs.cdm_stream_images_weak_only = weak_image_write;
+      else if (!weak_image_write)
+         cmd->state.cs.cdm_stream_images_weak_only = false;
       cmd->state.cs.cdm_stream_has_images = true;
+   }
    cs->pending_ssbo_barrier_end = NULL;
 
    /* What precedes a memory-scoped flush is visible at every address. */
    if (one_address && cs->current == cs->memory_flush_end)
       cs->one_address_cmds = cs->stats.cmds;
+}
+
+void
+hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                           bool needs_flush, bool writes_images,
+                           bool one_address)
+{
+   hk_agx3_prepare_cdm_launch_ex(cmd, cs, needs_flush, writes_images, false,
+                                 one_address);
 }
 
 void
@@ -3258,7 +3333,13 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                     : grid.count[1] != 1 || prog->b.workgroup.y != 1 ? 2 : 1,
    };
 
-   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, true,
+   const bool strong_images =
+      cmd->state.cs.cdm_stream_has_images &&
+      !cmd->state.cs.cdm_stream_images_weak_only;
+   const bool global_store_xfer =
+      cmd->state.xfer_global_store_recording && !strong_images &&
+      !cmd->state.cs.cdm_stream_has_as_build;
+   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, !global_store_xfer,
                                    !cmd->state.xfer_global_store_recording);
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
@@ -3441,7 +3522,13 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (!hk_cmd_publish_ioto_program(cmd, &reservation, program.length))
       return;
    hk_cmd_buffer_retain_bo(cmd, prog->bo);
-   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, true,
+   const bool strong_images =
+      cmd->state.cs.cdm_stream_has_images &&
+      !cmd->state.cs.cdm_stream_images_weak_only;
+   const bool global_store_xfer =
+      !agx_is_indirect(grid) && cmd->state.xfer_global_store_recording &&
+      !strong_images && !cmd->state.cs.cdm_stream_has_as_build;
+   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, !global_store_xfer,
                                    !cmd->state.xfer_global_store_recording);
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
@@ -3498,6 +3585,7 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->pending_xfer_one_address = false;
       if (cs == cmd->current_cs.cs) {
          cmd->state.cs.cdm_stream_has_images = false;
+         cmd->state.cs.cdm_stream_images_weak_only = false;
          cmd->state.cs.cdm_stream_has_as_build = false;
       }
    } else {
@@ -3975,6 +4063,11 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_cmd_buffer_retain_bo(cmd, s->bo);
 
    if (!cmd->m5_rt_capture) {
+      const bool writes_images =
+         internal || hk_agx3_shader_writes_images_for_cdm(cmd, s);
+      const bool weak_image_write =
+         writes_images && !internal &&
+         hk_agx3_shader_writes_weak_images_for_cdm(cmd, s);
       const bool indirect_needs_flush =
          agx_is_indirect(grid) &&
          (cs->pending_xfer_visibility_flush ||
@@ -3982,14 +4075,12 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            !agx_chip_cdm_indirect_arg_weak(dev->dev.chip)));
       const bool xfer_needs_flush =
          cs->pending_xfer_visibility_flush &&
-         !hk_agx3_shader_is_pure_ssbo_for_xfer(cmd, s, linked);
+         !hk_agx3_shader_is_coherent_for_xfer(cmd, s, linked, weak_image_write);
       const bool needs_flush =
          indirect_needs_flush || xfer_needs_flush || internal ||
          hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked);
-      const bool writes_images =
-         internal || hk_agx3_shader_writes_images_for_cdm(cmd, s);
-      hk_agx3_prepare_cdm_launch(cmd, cs, needs_flush, writes_images,
-                                 one_address);
+      hk_agx3_prepare_cdm_launch_ex(cmd, cs, needs_flush, writes_images,
+                                    weak_image_write, one_address);
    }
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
@@ -4667,8 +4758,10 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       };
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
       cs->stats.cmds++;
-      if (cs == cmd->current_cs.cs)
+      if (cs == cmd->current_cs.cs) {
          cmd->state.cs.cdm_stream_has_images = true;
+         cmd->state.cs.cdm_stream_images_weak_only = false;
+      }
       return true;
    }
 
@@ -4746,8 +4839,10 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_m5_compute_resources(cs, desc.scratch_size, 0,
                            desc.threadgroup_memory_size_B, wg_sz * wg_sz);
    cs->stats.cmds++;
-   if (cs == cmd->current_cs.cs)
+   if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = true;
+      cmd->state.cs.cdm_stream_images_weak_only = false;
+   }
    return true;
 }
 
@@ -4889,8 +4984,10 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_gen1_compute_resources(dev, cs, s, linked,
                              (struct agx_workgroup){wg_sz, wg_sz, 1u}, false);
    cs->stats.cmds++;
-   if (cs == cmd->current_cs.cs)
+   if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = true;
+      cmd->state.cs.cdm_stream_images_weak_only = false;
+   }
    return true;
 }
 
@@ -4952,8 +5049,10 @@ hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const struct agx_workgroup wg = agx_workgroup(wg_sz, wg_sz, 1u);
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, wg, true);
 
-   if (cs == cmd->current_cs.cs && cs->current != cs->strong_flush_end)
+   if (cs == cmd->current_cs.cs && cs->current != cs->strong_flush_end) {
       cmd->state.cs.cdm_stream_has_images = true;
+      cmd->state.cs.cdm_stream_images_weak_only = false;
+   }
    cs->app_dispatch_end = cs->current;
    return true;
 }
@@ -4988,6 +5087,7 @@ hk_fs2cs_dispatch_precomp_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cmd->state.cs.cdm_barrier_full_needed = true;
       cmd->state.cs.cdm_barrier_war_only = false;
       cmd->state.cs.cdm_stream_has_images = true;
+      cmd->state.cs.cdm_stream_images_weak_only = false;
    }
    hk_dispatch_with_usc_launch(dev, cs, prog->b.launch,
                                agx_usc_addr(&dev->dev, t.gpu),
@@ -5538,6 +5638,9 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    const bool writes_images =
       internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s);
+   const bool weak_image_write =
+      writes_images && !internal_graphics &&
+      hk_agx3_shader_writes_weak_images_for_cdm(cmd, s);
    if (!cmd->m5_rt_capture) {
       if (inline_indirect_groups) {
          hk_g17p_ensure_indirect_groups_flush(
@@ -5554,12 +5657,12 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                             grid.mode));
       const bool xfer_needs_flush =
          cs->pending_xfer_visibility_flush &&
-         !hk_agx3_shader_is_pure_ssbo_for_xfer(cmd, s, linked);
-      hk_agx3_prepare_cdm_launch(
+         !hk_agx3_shader_is_coherent_for_xfer(cmd, s, linked, weak_image_write);
+      hk_agx3_prepare_cdm_launch_ex(
          cmd, cs,
          indirect_needs_flush || xfer_needs_flush || internal_graphics ||
             hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked),
-         writes_images, one_address);
+         writes_images, weak_image_write, one_address);
    }
 
    if (batch_indirect) {
@@ -5585,6 +5688,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       struct hk_g17p_pending_indirect *entry =
          hk_g17p_queue_indirect(cs, &program.launch, geometry_va, can_overlap);
       entry->writes_images = writes_images;
+      entry->weak_image_write = weak_image_write;
       if (unlikely(late_lazy)) {
          const struct hk_lazy_twin_site site = hk_g17p_indirect_lazy_twin_site(
             cmd, cs, NULL, root_ptr, texture_pointers, local_size, rq_range);
@@ -11159,6 +11263,7 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
       cmd->state.cs.cdm_barrier_full_needed = true;
       cmd->state.cs.cdm_barrier_war_only = false;
       cmd->state.cs.cdm_stream_has_images = true;
+      cmd->state.cs.cdm_stream_images_weak_only = false;
    }
    dispatch(cmd, grid);
 
@@ -11174,12 +11279,15 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
    const bool cdm_barrier_full_needed = cmd->state.cs.cdm_barrier_full_needed;
    const bool cdm_barrier_war_only = cmd->state.cs.cdm_barrier_war_only;
    const bool cdm_stream_has_images = cmd->state.cs.cdm_stream_has_images;
+   const bool cdm_stream_images_weak_only =
+      cmd->state.cs.cdm_stream_images_weak_only;
    const bool cdm_stream_has_as_build = cmd->state.cs.cdm_stream_has_as_build;
    cmd->state.cs = saved;
    cmd->state.cs.cdm_barrier_pending = cdm_barrier_pending;
    cmd->state.cs.cdm_barrier_full_needed = cdm_barrier_full_needed;
    cmd->state.cs.cdm_barrier_war_only = cdm_barrier_war_only;
    cmd->state.cs.cdm_stream_has_images = cdm_stream_has_images;
+   cmd->state.cs.cdm_stream_images_weak_only = cdm_stream_images_weak_only;
    cmd->state.cs.cdm_stream_has_as_build = cdm_stream_has_as_build;
    cmd->g17p_cs_fast.valid = false;
    hk_root_mark_dirty(&cmd->state.cs.descriptors);

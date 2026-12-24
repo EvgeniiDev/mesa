@@ -5673,21 +5673,25 @@ record_compute_barrier(struct patch_fixture *f)
 }
 
 /* On legacy G15, launch A waits in a batch while launch B, which joins it,
- * records a strong flush that precedes A in the stream: if A writes an image,
- * the barrier before C still records a strong flush.
+ * records a strong flush that precedes A in the stream: if A writes a
+ * compressed storage image (strong image write), the barrier before C still
+ * records a strong flush; an uncompressed storage image write stays weak.
  * On HAL200 (inline Mode-1), A runs before B's flush, so B's strong flush
  * already covers A's image write and the barrier after read-only B stays weak.
  * On TI-spill G15 (inline Mode-1 + indirect geometry flush), A upgrades the
  * preceding barrier to 0x600215fe, overlaps read-only B, and the barrier
- * before C flushes iff A wrote an image. */
+ * before C flushes iff A made a strong image write. */
 static bool
 test_batched_indirect_image_write(enum agx_chip chip, uint64_t features,
-                                  bool writes_image)
+                                  bool writes_image, bool compressed_storage)
 {
    struct patch_fixture *f = batch_fixture_create(chip, features);
    const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    const bool g15_geom_flush =
       native_groups && agx_chip_indirect_geometry_flush(chip);
+   const bool strong_image = writes_image && compressed_storage;
+   if (compressed_storage)
+      p_atomic_set(&f->dev.live_compressed_storage_images, 1);
    static const VkDescriptorType image_types[] = {
       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -5768,7 +5772,7 @@ test_batched_indirect_image_write(enum agx_chip chip, uint64_t features,
       check_kinds(&r, "DBGGBDB");
       CHECK(memcmp(r.at[1], wide, sizeof(wide)) == 0);
       const bool flushed = memcmp(r.at[4], strong, sizeof(strong)) == 0;
-      ok = flushed == writes_image;
+      ok = flushed == strong_image;
    } else if (native_groups) {
       check_kinds(&r, "DBGBGBDB");
       CHECK(memcmp(r.at[1], strong, sizeof(strong)) != 0);
@@ -5782,14 +5786,17 @@ test_batched_indirect_image_write(enum agx_chip chip, uint64_t features,
       CHECK(memcmp(r.at[1], strong, sizeof(strong)) != 0);
       CHECK(memcmp(r.at[3], strong, sizeof(strong)) == 0);
       const bool flushed = memcmp(r.at[8], strong, sizeof(strong)) == 0;
-      ok = flushed == writes_image;
+      ok = flushed == strong_image;
    }
    if (!ok) {
       fprintf(stderr,
               "FAIL: chip %u (features=%#llx): unexpected barrier state for "
               "indirect launch writing %s (records=%s)\n",
               chip, (unsigned long long)features,
-              writes_image ? "an image" : "buffers", r.kinds);
+              strong_image ? "a compressed image"
+              : writes_image ? "an uncompressed image"
+                             : "buffers",
+              r.kinds);
    }
 
    hk_api_shader_destroy(&f->dev.vk, &image_read->vk, &f->dev.vk.alloc);
@@ -5948,9 +5955,11 @@ test_batched_indirect(void)
    bool image_writes_ok = true;
    for (unsigned c = 0; c < ARRAY_SIZE(targets); ++c) {
       image_writes_ok &= test_batched_indirect_image_write(
-         targets[c].chip, targets[c].features, false);
+         targets[c].chip, targets[c].features, false, false);
       image_writes_ok &= test_batched_indirect_image_write(
-         targets[c].chip, targets[c].features, true);
+         targets[c].chip, targets[c].features, true, false);
+      image_writes_ok &= test_batched_indirect_image_write(
+         targets[c].chip, targets[c].features, true, true);
    }
    CHECK(image_writes_ok);
 }

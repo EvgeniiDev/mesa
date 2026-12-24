@@ -17884,7 +17884,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       if (p_atomic_read(&dev->alias_live))
          hk_submit_patch_alias_sites(dev, submit->command_buffers,
                                      submit->command_buffer_count);
-      else if (unlikely(p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0))
+      else if (unlikely(p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0 ||
+                        p_atomic_read(&dev->live_compressed_storage_images) > 0))
          hk_submit_patch_linear_image_sites(dev, submit->command_buffers,
                                             submit->command_buffer_count);
    }

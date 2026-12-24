@@ -253,6 +253,13 @@ struct hk_device {
    uint32_t live_linear_image_buffer_aliases;
    simple_mtx_t linear_alias_lock;
 
+   /* Atomic count of live compressed images created with STORAGE_BIT. On Gen10
+    * (hk_chip_supports_compressed_storage_pbe()), compressed storage PBE
+    * metadata requires a strong CDM visibility flush (0x60001560), so weak
+    * intra-stream image ordering stays disabled while any compressed storage
+    * image exists. */
+   uint32_t live_compressed_storage_images;
+
    /* Multi-queue packed-atomic submission coordination: serializes kernel
     * submissions that carry packed global atomics against other non-emulated
     * queues via GPU timeline waits so single-active-queue bursts can merge CDM

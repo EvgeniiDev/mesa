@@ -146,6 +146,8 @@ struct hk_image {
    /* True if this image is a linear shader image (VK_IMAGE_TILING_LINEAR or
     * linear DRM modifier with SAMPLED or STORAGE usage). */
    bool is_linear_shader_image;
+   /* True if this image holds +1 on dev->live_compressed_storage_images. */
+   bool is_compressed_storage_image;
    /* True if this linear shader image conservatively holds +1 on
     * dev->live_linear_image_buffer_aliases (sparse, external, or untracked
     * memory). */

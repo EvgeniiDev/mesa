@@ -1642,6 +1642,12 @@ bool hk_sync_dependency_has_host_access(const VkDependencyInfo *info);
 bool hk_sync_dependency_chains_cdm_fetch(const struct hk_cs *cs,
                                          const VkDependencyInfo *info);
 
+/* Whether any barrier (memory, buffer, or image) of the dependency continues
+ * cs->pending_gfx_chain back to compute or transfer work in the open CDM
+ * stream. Ask before hk_sync_note_gfx_chain() for the same dependency. */
+bool hk_sync_dependency_chains_gfx_to_cdm(const struct hk_cs *cs,
+                                          const VkDependencyInfo *info);
+
 /* Record the graphics stages that the dependency makes wait for writes which
  * cs, an open compute stream or NULL, has yet to flush. */
 void hk_sync_note_gfx_chain(struct hk_cs *cs, const VkDependencyInfo *info);

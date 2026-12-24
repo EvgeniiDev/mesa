@@ -2096,6 +2096,10 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
 {
    if (image->is_linear_shader_image)
       hk_device_memory_note_linear_image_destroy(dev, image);
+   if (image->is_compressed_storage_image) {
+      p_atomic_dec(&dev->live_compressed_storage_images);
+      image->is_compressed_storage_image = false;
+   }
 
    if (image->g17p_storage_decomp ||
        p_atomic_read(&image->g17p_storage_mem_bind_count) != 0)
@@ -2189,6 +2193,19 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
 
    if (image->g17p_storage_decomp)
       p_atomic_inc(&dev->g17p_storage_decomp.stats.admitted);
+
+   if ((image->vk.usage | image->vk.stencil_usage) &
+       VK_IMAGE_USAGE_STORAGE_BIT) {
+      for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+         if (image->planes[plane].layout.compressed) {
+            image->is_compressed_storage_image = true;
+            if (p_atomic_inc_return(&dev->live_compressed_storage_images) == 1 &&
+                dev->host_alias.dynamic)
+               hk_device_patch_linear_image_sites(dev);
+            break;
+         }
+      }
+   }
 
    if (((image->vk.usage | image->vk.stencil_usage) &
         (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&

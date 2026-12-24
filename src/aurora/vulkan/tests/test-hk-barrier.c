@@ -1936,6 +1936,284 @@ test_render_stores(void)
    }
 }
 
+static void
+test_cdm_overflush_predicates(void)
+{
+   const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 fs = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   const VkPipelineStageFlags2 vs = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+   const VkPipelineStageFlags2 color =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkPipelineStageFlags2 copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkAccessFlags2 sw = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   const VkAccessFlags2 sr = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+
+   /* 1. HK_CDM_SSBO_BARRIER_ALLOW_LAYOUT_TRANSITIONS. */
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = sw,
+      .dstStageMask = cs,
+      .dstAccessMask = sr,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   };
+   check("cdm layout: rejected without ALLOW_LAYOUT_TRANSITIONS",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep, 0), 0);
+   check("cdm layout: GENERAL -> SHADER_READ_ONLY admitted",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, HK_CDM_SSBO_BARRIER_ALLOW_LAYOUT_TRANSITIONS),
+         1);
+
+   ib.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+   ib.dstAccessMask = sw;
+   check("cdm layout: SHADER_READ_ONLY -> GENERAL admitted",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, HK_CDM_SSBO_BARRIER_ALLOW_LAYOUT_TRANSITIONS),
+         1);
+
+   ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   check("cdm layout: UNDEFINED oldLayout rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, HK_CDM_SSBO_BARRIER_ALLOW_LAYOUT_TRANSITIONS),
+         0);
+   ib.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+   check("cdm layout: PREINITIALIZED oldLayout rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, HK_CDM_SSBO_BARRIER_ALLOW_LAYOUT_TRANSITIONS),
+         0);
+   ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+   ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+   check("cdm layout: TRANSFER_SRC_OPTIMAL newLayout rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, HK_CDM_SSBO_BARRIER_ALLOW_LAYOUT_TRANSITIONS),
+         0);
+   ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+   check("cdm layout: PRESENT_SRC_KHR newLayout rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, HK_CDM_SSBO_BARRIER_ALLOW_LAYOUT_TRANSITIONS),
+         0);
+
+   /* Visibility-only split chain (srcAccess == 0 && dstAccess != 0) rejected. */
+   ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+   ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   ib.srcAccessMask = 0;
+   ib.dstAccessMask = sr;
+   check("cdm layout: visibility-only split chain rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, HK_CDM_SSBO_BARRIER_ALLOW_LAYOUT_TRANSITIONS),
+         0);
+
+   /* Closed-GFX COLOR_ATTACHMENT_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL batched
+    * alongside a compute image barrier. */
+   VkImageMemoryBarrier2 batch_ib[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = color,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = cs,
+         .dstAccessMask = sr,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = cs,
+         .srcAccessMask = sw,
+         .dstStageMask = cs,
+         .dstAccessMask = sr,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      },
+   };
+   VkDependencyInfo batch_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 2,
+      .pImageMemoryBarriers = batch_ib,
+   };
+   check("cdm layout: batched closed-GFX COLOR_ATTACHMENT_WRITE admitted",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &batch_dep, HK_CDM_SSBO_BARRIER_ALLOW_LAYOUT_TRANSITIONS |
+                           HK_CDM_SSBO_BARRIER_ALLOW_CLOSED_GFX_SRC_WRITES),
+         1);
+   check("cdm layout: closed-GFX COLOR_ATTACHMENT_WRITE rejected without flag",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &batch_dep, HK_CDM_SSBO_BARRIER_ALLOW_LAYOUT_TRANSITIONS),
+         0);
+
+   /* 2. HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ & closed-GFX src writes. */
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = sw,
+      .dstStageMask = cs,
+      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+   };
+   VkDependencyInfo mb_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   check("cdm ssbo: MEMORY_READ rejected without flag",
+         hk_dependency_is_compute_stream_ssbo_ex(&mb_dep, 0), 0);
+   check("cdm ssbo: MEMORY_READ admitted with ALLOW_MEMORY_READ",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &mb_dep, HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ),
+         1);
+   mb.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+   check("cdm ssbo: DESCRIPTOR_BUFFER_READ always rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &mb_dep, HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ),
+         0);
+   mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+   check("cdm ssbo: HOST_READ always rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &mb_dep, HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ),
+         0);
+
+   /* Fragment-only SHADER_WRITE without compute source is still rejected even
+    * with ALLOW_CLOSED_GFX_SRC_WRITES. */
+   mb.srcStageMask = fs;
+   mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+   mb.dstStageMask = cs;
+   mb.dstAccessMask = sr;
+   check("cdm ssbo: fragment-only SHADER_WRITE rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &mb_dep, HK_CDM_SSBO_BARRIER_ALLOW_CLOSED_GFX_SRC_WRITES),
+         0);
+
+   /* 3. hk_dependency_is_coherent_xfer_barrier_ex(). */
+   mb = (VkMemoryBarrier2){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = all,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = all,
+      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+   };
+   check("coherent xfer: ALL_COMMANDS MEMORY_READ rejected with flags=0",
+         hk_dependency_is_coherent_xfer_barrier_ex(&mb_dep, 0), 0);
+   check("coherent xfer: ALL_COMMANDS MEMORY_READ admitted with ALLOW_MEMORY_READ",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &mb_dep, HK_CDM_XFER_BARRIER_ALLOW_MEMORY_READ),
+         1);
+   mb.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+   check("coherent xfer: DESCRIPTOR_BUFFER_READ rejected",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &mb_dep, HK_CDM_XFER_BARRIER_ALLOW_MEMORY_READ),
+         0);
+   mb.srcStageMask = color;
+   mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   mb.dstStageMask = cs;
+   mb.dstAccessMask = sr;
+   check("coherent xfer: closed-GFX attachment write admitted with flag",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &mb_dep, HK_CDM_XFER_BARRIER_ALLOW_CLOSED_GFX_SRC_WRITES),
+         1);
+   check("coherent xfer: closed-GFX attachment write rejected without flag",
+         hk_dependency_is_coherent_xfer_barrier_ex(&mb_dep, 0), 0);
+
+   /* 4. hk_dependency_has_xfer_src_write(). */
+   mb = (VkMemoryBarrier2){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = copy,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = cs,
+      .dstAccessMask = sr,
+   };
+   check("xfer src write: COPY/TRANSFER_WRITE true",
+         hk_dependency_has_xfer_src_write(&mb_dep), 1);
+   mb.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+   check("xfer src write: COPY/TRANSFER_READ false",
+         hk_dependency_has_xfer_src_write(&mb_dep), 0);
+   mb.srcStageMask = cs;
+   mb.srcAccessMask = sw;
+   check("xfer src write: COMPUTE/SHADER_STORAGE_WRITE false",
+         hk_dependency_has_xfer_src_write(&mb_dep), 0);
+   mb.srcStageMask = all;
+   mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+   check("xfer src write: ALL_COMMANDS/MEMORY_WRITE true",
+         hk_dependency_has_xfer_src_write(&mb_dep), 1);
+
+   ib.srcStageMask = cs;
+   ib.srcAccessMask = sw;
+   ib.dstStageMask = copy;
+   ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   check("xfer src write: image UNDEFINED -> TRANSFER_DST false (compute src)",
+         hk_dependency_has_xfer_src_write(&dep), 0);
+   ib.srcStageMask = copy;
+   ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   check("xfer src write: image COPY/TRANSFER_WRITE true",
+         hk_dependency_has_xfer_src_write(&dep), 1);
+
+   /* 5. hk_dependency_is_deferrable_compute_to_gfx(). */
+   mb = (VkMemoryBarrier2){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = sw,
+      .dstStageMask = fs | vs | color,
+      .dstAccessMask = sr | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
+   };
+   check("compute->gfx: COMPUTE -> FS|VS|COLOR admitted",
+         hk_dependency_is_deferrable_compute_to_gfx(&mb_dep), 1);
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+   check("compute->gfx: DRAW_INDIRECT rejected",
+         hk_dependency_is_deferrable_compute_to_gfx(&mb_dep), 0);
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   mb.dstAccessMask = sr;
+   check("compute->gfx: ALL_GRAPHICS rejected (includes DRAW_INDIRECT)",
+         hk_dependency_is_deferrable_compute_to_gfx(&mb_dep), 0);
+   mb.dstStageMask = fs | cs;
+   check("compute->gfx: COMPUTE in dst rejected",
+         hk_dependency_is_deferrable_compute_to_gfx(&mb_dep), 0);
+   mb.dstStageMask = fs | copy;
+   check("compute->gfx: COPY in dst rejected",
+         hk_dependency_is_deferrable_compute_to_gfx(&mb_dep), 0);
+   mb.dstStageMask = all;
+   check("compute->gfx: ALL_COMMANDS in dst rejected",
+         hk_dependency_is_deferrable_compute_to_gfx(&mb_dep), 0);
+   mb.srcStageMask = fs;
+   mb.dstStageMask = fs;
+   check("compute->gfx: graphics-only src (no COMPUTE) rejected",
+         hk_dependency_is_deferrable_compute_to_gfx(&mb_dep), 0);
+
+   ib = (VkImageMemoryBarrier2){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = sw,
+      .dstStageMask = fs,
+      .dstAccessMask = sr,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   check("compute->gfx: image GENERAL -> SHADER_READ_ONLY admitted",
+         hk_dependency_is_deferrable_compute_to_gfx(&dep), 1);
+   ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   check("compute->gfx: image UNDEFINED oldLayout rejected",
+         hk_dependency_is_deferrable_compute_to_gfx(&dep), 0);
+   ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+   ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+   check("compute->gfx: image PRESENT_SRC_KHR newLayout rejected",
+         hk_dependency_is_deferrable_compute_to_gfx(&dep), 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1975,6 +2253,7 @@ main(int argc, char **argv)
    test_deferrable_xfer_visibility();
    test_xfer_only();
    test_render_stores();
+   test_cdm_overflush_predicates();
    check_reason_name_oob();
    check_external_access();
    check_external_queue_family();

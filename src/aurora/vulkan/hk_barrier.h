@@ -182,6 +182,19 @@ enum hk_cdm_ssbo_barrier_flags {
     * (agx_chip_cdm_indirect_arg_weak()). Never admits DRAW_INDIRECT as a
     * producer stage. */
    HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST = 1u << 2,
+   /* Admit standard non-discarding, non-present, non-TRANSFER_SRC image layout
+    * transitions (e.g. GENERAL <-> SHADER_READ_ONLY_OPTIMAL) when no strong
+    * image write is open in the CDM stream, while rejecting visibility-only
+    * half barriers (srcAccess == 0 && dstAccess != 0). */
+   HK_CDM_SSBO_BARRIER_ALLOW_LAYOUT_TRANSITIONS = 1u << 3,
+   /* Admit VK_ACCESS_2_MEMORY_READ_BIT when VK_EXT_descriptor_buffer is not
+    * enabled on the device (still rejecting DESCRIPTOR_BUFFER_READ_BIT_EXT,
+    * HOST, and COMMAND_PREPROCESS). */
+   HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ = 1u << 4,
+   /* Admit COLOR_ATTACHMENT_WRITE_BIT / DEPTH_STENCIL_ATTACHMENT_WRITE_BIT on
+    * VkImageMemoryBarrier2 entries when no graphics render pass or FS2CS pass
+    * is open in the stream (!gfx_open && !fs2cs_stream). */
+   HK_CDM_SSBO_BARRIER_ALLOW_CLOSED_GFX_SRC_WRITES = 1u << 5,
 };
 
 bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
@@ -194,13 +207,36 @@ bool hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep);
  * independent CopyBufferToImage uploads in the same AGX3 CDM stream. */
 bool hk_dependency_is_deferrable_xfer_visibility(const VkDependencyInfo *dep);
 
+enum hk_cdm_xfer_barrier_flags {
+   /* Admit VK_ACCESS_2_MEMORY_READ_BIT on non-transfer consumer stages when no
+    * VA alias is active and VK_EXT_descriptor_buffer is not enabled. */
+   HK_CDM_XFER_BARRIER_ALLOW_MEMORY_READ = 1u << 0,
+   /* Admit closed-graphics attachment writes (COLOR/DEPTH_STENCIL_ATTACHMENT
+    * writes and layouts) in the first scope when !gfx_open && !fs2cs_stream. */
+   HK_CDM_XFER_BARRIER_ALLOW_CLOSED_GFX_SRC_WRITES = 1u << 1,
+};
+
 /* Whether a sync2 dependency contains only non-host, non-descriptor-buffer GPU
  * barriers without image decompress/TRANSFER_SRC transitions, so an open
  * global-store-only transfer CDM stream on agx_chip_cdm_pure_ssbo_weak() chips
  * can keep the weak 0x60000160 ordering barrier across consecutive coherent
  * global-store transfers while deferring the strong cache flush until a
  * non-global-store consumer or stream close. */
+bool hk_dependency_is_coherent_xfer_barrier_ex(const VkDependencyInfo *dep,
+                                               uint32_t flags);
 bool hk_dependency_is_coherent_xfer_barrier(const VkDependencyInfo *dep);
+
+/* Whether a sync2 dependency actually publishes a transfer write in its first
+ * scope (transfer or ALL_COMMANDS stage paired with TRANSFER_WRITE or
+ * MEMORY_WRITE, or an UNDEFINED -> TRANSFER_DST_OPTIMAL image transition). */
+bool hk_dependency_has_xfer_src_write(const VkDependencyInfo *dep);
+
+/* Whether a sync2 dependency publishes compute writes solely to graphics-only
+ * VDM stages (excluding DRAW_INDIRECT, CONDITIONAL_RENDERING, ALL_GRAPHICS,
+ * COMPUTE, TRANSFER, ALL_COMMANDS, HOST, and COMMAND_PREPROCESS), so a strong
+ * visibility flush in an open CDM stream can be deferred to stream close while
+ * keeping independent subsequent compute launches overlapping. */
+bool hk_dependency_is_deferrable_compute_to_gfx(const VkDependencyInfo *dep);
 
 /* Whether a dependency orders only transfers among themselves: every stage it
  * names is a transfer stage, and it transfers no ownership. Queued transfers

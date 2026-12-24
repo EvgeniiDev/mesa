@@ -2817,6 +2817,13 @@ struct hk_compute_state {
     * samplers (including bindless), so Vulkan 1.0 SHADER_READ/WRITE barriers
     * keep the default word. */
    bool cdm_stream_has_images;
+   /* Fail-closed refinement of cdm_stream_has_images on agx_chip_cdm_pure_ssbo_weak()
+    * chips: true only when EVERY unflushed image write in the open CDM stream
+    * came from an uncompressed compute storage-image store that is coherent
+    * with same-VA texture/buffer reads under weak 0x60000160 ordering (never
+    * compressed storage PBE on Gen10, meta/FS2CS/secondary-CB writes, texel
+    * buffer writes, or aliased linear images). */
+   bool cdm_stream_images_weak_only;
    /* True if any acceleration-structure build/update dispatch ran in the open
     * CDM stream since the last strong visibility flush, so a subsequent
     * ray-traversal dispatch must materialize the deferred visibility flush for
@@ -4298,6 +4305,9 @@ struct hk_g17p_pending_indirect {
    /* The shader writes images. No flush recorded before the batch is emitted
     * covers those writes. */
    bool writes_images;
+   /* True when writes_images is weak-coherent (uncompressed compute storage
+    * store on agx_chip_cdm_pure_ssbo_weak()). */
+   bool weak_image_write;
    /* Likewise for a launch of an acceleration-structure build. The build may
     * be over when the batch is emitted, so the launch has to remember it. */
    bool as_build;
@@ -6514,6 +6524,8 @@ bool hk_agx3_shader_needs_ssbo_flush_for_cdm(
    const struct hk_linked_shader *linked);
 bool hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                           const struct hk_shader *s);
+bool hk_agx3_shader_writes_weak_images_for_cdm(struct hk_cmd_buffer *cmd,
+                                               const struct hk_shader *s);
 void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs, bool needs_flush,
                                      bool writes_images);
@@ -6521,6 +6533,9 @@ void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
 /* As hk_agx3_prepare_cdm_dispatch_ex(), for a launch that may be a transfer
  * hk_cmd_xfer_one_address() describes. Such a launch ends with
  * hk_cdm_count_launch(). */
+void hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                   bool needs_flush, bool writes_images,
+                                   bool weak_image_write, bool one_address);
 void hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 bool needs_flush, bool writes_images,
                                 bool one_address);
@@ -10518,6 +10533,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    }
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
+      cmd->state.cs.cdm_stream_images_weak_only = false;
       cmd->state.cs.cdm_stream_has_as_build = false;
    }
 }
@@ -10607,8 +10623,10 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_reserve_scratch(cmd, cs, s);
    hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size);
    if (uses_images && cs == cmd->current_cs.cs &&
-       cs->current != cs->strong_flush_end)
+       cs->current != cs->strong_flush_end) {
       cmd->state.cs.cdm_stream_has_images = true;
+      cmd->state.cs.cdm_stream_images_weak_only = false;
+   }
 }
 
 void hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
