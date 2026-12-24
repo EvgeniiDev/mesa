@@ -33067,17 +33067,33 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       const unsigned max_dense_regs =
          agx3b_main ? AGX3B_NUM_REGS : AGX3C_NUM_REGS;
       const unsigned tier_limit = MIN2(cur_occ.max_registers, max_dense_regs);
-      if (tier_limit > 4u) {
-         const unsigned dense_cap = tier_limit - 4u;
+      static const unsigned dense_margins[] = {4u, 8u, 16u, 24u, 32u};
+      const unsigned orig_hoist_window = hoist_window;
+      const unsigned orig_hoist_ra_cap = selected_hoist_ra_cap;
+      const unsigned nr_dense_trials = orig_hoist_window == 0 ? 2u : 1u;
+      bool dense_fit[2] = {false, false};
+      for (unsigned mi = 0; mi < ARRAY_SIZE(dense_margins); ++mi) {
+         if (tier_limit <= dense_margins[mi] + 16u)
+            break;
+         const unsigned dense_cap = tier_limit - dense_margins[mi];
+         const unsigned trial0_hcap =
+            mi == 0
+               ? orig_hoist_ra_cap
+               : (orig_hoist_window
+                     ? (orig_hoist_ra_cap ? MIN2(orig_hoist_ra_cap, dense_cap)
+                                          : dense_cap)
+                     : orig_hoist_ra_cap);
          const struct {
             unsigned hw;
             unsigned hcap;
          } dense_trials[] = {
-            {hoist_window, selected_hoist_ra_cap},
+            {orig_hoist_window, trial0_hcap},
             {AGX_HOIST_WINDOW, dense_cap},
          };
-         const unsigned nr_dense_trials = hoist_window == 0 ? 2u : 1u;
+         bool all_fit = true;
          for (unsigned di = 0; di < nr_dense_trials; ++di) {
+            if (dense_fit[di])
+               continue;
             struct util_dynarray trial = {0};
             char refusal[AGX_REFUSAL_SIZE];
             bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
@@ -33095,8 +33111,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                &shifted, selected_remat_cap, selected_split_remat,
                selected_sched_mode, dense_trials[di].hw, dense_trials[di].hcap,
                0, 0, dense_cap, NULL, NULL, &snap, &dense_gate);
-            if (ok && info.nr_gprs <= tier_limit &&
-                agx_m5_dense_sample_sched_better(out, &info)) {
+            const bool trial_fit =
+               ok && info.nr_gprs > 0 && info.nr_gprs <= tier_limit &&
+               agx_spill_ops(&info.stats) == 0 &&
+               agx_effective_scratch_B(&info) == 0;
+            if (trial_fit)
+               dense_fit[di] = true;
+            else
+               all_fit = false;
+            if (trial_fit && agx_m5_dense_sample_sched_better(out, &info)) {
                util_dynarray_fini(binary);
                *binary = trial;
                *key = trial_key;
@@ -33109,8 +33132,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                selected_dense_cap = dense_cap;
             } else {
                agx_drop_trial(&trial, refusal);
+               if (di == 0 && !trial_fit && dense_gate.rejected &&
+                   orig_hoist_window == 0)
+                  break;
             }
          }
+         if (all_fit)
+            break;
       }
    }
 
