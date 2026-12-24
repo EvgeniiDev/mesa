@@ -1381,6 +1381,98 @@ check_m5_image_creation(struct hk_physical_device *pdev)
    free(dev);
 }
 
+/* Storage images whose views stay within the 8-bit RGBA formats compress where
+ * the storage PBE writes compressed tiles: the formats share one channel layout
+ * and have no image atomics. D3D's rule that typeless 32-bit textures may also
+ * be viewed as R32 takes the image out of that layout, so one such format in
+ * the list, or no list at all, keeps it plain. */
+static void
+check_rgba8_storage_view_lists(struct hk_physical_device *pdev)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_instance instance = {0};
+   assert(dev);
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   pdev->vk.instance = &instance.vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev.chip = pdev->dev.chip;
+   dev->dev.debug = pdev->dev.debug;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   VkDevice device = hk_device_to_handle(dev);
+
+   const bool expect_compressed =
+      !(dev->dev.debug & AGX_DBG_NOCOMPRESS) &&
+      hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
+
+   /* The last entry is the one that varies. */
+   VkFormat views[] = {
+      VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
+      VK_FORMAT_R8G8B8A8_UINT,  VK_FORMAT_R8G8B8A8_SNORM,
+      VK_FORMAT_R8G8B8A8_SINT,  VK_FORMAT_UNDEFINED,
+   };
+   const unsigned family = ARRAY_SIZE(views) - 1;
+   static const VkFormat r32[] = {
+      VK_FORMAT_R32_UINT,
+      VK_FORMAT_R32_SINT,
+      VK_FORMAT_R32_SFLOAT,
+   };
+   static const uint32_t levels[] = {1, 8};
+
+   for (unsigned f = 0; f < family; ++f) {
+      for (unsigned l = 0; l < ARRAY_SIZE(levels); ++l) {
+         VkImageFormatListCreateInfo list = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+            .viewFormatCount = family,
+            .pViewFormats = views,
+         };
+         VkImageCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &list,
+            .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+                     VK_IMAGE_CREATE_ALIAS_BIT,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = views[f],
+            .extent = {256, 128, 1},
+            .mipLevels = levels[l],
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         };
+         VkImage image = VK_NULL_HANDLE;
+         assert(hk_CreateImage(device, &info, NULL, &image) == VK_SUCCESS);
+         assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+                expect_compressed);
+         hk_DestroyImage(device, image, NULL);
+
+         list.viewFormatCount = ARRAY_SIZE(views);
+         for (unsigned r = 0; r < ARRAY_SIZE(r32); ++r) {
+            views[family] = r32[r];
+            assert(hk_CreateImage(device, &info, NULL, &image) == VK_SUCCESS);
+            assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+            hk_DestroyImage(device, image, NULL);
+         }
+
+         info.pNext = NULL;
+         assert(hk_CreateImage(device, &info, NULL, &image) == VK_SUCCESS);
+         assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+         hk_DestroyImage(device, image, NULL);
+      }
+   }
+
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   pdev->vk.instance = NULL;
+   free(dev);
+}
+
 static void
 check_image_creation(struct hk_physical_device *pdev)
 {
@@ -1845,6 +1937,7 @@ main(void)
              cases[i].expect_feedback_disables);
       check_interchange_modifiers(pdev);
       check_r11g11b10_eot_class(&pdev->dev);
+      check_rgba8_storage_view_lists(pdev);
       if (agx_chip_native_agx3(pdev->dev.chip))
          check_image_creation(pdev);
       if (agx_chip_native_g15(pdev->dev.chip)) {
@@ -1876,6 +1969,7 @@ main(void)
       pdev->dev.chip = nocompress_chips[i];
       pdev->dev.debug = AGX_DBG_NOCOMPRESS;
       assert(!query_feedback_disables_color_compression(pdev));
+      check_rgba8_storage_view_lists(pdev);
       check_interchange_modifiers(pdev);
       check_hal200_format_and_modifier_contracts(pdev);
       if (hk_chip_shared_compression_supported(pdev->dev.chip))
