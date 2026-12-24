@@ -11,7 +11,7 @@ env:
   AFTER_RUN: 51451679306
   RGB32: e8d61446d7aaafd7e8e1202fb9d90a3de998f2e4
   SHIM_RUN: 51458897985
-  KIT: gl-pbo-kit-2
+  KIT: gl-pbo-kit-3
 jobs:
   kit:
     runs-on: ubuntu-24.04-arm
@@ -60,7 +60,10 @@ jobs:
           echo "=== one result made worse and one better by hand"
           sed -i '0,/,Pass/s//,Fail/' try/out-deqp/*/new/01.csv; c=$(grep -m3 rgb32 try/out-deqp/*/old/01.csv | tail -1 | cut -d, -f1); sed -i "s/^$c,Pass/$c,Fail/" try/out-deqp/*/old/01.csv
           KLOG=$PWD/klog try/run.sh compare && echo "exit 0" || echo "exit $?"
+          echo "=== the real dEQP repeats what differs, now also with two GLES 3.1 cases changed by hand: all of them pass alone"
+          for c in $(grep '^dEQP-GLES31.*rgb32' try/out-deqp/*/old/01.csv | cut -d, -f1 | sed -n '1p;$p'); do sed -i "s/^$c,Pass/$c,Fail/" try/out-deqp/*/old/01.csv; done
+          KLOG=$PWD/klog try/run.sh both 8 && e=0 || e=$?; echo "exit $e"; [ $e = 1 ]; a=$(ls try/out-deqp/*/again.txt); cut -d' ' -f2,3 $a | sort | uniq -c; grep -c GLES31 $a; [ "$(wc -l < $a) $(grep -c 'GLES31.* Pass$' $a) $(grep -vc ' Pass$' $a)" = "24 12 0" ]
           (cd $k && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
           tar -I 'zstd -12 -T0' --owner=0 --group=0 --numeric-owner -cf $k.tar.zst $k; du -sh $k; ls $k $k/lib; ls -la $k.tar.zst; sha256sum $k.tar.zst; cat $k/README.txt
       - uses: actions/upload-artifact@v4
-        with: { name: gl-pbo-kit-2, path: gl-pbo-kit-2.tar.zst, compression-level: 0, retention-days: 90 }
+        with: { name: gl-pbo-kit-3, path: gl-pbo-kit-3.tar.zst, compression-level: 0, retention-days: 90 }

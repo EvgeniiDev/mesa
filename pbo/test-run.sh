@@ -24,8 +24,9 @@ cat > "$t/kit/deqp" <<'P'
 k=${LD_LIBRARY_PATH%%:*} k=${k##*/}
 for a; do case $a in --deqp-log-filename=*) f=${a#*=};; --deqp-case=*) c=${a#*=};; esac; done
 if [[ $c = *info* ]]; then echo "$(cat "$k/IS") llvmpipe" > "$f"; exit; fi
-echo "alone $k" >> started
-if [[ "alone $k" = "$WHO" ]]; then echo "fails now" >> started; case $HOW in crash) kill -SEGV $$;; words) echo "aurora: no kernel queue for this context: Input/output error" >&2; echo "  Fail (x)"; exit 1;; hang) exec sleep 9;; nothing) exit 0;; esac; fi
+[[ -x ./${0##*/} ]] || { echo "FATAL ERROR: Failed to open file: './gles31/x.test'"; kill -KILL $$; }   # as the real one
+cd ../.. || exit 9; echo "alone $k" >> started
+if [[ "alone $k" = "$WHO" ]]; then echo "fails now" >> started; case $HOW in crash) kill -SEGV $$;; words) echo "aurora: no kernel queue for this context: Input/output error" >&2; echo "  Fail (x)"; exit 1;; hang) exec sleep 9;; nothing) exit 0;; file) echo "FATAL ERROR: Failed to open file: './gles31/x.test'"; kill -KILL $$;; esac; fi
 [[ $k = new ]] && echo "  Pass (x)" || { echo "  Fail (x)"; exit 1; }
 P
 for s in gles2 gles3 gles31; do cp "$t/kit/deqp" "$t/kit/modules/$s/deqp-$s"; done; chmod +x "$t"/bin/* "$t"/kit/{run.sh,deqp-runner} "$t"/kit/modules/*/*
@@ -43,6 +44,7 @@ try() {   # who, how, exit status, what was started in this order, the last line
       try new $how 2 "new" STOPPED &
       try old $how 2 "new old" STOPPED &
    done; wait
+   try "alone new" file 0 "new old alone new fails now" "END: 1 of 1 parts compared, 24 cases differ, 0 of them got worse" &
    for how in crash words hang nothing; do
       try "alone new" $how 2 "new old alone new fails now" STOPPED &
       try "alone old" $how 2 "new old alone new x24 alone old fails now" STOPPED &

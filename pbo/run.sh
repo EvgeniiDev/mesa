@@ -102,7 +102,9 @@ again() {
       while read -r c _; do
          [[ -z $stop ]] || return 0
          s=$(grep -oE '^dEQP-GLES[0-9]+' <<< "$c"); s=gles${s#dEQP-GLES}
-         "${with[@]}" timeout -k 2 60 "./modules/$s/deqp-$s" "${args[@]}" "--deqp-case=$c" --deqp-log-filename=/dev/null > "$o/alone.txt" 2>&1; rc=$?
+         # dEQP looks for its files in the folder it is started from. GLES 3.1 ends with "Failed to open file" anywhere else
+         (cd "modules/$s" && exec "${with[@]}" timeout -k 2 60 "./deqp-$s" "${args[@]}" "--deqp-case=$c" --deqp-log-filename=/dev/null) > "$o/alone.txt" 2>&1; rc=$?
+         ! grep -q 'Failed to open file' "$o/alone.txt" || { say "NOT REPEATED: a file of the kit is missing, this says nothing about the GPU: $(grep -m1 'Failed to open file' "$o/alone.txt")"; return 0; }
          r=$(grep -oE '^  (Pass|Fail|NotSupported|QualityWarning|CompatibilityWarning|InternalError|ResourceError|Crash)' "$o/alone.txt" | head -1 | tr -d ' ')
          echo "$c $k ${r:-Crash}" >> "$o/again.txt"
          [[ -z $(events | head -1) ]] || { say "STOPPED: a GPU event in the kernel log with $k in $c alone. Please don't repeat it."; return 2; }
