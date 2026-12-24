@@ -1597,6 +1597,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    list_inithead(&dev->sparse_buffers.list);
    dev->sparse_buffers.map_min_va = UINT64_MAX;
    dev->sparse_buffers.map_max_end = 0;
+   u_rwlock_init(&dev->descriptor_buffers.lock);
+   list_inithead(&dev->descriptor_buffers.list);
    u_rwlock_init(&dev->alias_ranges.lock);
    rb_tree_init(&dev->alias_ranges.tree);
    u_rwlock_init(&dev->shader_binary_cache.lock);
@@ -1660,6 +1662,12 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
          hk_twin_prebuild_init(dev);
    }
 
+   /* A replay has no workers, but reserves its jobs all the same. */
+   uint64_t sysmem_B = 0;
+   os_get_total_physical_memory(&sysmem_B);
+   dev->reopt.max_jobs = HK_REOPT_MAX_PENDING_JOBS;
+   dev->reopt.max_bytes = hk_reopt_max_pending_bytes(sysmem_B);
+
    const bool tier0_requested = hk_device_tier0_reopt_requested(
       &instance->vk.app_info, util_get_process_name());
    if (hk_device_tier0_reopt_supported(dev->dev.chip, tier0_requested,
@@ -1668,11 +1676,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
       const unsigned reopt_flags = UTIL_QUEUE_INIT_RESIZE_IF_FULL |
                                    UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY;
-      const bool queue_ok =
-         util_queue_init(&dev->reopt.queue, "hk:reopt", 512, reopt_threads,
-                         reopt_flags, NULL);
-      if (queue_ok && util_queue_init(&dev->reopt.recover_queue, "hk:recover",
-                                      512, 1, reopt_flags, NULL)) {
+      const bool queue_ok = util_queue_init(&dev->reopt.queue, "hk:reopt",
+                                            HK_REOPT_MAX_PENDING_JOBS,
+                                            reopt_threads, reopt_flags, NULL);
+      if (queue_ok &&
+          util_queue_init(&dev->reopt.recover_queue, "hk:recover",
+                          HK_REOPT_MAX_PENDING_JOBS,
+                          MAX2(reopt_threads / 2u, 1u), reopt_flags, NULL)) {
          mtx_init(&dev->reopt.pause_mtx, mtx_plain);
          cnd_init(&dev->reopt.pause_cnd);
          dev->reopt.pause_count = 0;
@@ -1913,6 +1923,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_scratch_fini(&dev->scratch.cs);
    simple_mtx_destroy(&dev->scratch.lock);
    u_rwlock_destroy(&dev->sparse_buffers.lock);
+   u_rwlock_destroy(&dev->descriptor_buffers.lock);
    u_rwlock_destroy(&dev->alias_ranges.lock);
 
    if (dev->null_fs) {
