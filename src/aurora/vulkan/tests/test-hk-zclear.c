@@ -716,6 +716,51 @@ test_depth_stencil_planes(void)
    assert(r.changed && !r.z_load && r.depth == 0x3f800000 && r.vals == 0x300);
 }
 
+/* The attachments of a pass can name different layers of a depth/stencil image.
+ * Only one layer for both planes is tracked. */
+static void
+test_depth_stencil_layers(void)
+{
+   struct test_fixture f;
+   init_fixture(&f);
+   make_depth_stencil(&f);
+   f.img.vk.array_layers = 2;
+   f.img.planes[1].bo_offset_B = UINT64_C(0x4000000);
+   f.img.planes[1].addr = f.mem_va.addr + f.img.planes[1].bo_offset_B;
+   for (unsigned plane = 0; plane < 2; ++plane) {
+      struct ail_layout *layout = &f.img.planes[plane].layout;
+      layout->depth_px = 2;
+      layout->metadata_offset_B = 2 * layout->layer_stride_B;
+      layout->size_B =
+         layout->metadata_offset_B + 2 * layout->compression_layer_stride_B;
+   }
+   f.views[1].vk.format = f.img.vk.format;
+
+   VkRenderingAttachmentInfo z_att, s_att;
+   VkRenderingInfo info =
+      make_depth_rendering_info(&z_att, &f.views[0], 3024, 1964);
+   s_att = z_att;
+   info.pStencilAttachment = &s_att;
+
+   /* Both layers of both planes hold a value. */
+   for (unsigned s_layer = 0; s_layer < 2; ++s_layer) {
+      struct hk_cmd_buffer cb;
+      init_cmd(&cb, &f.dev, true);
+      hk_zclear_internal_begin(&cb);
+      for (unsigned plane = 0; plane < 2; ++plane) {
+         hk_zclear_write_layers(&cb, &f.img, plane, 0, 2);
+         hk_zclear_set(&cb, &f.img, plane, 0, 2, 0);
+      }
+      hk_zclear_internal_end(&cb);
+      assert(cb.zclear.layer_count == 4);
+
+      s_att.imageView = hk_image_view_to_handle(&f.views[s_layer]);
+      hk_zclear_begin_rendering(&cb, &info);
+      assert(cb.zclear.pending.use ==
+             (s_layer ? HK_ZCLEAR_USE_NONE : HK_ZCLEAR_USE_LOCAL));
+   }
+}
+
 /* Colour attachments are loaded as recorded and do not keep the depth tiles
  * from starting from their value. */
 static void
@@ -807,6 +852,7 @@ main(void)
    test_set_guards_events_duplicates_and_sparse();
    test_non_qualifying_render_passes_rejected();
    test_depth_stencil_planes();
+   test_depth_stencil_layers();
    test_color_attachments();
    printf("test-hk-zclear: PASS\n");
    return 0;
