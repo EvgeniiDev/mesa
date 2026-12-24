@@ -11998,6 +11998,8 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
       VK_FROM_HANDLE(hk_buffer, src_buf, info->srcBuffer);
       VK_FROM_HANDLE(hk_buffer, dst_buf, info->dstBuffer);
       hk_cmd_note_alias_fd_buffer(cmd, src_buf);
+      if (!cmd->in_meta)
+         hk_buffer_note_gpu_readable(hk_cmd_buffer_device(cmd), src_buf);
       if (dst_buf && dst_buf->va_bind_mem) {
          for (uint32_t i = 0; i < info->regionCount; i++)
             hk_cover_note_copy(cmd, src_buf, dst_buf, &info->pRegions[i]);
@@ -12090,6 +12092,8 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_buffer, src_buf, pCopyBufferToImageInfo->srcBuffer);
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    hk_cmd_note_alias_fd_buffer(cmd, src_buf);
+   if (!cmd->in_meta)
+      hk_buffer_note_gpu_readable(dev, src_buf);
    hk_cmd_note_alias_fd_image(cmd, dst_image);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && src_buf && src_buf->raw_addr_wrapper);

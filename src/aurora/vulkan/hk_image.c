@@ -2577,10 +2577,7 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
          return false;
       plane->mem = mem;
-      if (!p_atomic_read(&mem->has_image_binding)) {
-         p_atomic_set(&mem->has_image_binding, true);
-         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-      }
+      hk_mem_note_qcopy_alias(dev, mem, true, true);
       if (p_atomic_read(&dev->sparse_alias.active_objects))
          hk_sparse_alias_note_direct_bind(dev, mem);
       return true;
@@ -2619,19 +2616,7 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
                              HK_COVER_WRITE_IMAGE);
          p_atomic_set(&mem->cover_image_ranges, true);
       }
-      const bool had_qcopy =
-         dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
-      if (!p_atomic_read(&mem->has_image_binding)) {
-         p_atomic_set(&mem->has_image_binding, true);
-         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-         if (dev->host_qcopy_enabled &&
-             p_atomic_read(&mem->has_qcopy_dst_binding))
-            p_atomic_inc(&dev->qcopy_alias_gen);
-      }
-      if (dev->host_qcopy_enabled &&
-          (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
-          unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
-         hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+      hk_mem_note_qcopy_alias(dev, mem, true, true);
       if (p_atomic_read(&dev->sparse_alias.active_objects)) {
          hk_sparse_alias_note_direct_bind(dev, mem);
       }

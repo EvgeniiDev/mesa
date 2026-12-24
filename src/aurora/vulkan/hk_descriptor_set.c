@@ -314,6 +314,38 @@ hk_descriptor_set_note_alias_fd_buffer_view(struct hk_descriptor_set *set,
    }
 }
 
+static inline void
+hk_descriptor_set_note_qcopy_buffer(const struct hk_descriptor_set *set,
+                                    const struct hk_buffer *buf)
+{
+   if (!buf || !buf->qcopy_dst_mem || set->skip_qcopy_alias)
+      return;
+   struct hk_device *dev =
+      buf->vk.base.device
+         ? container_of(buf->vk.base.device, struct hk_device, vk)
+         : NULL;
+   hk_mem_note_qcopy_alias(dev, buf->qcopy_dst_mem, false,
+                           !set->is_push_descriptor);
+}
+
+static inline void
+hk_descriptor_set_note_qcopy_buffer_view(const struct hk_descriptor_set *set,
+                                         const struct hk_buffer_view *view)
+{
+   if (!view || set->skip_qcopy_alias)
+      return;
+   struct hk_device_memory *mem = view->qcopy_dst_mem;
+   if (!mem && view->vk.buffer)
+      mem = container_of(view->vk.buffer, struct hk_buffer, vk)->qcopy_dst_mem;
+   if (!mem)
+      return;
+   struct hk_device *dev =
+      view->vk.base.device
+         ? container_of(view->vk.base.device, struct hk_device, vk)
+         : NULL;
+   hk_mem_note_qcopy_alias(dev, mem, false, !set->is_push_descriptor);
+}
+
 static inline uint64_t
 hk_vs_img_alias_encode(uint64_t alias_gen)
 {
@@ -1305,6 +1337,7 @@ write_buffer_desc(struct hk_descriptor_set *set,
    if (info->buffer != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(hk_buffer, buf, info->buffer);
       hk_descriptor_set_note_alias_fd_buffer(set, buf);
+      hk_descriptor_set_note_qcopy_buffer(set, buf);
    }
    const struct hk_storage_buffer_address desc =
       get_storage_buffer_address(info, read_only, false);
@@ -1393,6 +1426,7 @@ write_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
       if (info && info->buffer != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_buffer, buf, info->buffer);
          hk_descriptor_set_note_alias_fd_buffer(set, buf);
+         hk_descriptor_set_note_qcopy_buffer(set, buf);
       }
       const struct hk_storage_buffer_address desc =
          get_storage_buffer_address(info, read_only, false);
@@ -1433,6 +1467,7 @@ write_dynamic_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
       if (info && info->buffer != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_buffer, buf, info->buffer);
          hk_descriptor_set_note_alias_fd_buffer(set, buf);
+         hk_descriptor_set_note_qcopy_buffer(set, buf);
       }
       const struct hk_storage_buffer_address desc =
          get_storage_buffer_address(info, read_only, true);
@@ -1592,6 +1627,7 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
                container_of(view->vk.buffer, struct hk_buffer, vk),
                view->vk.offset, view->vk.range, HK_COVER_WRITE_STORAGE);
          hk_descriptor_set_note_alias_fd_buffer_view(set, view);
+         hk_descriptor_set_note_qcopy_buffer_view(set, view);
          if (unlikely(view->buffer_metadata.rgb32 >=
                       AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8))
             hk_note_long_texel_descriptor(
@@ -2011,7 +2047,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
 static bool
 hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
                              struct hk_descriptor_set_layout *layout,
-                             struct hk_descriptor_set *set)
+                             struct hk_descriptor_set *set, bool in_meta)
 {
    if (!push_set || !layout || !set)
       return false;
@@ -2070,6 +2106,8 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .gfx_img_view_unsafe = push_set->gfx_img_view_unsafe,
       .has_alias_fd = push_set->has_alias_fd,
       .has_minmax_sampler = push_set->has_minmax_sampler,
+      .skip_qcopy_alias = in_meta,
+      .is_push_descriptor = true,
    };
    if (push_set->gfx_att_img_count <= ARRAY_SIZE(push_set->gfx_att_imgs)) {
       memcpy(set->gfx_att_imgs, push_set->gfx_att_imgs,
@@ -2104,13 +2142,14 @@ hk_push_write_span(const struct hk_descriptor_set_layout *layout,
 }
 
 bool
-hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
-                              struct hk_descriptor_set_layout *layout,
-                              uint32_t write_count,
-                              const VkWriteDescriptorSet *writes)
+hk_push_descriptor_set_update_ex(struct hk_push_descriptor_set *push_set,
+                                 struct hk_descriptor_set_layout *layout,
+                                 uint32_t write_count,
+                                 const VkWriteDescriptorSet *writes,
+                                 bool in_meta)
 {
    struct hk_descriptor_set set;
-   if (!hk_push_descriptor_set_begin(push_set, layout, &set))
+   if (!hk_push_descriptor_set_begin(push_set, layout, &set, in_meta))
       return false;
 
    if (!writes)
@@ -3010,13 +3049,14 @@ hk_UpdateDescriptorSetWithTemplate(
 }
 
 bool
-hk_push_descriptor_set_update_template(
+hk_push_descriptor_set_update_template_ex(
    struct hk_push_descriptor_set *push_set,
    struct hk_descriptor_set_layout *layout,
-   const struct vk_descriptor_update_template *template, const void *data)
+   const struct vk_descriptor_update_template *template, const void *data,
+   bool in_meta)
 {
    struct hk_descriptor_set tmp_set;
-   if (!hk_push_descriptor_set_begin(push_set, layout, &tmp_set))
+   if (!hk_push_descriptor_set_begin(push_set, layout, &tmp_set, in_meta))
       return false;
 
    uint8_t prev[512];

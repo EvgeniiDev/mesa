@@ -182,12 +182,18 @@ struct hk_device_memory {
    bool has_buffer_binding;
    bool has_non_clear_buffer_binding;
 
-   /* Atomic flags tracking whether any GPU-readable buffer (usage outside
-    * VK_BUFFER_USAGE_TRANSFER_DST_BIT) or any TRANSFER_DST-only query-copy
-    * destination buffer has been bound to this memory object. Only updated
-    * when hk_device::host_qcopy_enabled is true. */
+   /* Atomic flags tracking whether any GPU-readable buffer, image, or
+    * host-qcopy-eligible TRANSFER_DST buffer has been bound to or recorded
+    * against this memory object. qcopy_alias_state monotonically advances
+    * (0 = unpoisoned, 1 = poisoned + qcopy_alias_gen bumped for vkCmd*
+    * recording paths, 2 = also drained in-flight host_qcopy dst BO waits for
+    * bind/BDA/UpdateDescriptorSets paths) with release semantics, allowing hot
+    * draw, descriptor, and copy paths to skip the slow path with one acquire
+    * load. Only updated when hk_device::host_qcopy_enabled is true. */
    bool has_gpu_readable_binding;
    bool has_qcopy_dst_binding;
+   bool has_recorded_host_qcopy;
+   uint8_t qcopy_alias_state;
 
    /* Live non-disjoint optimal images and non-sparse buffers bound to this
     * memory object, as interval trees of hk_image::va_bind_node and

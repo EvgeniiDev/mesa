@@ -11196,6 +11196,7 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   hk_buffer_note_gpu_readable(dev, buffer);
 
    uint64_t sparse_map_addr;
    const uint64_t addr =

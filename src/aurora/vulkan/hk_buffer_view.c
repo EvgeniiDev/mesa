@@ -238,6 +238,7 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
 
    view->alias_fd = buffer->alias_fd;
    view->alias_fd_mem = buffer->alias_fd_mem;
+   view->qcopy_dst_mem = buffer->qcopy_dst_mem;
 
    /* D3D12 texel views run past the 2^28 texels a 2D descriptor can address:
     * read such views as plain memory at the metadata address. */

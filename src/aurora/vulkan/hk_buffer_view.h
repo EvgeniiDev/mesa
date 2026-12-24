@@ -30,6 +30,7 @@ struct hk_buffer_view {
    struct hk_g17p_buffer_texture_metadata buffer_metadata;
    bool alias_fd;
    struct hk_device_memory *alias_fd_mem;
+   struct hk_device_memory *qcopy_dst_mem;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_buffer_view, vk.base, VkBufferView,

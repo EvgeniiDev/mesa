@@ -27727,6 +27727,7 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    hk_fs2cs_flush_pending(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
+   hk_buffer_note_gpu_readable(hk_cmd_buffer_device(cmd), buffer);
 
    const struct hk_addr_range addr_range =
       hk_buffer_addr_range(buffer, offset, size, true);
@@ -27800,6 +27801,8 @@ hk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
    for (uint32_t i = 0; i < bindingCount; i++) {
       VK_FROM_HANDLE(hk_buffer, buffer, pBuffers[i]);
       hk_cmd_note_alias_fd_buffer(cmd, buffer);
+      if (!cmd->in_meta)
+         hk_buffer_note_gpu_readable(hk_cmd_buffer_device(cmd), buffer);
       uint32_t idx = firstBinding + i;
 
       uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
@@ -32327,6 +32330,7 @@ hk_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer, VkBuffer buffer,
    hk_fs2cs_flush_pending(cmd);
    VK_FROM_HANDLE(hk_buffer, src, buffer);
    hk_cmd_note_alias_fd_buffer(cmd, src);
+   hk_buffer_note_gpu_readable(hk_cmd_buffer_device(cmd), src);
    const VkDrawIndirect2InfoKHR info = {
       .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
       .addressRange =
@@ -32353,6 +32357,9 @@ hk_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer buff
    VK_FROM_HANDLE(hk_buffer, count, countBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, src);
    hk_cmd_note_alias_fd_buffer(cmd, count);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   hk_buffer_note_gpu_readable(dev, src);
+   hk_buffer_note_gpu_readable(dev, count);
    const VkDrawIndirectCount2InfoKHR info = {
       .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
       .addressRange =
@@ -34525,6 +34532,7 @@ hk_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
+   hk_buffer_note_gpu_readable(hk_cmd_buffer_device(cmd), buffer);
 
    hk_draw_indirect_inner(commandBuffer, hk_buffer_address_ro(buffer, offset),
                           0, drawCount, stride, true);
@@ -34737,6 +34745,7 @@ hk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
+   hk_buffer_note_gpu_readable(hk_cmd_buffer_device(cmd), buffer);
 
    hk_draw_indexed_indirect_inner(
       commandBuffer, hk_buffer_address_ro(buffer, offset), 0, drawCount, stride,
@@ -35589,6 +35598,9 @@ hk_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    hk_cmd_note_alias_fd_buffer(cmd, count_buffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   hk_buffer_note_gpu_readable(dev, buffer);
+   hk_buffer_note_gpu_readable(dev, count_buffer);
 
    hk_draw_indirect_count(
       commandBuffer, hk_buffer_address_ro(buffer, offset),
@@ -35608,6 +35620,9 @@ hk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    hk_cmd_note_alias_fd_buffer(cmd, count_buffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   hk_buffer_note_gpu_readable(dev, buffer);
+   hk_buffer_note_gpu_readable(dev, count_buffer);
 
    hk_draw_indirect_count(
       commandBuffer, hk_buffer_address_ro(buffer, offset),
@@ -35628,6 +35643,7 @@ hk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
    hk_fs2cs_end_deferred_cdm(cmd);
    VK_FROM_HANDLE(hk_buffer, counter, counterBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, counter);
+   hk_buffer_note_gpu_readable(hk_cmd_buffer_device(cmd), counter);
 
    perf_debug(cmd, "Draw indirect byte count");
    hk_m5_pass_merge_end_ordered(cmd, "indirect byte count draw");
@@ -35660,6 +35676,7 @@ hk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0; i < bindingCount; i++) {
       VK_FROM_HANDLE(hk_buffer, buffer, pBuffers[i]);
       hk_cmd_note_alias_fd_buffer(cmd, buffer);
+      hk_buffer_note_gpu_readable(hk_cmd_buffer_device(cmd), buffer);
       uint32_t idx = firstBinding + i;
       uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
 
@@ -35753,6 +35770,7 @@ hk_xfb_counter_buffer_addrs(struct hk_cmd_buffer *cmd,
       VK_FROM_HANDLE(hk_buffer, buffer,
                      pCounterBuffers ? pCounterBuffers[i] : VK_NULL_HANDLE);
       hk_cmd_note_alias_fd_buffer(cmd, buffer);
+      hk_buffer_note_gpu_readable(hk_cmd_buffer_device(cmd), buffer);
       addrs[i] =
          buffer
             ? hk_buffer_address_rw(
@@ -35813,6 +35831,7 @@ hk_CmdBeginConditionalRenderingEXT(
    hk_flush_deferred_clears(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, pConditionalRenderingBegin->buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
+   hk_buffer_note_gpu_readable(hk_cmd_buffer_device(cmd), buffer);
    struct hk_conditional_render_state *conditional =
       &cmd->state.conditional;
 

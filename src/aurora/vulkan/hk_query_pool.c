@@ -3924,6 +3924,40 @@ hk_alloc_stamp_redirect(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    return true;
 }
 
+/* Snapshot qcopy_alias_gen and publish has_recorded_host_qcopy before checking
+ * whether dst_buffer's backing memory has been poisoned (Dekker pair with
+ * hk_mem_note_qcopy_alias_slow()). Guarantees that any concurrent or later
+ * GPU-readable/image/sparse alias either makes this snapshot fail or bumps
+ * dev->qcopy_alias_gen past *alias_gen_out. */
+bool
+hk_qcopy_snapshot_dst_safe(struct hk_device *dev,
+                           const struct hk_buffer *dst_buffer,
+                           uint32_t *alias_gen_out)
+{
+   if (!dev->host_qcopy_enabled || !dst_buffer ||
+       !dst_buffer->qcopy_dst_mem_safe || !dst_buffer->qcopy_dst_mem ||
+       (dst_buffer->vk.usage & ~HK_QCOPY_LAZY_GPU_USAGES) != 0 ||
+       dst_buffer->va != NULL || dst_buffer->storage_backing_handle == 0)
+      return false;
+
+   struct hk_device_memory *dst_mem = dst_buffer->qcopy_dst_mem;
+   if (!dst_mem->bo || !dst_mem->bo->dev ||
+       !dst_mem->bo->dev->ops.bo_mmap_independent)
+      return false;
+
+   const uint32_t alias_gen =
+      __atomic_load_n(&dev->qcopy_alias_gen, __ATOMIC_SEQ_CST);
+   if (!__atomic_load_n(&dst_mem->has_recorded_host_qcopy, __ATOMIC_RELAXED))
+      __atomic_store_n(&dst_mem->has_recorded_host_qcopy, true,
+                       __ATOMIC_RELAXED);
+   __atomic_thread_fence(__ATOMIC_SEQ_CST);
+   if (!hk_buffer_qcopy_dst_mem_is_safe(dst_buffer))
+      return false;
+
+   *alias_gen_out = alias_gen;
+   return true;
+}
+
 static void
 hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
                                struct hk_query_pool *pool, uint32_t firstQuery,
@@ -3959,17 +3993,15 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
       hk_flush_oq_merges(cmd);
 
-   const bool dst_mem_safe =
-      dev->host_qcopy_enabled && hk_buffer_qcopy_dst_mem_is_safe(dst_buffer);
-   const bool host_qcopy_candidate =
+   const bool pool_host_qcopy_ok =
       dev->host_qcopy_enabled &&
       pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP && pool->handle != 0 &&
       pool->bo != NULL && hk_query_pool_map(pool) != NULL &&
-      (dst_buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) == 0 &&
-      dst_buffer->va == NULL && dst_buffer->storage_backing_handle != 0 &&
-      dst_mem_safe && dst_buffer->qcopy_dst_mem->bo != NULL &&
-      dst_buffer->qcopy_dst_mem->bo->dev->ops.bo_mmap_independent &&
       ((dstOffset | stride) & (word_size - 1)) == 0;
+   uint32_t alias_gen = 0;
+   const bool host_qcopy_candidate =
+      pool_host_qcopy_ok &&
+      hk_qcopy_snapshot_dst_safe(dev, dst_buffer, &alias_gen);
 
    /* Query availability writes may be deferred to the post-graphics stream.
     * Finish the producing streams before creating a waiting consumer so it
@@ -4129,11 +4161,7 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    if (dev->host_qcopy_enabled) {
       if (hk_buffer_may_alias_qcopy_dst(dst_buffer))
          hk_cs_note_qcopy_dst_write(cs, dst_addr, dst_span_size);
-      const uint32_t alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
-      const bool dst_gpu_readable =
-         (dst_buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0 ||
-         dst_buffer->va != NULL ||
-         dst_buffer->storage_backing_handle == 0 || !dst_mem_safe;
+      const bool dst_gpu_readable = !host_qcopy_candidate;
       cs->query_copy_dst_gpu_readable |= dst_gpu_readable;
       if (!dst_gpu_readable) {
          if (!cs->query_copy_alias_gen_valid) {
@@ -4392,23 +4420,9 @@ hk_cmd_copy_query_pool_results_batch(struct hk_cmd_buffer *cmd,
                if (hk_buffer_may_alias_qcopy_dst(q->dst_buffer))
                   hk_cs_note_qcopy_dst_write(cs, spans[i].pointer,
                                              spans[i].size);
-               const uint32_t alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
-               const bool dst_mem_safe =
-                  hk_buffer_qcopy_dst_mem_is_safe(q->dst_buffer);
-               const bool dst_gpu_readable =
-                  (q->dst_buffer->vk.usage &
-                   ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0 ||
-                  q->dst_buffer->va != NULL ||
-                  q->dst_buffer->storage_backing_handle == 0 || !dst_mem_safe;
-               cs->query_copy_dst_gpu_readable |= dst_gpu_readable;
-               if (!dst_gpu_readable) {
-                  if (!cs->query_copy_alias_gen_valid) {
-                     cs->query_copy_alias_gen_valid = true;
-                     cs->query_copy_alias_gen = alias_gen;
-                  } else if (cs->query_copy_alias_gen != alias_gen) {
-                     cs->query_copy_dst_gpu_readable = true;
-                  }
-               }
+               /* Batched acceleration-structure property query copies always
+                * execute on the GPU, never through host_qcopy. */
+               cs->query_copy_dst_gpu_readable = true;
             }
          }
          i++;

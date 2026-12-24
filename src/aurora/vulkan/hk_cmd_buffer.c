@@ -5653,9 +5653,10 @@ hk_push_descriptor_set(struct hk_cmd_buffer *cmd,
    struct hk_descriptor_set_layout *set_layout =
       vk_to_hk_descriptor_set_layout(pipeline_layout->set_layouts[info->set]);
 
-   if (!hk_push_descriptor_set_update(push_set, set_layout,
-                                      info->descriptorWriteCount,
-                                      info->pDescriptorWrites)) {
+   if (!hk_push_descriptor_set_update_ex(push_set, set_layout,
+                                         info->descriptorWriteCount,
+                                         info->pDescriptorWrites,
+                                         cmd->in_meta)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -5785,9 +5786,9 @@ hk_CmdPushDescriptorSetWithTemplate2KHR(
       hk_m5_note_push_template(cmd, template,
                                pPushDescriptorSetWithTemplateInfo->pData);
 
-   if (!hk_push_descriptor_set_update_template(
+   if (!hk_push_descriptor_set_update_template_ex(
           push_set, set_layout, template,
-          pPushDescriptorSetWithTemplateInfo->pData)) {
+          pPushDescriptorSetWithTemplateInfo->pData, cmd->in_meta)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }

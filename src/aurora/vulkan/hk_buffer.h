@@ -28,8 +28,8 @@ struct hk_buffer {
     * hk_device_memory_copy_map() without touching vkMapMemory state. */
    struct hk_device_memory *qcopy_dst_mem;
 
-   /* True if this TRANSFER_DST-only private buffer was bound to memory with
-    * no GPU-readable buffer or image bindings at bind time. */
+   /* True if this non-sparse, lazy-tracked TRANSFER_DST buffer was bound to
+    * memory with no GPU-readable buffer or image bindings at bind time. */
    bool qcopy_dst_mem_safe;
 
    /* True for synthetic raw-address wrapper buffers created by
@@ -117,6 +117,73 @@ hk_cover_buffer_write(const struct hk_buffer *buffer, enum hk_cover_write_cause 
    hk_cover_buffer_write_range(buffer, 0, VK_WHOLE_SIZE, cause);
 }
 
+/* Buffer usage bits whose non-transfer GPU reads/writes (and TRANSFER_SRC
+ * transfer reads) are tracked lazily on actual use rather than eagerly at
+ * vkBindBufferMemory2. Any usage outside this mask (e.g. descriptor buffers,
+ * acceleration structures, shader binding tables, or future extensions) still
+ * poisons the backing memory eagerly at bind time. */
+#define HK_QCOPY_LAZY_GPU_USAGES                                               \
+   (VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT |                                       \
+    VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |                                       \
+    VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |                               \
+    VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |                               \
+    VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT |                                     \
+    VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |                                     \
+    VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |                                       \
+    VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT |                                      \
+    VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT |                                    \
+    VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |                              \
+    VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT |                          \
+    VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |                      \
+    VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT)
+
+enum hk_qcopy_alias_state {
+   HK_QCOPY_ALIAS_NONE = 0,
+   HK_QCOPY_ALIAS_BUMPED = 1,
+   HK_QCOPY_ALIAS_DONE = 2,
+};
+
+void hk_mem_note_qcopy_alias_slow(struct hk_device *dev,
+                                  struct hk_device_memory *mem,
+                                  bool is_image, bool wait_inflight);
+
+static inline void
+hk_mem_note_qcopy_alias(struct hk_device *dev, struct hk_device_memory *mem,
+                        bool is_image, bool wait_inflight)
+{
+   if (!mem)
+      return;
+   if (is_image && !p_atomic_read(&mem->has_image_binding)) {
+      p_atomic_set(&mem->has_image_binding, true);
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+   }
+   if (!dev || !dev->host_qcopy_enabled)
+      return;
+   const uint8_t needed =
+      wait_inflight ? HK_QCOPY_ALIAS_DONE : HK_QCOPY_ALIAS_BUMPED;
+   if (likely(__atomic_load_n(&mem->qcopy_alias_state, __ATOMIC_ACQUIRE) >=
+              needed))
+      return;
+   hk_mem_note_qcopy_alias_slow(dev, mem, is_image, wait_inflight);
+}
+
+static inline void
+hk_buffer_note_gpu_readable(struct hk_device *dev, const struct hk_buffer *buf)
+{
+   if (!buf || !buf->qcopy_dst_mem)
+      return;
+   hk_mem_note_qcopy_alias(dev, buf->qcopy_dst_mem, false, false);
+}
+
+static inline void
+hk_buffer_note_gpu_readable_sync(struct hk_device *dev,
+                                 const struct hk_buffer *buf)
+{
+   if (!buf || !buf->qcopy_dst_mem)
+      return;
+   hk_mem_note_qcopy_alias(dev, buf->qcopy_dst_mem, false, true);
+}
+
 static inline bool
 hk_buffer_qcopy_dst_mem_is_safe(const struct hk_buffer *buf)
 {
@@ -131,7 +198,9 @@ hk_buffer_may_alias_qcopy_dst(const struct hk_buffer *buf)
    return buf &&
           (buf->raw_addr_wrapper ||
            (buf->qcopy_dst_mem != NULL &&
-            p_atomic_read(&buf->qcopy_dst_mem->has_qcopy_dst_binding)));
+            p_atomic_read(&buf->qcopy_dst_mem->has_qcopy_dst_binding) &&
+            __atomic_load_n(&buf->qcopy_dst_mem->qcopy_alias_state,
+                            __ATOMIC_ACQUIRE) == HK_QCOPY_ALIAS_NONE));
 }
 
 /* Sparse/capture-replay buffers (buf->va != NULL) may be bound via

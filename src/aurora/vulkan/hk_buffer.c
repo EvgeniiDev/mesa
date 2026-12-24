@@ -999,25 +999,16 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          }
 
          if (dev->host_qcopy_enabled) {
-            if (buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
-               const bool had_qcopy =
-                  p_atomic_read(&mem->has_qcopy_dst_binding);
-               if (!p_atomic_read(&mem->has_gpu_readable_binding)) {
-                  p_atomic_set(&mem->has_gpu_readable_binding, true);
-                  __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                  if (p_atomic_read(&mem->has_qcopy_dst_binding))
-                     p_atomic_inc(&dev->qcopy_alias_gen);
-               }
-               if ((had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
-                   unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
-                  hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
-            } else {
+            if (buffer->va != NULL ||
+                (buffer->vk.usage & ~HK_QCOPY_LAZY_GPU_USAGES) != 0) {
+               hk_mem_note_qcopy_alias(dev, mem, false, true);
+            } else if (buffer->vk.usage & VK_BUFFER_USAGE_2_TRANSFER_DST_BIT) {
                /* If mem already has a GPU-readable buffer or image binding,
-                * this TRANSFER_DST-only buffer is not host-qcopy-safe and
-                * binding it introduces no new alias on any earlier safe buffer
-                * (so never bump qcopy_alias_gen here). Otherwise publish
-                * has_qcopy_dst_binding before re-checking (Dekker pair with the
-                * GPU-readable/image bind paths). */
+                * this buffer is not host-qcopy-safe and binding it introduces
+                * no new alias on any earlier safe buffer (so never bump
+                * qcopy_alias_gen here). Otherwise publish
+                * has_qcopy_dst_binding before re-checking (Dekker pair with
+                * hk_mem_note_qcopy_alias()). */
                if (p_atomic_read(&mem->has_gpu_readable_binding) ||
                    p_atomic_read(&mem->has_image_binding)) {
                   buffer->qcopy_dst_mem_safe = false;
@@ -1187,11 +1178,68 @@ hk_GetBufferOpaqueCaptureDescriptorDataEXT(
    return VK_SUCCESS;
 }
 
+void
+hk_mem_note_qcopy_alias_slow(struct hk_device *dev,
+                             struct hk_device_memory *mem, bool is_image,
+                             bool wait_inflight)
+{
+   if (!is_image && !p_atomic_read(&mem->has_gpu_readable_binding))
+      p_atomic_set(&mem->has_gpu_readable_binding, true);
+
+   /* Publish has_gpu_readable_binding / has_image_binding before inspecting
+    * has_recorded_host_qcopy (Dekker pair with hk_qcopy_snapshot_dst_safe()).
+    * Only memory that has actually recorded a host_qcopy candidate bumps
+    * qcopy_alias_gen or waits on in-flight host_qcopy jobs, so ordinary
+    * upload/shader/VB/IB allocations never invalidate unrelated query-copy
+    * streams. */
+   __atomic_thread_fence(__ATOMIC_SEQ_CST);
+   if (!__atomic_load_n(&mem->has_recorded_host_qcopy, __ATOMIC_RELAXED)) {
+      __atomic_store_n(&mem->qcopy_alias_state, HK_QCOPY_ALIAS_DONE,
+                       __ATOMIC_RELEASE);
+      return;
+   }
+
+   if (__atomic_load_n(&mem->qcopy_alias_state, __ATOMIC_ACQUIRE) <
+       HK_QCOPY_ALIAS_BUMPED) {
+      __atomic_fetch_add(&dev->qcopy_alias_gen, 1, __ATOMIC_SEQ_CST);
+      uint8_t expected = HK_QCOPY_ALIAS_NONE;
+      __atomic_compare_exchange_n(&mem->qcopy_alias_state, &expected,
+                                  HK_QCOPY_ALIAS_BUMPED, false,
+                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+   }
+
+   if (!wait_inflight)
+      return;
+
+   /* Order the host_qcopy_inflight read after qcopy_alias_gen increment
+    * (Dekker pair with hk_host_qcopy_enqueue_unarmed() + alias_gen recheck). */
+   __atomic_thread_fence(__ATOMIC_SEQ_CST);
+   if (unlikely(__atomic_load_n(&dev->host_qcopy_inflight, __ATOMIC_SEQ_CST) >
+                0))
+      hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+   __atomic_store_n(&mem->qcopy_alias_state, HK_QCOPY_ALIAS_DONE,
+                    __ATOMIC_RELEASE);
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+hk_GetBufferDeviceAddress(VkDevice device,
+                          const VkBufferDeviceAddressInfo *pInfo)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VK_FROM_HANDLE(hk_buffer, buffer, pInfo->buffer);
+
+   hk_buffer_note_gpu_readable_sync(dev, buffer);
+   return buffer->vk.device_address;
+}
+
 VKAPI_ATTR uint64_t VKAPI_CALL
-hk_GetBufferOpaqueCaptureAddress(UNUSED VkDevice device,
+hk_GetBufferOpaqueCaptureAddress(VkDevice device,
                                  const VkBufferDeviceAddressInfo *pInfo)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_buffer, buffer, pInfo->buffer);
+
+   hk_buffer_note_gpu_readable_sync(dev, buffer);
 
    /* The address asked for is the answer (vkGetBufferOpaqueCaptureAddress),
     * also before the bind, which this query does not need. A KHR

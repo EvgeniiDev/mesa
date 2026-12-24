@@ -922,6 +922,27 @@ hk_queue_fill_cdm_command(struct hk_device *dev, struct hk_queue *queue,
 }
 
 static void
+hk_queue_fill_sstt_flush_command(const struct hk_device *dev,
+                                 const struct hk_queue *queue,
+                                 struct drm_asahi_cmd_compute_with_prior *cmd)
+{
+   assert(queue->g17p_sstt_flush_bo);
+   *cmd = (struct drm_asahi_cmd_compute_with_prior){
+      .legacy = {
+         .flags = (dev->dev.params.features &
+                   DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
+                     ? DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS
+                     : 0,
+         .cdm_ctrl_stream_base = queue->g17p_sstt_flush_bo->va->addr,
+         .cdm_ctrl_stream_end =
+            queue->g17p_sstt_flush_bo->va->addr +
+            AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE +
+            AGX3_CDM_STREAM_TERMINATE_SIZE,
+      },
+   };
+}
+
+static void
 hk_queue_emit_absorbed_timestamps(struct hk_device *dev,
                                   struct hk_queue *queue,
                                   const struct hk_sync_absorbed_ts *abs,
@@ -2168,27 +2189,7 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
       hk_device_memory_promote_alias_fd(dev, mem);
    hk_cover_note_write(mem, HK_COVER_WRITE_SPARSE);
    hk_sync_note_memory_va_alias_all(dev, mem);
-   if (!dev->host_qcopy_enabled)
-      return;
-   const bool had_qcopy = p_atomic_read(&mem->has_qcopy_dst_binding);
-   if (is_image) {
-      if (!p_atomic_read(&mem->has_image_binding)) {
-         p_atomic_set(&mem->has_image_binding, true);
-         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-         if (p_atomic_read(&mem->has_qcopy_dst_binding))
-            p_atomic_inc(&dev->qcopy_alias_gen);
-      }
-   } else {
-      if (!p_atomic_read(&mem->has_gpu_readable_binding)) {
-         p_atomic_set(&mem->has_gpu_readable_binding, true);
-         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-         if (p_atomic_read(&mem->has_qcopy_dst_binding))
-            p_atomic_inc(&dev->qcopy_alias_gen);
-      }
-   }
-   if ((had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
-       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
-      hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+   hk_mem_note_qcopy_alias(dev, mem, is_image, true);
 }
 
 static VkResult
@@ -3840,11 +3841,13 @@ hk_host_qcopy_cs_conflicts_with_ops(const struct hk_host_qcopy_op *ops,
       }
    }
 
-   /* WAW/RAW hazard on destination buffer storage. Every host-qcopy
-    * destination is a private, non-sparse, non-aliased, TRANSFER_DST-only
-    * host-visible coherent buffer (qcopy_dst_mem != NULL), so only explicit
-    * transfer/query writes or raw-address transfer reads/writes recorded in
-    * cs->qcopy_dst_writes (or pending cs->imm_writes) can access it. */
+   /* WAW/RAW hazard on destination buffer storage. Every unpoisoned host-qcopy
+    * destination lives in a private, non-sparse, host-visible coherent BO
+    * (qcopy_dst_mem != NULL) whose memory has never been bound as an image,
+    * sparse-aliased, queried for a device address, or used by a non-transfer
+    * GPU/TRANSFER_SRC command, so only explicit transfer/query writes or
+    * raw-address transfer reads/writes recorded in cs->qcopy_dst_writes (or
+    * pending cs->imm_writes) can access it. */
    if (check_dst_writes) {
       if (cs->qcopy_dst_write_untracked) {
          reasons |= HK_HOST_QCOPY_CONFLICT_WAW_DST_UNTRACKED;
@@ -5122,7 +5125,7 @@ hk_host_qcopy_enqueue_unarmed(struct hk_device *dev, struct hk_queue *queue,
    job->armed = false;
    list_addtail(&job->link, &w->jobs);
    p_atomic_inc(&w->inflight);
-   p_atomic_inc(&dev->host_qcopy_inflight);
+   __atomic_add_fetch(&dev->host_qcopy_inflight, 1, __ATOMIC_SEQ_CST);
    if (job->op_count > 0 || job->signal_count > 0)
       p_atomic_inc(&w->signal_barrier_inflight);
    if (job->signal_count > 0)
@@ -7182,7 +7185,8 @@ check_ts_aliases:
           hk_host_qcopy_job_set_signals(dev, empty_job, submit->signal_count,
                                         submit->signals)) {
          hk_host_qcopy_enqueue_unarmed(dev, queue, empty_job);
-         if (p_atomic_read(&dev->qcopy_alias_gen) != host_alias_gen) {
+         if (__atomic_load_n(&dev->qcopy_alias_gen, __ATOMIC_SEQ_CST) !=
+             host_alias_gen) {
             hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
             stripped_qcopy = 0;
             host_op_count = 0;
@@ -7470,7 +7474,8 @@ check_ts_aliases:
                                               submit->signals);
       if (ok) {
          hk_host_qcopy_enqueue_unarmed(dev, queue, host_job);
-         if (p_atomic_read(&dev->qcopy_alias_gen) != host_alias_gen) {
+         if (__atomic_load_n(&dev->qcopy_alias_gen, __ATOMIC_SEQ_CST) !=
+             host_alias_gen) {
             hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
             host_job = NULL;
             ok = false;
@@ -7985,19 +7990,11 @@ check_ts_aliases:
    unsigned nr_vdm = 0, nr_cdm = 0;
 
    if (flush_sstt) {
-      assert(queue->g17p_sstt_flush_bo);
       hk_queue_append_flush_lists(dev->dev.chip, dev->dev.params.features,
                                   payload);
       struct drm_asahi_cmd_header header = agx_cmd_header(true, 0, 0);
-      const struct drm_asahi_cmd_compute_with_prior cmd = {
-         .legacy = {
-            .cdm_ctrl_stream_base = queue->g17p_sstt_flush_bo->va->addr,
-            .cdm_ctrl_stream_end =
-               queue->g17p_sstt_flush_bo->va->addr +
-               AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE +
-               AGX3_CDM_STREAM_TERMINATE_SIZE,
-         },
-      };
+      struct drm_asahi_cmd_compute_with_prior cmd;
+      hk_queue_fill_sstt_flush_command(dev, queue, &cmd);
       if (queue->sync.exact_prior)
          header.size = sizeof(cmd);
       hk_queue_append_flush_command(dev->dev.params.features,

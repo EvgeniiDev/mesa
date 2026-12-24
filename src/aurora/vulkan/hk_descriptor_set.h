@@ -222,6 +222,14 @@ struct hk_descriptor_set {
     * emulation (sampler->minmax_flags != 0) has been written, initialized, or
     * copied into this set. */
    bool has_minmax_sampler;
+   /* True for temporary push descriptor sets created during internal meta
+    * dispatches (cmd->in_meta), which must not poison host-qcopy tracking on
+    * transfer buffers. */
+   bool skip_qcopy_alias;
+   /* True for temporary push descriptor sets (vkCmdPushDescriptorSet*), which
+    * only affect command buffers submitted later and therefore need not wait
+    * synchronously for in-flight host_qcopy jobs during recording. */
+   bool is_push_descriptor;
 
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct hk_storage_backing *storage_backings;
@@ -286,15 +294,37 @@ hk_push_descriptor_set_reset_upload(struct hk_push_descriptor_set *push_set)
    push_set->data_dirty = true;
 }
 
-bool hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
-                                   struct hk_descriptor_set_layout *layout,
-                                   uint32_t write_count,
-                                   const VkWriteDescriptorSet *writes);
+bool hk_push_descriptor_set_update_ex(struct hk_push_descriptor_set *push_set,
+                                      struct hk_descriptor_set_layout *layout,
+                                      uint32_t write_count,
+                                      const VkWriteDescriptorSet *writes,
+                                      bool in_meta);
 
-bool hk_push_descriptor_set_update_template(
+static inline bool
+hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
+                              struct hk_descriptor_set_layout *layout,
+                              uint32_t write_count,
+                              const VkWriteDescriptorSet *writes)
+{
+   return hk_push_descriptor_set_update_ex(push_set, layout, write_count,
+                                           writes, false);
+}
+
+bool hk_push_descriptor_set_update_template_ex(
    struct hk_push_descriptor_set *push_set,
    struct hk_descriptor_set_layout *layout,
-   const struct vk_descriptor_update_template *template, const void *data);
+   const struct vk_descriptor_update_template *template, const void *data,
+   bool in_meta);
+
+static inline bool
+hk_push_descriptor_set_update_template(
+   struct hk_push_descriptor_set *push_set,
+   struct hk_descriptor_set_layout *layout,
+   const struct vk_descriptor_update_template *template, const void *data)
+{
+   return hk_push_descriptor_set_update_template_ex(push_set, layout, template,
+                                                    data, false);
+}
 
 void hk_get_descriptor(struct hk_device *dev,
                        const VkDescriptorGetInfoEXT *pDescriptorInfo,

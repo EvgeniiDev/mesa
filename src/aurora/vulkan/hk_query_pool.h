@@ -140,6 +140,9 @@ void hk_host_reset_timestamp_queries(const struct hk_ts_query_reset *resets,
 struct hk_as_pending_prop_write;
 struct hk_as_pending_qcopy;
 struct hk_buffer;
+bool hk_qcopy_snapshot_dst_safe(struct hk_device *dev,
+                                const struct hk_buffer *dst_buffer,
+                                uint32_t *alias_gen_out);
 void hk_cmd_write_as_properties_batch(
    struct hk_cmd_buffer *cmd, const struct hk_as_pending_prop_write *writes,
    uint32_t count);

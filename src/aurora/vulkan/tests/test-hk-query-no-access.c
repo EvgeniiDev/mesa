@@ -129,9 +129,24 @@ main(void)
    util_dynarray_fini(&rec.query_access_ranges);
    util_dynarray_fini(&rec.imm_write_query_ranges);
 
+   /* SSTT flush compute command emits COMPUTE_NO_QUERY_ACCESS when supported
+    * and omits it when unsupported (never reads query pool storage). */
+   struct agx_va sstt_va = {.addr = UINT64_C(0x400000)};
+   struct agx_bo sstt_bo = {.va = &sstt_va};
+   queue.g17p_sstt_flush_bo = &sstt_bo;
+   struct drm_asahi_cmd_compute_with_prior sstt_cmd;
+   hk_queue_fill_sstt_flush_command(&dev, &queue, &sstt_cmd);
+   assert(sstt_cmd.legacy.flags == DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS);
+   assert(sstt_cmd.legacy.cdm_ctrl_stream_base == sstt_va.addr);
+   assert(sstt_cmd.legacy.cdm_ctrl_stream_end ==
+          sstt_va.addr + AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE +
+             AGX3_CDM_STREAM_TERMINATE_SIZE);
+
    /* Without the kernel feature nothing is recorded, query_access keeps
     * marking copies and resets, and the flag is never emitted. */
    dev.dev.params.features = 0;
+   hk_queue_fill_sstt_flush_command(&dev, &queue, &sstt_cmd);
+   assert(sstt_cmd.legacy.flags == 0);
    init_cs(&rec, HK_CS_CDM);
    rec.query_access = true;
    hk_cmd_note_query_range(&cmd, &rec, 7, 64, 8);

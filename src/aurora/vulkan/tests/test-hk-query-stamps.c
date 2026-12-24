@@ -5,6 +5,8 @@
 
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_set.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
@@ -6198,6 +6200,317 @@ check_ts_alias_routes_random(void)
           by_command > ROUNDS / 20);
 }
 
+struct lazy_bda_waiter_arg {
+   struct hk_device *dev;
+   struct hk_buffer *buf;
+   VkDeviceAddress got;
+   int32_t done;
+};
+
+static int
+lazy_bda_waiter_thread(void *data)
+{
+   struct lazy_bda_waiter_arg *a = data;
+   const VkBufferDeviceAddressInfo info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+      .buffer = hk_buffer_to_handle(a->buf),
+   };
+   a->got = hk_GetBufferDeviceAddress(hk_device_to_handle(a->dev), &info);
+   p_atomic_set(&a->done, 1);
+   return 0;
+}
+
+static void
+check_host_qcopy_lazy_gpu_readable(void)
+{
+   reset_mock_syncobj();
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G17P);
+   env.dev.host_qcopy_enabled = true;
+   env.dev.dev.ops.bo_mmap_independent = true;
+
+   /* 1. General lazy-tracked usages stay host_qcopy-eligible until actually
+    *    used as a GPU-readable resource, while non-allowlisted usages or
+    *    sparse/alternate VAs are rejected. */
+   struct agx_bo bo_ok = {.dev = &env.dev.dev, .handle = 11, .size = 4096};
+   p_atomic_set(&bo_ok.refcnt, 10);
+   struct hk_device_memory mem_ok = {
+      .bo = &bo_ok,
+      .has_qcopy_dst_binding = true,
+   };
+   struct hk_buffer buf_ok = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER, .device = &env.dev.vk},
+         .size = 4096,
+         .usage = HK_QCOPY_LAZY_GPU_USAGES,
+         .device_address = UINT64_C(0x12340000),
+      },
+      .storage_backing_handle = bo_ok.handle,
+      .qcopy_dst_mem = &mem_ok,
+      .qcopy_dst_mem_safe = true,
+   };
+
+   uint32_t gen = 999;
+   assert(hk_qcopy_snapshot_dst_safe(&env.dev, &buf_ok, &gen));
+   assert(gen == 0);
+   assert(mem_ok.has_recorded_host_qcopy);
+   assert(hk_buffer_may_alias_qcopy_dst(&buf_ok));
+
+   /* Non-allowlisted usage bits fail snapshot cleanly. */
+   struct hk_buffer buf_disallowed = buf_ok;
+   buf_disallowed.vk.usage =
+      VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+   assert(!hk_qcopy_snapshot_dst_safe(&env.dev, &buf_disallowed, &gen));
+   buf_disallowed.vk.usage =
+      VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+   assert(!hk_qcopy_snapshot_dst_safe(&env.dev, &buf_disallowed, &gen));
+   buf_disallowed.vk.usage =
+      VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR;
+   assert(!hk_qcopy_snapshot_dst_safe(&env.dev, &buf_disallowed, &gen));
+
+   /* Sparse / alternate VA fails snapshot cleanly. */
+   struct agx_va sparse_va = {.addr = UINT64_C(0x88880000)};
+   struct hk_buffer buf_sparse = buf_ok;
+   buf_sparse.va = &sparse_va;
+   assert(!hk_qcopy_snapshot_dst_safe(&env.dev, &buf_sparse, &gen));
+
+   /* 2. Poisoning memory that never recorded a host_qcopy candidate marks it
+    *    DONE and drops WAW tracking without bumping dev.qcopy_alias_gen. */
+   struct agx_bo bo_upload = {.dev = &env.dev.dev, .handle = 12, .size = 4096};
+   struct hk_device_memory mem_upload = {
+      .bo = &bo_upload,
+      .has_qcopy_dst_binding = true,
+   };
+   struct hk_buffer buf_upload = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER, .device = &env.dev.vk},
+         .size = 4096,
+         .usage = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT |
+                  VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+                  VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+         .device_address = UINT64_C(0x56780000),
+      },
+      .storage_backing_handle = bo_upload.handle,
+      .qcopy_dst_mem = &mem_upload,
+      .qcopy_dst_mem_safe = true,
+   };
+   const VkBufferDeviceAddressInfo bda_upload = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+      .buffer = hk_buffer_to_handle(&buf_upload),
+   };
+   assert(hk_GetBufferDeviceAddress(hk_device_to_handle(&env.dev), &bda_upload) ==
+          UINT64_C(0x56780000));
+   assert(mem_upload.has_gpu_readable_binding);
+   assert(mem_upload.qcopy_alias_state == HK_QCOPY_ALIAS_DONE);
+   assert(env.dev.qcopy_alias_gen == 0);
+   assert(!hk_buffer_qcopy_dst_mem_is_safe(&buf_upload));
+   assert(!hk_buffer_may_alias_qcopy_dst(&buf_upload));
+   assert(!hk_qcopy_snapshot_dst_safe(&env.dev, &buf_upload, &gen));
+
+   /* 3. Internal meta push descriptors (in_meta = true) must NOT poison a
+    *    host_qcopy-eligible buffer, while user push descriptors (in_meta =
+    *    false) MUST poison it, bump qcopy_alias_gen, and invalidate recorded
+    *    host_qcopy streams. */
+   {
+      struct {
+         struct hk_descriptor_set_layout layout;
+         struct hk_descriptor_set_binding_layout bindings[1];
+      } push_layout_storage;
+      memset(&push_layout_storage, 0, sizeof(push_layout_storage));
+      struct hk_descriptor_set_layout *layout = &push_layout_storage.layout;
+      layout->vk.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT;
+      layout->vk.base.device = &env.dev.vk;
+      layout->descriptor_generation = 9;
+      layout->non_variable_descriptor_buffer_size =
+         sizeof(struct hk_storage_buffer_address);
+      layout->binding_count = 1;
+      layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .stage_flags = VK_SHADER_STAGE_COMPUTE_BIT,
+         .array_size = 1,
+         .offset = 0,
+         .stride = sizeof(struct hk_storage_buffer_address),
+      };
+      struct hk_push_descriptor_set push_set;
+      memset(&push_set, 0, sizeof(push_set));
+      const VkDescriptorBufferInfo buf_info = {
+         .buffer = hk_buffer_to_handle(&buf_ok),
+         .offset = 0,
+         .range = 256,
+      };
+      const VkWriteDescriptorSet write = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &buf_info,
+      };
+
+      struct hk_cs recorded;
+      init_cdm_cs(&recorded);
+      recorded.stats.cmds = 1;
+      recorded.stats.query_copy_dispatches = 1;
+      recorded.query_access = true;
+      recorded.query_copy_alias_gen_valid = true;
+      recorded.query_copy_alias_gen = gen;
+      struct hk_host_qcopy_op dummy_op = {.query_count = 1};
+      util_dynarray_append(&recorded.host_qcopies, dummy_op);
+      assert(hk_cs_is_pure_host_qcopy(&recorded, env.dev.qcopy_alias_gen));
+
+      assert(hk_push_descriptor_set_update_ex(&push_set, layout, 1, &write,
+                                              true));
+      assert(!mem_ok.has_gpu_readable_binding);
+      assert(mem_ok.qcopy_alias_state == HK_QCOPY_ALIAS_NONE);
+      assert(env.dev.qcopy_alias_gen == 0);
+      assert(hk_cs_is_pure_host_qcopy(&recorded, env.dev.qcopy_alias_gen));
+      assert(hk_qcopy_snapshot_dst_safe(&env.dev, &buf_ok, &gen));
+      assert(gen == 0);
+
+      assert(hk_push_descriptor_set_update_ex(&push_set, layout, 1, &write,
+                                              false));
+      assert(mem_ok.has_gpu_readable_binding);
+      assert(mem_ok.qcopy_alias_state == HK_QCOPY_ALIAS_BUMPED);
+      assert(env.dev.qcopy_alias_gen == 1);
+      assert(!hk_cs_is_pure_host_qcopy(&recorded, env.dev.qcopy_alias_gen));
+      assert(!hk_qcopy_snapshot_dst_safe(&env.dev, &buf_ok, &gen));
+      assert(!hk_buffer_may_alias_qcopy_dst(&buf_ok));
+      util_dynarray_fini(&recorded.host_qcopies);
+   }
+
+   /* 4. Opaque capture address and image alias both poison and bump
+    *    qcopy_alias_gen when has_recorded_host_qcopy is set. */
+   struct agx_bo bo_cap = {.dev = &env.dev.dev, .handle = 13, .size = 4096};
+   struct hk_device_memory mem_cap = {
+      .bo = &bo_cap,
+      .has_qcopy_dst_binding = true,
+   };
+   struct hk_buffer buf_cap = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER, .device = &env.dev.vk},
+         .size = 4096,
+         .usage = VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+                  VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+         .device_address = UINT64_C(0x9abc0000),
+      },
+      .storage_backing_handle = bo_cap.handle,
+      .qcopy_dst_mem = &mem_cap,
+      .qcopy_dst_mem_safe = true,
+   };
+   assert(hk_qcopy_snapshot_dst_safe(&env.dev, &buf_cap, &gen));
+   assert(gen == 1);
+   const VkBufferDeviceAddressInfo cap_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+      .buffer = hk_buffer_to_handle(&buf_cap),
+   };
+   assert(hk_GetBufferOpaqueCaptureAddress(hk_device_to_handle(&env.dev),
+                                           &cap_info) == UINT64_C(0x9abc0000));
+   assert(mem_cap.has_gpu_readable_binding);
+   assert(mem_cap.qcopy_alias_state == HK_QCOPY_ALIAS_DONE);
+   assert(env.dev.qcopy_alias_gen == 2);
+
+   struct agx_bo bo_img = {.dev = &env.dev.dev, .handle = 14, .size = 4096};
+   struct hk_device_memory mem_img = {
+      .bo = &bo_img,
+      .has_qcopy_dst_binding = true,
+      .has_recorded_host_qcopy = true,
+   };
+   hk_mem_note_qcopy_alias(&env.dev, &mem_img, true, true);
+   assert(mem_img.has_image_binding);
+   assert(!mem_img.has_gpu_readable_binding);
+   assert(mem_img.qcopy_alias_state == HK_QCOPY_ALIAS_DONE);
+   assert(env.dev.qcopy_alias_gen == 3);
+
+   /* 5. Non-blocking vkCmd* poison (wait_inflight = false) vs synchronous
+    *    BDA poison (wait_inflight = true) with a blocked in-flight host_qcopy
+    *    job targeting the same destination BO. */
+   struct hk_queue q1;
+   init_worker_test_queue(&env, &q1, 1, 2, 1);
+
+   alignas(8) uint64_t ts_slot = UINT64_C(0x4242424242424242);
+   alignas(8) uint64_t dst_slot = 0;
+   struct agx_bo pool_bo = {.dev = &env.dev.dev, .handle = 20, .size = 4096};
+   struct agx_bo dst_bo = {.dev = &env.dev.dev, .handle = 21, .size = 4096};
+   p_atomic_set(&pool_bo.refcnt, 10);
+   p_atomic_set(&dst_bo.refcnt, 10);
+
+   struct hk_device_memory mem_live = {
+      .bo = &dst_bo,
+      .has_qcopy_dst_binding = true,
+   };
+   struct hk_buffer buf_live = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER, .device = &env.dev.vk},
+         .size = 4096,
+         .usage = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT |
+                  VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+                  VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+         .device_address = UINT64_C(0xdef00000),
+      },
+      .storage_backing_handle = dst_bo.handle,
+      .qcopy_dst_mem = &mem_live,
+      .qcopy_dst_mem_safe = true,
+   };
+   assert(hk_qcopy_snapshot_dst_safe(&env.dev, &buf_live, &gen));
+   assert(gen == 3);
+
+   struct hk_host_qcopy_op op = {
+      .pool_bo = &pool_bo,
+      .pool_map = &ts_slot,
+      .pool_offset = 0,
+      .pool_stride = sizeof(uint64_t),
+      .pool_handle = 55,
+      .first_query = 0,
+      .query_count = 1,
+      .flags = VK_QUERY_RESULT_64_BIT,
+      .dst_bo = &dst_bo,
+      .dst_map = &dst_slot,
+      .dst_stride = sizeof(uint64_t),
+      .dst_va = buf_live.vk.device_address,
+      .dst_size = sizeof(dst_slot),
+   };
+   /* Blocked on GPU point 2 while syncobj is at point 1. */
+   assert(hk_host_qcopy_enqueue_direct(&env.dev, &q1, 2, 0, &op, 1, 1, 0,
+                                       NULL) == VK_SUCCESS);
+
+   /* vkCmd* recording poison must NOT block on the in-flight job, bumps
+    * qcopy_alias_gen once, and advances state to BUMPED. */
+   hk_buffer_note_gpu_readable(&env.dev, &buf_live);
+   assert(mem_live.has_gpu_readable_binding);
+   assert(mem_live.qcopy_alias_state == HK_QCOPY_ALIAS_BUMPED);
+   assert(env.dev.qcopy_alias_gen == 4);
+   assert(dst_slot == 0);
+
+   /* Subsequent synchronous BDA query must NOT bump qcopy_alias_gen a second
+    * time, must block until the in-flight dst_bo job completes, and must then
+    * advance state to DONE. */
+   struct lazy_bda_waiter_arg arg = {
+      .dev = &env.dev,
+      .buf = &buf_live,
+   };
+   thrd_t thr;
+   assert(thrd_create(&thr, lazy_bda_waiter_thread, &arg) == thrd_success);
+   struct timespec brief = {0, 20000000L};
+   nanosleep(&brief, NULL);
+   assert(p_atomic_read(&arg.done) == 0);
+   assert(env.dev.qcopy_alias_gen == 4);
+
+   mock_syncobj_set_point(q1.drm.syncobj, 2);
+   int trc = 0;
+   assert(thrd_join(thr, &trc) == thrd_success && trc == 0);
+   assert(p_atomic_read(&arg.done) == 1);
+   assert(arg.got == buf_live.vk.device_address);
+   assert(dst_slot == ts_slot);
+   assert(mem_live.qcopy_alias_state == HK_QCOPY_ALIAS_DONE);
+   assert(env.dev.qcopy_alias_gen == 4);
+
+   hk_host_qcopy_worker_finish(&env.dev, &q1);
+   query_test_env_fini(&env);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6216,6 +6529,8 @@ main(int argc, char **argv)
          check_host_qreset_elision();
          check_host_qreset_stream_and_index();
          check_host_qreset_concurrent_get_results();
+      } else if (strcmp(argv[1], "--check-host-qcopy-lazy-gpu-readable") == 0) {
+         check_host_qcopy_lazy_gpu_readable();
       } else {
          fprintf(stderr, "unknown option: %s\n", argv[1]);
          return 2;
@@ -6814,6 +7129,7 @@ main(int argc, char **argv)
    check_host_qcopy_reset_before_copy();
    check_host_qcopy_heap_reset_and_monotonic();
    check_host_qcopy_robust_index_unshatter();
+   check_host_qcopy_lazy_gpu_readable();
    check_host_ts_alias_and_hazards();
    check_ts_alias_copy_route();
    check_ts_alias_routes_random();
