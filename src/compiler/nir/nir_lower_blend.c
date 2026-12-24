@@ -327,11 +327,20 @@ nir_color_logicop(nir_builder *b, nir_def *src, nir_def *dst,
    return out;
 }
 
+/* Does the color buffer have red, green, blue or alpha (i = 0 to 3)? */
 static bool
 channel_exists(const struct util_format_description *desc, unsigned i)
 {
-   return (i < desc->nr_channels) &&
-          desc->channel[i].type != UTIL_FORMAT_TYPE_VOID;
+   /* A color buffer with intensity holds red and has no alpha, as in
+    * glReadPixels().
+    */
+   if (i == 3 && util_format_is_intensity(desc->format))
+      return false;
+
+   /* The channels are in memory order, the swizzle finds the right one. */
+   const unsigned c = desc->swizzle[i];
+   return (c < desc->nr_channels) &&
+          desc->channel[c].type != UTIL_FORMAT_TYPE_VOID;
 }
 
 /*
