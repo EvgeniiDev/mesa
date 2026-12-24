@@ -20131,6 +20131,127 @@ agx3_vertex_alu_operand(agx_index x, bool allow_uniform)
            !(x.value & 1) && x.value < 256);
 }
 
+/* What register demand limits the fusing of vertex outputs. Instructions are
+ * numbered in program order, before any is fused. */
+struct agx3_output_fuse_state {
+   /* Of each value: its definition, its last read and that read's block */
+   agx_instr **defs;
+   uint32_t *def_ip, *uses, *last_ip;
+   agx_block **last_block, **def_block;
+   /* Demand at each instruction, and how far fusing may raise it */
+   uint16_t *demand;
+   unsigned limit;
+};
+
+/* Registers up to full occupancy are free, but assignment can need a few more
+ * than the demand. */
+#define AGX3_OUTPUT_FUSE_MARGIN 8
+
+static bool
+agx3_output_fuse_demand(agx_context *ctx, struct agx3_output_fuse_state *st)
+{
+   unsigned count = 0, largest = 0;
+   agx_foreach_block(ctx, block) {
+      const unsigned size = list_length(&block->instructions);
+      count += size;
+      largest = MAX2(largest, size);
+   }
+
+   struct agx_instr_demand *instrs = calloc(largest, sizeof(*instrs));
+   st->demand = calloc(count, sizeof(*st->demand));
+   if (!instrs || !st->demand) {
+      free(instrs);
+      return false;
+   }
+
+   agx_compute_liveness(ctx);
+
+   struct agx_demand_info info;
+   agx_demand_info_init(&info, ctx, false);
+   info.instrs = instrs;
+
+   unsigned ip = 0, peak = 0;
+   agx_foreach_block(ctx, block) {
+      peak = MAX2(peak, agx_calc_block_register_demand(ctx, block, &info));
+
+      const struct agx_instr_demand *d = instrs;
+      agx_foreach_instr_in_block(block, I) {
+         st->demand[ip++] = MIN2(MAX2(d->before, d->after), UINT16_MAX);
+         ++d;
+      }
+   }
+
+   agx_demand_info_fini(&info);
+   free(instrs);
+
+   const unsigned free_regs =
+      agx_occupancy_for_register_count(0).max_registers -
+      AGX3_OUTPUT_FUSE_MARGIN;
+   st->limit = MIN2(MAX2(peak, free_regs),
+                    agx_register_file_halves(&ctx->key->dev));
+   return true;
+}
+
+static unsigned
+agx3_output_fuse_extended(const unsigned *start, unsigned nr, unsigned ip)
+{
+   unsigned live = 0;
+   for (unsigned i = 0; i < nr; ++i)
+      live += ip > start[i];
+   return live;
+}
+
+/* Moving an output's ALU from `from` down to its store at `to` keeps the
+ * sources in registers for that long, instead of the result. Outputs are stored
+ * at the end of the program, so that can be all of it. Allow it where the
+ * registers fit, and note the new demand if so. */
+static bool
+agx3_output_fuse_fits(struct agx3_output_fuse_state *st, const agx_instr *P,
+                      agx_index value, unsigned to, agx_block *to_block)
+{
+   const unsigned from = st->def_ip[value.value];
+   const agx_block *from_block = st->def_block[value.value];
+   unsigned start[3], nr = 0;
+
+   agx_foreach_ssa_src(P, s) {
+      const unsigned v = P->src[s].value;
+      bool seen = st->last_ip[v] >= to;
+      for (unsigned i = 0; i < s; ++i)
+         seen |= agx_is_equiv(P->src[i], P->src[s]);
+      if (seen)
+         continue;
+
+      /* A value is live up to a later read in either block. A read in between
+       * may be on another path. */
+      assert(nr < ARRAY_SIZE(start));
+      start[nr++] = st->last_block[v] == from_block ||
+                          st->last_block[v] == to_block
+                       ? MAX2(st->last_ip[v], from)
+                       : from;
+   }
+
+   const int width = agx_size_align_16(AGX_SIZE_32);
+   for (unsigned ip = from + 1; ip <= to; ++ip) {
+      const int live = agx3_output_fuse_extended(start, nr, ip);
+      if (live > 1 && st->demand[ip] + (live - 1) * width > (int)st->limit)
+         return false;
+   }
+
+   for (unsigned ip = from + 1; ip <= to; ++ip) {
+      const int live = agx3_output_fuse_extended(start, nr, ip);
+      st->demand[ip] = MAX2(st->demand[ip] + (live - 1) * width, 0);
+   }
+
+   agx_foreach_ssa_src(P, s) {
+      const unsigned v = P->src[s].value;
+      if (st->last_ip[v] < to) {
+         st->last_ip[v] = to;
+         st->last_block[v] = to_block;
+      }
+   }
+   return true;
+}
+
 /* Write a vertex output's FMUL or FFMA straight into the staging file and
  * store it from there, as native vertex programs do (agx3_stage_vertex_alu:
  * a staged FMUL, a uniform*register+register FFMA and an all-register FFMA),
@@ -20140,9 +20261,10 @@ agx3_vertex_alu_operand(agx_index x, bool allow_uniform)
  *
  * Only a producer whose sole use is the store is fused, and only operands the
  * native forms take: scalar 32-bit registers without modifiers, and for FFMA
- * a uniform first multiplicand (the multiplicands commute). Run after
- * agx3_sink_vertex_outputs, which recognizes plain stores only. */
-static bool
+ * a uniform first multiplicand (the multiplicands commute). A producer stays
+ * where it is if its sources, live down to the store, would cost occupancy.
+ * Run after agx3_sink_vertex_outputs, which recognizes plain stores only. */
+bool
 agx3_fuse_vertex_output_alu(agx_context *ctx)
 {
    /* ST_VARY_FMA/MUL_AGX3 are the G17P vertex-output forms; native M5
@@ -20152,28 +20274,56 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
        ctx->stage != MESA_SHADER_VERTEX || ctx->is_preamble)
       return false;
 
-   agx_instr **defs = calloc(ctx->alloc, sizeof(*defs));
-   uint32_t *uses = calloc(ctx->alloc, sizeof(*uses));
-   if (!defs || !uses) {
-      free(defs);
-      free(uses);
-      return false;
-   }
-
-   bool immutable_uniforms = true;
-   agx_foreach_instr_global(ctx, I) {
-      immutable_uniforms &= I->op != AGX_OPCODE_UNIFORM_STORE &&
-                            I->op != AGX_OPCODE_UNIFORM_FADD_AGX3 &&
-                            I->op != AGX_OPCODE_UNIFORM_FMUL_AGX3 &&
-                            I->op != AGX_OPCODE_UNIFORM_FFMA_AGX3;
-      agx_foreach_ssa_dest(I, d)
-         defs[I->dest[d].value] = I;
-      agx_foreach_ssa_src(I, s)
-         uses[I->src[s].value]++;
-   }
-
+   struct agx3_output_fuse_state st = {
+      .defs = calloc(ctx->alloc, sizeof(*st.defs)),
+      .def_ip = calloc(ctx->alloc, sizeof(*st.def_ip)),
+      .def_block = calloc(ctx->alloc, sizeof(*st.def_block)),
+      .uses = calloc(ctx->alloc, sizeof(*st.uses)),
+      .last_ip = calloc(ctx->alloc, sizeof(*st.last_ip)),
+      .last_block = calloc(ctx->alloc, sizeof(*st.last_block)),
+   };
+   agx_instr **defs = st.defs;
+   uint32_t *uses = st.uses;
    bool progress = false;
-   agx_foreach_instr_global_safe(ctx, I) {
+   if (!defs || !st.def_ip || !st.def_block || !uses || !st.last_ip ||
+       !st.last_block)
+      goto out;
+
+   bool immutable_uniforms = true, candidate = false;
+   unsigned count = 0;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         immutable_uniforms &= I->op != AGX_OPCODE_UNIFORM_STORE &&
+                               I->op != AGX_OPCODE_UNIFORM_FADD_AGX3 &&
+                               I->op != AGX_OPCODE_UNIFORM_FMUL_AGX3 &&
+                               I->op != AGX_OPCODE_UNIFORM_FFMA_AGX3;
+         agx_foreach_ssa_dest(I, d) {
+            defs[I->dest[d].value] = I;
+            st.def_ip[I->dest[d].value] = count;
+            st.def_block[I->dest[d].value] = block;
+         }
+         agx_foreach_ssa_src(I, s) {
+            uses[I->src[s].value]++;
+            st.last_ip[I->src[s].value] = count;
+            st.last_block[I->src[s].value] = block;
+         }
+         if (I->op == AGX_OPCODE_ST_VARY && I->nr_srcs == 2 &&
+             I->src[1].type == AGX_INDEX_NORMAL) {
+            const agx_instr *P = defs[I->src[1].value];
+            candidate |= P && (P->op == AGX_OPCODE_FMUL ||
+                               P->op == AGX_OPCODE_FFMA ||
+                               P->op == AGX_OPCODE_FADD);
+         }
+         ++count;
+      }
+   }
+
+   if (candidate && !agx3_output_fuse_demand(ctx, &st))
+      goto out;
+
+   unsigned next_ip = 0;
+   agx_foreach_block(ctx, block) agx_foreach_instr_in_block_safe(block, I) {
+      const unsigned ip = next_ip++;
       if (I->op != AGX_OPCODE_ST_VARY || I->nr_srcs != 2)
          continue;
 
@@ -20258,6 +20408,9 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
             continue;
       }
 
+      if (!agx3_output_fuse_fits(&st, P, value, ip, block))
+         continue;
+
       agx_builder bld = agx_init_builder(ctx, agx_before_instr(I));
       agx_instr *fused = fma ? agx_st_vary_fma_agx3(&bld, I->src[0], a, b, c)
                              : agx_st_vary_mul_agx3(&bld, I->src[0], a, b);
@@ -20268,8 +20421,14 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
       progress = true;
    }
 
-   free(defs);
-   free(uses);
+out:
+   free(st.defs);
+   free(st.def_ip);
+   free(st.def_block);
+   free(st.uses);
+   free(st.last_ip);
+   free(st.last_block);
+   free(st.demand);
    return progress;
 }
 

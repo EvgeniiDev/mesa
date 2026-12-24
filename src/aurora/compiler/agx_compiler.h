@@ -2275,6 +2275,7 @@ extern int agx_compiler_debug;
 bool agx_instrs_equal_for_cse(const agx_instr *i1, const agx_instr *i2);
 
 bool agx3_sink_vertex_outputs(agx_context *ctx);
+bool agx3_fuse_vertex_output_alu(agx_context *ctx);
 
 bool agx3_coalesce_uniform_half_stores(agx_context *ctx);
 

@@ -13833,6 +13833,96 @@ TEST_F(AGX3PackBinary, VertexStoreBeforeTerminalOutputs)
    EXPECT_EQ(next, 5u);
 }
 
+/* A fused output reads its sources at the store instead of holding its result
+ * until then. */
+static unsigned
+fuse_vertex_outputs(agx_builder *b, unsigned outputs, unsigned *before,
+                    unsigned *after)
+{
+   b->shader->stage = MESA_SHADER_VERTEX;
+   std::vector<agx_index> values;
+   for (unsigned i = 0; i < outputs; ++i) {
+      agx_index x = agx_mov(b, agx_uniform(4 * i, AGX_SIZE_32));
+      agx_index y = agx_mov(b, agx_uniform(4 * i + 2, AGX_SIZE_32));
+      values.push_back(agx_ffma(b, agx_uniform(200, AGX_SIZE_32), x, y));
+   }
+   for (unsigned i = 0; i < outputs; ++i)
+      agx_st_vary(b, agx_immediate(i), values[i]);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   *before = agx_calc_register_demand(b->shader, false);
+   agx3_fuse_vertex_output_alu(b->shader);
+   agx_compute_liveness(b->shader);
+   *after = agx_calc_register_demand(b->shader, false);
+
+   unsigned fused = 0, stored = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op != AGX_OPCODE_ST_VARY && I->op != AGX_OPCODE_ST_VARY_FMA_AGX3)
+         continue;
+      fused += I->op == AGX_OPCODE_ST_VARY_FMA_AGX3;
+      EXPECT_EQ(I->src[0].value, stored++);
+   }
+   EXPECT_EQ(stored, outputs);
+   return fused;
+}
+
+TEST_F(AGX3PackBinary, VertexOutputsFuseUnlessTheyCostOccupancy)
+{
+   const unsigned full =
+      agx_occupancy_for_register_count(0).max_registers;
+
+   for (agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+      SCOPED_TRACE(chip);
+      agx_device_key_set_target(&key.dev, chip);
+      unsigned before, after;
+
+      /* The registers are free: fuse all, though demand doubles. */
+      EXPECT_EQ(fuse_vertex_outputs(builder(key.dev.encoding), 16, &before,
+                                    &after), 16u);
+      EXPECT_GT(after, before);
+      EXPECT_LE(after, full);
+
+      /* All of them would need 160 halves: fuse those that fit. */
+      const unsigned fused = fuse_vertex_outputs(builder(key.dev.encoding), 40,
+                                                 &before, &after);
+      EXPECT_GT(fused, 0u);
+      EXPECT_LT(fused, 40u);
+      EXPECT_LE(before, full);
+      EXPECT_LE(after, full);
+
+      /* Occupancy is lost already: do not lose more. */
+      EXPECT_LT(fuse_vertex_outputs(builder(key.dev.encoding), 48, &before,
+                                    &after), 48u);
+      EXPECT_GT(before, full - 8);
+      EXPECT_LE(after, before);
+   }
+}
+
+/* A source that is live at the store anyway costs nothing there. */
+TEST_F(AGX3PackBinary, VertexOutputsWithSharedSourcesFuse)
+{
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+   agx_builder *b = builder(key.dev.encoding);
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   const unsigned outputs = 60;
+   agx_index x = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+   std::vector<agx_index> values;
+   for (unsigned i = 0; i < outputs; ++i) {
+      agx_index y = agx_mov(b, agx_uniform(2 + 2 * i, AGX_SIZE_32));
+      values.push_back(agx_ffma(b, agx_uniform(200, AGX_SIZE_32), x, y));
+   }
+   for (unsigned i = 0; i < outputs; ++i)
+      agx_st_vary(b, agx_immediate(i), values[i]);
+   agx_st_vary(b, agx_immediate(outputs), x);
+   agx_stop(b);
+
+   EXPECT_TRUE(agx3_fuse_vertex_output_alu(b->shader));
+   agx_foreach_instr_global(b->shader, I)
+      EXPECT_NE(I->op, AGX_OPCODE_FFMA);
+}
+
 TEST_F(AGX3PackBinary, SixOutputTailSinkingPreservesValuesThroughRA)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
