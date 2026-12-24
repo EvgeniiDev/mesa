@@ -23538,6 +23538,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       AGX_PASS(ctx, agx_opt_dedup_phis);
       AGX_PASS(ctx, agx_opt_cse);
       AGX_PASS(ctx, agx_opt_agx3_normflt_byte_pairs);
+      AGX_PASS(ctx, agx_opt_agx3_unorm8);
 
       /* After DCE, use counts are right so we can run the optimizer. */
       AGX_PASS(ctx, agx_optimizer_backward);
@@ -25548,6 +25549,256 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
                   I->src[s] = agx_replace_index(I->src[s], narrow_remap[v]);
             }
          }
+      }
+   }
+
+   ralloc_free(memctx);
+}
+
+struct agx_unorm8_use {
+   agx_instr *I;
+   uint32_t next;
+};
+
+struct agx_unorm8_ctx {
+   unsigned nalloc;
+   agx_instr **defs;
+   uint32_t *uses;
+
+   /* The uses of each value, as a list of 1-based indices into "list" */
+   uint32_t *head;
+   struct util_dynarray list;
+};
+
+/* The 32-bit float constant that a value is */
+static bool
+agx_unorm8_constant(const struct agx_unorm8_ctx *ctx, agx_index idx, float *k)
+{
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 || idx.abs ||
+       idx.neg || idx.value >= ctx->nalloc)
+      return false;
+
+   const agx_instr *def = ctx->defs[idx.value];
+   if (!def || def->op != AGX_OPCODE_MOV_IMM)
+      return false;
+
+   *k = uif(def->imm);
+   return isnormal(*k) && isnormal((float)(*k * 255.0));
+}
+
+/* Which multiplicand of an instruction is the value, if it is multiplied by
+ * nothing but a constant, or -1 */
+static int
+agx_unorm8_scaled_source(const struct agx_unorm8_ctx *ctx, const agx_instr *I,
+                         unsigned value, float *k)
+{
+   if ((I->op != AGX_OPCODE_FMUL && I->op != AGX_OPCODE_FFMA) ||
+       I->no_contraction || I->dest[0].size != AGX_SIZE_32)
+      return -1;
+
+   int source = -1;
+   agx_foreach_ssa_src(I, s) {
+      if (I->src[s].value == value) {
+         if (source >= 0 || s > 1)
+            return -1;
+         source = s;
+      }
+   }
+
+   return source >= 0 && agx_unorm8_constant(ctx, I->src[1 - source], k)
+             ? source
+             : -1;
+}
+
+/* The value of a byte that normflt has unpacked, before the scale of 255 that
+ * agx_opt_agx3_normflt_byte_pairs() puts on it. */
+static bool
+agx_unorm8_match_lane(const struct agx_unorm8_ctx *ctx, const agx_instr *I,
+                      agx_index *lane)
+{
+   if (I->op != AGX_OPCODE_FMUL || I->saturate ||
+       I->dest[0].size != AGX_SIZE_32)
+      return false;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      const agx_index src = I->src[s];
+      float k;
+      if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 || src.abs ||
+          src.neg || src.value >= ctx->nalloc ||
+          !agx_unorm8_constant(ctx, I->src[1 - s], &k) || k != 255.0f)
+         continue;
+
+      const agx_instr *split = ctx->defs[src.value];
+      if (!split || split->op != AGX_OPCODE_SPLIT ||
+          split->src[0].type != AGX_INDEX_NORMAL ||
+          split->src[0].value >= ctx->nalloc)
+         continue;
+
+      const agx_instr *norm = ctx->defs[split->src[0].value];
+      if (norm && norm->op == AGX_OPCODE_NORMFLT_AGX3 &&
+          norm->format == AGX_FORMAT_U8NORM && norm->mask == 0) {
+         *lane = src;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* The half that a conversion reads a byte of. The encoding of normflt drops its
+ * source register, so nothing else may read the half. */
+static bool
+agx_unorm8_match_byte(const struct agx_unorm8_ctx *ctx, const agx_instr *I,
+                      agx_index *half, unsigned *byte)
+{
+   if (I->op != AGX_OPCODE_CONVERT || I->saturate ||
+       I->dest[0].size != AGX_SIZE_32 || I->src[0].type != AGX_INDEX_IMMEDIATE)
+      return false;
+
+   agx_index src = I->src[1];
+   if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_16 || src.abs ||
+       src.neg || agx_channels(src) != 1 || src.value >= ctx->nalloc ||
+       ctx->uses[src.value] != 1)
+      return false;
+
+   if (I->src[0].value == AGX_CONVERT_U8_TO_F) {
+      *half = src;
+      *byte = 0;
+      return true;
+   }
+
+   const agx_instr *shift = ctx->defs[src.value];
+   if (I->src[0].value != AGX_CONVERT_U16_TO_F || !shift ||
+       shift->op != AGX_OPCODE_BFEIL || shift->bfi_mask != 0 ||
+       !agx_is_equiv(shift->src[0], agx_immediate(0)) ||
+       !agx_is_equiv(shift->src[2], agx_immediate(8)))
+      return false;
+
+   src = shift->src[1];
+   if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_16 || src.abs ||
+       src.neg || agx_channels(src) != 1 || src.value >= ctx->nalloc ||
+       ctx->uses[src.value] != 1)
+      return false;
+
+   *half = src;
+   *byte = 1;
+   return true;
+}
+
+/*
+ * Shaders unpack RGBA8 as float(byte) * (1 / 255). normflt gives that without a
+ * multiply. With any other constant,
+ *
+ *    float(byte) * k = normflt(byte) * (255 * k)
+ *
+ * still saves the scale by 255 that a pair of bytes gets from
+ * agx_opt_agx3_normflt_byte_pairs(). This rounds differently, so only
+ * multiplies that need not be exact take part.
+ */
+void
+agx_opt_agx3_unorm8(agx_context *ctx)
+{
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble)
+      return;
+
+   bool any = false;
+   agx_foreach_instr_global(ctx, I)
+      any |= I->op == AGX_OPCODE_CONVERT || I->op == AGX_OPCODE_NORMFLT_AGX3;
+   if (!any)
+      return;
+
+   void *memctx = ralloc_context(NULL);
+   struct agx_unorm8_ctx c = {
+      .nalloc = ctx->alloc,
+      .defs = rzalloc_array(memctx, agx_instr *, ctx->alloc),
+      .uses = rzalloc_array(memctx, uint32_t, ctx->alloc),
+      .head = rzalloc_array(memctx, uint32_t, ctx->alloc),
+   };
+   agx_index *replacement = rzalloc_array(memctx, agx_index, c.nalloc);
+   util_dynarray_init(&c.list, memctx);
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d)
+         c.defs[I->dest[d].value] = I;
+      agx_foreach_ssa_src(I, s) {
+         const unsigned v = I->src[s].value;
+         struct agx_unorm8_use use = {I, c.head[v]};
+         util_dynarray_append(&c.list, use);
+         c.head[v] = util_dynarray_num_elements(&c.list, struct agx_unorm8_use);
+         c.uses[v]++;
+      }
+   }
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      agx_index lane = agx_null(), half = agx_null();
+      unsigned byte = 0;
+      if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+          agx_channels(I->dest[0]) != 1 || I->dest[0].value >= c.nalloc)
+         continue;
+
+      const bool is_lane = agx_unorm8_match_lane(&c, I, &lane);
+      if (!is_lane && !agx_unorm8_match_byte(&c, I, &half, &byte))
+         continue;
+
+      const unsigned value = I->dest[0].value;
+      bool all = c.head[value] != 0, saves = is_lane;
+      for (uint32_t u = c.head[value]; u && all;) {
+         const struct agx_unorm8_use *use =
+            util_dynarray_element(&c.list, struct agx_unorm8_use, u - 1);
+         float k;
+         all = agx_unorm8_scaled_source(&c, use->I, value, &k) >= 0;
+         saves |=
+            all && use->I->op == AGX_OPCODE_FMUL && (float)(k * 255.0) == 1.0f;
+         u = use->next;
+      }
+      if (!all || !saves)
+         continue;
+
+      if (!is_lane) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_index out = agx_temp(ctx, AGX_SIZE_32);
+         out.channels_m1 = byte;
+         agx_normflt_agx3_to(&b, out, half, AGX_FORMAT_U8NORM)->mask = 0;
+
+         agx_index lanes[2] = {out};
+         if (byte)
+            agx_emit_split(&b, lanes, out, 2);
+         lane = lanes[byte];
+      }
+
+      for (uint32_t u = c.head[value]; u;) {
+         const struct agx_unorm8_use *use =
+            util_dynarray_element(&c.list, struct agx_unorm8_use, u - 1);
+         agx_instr *mul = use->I;
+         float k;
+         const int s = agx_unorm8_scaled_source(&c, mul, value, &k);
+         assert(s >= 0);
+         k = (float)(k * 255.0);
+
+         if (mul->op == AGX_OPCODE_FMUL && k == 1.0f && !mul->saturate &&
+             !mul->src[s].neg && mul->dest[0].type == AGX_INDEX_NORMAL) {
+            replacement[mul->dest[0].value] = lane;
+         } else {
+            agx_builder b = agx_init_builder(ctx, agx_before_instr(mul));
+            mul->src[s] = agx_replace_index(mul->src[s], lane);
+            mul->src[1 - s] = agx_mov_imm(&b, 32, fui(k));
+         }
+         u = use->next;
+      }
+      agx_remove_instruction(I);
+   }
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
+          I->dest[0].value < c.nalloc &&
+          !agx_is_null(replacement[I->dest[0].value])) {
+         agx_remove_instruction(I);
+         continue;
+      }
+
+      agx_foreach_ssa_src(I, s) {
+         const unsigned v = I->src[s].value;
+         if (v < c.nalloc && !agx_is_null(replacement[v]))
+            I->src[s] = agx_replace_index(I->src[s], replacement[v]);
       }
    }
 

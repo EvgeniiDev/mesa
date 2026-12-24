@@ -1114,3 +1114,96 @@ TEST(M5ByteToFloat, AGX3BUnpack8HighBytesMatchAGX3C)
 }
 
 } // namespace
+
+/* float(byte) * k reads normflt, which is byte / 255, times 255 * k. The scale
+ * goes away for k = 1 / 255.
+ */
+enum unorm8_case {
+   UNORM8_BYTE,        /* byte 0 of a half, times 1 / 255 */
+   UNORM8_HIGH_BYTE,   /* byte 1 */
+   UNORM8_PAIR,        /* both bytes */
+   UNORM8_PAIR_SCALED, /* both bytes, times 0.25 */
+   UNORM8_KEPT_FIRST,
+   UNORM8_EXACT = UNORM8_KEPT_FIRST, /* the multiply has to be exact */
+   UNORM8_SHARED,                    /* something else reads the half */
+   UNORM8_NO_SAVING,                 /* only a multiply-add by 1 / 255 */
+   UNORM8_OTHER_USE,                 /* something else reads the float */
+   NUM_UNORM8_CASES,
+};
+
+TEST(M5ByteToFloat, AGX3ScaledBytesReadNormflt)
+{
+   for (agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G17P,
+                         AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      for (unsigned c = 0; c < NUM_UNORM8_CASES; ++c) {
+         SCOPED_TRACE(chip);
+         SCOPED_TRACE(c);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         b->shader->key = &key;
+
+         agx_index half = agx_preload(b, agx_register(0, AGX_SIZE_16));
+         agx_index acc = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         const bool pair = c == UNORM8_PAIR || c == UNORM8_PAIR_SCALED;
+         const float k = c == UNORM8_PAIR_SCALED ? 0.25f : 1.0f / 255.0f;
+         agx_index scale = agx_mov_imm(b, 32, fui(k));
+
+         for (unsigned byte = 0; byte < 2; ++byte) {
+            if (!pair && byte != (c == UNORM8_HIGH_BYTE))
+               continue;
+            agx_index src = half;
+            if (byte)
+               src = agx_bfeil(b, agx_immediate(0), half, agx_immediate(8), 0);
+            agx_index f = agx_temp(b->shader, AGX_SIZE_32);
+            agx_convert_to(
+               b, f,
+               agx_immediate(byte ? AGX_CONVERT_U16_TO_F : AGX_CONVERT_U8_TO_F),
+               src, AGX_ROUND_RTE);
+            if (c == UNORM8_NO_SAVING) {
+               agx_unit_test(b, agx_ffma(b, f, scale, acc));
+               continue;
+            }
+            agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *mul = agx_fmul_to(b, out, f, scale);
+            mul->no_contraction = c == UNORM8_EXACT;
+            agx_unit_test(b, out);
+            if (c == UNORM8_OTHER_USE)
+               agx_unit_test(b, f);
+         }
+         if (c == UNORM8_SHARED)
+            agx_unit_test(b, half);
+
+         agx_opt_agx3_normflt_byte_pairs(b->shader);
+         agx_opt_agx3_unorm8(b->shader);
+
+         unsigned normflt = 0, fmul = 0, ffma = 0, converts = 0, scaled = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
+               normflt++;
+               EXPECT_EQ(I->format, AGX_FORMAT_U8NORM);
+               EXPECT_EQ(I->dest[0].size, AGX_SIZE_32);
+               EXPECT_EQ(I->dest[0].channels_m1, c != UNORM8_BYTE);
+            }
+            fmul += I->op == AGX_OPCODE_FMUL;
+            ffma += I->op == AGX_OPCODE_FFMA;
+            converts += I->op == AGX_OPCODE_CONVERT;
+            scaled += I->op == AGX_OPCODE_MOV_IMM && I->imm == fui(63.75f);
+         }
+
+         if (c >= UNORM8_KEPT_FIRST) {
+            EXPECT_EQ(normflt, 0u);
+            EXPECT_EQ(converts, 1u);
+            EXPECT_EQ(fmul + ffma, 1u);
+         } else {
+            EXPECT_EQ(normflt, 1u);
+            EXPECT_EQ(converts, 0u);
+            EXPECT_EQ(fmul, c == UNORM8_PAIR_SCALED ? 2u : 0u);
+            EXPECT_EQ(scaled > 0, c == UNORM8_PAIR_SCALED);
+         }
+         agx_validate(b->shader, "scaled bytes");
+         ralloc_free(mem);
+      }
+   }
+}
