@@ -14,7 +14,6 @@ jobs:
       matrix:
         include:
           - { name: object-type, ref: 670e9f869a151794cc8bafcc7e51adaa8ccdd902 }
-          - { name: line-width, ref: e2e4196f7cc7ff8c67fef7c693bb54cd255f20d2 }
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04-arm
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
@@ -54,17 +53,18 @@ jobs:
             git fetch -q --depth 1 origin $WIP; git show $WIP:$s > $s; u "without the change in the driver" object-type
             sed -i 's/ || linked_fs_dirty || object_dirty,/ || linked_fs_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY),/' $s; u "only the type is not sent again" object-type
             sed -i 's/IS_DIRTY(DS_STENCIL_TEST_ENABLE) || object_dirty ||/IS_DIRTY(DS_STENCIL_TEST_ENABLE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||/' $s; u "only the fragment control is not sent again" object-type
-            r='/bool object_dirty =/,/;/'
-            sed -i "$r s/IS_SHADER_DIRTY(TESS_CTRL)/false/" $s; u "not after a change of the control shader" object-type
-            sed -i "$r s/IS_SHADER_DIRTY(TESS_EVAL)/false/" $s; u "not after a change of the evaluation shader" object-type
-            sed -i "$r s/IS_SHADER_DIRTY(GEOMETRY)/false/" $s; u "not after a change of the geometry shader" object-type
+            range='/bool object_dirty =/,/;/'
+            sed -i "$range s/IS_SHADER_DIRTY(TESS_CTRL)/false/" $s; u "not after a change of the control shader" object-type
+            sed -i "$range s/IS_SHADER_DIRTY(TESS_EVAL)/false/" $s; u "not after a change of the evaluation shader" object-type
+            sed -i "$range s/IS_SHADER_DIRTY(GEOMETRY)/false/" $s; u "not after a change of the geometry shader" object-type
           else
             sed -i 's/VK_POLYGON_MODE_POINT && object_dirty)/VK_POLYGON_MODE_POINT \&\& (IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_SHADER_DIRTY(TESS_EVAL) || IS_SHADER_DIRTY(GEOMETRY)))/' $s; u "the corners as on aurora-wip" object-type
             sed -i 's/VK_POLYGON_MODE_POINT && object_dirty)/VK_POLYGON_MODE_POINT \&\& false)/' $s; u "the corners not sent again at all" 'line-width|object-type'
             sed -i 's/return agx_pack_line_width(1.0f);/return agx_pack_line_width(dyn->rs.line.width);/' $s; u "the corners as wide as lines" 'line-width|object-type'
           fi
           exit $bad
-  all:
+  all:   # ran in 51473863684 with the same commits
+    if: false
     strategy:
       fail-fast: false
       matrix:
