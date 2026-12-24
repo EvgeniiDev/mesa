@@ -264,3 +264,36 @@ TEST_F(nir_lower_blend_test, destination_channels)
       expect_channels(color, one_value ? 0x9 : 0xf, expected, {});
    }
 }
+
+/* Each channel is inverted with its own number of bits, in any order. */
+TEST_F(nir_lower_blend_test, logicop_channel_sizes)
+{
+   const enum pipe_format formats[] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_X8R8G8B8_UNORM,
+      PIPE_FORMAT_B5G6R5_UNORM,   PIPE_FORMAT_R10G10B10A2_UNORM,
+      PIPE_FORMAT_B5G5R5A1_UNORM, PIPE_FORMAT_R5G5B5A1_UNORM,
+      PIPE_FORMAT_A1B5G5R5_UNORM, PIPE_FORMAT_A1R5G5B5_UNORM,
+      PIPE_FORMAT_L8A8_UNORM,     PIPE_FORMAT_A8_UNORM,
+   };
+   const std::array<float, 4> dst = {0.75, 0.5, 0.25, 1.0};
+
+   for (enum pipe_format format : formats) {
+      SCOPED_TRACE(util_format_short_name(format));
+
+      std::array<float, 4> expected, tolerance;
+      for (unsigned c = 0; c < 4; ++c) {
+         const unsigned bits = util_format_get_component_bits(
+            format, UTIL_FORMAT_COLORSPACE_RGB, c);
+         expected[c] = 1.0f - dst[c];
+         tolerance[c] = bits ? 0.501f / u_uintN_max(bits) : 0.0f;
+      }
+
+      nir_def *color = nir_color_logicop(
+         b, nir_imm_vec4(b, 0, 0, 0, 0),
+         nir_imm_vec4(b, dst[0], dst[1], dst[2], dst[3]), PIPE_LOGICOP_INVERT,
+         format);
+      expect_channels(color,
+                      util_format_colormask(util_format_description(format)),
+                      expected, tolerance);
+   }
+}

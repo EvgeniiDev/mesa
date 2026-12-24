@@ -290,9 +290,14 @@ nir_color_logicop(nir_builder *b, nir_def *src, nir_def *dst,
    assert(src->num_components <= 4);
    assert(dst->num_components <= 4);
 
+   /* The channels are in memory order, the swizzle tells which one holds red,
+    * green, blue or alpha. If there is none, the size does not matter.
+    */
    unsigned bits[4];
-   for (int i = 0; i < 4; ++i)
-      bits[i] = format_desc->channel[i].size;
+   for (int i = 0; i < 4; ++i) {
+      const unsigned c = format_desc->swizzle[i];
+      bits[i] = format_desc->channel[c < format_desc->nr_channels ? c : i].size;
+   }
 
    if (util_format_is_unorm(format)) {
       src = nir_format_float_to_unorm(b, src, bits);
