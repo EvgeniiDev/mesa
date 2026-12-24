@@ -1148,7 +1148,7 @@ check_pre_gfx_overlap(void)
 
       struct hk_cs *pre = cmd->current_cs.pre_gfx;
       CHECK(pre != NULL);
-      CHECK(pre->stats.cmds >= 4);
+      CHECK(pre->stats.cmds == 4);
       if (expect_overlap) {
          CHECK(pre->pending_indirect_vdm_flush);
          CHECK(pre->overlap_precomp_end == pre->current);

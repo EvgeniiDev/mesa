@@ -5535,6 +5535,10 @@ struct hk_generated_commands_state {
    struct libagx_dgc_root *roots;
    uint32_t root_count;
    uint32_t root_capacity;
+   /* First sequence recorded into the current chunk and estimated root tables
+    * uploaded per view-sequence, used to size subsequent chunks adaptively. */
+   uint32_t chunk_first_sequence;
+   uint32_t roots_per_view;
 };
 
 struct hk_cmd_buffer {

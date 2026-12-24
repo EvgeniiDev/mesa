@@ -216,11 +216,20 @@ hk_generated_reserve_roots(struct hk_cmd_buffer *cmd, uint32_t views,
    if (gen->root_capacity - gen->root_count >= needed)
       return true;
 
+   if (gen->root_count && gen->sequence > gen->chunk_first_sequence) {
+      const uint64_t seqs = gen->sequence - gen->chunk_first_sequence;
+      gen->roots_per_view =
+         CLAMP(DIV_ROUND_UP(gen->root_count, seqs * views), UINT64_C(1),
+               (uint64_t)HK_DGC_ROOTS_PER_VIEW);
+   }
+   gen->chunk_first_sequence = gen->sequence;
+
    static_assert(HK_DGC_ROOTS_PER_VIEW * 32 <= HK_DGC_ROOTS_PER_LAUNCH,
                  "a sequence of every view fits");
    const uint32_t capacity =
       MIN2((uint64_t)HK_DGC_ROOTS_PER_LAUNCH,
-           needed + (uint64_t)(sequences_left - 1) * views);
+           needed + (uint64_t)(sequences_left - 1) * views *
+                       MAX2(gen->roots_per_view, 1u));
    const uint32_t size_B = capacity * sizeof(struct libagx_dgc_root);
 
    struct agx_ptr roots =
@@ -372,6 +381,7 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
       .vertex_bindings = layout->vertex_bindings,
       .index_token_is_dxgi = layout->index_mode_is_dx,
       .desc = desc_ptr.gpu,
+      .roots_per_view = graphics ? 3 : 2,
    };
 
    struct hk_descriptor_state *descriptors =
@@ -380,10 +390,9 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
       graphics ? MAX2(util_bitcount(cmd->state.gfx.render.view_mask), 1) : 1;
 
    for (uint32_t i = 0; i < count; ++i) {
+      gen->sequence = i;
       if (!hk_generated_reserve_roots(cmd, views, count - i))
          break;
-
-      gen->sequence = i;
       if (indices) {
          gen->index_token = info->indirectAddress +
                             (uint64_t)i * layout->stride +
