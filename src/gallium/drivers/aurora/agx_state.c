@@ -2073,6 +2073,27 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
          agx_decompress(ctx, zs, "Legacy G15 ZLS compression limit");
    }
 
+   /* Decompressing copies the texture with the blitter, which saves
+    * ctx->framebuffer and binds it again at the end. Do it before `state` is in
+    * there, or the same view is bound again, needs the same copy, and so on
+    * without end. */
+   for (unsigned i = 0; i < state->nr_cbufs; ++i) {
+      struct agx_resource *cb = agx_resource(state->cbufs[i].texture);
+      if (cb && !ctx->blitter->running)
+         cb->rendered_to = true;
+      agx_legalize_compression(ctx, cb, state->cbufs[i].format);
+   }
+
+   if (state->resolve) {
+      struct agx_resource *res = agx_resource(state->resolve);
+      if (!ctx->blitter->running)
+         res->rendered_to = true;
+      agx_legalize_compression(ctx, res, state->resolve->format);
+   }
+
+   agx_legalize_compression(ctx, agx_resource(state->zsbuf.texture),
+                            state->zsbuf.format);
+
    util_copy_framebuffer_state(&ctx->framebuffer, state);
    ctx->g17g_mrt_spills_known = false;
    ctx->g17g_mrt_resident_known = false;
@@ -2085,23 +2106,6 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
     */
    if (agx_chip_hal300_path(agx_device(pctx->screen)->chip))
       pipe_resource_reference(&ctx->framebuffer.resolve, NULL);
-
-   for (unsigned i = 0; i < state->nr_cbufs; ++i) {
-      struct agx_resource *cb = agx_resource(ctx->framebuffer.cbufs[i].texture);
-      if (cb && !ctx->blitter->running)
-         cb->rendered_to = true;
-      agx_legalize_compression(ctx, cb, ctx->framebuffer.cbufs[i].format);
-   }
-
-   if (state->resolve) {
-      struct agx_resource *res = agx_resource(state->resolve);
-      if (!ctx->blitter->running)
-         res->rendered_to = true;
-      agx_legalize_compression(ctx, res, state->resolve->format);
-   }
-
-   agx_legalize_compression(ctx, agx_resource(ctx->framebuffer.zsbuf.texture),
-                            ctx->framebuffer.zsbuf.format);
 
    agx_try_zs_merge(ctx, state);
 

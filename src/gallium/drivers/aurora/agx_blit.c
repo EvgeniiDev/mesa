@@ -1493,11 +1493,8 @@ try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
    };
 
    /* snorm formats don't round trip, so don't use them for copies */
-   if (util_format_is_snorm(info.dst.format))
-      info.dst.format = util_format_snorm_to_sint(info.dst.format);
-
-   if (util_format_is_snorm(info.src.format))
-      info.src.format = util_format_snorm_to_sint(info.src.format);
+   info.dst.format = agx_snorm_copy_format(info.dst.format);
+   info.src.format = agx_snorm_copy_format(info.src.format);
 
    if (util_blitter_is_blit_supported(ctx->blitter, &info) &&
        info.dst.format == info.src.format) {
