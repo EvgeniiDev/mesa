@@ -1225,8 +1225,16 @@ estimate_scalar_body_ops(const nir_loop *loop, bool *has_blocker_out)
                 intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx ||
                 intr->intrinsic == nir_intrinsic_intersect_ray_agx ||
                 intr->intrinsic == nir_intrinsic_enter_query_agx ||
-                intr->intrinsic == nir_intrinsic_barrier)
+                intr->intrinsic == nir_intrinsic_barrier ||
+                intr->intrinsic == nir_intrinsic_load_shared ||
+                intr->intrinsic == nir_intrinsic_store_shared)
                blocker = true;
+            else if (intr->intrinsic == nir_intrinsic_load_deref ||
+                     intr->intrinsic == nir_intrinsic_store_deref) {
+               const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (deref && nir_deref_mode_may_be(deref, nir_var_mem_shared))
+                  blocker = true;
+            }
             ops += 1;
             break;
          }

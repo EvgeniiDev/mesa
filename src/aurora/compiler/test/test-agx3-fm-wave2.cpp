@@ -1096,8 +1096,9 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
    }
 
    /* Case 2: negative controls — short 8-trip loop, explicit dont_unroll
-    * loop, and internal shader must be left completely untouched. */
-   for (unsigned mode = 0; mode < 3; ++mode) {
+    * loop, internal shader, and shared-memory tiled loop must be left
+    * completely untouched. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
       nir_builder b = make_compute_shader("icache-partial-unroll-skip");
       b.shader->info.internal = (mode == 2);
       nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
@@ -1109,6 +1110,7 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
       nir_store_var(&b, acc, gid, 1);
 
       const unsigned trips = mode == 0 ? 8u : 16u;
+      nir_def *buf = make_buffer_addr(&b, 4, nir_imm_int(&b, 0));
       nir_loop *loop = nir_push_loop(&b);
       if (mode == 1)
          loop->control = nir_loop_control_dont_unroll;
@@ -1118,10 +1120,18 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
          nir_def *h = nir_load_var(&b, acc);
          for (unsigned k = 0; k < 8; ++k) {
             nir_def *idx = nir_iadd_imm(&b, it, k * 17u);
-            nir_def *ld = load_global_ex(
-               &b, 1, 32, make_buffer_addr(&b, 4, nir_ishl_imm(&b, idx, 2)), 4,
-               (gl_access_qualifier)0);
-            h = nir_ixor(&b, h, nir_imul_imm(&b, ld, 16777619u));
+            nir_def *ld =
+               mode == 3
+                  ? nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, idx, 2),
+                                    .align_mul = 4)
+                  : load_global_ex(
+                       &b, 1, 32,
+                       nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2))),
+                       4, (gl_access_qualifier)0);
+            nir_def *mixed = nir_iadd(&b, nir_ishl_imm(&b, ld, (k * 4) & 31),
+                                      nir_ushr_imm(&b, ld, 3));
+            h = nir_ixor(&b, h, mixed);
+            h = nir_imul_imm(&b, h, 16777619u);
          }
          nir_store_var(&b, acc, h, 1);
          nir_store_var(&b, iv, nir_iadd_imm(&b, it, 1), 1);
@@ -1131,7 +1141,9 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
       store_global_ex(&b, nir_load_var(&b, acc),
                       make_buffer_addr(&b, 12, nir_imm_int(&b, 0)), 4);
       NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
       NIR_PASS(_, b.shader, nir_opt_dce);
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
 
       EXPECT_FALSE(agx_nir_opt_const_loop_unroll_icache(b.shader, 4, 9, 768));
       EXPECT_FALSE(loop->partially_unrolled);
