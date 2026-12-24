@@ -457,6 +457,8 @@ hk_rt_anatomy_note(struct hk_cmd_buffer *cmd,
    }
    hk_frame_anatomy_note_trace(cs, kernels, count,
                                (const uint32_t[3]){width, height, depth});
+   cs->anatomy_split |=
+      hk_frame_anatomy_splits_traces(hk_cmd_buffer_device(cmd));
 }
 
 static void

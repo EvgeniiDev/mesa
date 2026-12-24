@@ -2632,6 +2632,7 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
           !last->rt_global_stack_bo && !cs->rt_global_stack_bo &&
           !last->rt_stack_replay && !cs->rt_stack_replay &&
+          !last->anatomy_split && !cs->anatomy_split &&
           (!dev->host_qcopy_enabled ||
            hk_cs_has_only_host_qcopies(last) ==
               hk_cs_has_only_host_qcopies(cs)) &&

@@ -3709,6 +3709,9 @@ struct hk_cs {
    uint32_t anatomy_trace_kernel_count;
    const struct hk_shader *anatomy_trace_kernels[HK_FA_FS_MAX];
    uint32_t anatomy_trace_size[3];
+   /* Keep this stream apart when hk_cmd_buffer_merge_control_streams() joins
+    * its neighbours (hk_frame_anatomy_splits_traces()). */
+   bool anatomy_split;
 
    uint32_t anatomy_m5_as_build;
    uint32_t anatomy_m5_as_update;

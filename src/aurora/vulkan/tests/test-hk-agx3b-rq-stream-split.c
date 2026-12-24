@@ -302,6 +302,18 @@ test_agx3b_rq_merge_control_streams_matrix(void)
    assert(a->stats.cmds == 2 && a->gen1_native_rq && !a->gen1_native_rq_compact);
    assert(c->stats.cmds == 1 && c->gen1_native_rq && c->gen1_native_rq_compact);
    fixture_fini(f);
+
+   /* 8. The frame profiler's per-trace split keeps a stream apart from both
+    * neighbours, whichever of the two carries the flag. */
+   fixture_init(f);
+   a = alloc_cdm_cs(&f->cmd, buf_a, sizeof(buf_a), 64, 1, true, true);
+   b = alloc_cdm_cs(&f->cmd, buf_b, sizeof(buf_b), 64, 1, true, true);
+   c = alloc_cdm_cs(&f->cmd, buf_c, sizeof(buf_c), 64, 1, true, true);
+   b->anatomy_split = true;
+   hk_cmd_buffer_merge_control_streams(&f->cmd);
+   assert(list_length(&f->cmd.control_streams) == 3);
+   assert(a->stats.cmds == 1 && b->stats.cmds == 1 && c->stats.cmds == 1);
+   fixture_fini(f);
 }
 
 static void
