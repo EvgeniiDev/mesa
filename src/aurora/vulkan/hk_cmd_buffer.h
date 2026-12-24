@@ -7845,10 +7845,15 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
    /* Other work for a pre-graphics stream follows the robust-index repairs
     * recorded before it. Launched here, before this call can decide to end
-    * the stream, so the launch never runs inside the stream's own end. */
+    * the stream, so the launch never runs inside the stream's own end. Clear
+    * indirect_vdm_recording while draining so any pending overlapping DGC or
+    * indirect-VDM helper writes are flushed before repairs read them. */
    if (compute && *ptr && !cmd->state.robust_index_recording) {
       if (unlikely((*ptr)->robust_index_pending.count)) {
+         const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
+         cmd->state.indirect_vdm_recording = false;
          hk_flush_robust_index_pending(cmd, *ptr);
+         cmd->state.indirect_vdm_recording = saved_indirect_vdm;
          if (vk_command_buffer_has_error(&cmd->vk))
             return NULL;
       }
@@ -7874,14 +7879,20 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    }
    if (compute && *ptr && unlikely((*ptr)->g17p_mesh_skip_pending.count) &&
        !cmd->state.g17p_mesh_skip_recording) {
+      const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
+      cmd->state.indirect_vdm_recording = false;
       hk_flush_g17p_mesh_skip_pending(cmd, *ptr);
+      cmd->state.indirect_vdm_recording = saved_indirect_vdm;
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
    }
 
    if (compute && *ptr && unlikely((*ptr)->pending_indirect.size) &&
        !cmd->state.pending_indirect_recording) {
+      const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
+      cmd->state.indirect_vdm_recording = false;
       hk_flush_pending_indirect(cmd, *ptr);
+      cmd->state.indirect_vdm_recording = saved_indirect_vdm;
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
    }
@@ -7909,8 +7920,12 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
        !cmd->state.g17p_mesh_skip_recording &&
        ((cmd->tess_batch.draws && !cmd->tess_batch.recording) ||
         (cmd->gs_batch.draws && !cmd->gs_batch.recording) ||
-        (cmd->mesh_cons_batch.draws && !cmd->mesh_cons_batch.recording)))
+        (cmd->mesh_cons_batch.draws && !cmd->mesh_cons_batch.recording))) {
+      const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
+      cmd->state.indirect_vdm_recording = false;
       hk_tess_batch_flush(cmd);
+      cmd->state.indirect_vdm_recording = saved_indirect_vdm;
+   }
 
    /* Drain queued imm_writes on the general compute stream before any non-imm
     * compute work or query reset acquires it, and rotate off if draining

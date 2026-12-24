@@ -197,6 +197,13 @@ hk_cmd_note_generated_root(struct hk_cmd_buffer *cmd, uint64_t address,
    return true;
 }
 
+static bool
+hk_generated_pre_gfx_overlap(const struct hk_device *dev)
+{
+   return agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+          hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER);
+}
+
 /* Make room for the root tables of the next sequence. The kernel that patches
  * them is launched here: whatever reads the tables is recorded after it, and
  * the entries are only complete once the command buffer is. */
@@ -226,12 +233,22 @@ hk_generated_reserve_roots(struct hk_cmd_buffer *cmd, uint32_t views,
    gen->root_count = 0;
    gen->root_capacity = capacity;
 
-   libagx_dgc_patch_roots(
-      cmd, agx_1d(capacity),
-      gen->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS
-         ? AGX_BARRIER_ALL | AGX_PREGFX
-         : AGX_BARRIER_ALL,
-      gen->desc, roots.gpu);
+   if (gen->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      const bool overlap = hk_generated_pre_gfx_overlap(dev);
+      const enum agx_barrier barrier =
+         (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
+      const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
+      cmd->state.indirect_vdm_recording = true;
+      libagx_dgc_patch_roots(cmd, agx_1d(capacity), barrier, gen->desc,
+                             roots.gpu);
+      cmd->state.indirect_vdm_recording = saved_indirect_vdm;
+      if (overlap && cmd->current_cs.pre_gfx)
+         cmd->current_cs.pre_gfx->pending_indirect_vdm_flush = true;
+   } else {
+      libagx_dgc_patch_roots(cmd, agx_1d(capacity), AGX_BARRIER_ALL, gen->desc,
+                             roots.gpu);
+   }
    return true;
 }
 
@@ -448,10 +465,24 @@ hk_CmdExecuteGeneratedCommandsEXT(
       if (!selected)
          return;
 
-      libagx_dgc_select_actions(
-         cmd, agx_1d(count),
-         graphics ? AGX_BARRIER_ALL | AGX_PREGFX : AGX_BARRIER_ALL, selected,
-         args, info->sequenceCountAddress, args_stride_B / 4, action.words);
+      if (graphics) {
+         struct hk_device *dev = hk_cmd_buffer_device(cmd);
+         const bool overlap = hk_generated_pre_gfx_overlap(dev);
+         const enum agx_barrier barrier =
+            (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
+         const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
+         cmd->state.indirect_vdm_recording = true;
+         libagx_dgc_select_actions(cmd, agx_1d(count), barrier, selected, args,
+                                   info->sequenceCountAddress,
+                                   args_stride_B / 4, action.words);
+         cmd->state.indirect_vdm_recording = saved_indirect_vdm;
+         if (overlap && cmd->current_cs.pre_gfx)
+            cmd->current_cs.pre_gfx->pending_indirect_vdm_flush = true;
+      } else {
+         libagx_dgc_select_actions(cmd, agx_1d(count), AGX_BARRIER_ALL,
+                                   selected, args, info->sequenceCountAddress,
+                                   args_stride_B / 4, action.words);
+      }
 
       args = selected;
       args_stride_B = action.words * 4;

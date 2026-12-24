@@ -126,6 +126,19 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
          last_nonempty = (int)i;
    }
 
+   /* An overlapping pre-graphics helper (indirect VDM build, robust-index
+    * repair, or DGC pre-graphics helpers) leaves pre_gfx on a weak barrier
+    * with a deferred flush. Materialize that flush before splicing batched
+    * pre-raster stages whose CDM shaders may read those patched root tables or
+    * selected indirect arguments. */
+   if (!g18 && last_nonempty >= 0 && cs &&
+       (cs->pending_robust_index_flush || cs->pending_indirect_vdm_flush)) {
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_cache_flush(dev, cs);
+      cs->pending_robust_index_flush = false;
+      cs->pending_indirect_vdm_flush = false;
+   }
+
    for (unsigned i = 0; i < count; ++i) {
       /* Every stage then ends in its last launch's trailing barrier, which the
        * flush below either strengthens in place or keeps (inline flags=5 on

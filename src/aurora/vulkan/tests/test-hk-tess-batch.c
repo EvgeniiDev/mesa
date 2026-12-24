@@ -1325,6 +1325,34 @@ main(void)
       hk_tess_batch_reset(rp_cmd);
    }
 
+   /* An overlapping pre-graphics helper (indirect VDM build, robust-index
+    * repair, or DGC root patching) leaves pre_gfx on a weak barrier with a
+    * deferred flush; flushing batched pre-raster stages must strengthen that
+    * barrier before splicing stage 0 into pre_gfx. */
+   for (unsigned which = 0; which < 2; ++which) {
+      struct hk_cmd_buffer *pf_cmd = new_cmd();
+      struct hk_cs *pf_pre = open_pre_gfx(pf_cmd);
+      put(pf_pre, OTHER);
+      put(pf_pre, WEAK);
+      pf_pre->weak_barrier_end = pf_pre->current;
+      pf_pre->stats.cmds = 1;
+      if (which == 0)
+         pf_pre->pending_indirect_vdm_flush = true;
+      else
+         pf_pre->pending_robust_index_flush = true;
+      record_draw(pf_cmd, 0, 0);
+      hk_tess_batch_flush(pf_cmd);
+      n = decode(pf_pre, r, MAX_RECORDS, &link_ok);
+      T(which == 0
+           ? "pending_indirect_vdm_flush strengthened before stage splice"
+           : "pending_robust_index_flush strengthened before stage splice",
+        link_ok && !pf_pre->pending_indirect_vdm_flush &&
+           !pf_pre->pending_robust_index_flush && n > 2 &&
+           r[0] == OTHER && r[1] == STRONG &&
+           stage_major(r + 2, n - 2, 0, 1, 0));
+      hk_tess_batch_reset(pf_cmd);
+   }
+
    printf("%u/%u passed\n", tests - failures, tests);
    return failures ? 1 : 0;
 }

@@ -1111,6 +1111,135 @@ check_many(void)
    }
 }
 
+/* Graphics DGC pre-graphics helpers (select_actions + patch_roots) overlap on
+ * AGX3 chips that elide intermediate barriers, materialize their flush before
+ * non-overlapping pre-graphics helpers (such as index widening) or render-pass
+ * end, and never arm deferred overlap on compute DGC. */
+static void
+check_pre_gfx_overlap(void)
+{
+   name = "pre_gfx overlap";
+   const bool expect_overlap =
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+      hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER);
+   const bool g18 = agx_chip_is_agx3d(dev->dev.chip);
+
+   keep_uploads = false;
+
+   /* 1. Two back-to-back counted graphics DGC calls with push + VB tokens. */
+   {
+      const struct test t = {name, DRAW, .push = true, .vb = true};
+      pipeline = create_pipeline(&t);
+      VkIndirectCommandsLayoutEXT commands = create_commands_layout(&t);
+      VkCommandBuffer cb = begin(&t, 0);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkGeneratedCommandsInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+         .shaderStages = STAGES,
+         .indirectCommandsLayout = commands,
+         .indirectAddress = address,
+         .indirectAddressSize = BUFFER_B,
+         .maxSequenceCount = 64,
+         .sequenceCountAddress = address + COUNT_B,
+      };
+      PROC(CmdExecuteGeneratedCommandsEXT)(cb, false, &info);
+      PROC(CmdExecuteGeneratedCommandsEXT)(cb, false, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+
+      struct hk_cs *pre = cmd->current_cs.pre_gfx;
+      CHECK(pre != NULL);
+      CHECK(pre->stats.cmds >= 4);
+      if (expect_overlap) {
+         CHECK(pre->pending_indirect_vdm_flush);
+         CHECK(pre->overlap_precomp_end == pre->current);
+         if (g18) {
+            CHECK(pre->strong_flush_end == pre->current);
+         } else {
+            CHECK(pre->stats.flushes == 0);
+            CHECK(pre->strong_flush_end == NULL);
+            CHECK(pre->weak_barrier_end == pre->current);
+         }
+      } else {
+         CHECK(!pre->pending_indirect_vdm_flush);
+      }
+
+      PROC(CmdEndRendering)(cb);
+      CHECK(cmd->current_cs.pre_gfx == NULL);
+      if (expect_overlap && !g18) {
+         CHECK(!pre->pending_indirect_vdm_flush);
+         CHECK(pre->stats.flushes >= 1);
+      }
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      PROC(DestroyIndirectCommandsLayoutEXT)(device, commands, NULL);
+      PROC(DestroyPipeline)(device, pipeline, NULL);
+   }
+
+   /* 2. A non-overlapping pre-graphics helper (index widening) materializes
+    *    pending_indirect_vdm_flush before consuming selected indirect args. */
+   {
+      const struct test t = {name, DRAW_INDEXED, .push = true, .ib = true};
+      pipeline = create_pipeline(&t);
+      VkIndirectCommandsLayoutEXT commands = create_commands_layout(&t);
+      VkCommandBuffer cb = begin(&t, 0);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkGeneratedCommandsInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+         .shaderStages = STAGES,
+         .indirectCommandsLayout = commands,
+         .indirectAddress = address,
+         .indirectAddressSize = BUFFER_B,
+         .maxSequenceCount = SEQUENCES,
+         .sequenceCountAddress = address + COUNT_B,
+      };
+      PROC(CmdExecuteGeneratedCommandsEXT)(cb, false, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      struct hk_cs *pre = cmd->current_cs.pre_gfx;
+      CHECK(pre != NULL);
+      if (g18) {
+         CHECK(pre->overlap_precomp_end == NULL);
+         CHECK(pre->strong_flush_end == pre->current);
+      } else {
+         CHECK(!pre->pending_indirect_vdm_flush);
+         if (expect_overlap)
+            CHECK(pre->stats.flushes >= 1);
+      }
+      end(&t, cb);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      PROC(DestroyIndirectCommandsLayoutEXT)(device, commands, NULL);
+      PROC(DestroyPipeline)(device, pipeline, NULL);
+   }
+
+   /* 3. Compute DGC keeps AGX_BARRIER_ALL and never arms
+    *    pending_indirect_vdm_flush. */
+   {
+      const struct test t = {name, DISPATCH, .push = true};
+      pipeline = create_pipeline(&t);
+      VkIndirectCommandsLayoutEXT commands = create_commands_layout(&t);
+      VkCommandBuffer cb = begin(&t, 0);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkGeneratedCommandsInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+         .shaderStages = STAGES,
+         .indirectCommandsLayout = commands,
+         .indirectAddress = address,
+         .indirectAddressSize = BUFFER_B,
+         .maxSequenceCount = SEQUENCES,
+         .sequenceCountAddress = address + COUNT_B,
+      };
+      PROC(CmdExecuteGeneratedCommandsEXT)(cb, false, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(!cmd->current_cs.cs ||
+            !cmd->current_cs.cs->pending_indirect_vdm_flush);
+      end(&t, cb);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      PROC(DestroyIndirectCommandsLayoutEXT)(device, commands, NULL);
+      PROC(DestroyPipeline)(device, pipeline, NULL);
+   }
+   printf("ok   pre_gfx overlap\n");
+}
+
 /* What vkd3d-proton asks for before it uses the extension, and the least the
  * specification allows. */
 static void
@@ -1354,6 +1483,7 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i)
       check(&tests[i]);
    check_many();
+   check_pre_gfx_overlap();
 
    PROC(DestroyPipelineLayout)(device, layout, NULL);
    PROC(DestroyImageView)(device, color_view, NULL);
