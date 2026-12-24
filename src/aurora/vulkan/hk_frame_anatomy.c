@@ -49,7 +49,7 @@
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 
-#define HK_FA_TEXT_MAX       1024
+#define HK_FA_TEXT_MAX       16384
 #define HK_FA_STAMPS         4
 #define HK_FA_TS_BO_SIZE     (256 * 1024)
 #define HK_FA_RING_RECS      (HK_FA_TS_BO_SIZE / (HK_FA_STAMPS * sizeof(uint64_t)))
