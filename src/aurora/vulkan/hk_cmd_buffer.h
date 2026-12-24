@@ -990,6 +990,20 @@ hk_descriptor_state_may_need_late_minmax(const struct hk_descriptor_state *desc,
    return (late_sets & minmax_set_mask) != 0;
 }
 
+/* hk_api_shader_is_late_lazy() with `desc` bound: a min/max sampler can only
+ * turn up after recording in a set that may be written that late. */
+static inline bool
+hk_descriptor_state_is_late_lazy(const struct hk_descriptor_state *desc,
+                                 const struct hk_api_shader *api)
+{
+   return api && api->late_desc_lazy_twin &&
+          (api->border_source ||
+           (api->minmax_source && hk_descriptor_state_may_need_late_minmax(
+                                     desc, api->minmax_set_mask)) ||
+           api->min_lod_source || api->lod_bias_source ||
+           api->long_texel_source);
+}
+
 /* Snapshot a descriptor-table byte slice for G18G compute texture/sampler
  * table materialization (agx3_g18_tables). Supports ordinary bound sets
  * (excluding update-after-bind) and inline push descriptor sets; refuses

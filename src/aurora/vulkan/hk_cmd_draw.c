@@ -17882,11 +17882,7 @@ hk_cmd_late_lazy_fs_api(const struct hk_cmd_buffer *cmd)
        cmd->state.gfx.fast_link_fs.key.pure_noop)
       return NULL;
    struct hk_api_shader *api = hk_bound_fs_obj(&cmd->state.gfx);
-   if (api && api->late_desc_lazy_twin &&
-       (api->border_source || api->minmax_source || api->min_lod_source ||
-        api->lod_bias_source || api->long_texel_source))
-      return api;
-   return NULL;
+   return hk_api_shader_is_late_lazy(api) ? api : NULL;
 }
 
 static inline struct hk_api_shader *
@@ -17897,11 +17893,7 @@ hk_cmd_late_lazy_vs_api(const struct hk_cmd_buffer *cmd)
        gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_MESH])
       return NULL;
    struct hk_api_shader *api = gfx->shaders[MESA_SHADER_VERTEX];
-   if (api && api->late_desc_lazy_twin &&
-       (api->border_source || api->minmax_source || api->min_lod_source ||
-        api->lod_bias_source || api->long_texel_source))
-      return api;
-   return NULL;
+   return hk_api_shader_is_late_lazy(api) ? api : NULL;
 }
 
 void
@@ -26481,10 +26473,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    const uint64_t per_vertex = fs->info.fs.per_vertex_inputs;
    struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
                                 gfx->shaders[MESA_SHADER_VERTEX];
-   if ((line_stipple || conservative || per_vertex) && last &&
-       last->late_desc_lazy_twin &&
-       (last->border_source || last->minmax_source || last->min_lod_source ||
-        last->lod_bias_source || last->long_texel_source)) {
+   if ((line_stipple || conservative || per_vertex) &&
+       hk_api_shader_is_late_lazy(last)) {
       struct hk_api_shader *promoted =
          hk_resolve_emulation_twin(hk_cmd_buffer_device(cmd), last, true);
       if (promoted) {

@@ -411,14 +411,6 @@ fs2cs_topology_and_count_ok(VkPrimitiveTopology topo, uint32_t count,
    }
 }
 
-static inline bool
-fs2cs_shader_has_late_lazy_source(const struct hk_api_shader *api)
-{
-   return api && api->late_desc_lazy_twin &&
-          (api->border_source || api->minmax_source || api->min_lod_source ||
-           api->lod_bias_source || api->long_texel_source);
-}
-
 unsigned
 hk_fs2cs_pbe_set(const struct hk_shader *vs, const struct hk_shader *fs)
 {
@@ -522,10 +514,9 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
     * are admitted and recorded as HK_LAZY_TWIN_SITE_FS2CS sites in
     * hk_fs2cs_execute_pending() so submit-time patching upgrades the fused
     * CDM dispatch if emulation activates after vkEndCommandBuffer(). */
-   if (unlikely((fs2cs_shader_has_late_lazy_source(vs_api) &&
-                 !vs_api->lazy_twin_ref) ||
-                (fs2cs_shader_has_late_lazy_source(fs_api) &&
-                 !fs_api->lazy_twin_ref)))
+   if (unlikely(
+          (hk_api_shader_is_late_lazy(vs_api) && !vs_api->lazy_twin_ref) ||
+          (hk_api_shader_is_late_lazy(fs_api) && !fs_api->lazy_twin_ref)))
       return false;
 
    struct hk_shader *vs = &vs_api->variants[HK_VS_VARIANT_HW];
@@ -1693,8 +1684,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
     * source, snapshot the full root table so submit-time patching can rebuild
     * constants and uniform DMA ranges for the promoted twin. */
    const bool needs_lazy_site =
-      fs2cs_shader_has_late_lazy_source(vs_api) ||
-      fs2cs_shader_has_late_lazy_source(fs_api);
+      hk_api_shader_is_late_lazy(vs_api) || hk_api_shader_is_late_lazy(fs_api);
    struct hk_lazy_twin_ref *vs_ref = NULL, *fs_ref = NULL;
    if (unlikely(needs_lazy_site)) {
       if (agx2 || agx_chip_is_agx3d(dev->dev.chip)) {

@@ -3732,6 +3732,16 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+/* Whether a lazy twin of the bound compute shader may replace `s`, which is
+ * about to launch, at submit. */
+static bool
+hk_cs_late_lazy(struct hk_cmd_buffer *cmd, const struct hk_shader *s)
+{
+   struct hk_api_shader *api = cmd->state.cs.shader;
+   return !cmd->in_meta &&
+          hk_descriptor_state_is_late_lazy(&cmd->state.cs.descriptors, api) &&
+          s == hk_only_variant(api);
+}
 
 __attribute__((hot)) void
 hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
@@ -3946,14 +3956,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (!agx3_m5_native_compute_dispatch_append(&launch, &tmpl, 0, &capture) ||
           capture.length != AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE)
          goto refused;
-      if (unlikely(!internal && !cmd->in_meta && cmd->state.cs.shader &&
-                   cmd->state.cs.shader->late_desc_lazy_twin &&
-                   (cmd->state.cs.shader->border_source ||
-                    cmd->state.cs.shader->minmax_source ||
-                    cmd->state.cs.shader->min_lod_source ||
-                    cmd->state.cs.shader->lod_bias_source ||
-                    cmd->state.cs.shader->long_texel_source) &&
-                   s == hk_only_variant(cmd->state.cs.shader))) {
+      if (unlikely(!internal && hk_cs_late_lazy(cmd, s))) {
          struct hk_api_shader *api = cmd->state.cs.shader;
          struct hk_lazy_twin_site site = {
             .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
@@ -4045,14 +4048,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       : agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink);
    if (!appended)
       goto refused;
-   if (unlikely(!internal && !cmd->in_meta && cmd->state.cs.shader &&
-                cmd->state.cs.shader->late_desc_lazy_twin &&
-                (cmd->state.cs.shader->border_source ||
-                 cmd->state.cs.shader->minmax_source ||
-                 cmd->state.cs.shader->min_lod_source ||
-                 cmd->state.cs.shader->lod_bias_source ||
-                 cmd->state.cs.shader->long_texel_source) &&
-                s == hk_only_variant(cmd->state.cs.shader))) {
+   if (unlikely(!internal && hk_cs_late_lazy(cmd, s))) {
       struct hk_api_shader *api = cmd->state.cs.shader;
       struct hk_lazy_twin_site site = {
          .kind = agx_is_indirect(grid) ? HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT
@@ -5424,23 +5420,13 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          ? ranges[range_count - 1]
          : (struct agx3_ioto_uniform_range){0};
 
+   const bool late_lazy = !internal_graphics && hk_cs_late_lazy(cmd, s);
+
    /* An acceleration-structure build orders every launch that depends on
     * another with a pipeline barrier, which flushes the batch, so its indirect
     * launches batch like an application's indirect-global ones (one step of
     * several builds: node encoding, refit levels). Its indirect-local
     * launches consume grid.ptr directly and add no helper to the batch. */
-   const bool late_lazy =
-      !internal_graphics && !cmd->in_meta && cmd->state.cs.shader &&
-      cmd->state.cs.shader->late_desc_lazy_twin &&
-      (cmd->state.cs.shader->border_source ||
-       (cmd->state.cs.shader->minmax_source &&
-        hk_descriptor_state_may_need_late_minmax(
-           &cmd->state.cs.descriptors,
-           cmd->state.cs.shader->minmax_set_mask)) ||
-       cmd->state.cs.shader->min_lod_source ||
-       cmd->state.cs.shader->lod_bias_source ||
-       cmd->state.cs.shader->long_texel_source) &&
-      s == hk_only_variant(cmd->state.cs.shader);
    const bool batch_indirect =
       indirect &&
       hk_g17p_batches_indirect_mode(grid.mode, cmd->state.as_build_recording) &&
@@ -6537,15 +6523,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                  agx_workgroup_threads(local_size));
       }
       if (ind_ok &&
-          unlikely(tmpl_cpu && !internal && !cmd->in_meta &&
-                   cmd->state.cs.shader &&
-                   cmd->state.cs.shader->late_desc_lazy_twin &&
-                   (cmd->state.cs.shader->border_source ||
-                    cmd->state.cs.shader->minmax_source ||
-                    cmd->state.cs.shader->min_lod_source ||
-                    cmd->state.cs.shader->lod_bias_source ||
-                    cmd->state.cs.shader->long_texel_source) &&
-                   s == hk_only_variant(cmd->state.cs.shader))) {
+          unlikely(tmpl_cpu && !internal && hk_cs_late_lazy(cmd, s))) {
          struct hk_api_shader *api = cmd->state.cs.shader;
          struct hk_lazy_twin_site site = {
             .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT,
@@ -6736,14 +6714,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          assert(!cs->rt_stack_replay);
          cs->rt_stack_replay = rt_replay;
          cmd->has_rt_stack_replay = true;
-      } else if (unlikely(!internal && !cmd->in_meta && cmd->state.cs.shader &&
-                          cmd->state.cs.shader->late_desc_lazy_twin &&
-                          (cmd->state.cs.shader->border_source ||
-                           cmd->state.cs.shader->minmax_source ||
-                           cmd->state.cs.shader->min_lod_source ||
-                           cmd->state.cs.shader->lod_bias_source ||
-                           cmd->state.cs.shader->long_texel_source) &&
-                          s == hk_only_variant(cmd->state.cs.shader))) {
+      } else if (unlikely(!internal && hk_cs_late_lazy(cmd, s))) {
          struct hk_api_shader *api = cmd->state.cs.shader;
          struct hk_lazy_twin_site site = {
             .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
@@ -9241,15 +9212,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       hk_cs_invalidate_compute_pair(cs);
 
    struct hk_api_shader *api = cmd->state.cs.shader;
-   const bool late_lazy =
-      !cmd->in_meta && api && api->late_desc_lazy_twin &&
-      (api->border_source ||
-       (api->minmax_source &&
-        hk_descriptor_state_may_need_late_minmax(&cmd->state.cs.descriptors,
-                                                 api->minmax_set_mask)) ||
-       api->min_lod_source || api->lod_bias_source ||
-       api->long_texel_source) &&
-      s == hk_only_variant(api);
+   const bool late_lazy = hk_cs_late_lazy(cmd, s);
    const uint32_t orig_groups[3] = {grid.count[0], grid.count[1], grid.count[2]};
 
    struct agx_workgroup local_size =
@@ -10760,12 +10723,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
 
    uint8_t *out = (uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE;
    memcpy(out, rec, sizeof(rec));
-   if (unlikely(fast->api_shader->late_desc_lazy_twin &&
-                (fast->api_shader->border_source ||
-                 fast->api_shader->minmax_source ||
-                 fast->api_shader->min_lod_source ||
-                 fast->api_shader->lod_bias_source ||
-                 fast->api_shader->long_texel_source))) {
+   if (unlikely(hk_api_shader_is_late_lazy(fast->api_shader))) {
       const struct hk_api_shader *api = fast->api_shader;
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       struct hk_lazy_twin_site site = {
@@ -10888,14 +10846,7 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
     * no tiled variants, so the tiled path keeps the bound shader; dispatch()
     * switches to a twin on the ordinary path. */
    if (!cmd->in_meta && cmd->state.cs.shader &&
-       !(cmd->state.cs.shader->late_desc_lazy_twin &&
-         (cmd->state.cs.shader->border_source ||
-          (cmd->state.cs.shader->minmax_source &&
-           hk_descriptor_state_may_need_late_minmax(
-              desc, cmd->state.cs.shader->minmax_set_mask)) ||
-          cmd->state.cs.shader->min_lod_source ||
-          cmd->state.cs.shader->lod_bias_source ||
-          cmd->state.cs.shader->long_texel_source)) &&
+       !hk_descriptor_state_is_late_lazy(desc, cmd->state.cs.shader) &&
        (cmd->state.cs.shader->byte_stencil ||
         cmd->state.cs.shader->stencil_2d ||
         cmd->state.cs.shader->compute_opt) &&
