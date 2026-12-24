@@ -668,13 +668,15 @@ test_negative_guards(void)
       fixture_fini(f);
    }
 
-   /* 4e. Cross-render VDM wait raised on pre_gfx (non-indirect pre_gfx waits
-    *     on earlier gfx0 while cs does not) MUST stay unmerged. */
+   /* 4e. Cross-render VDM wait raised on pre_gfx (gfx0 writes external memory
+    *     so pre_gfx genuinely waits on gfx0 while cs does not) MUST stay
+    *     unmerged. */
    {
       struct fixture *f = &g_fixture;
       fixture_init(f, AGX_CHIP_G17S);
       struct hk_cs *gfx0 = create_stream(f, &f->cmd.current_cs.gfx, false,
                                          b_gfx0, sizeof(b_gfx0), 1, 0xdd, true);
+      hk_sync_note_memory_write(&f->cmd, gfx0);
       f->cmd.current_cs.gfx = NULL;
       hk_sync_barrier(&f->cmd, HK_SYNC_GFX, HK_SYNC_GFX);
 
