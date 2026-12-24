@@ -172,7 +172,8 @@ struct hk_image {
     * 2 = STORAGE_BIT view registered. Monotonic latch. */
    uint32_t g17p_storage_view_created;
    /* Atomic 0/1: set on compressed write or dormant UNDEFINED transition;
-    * paired via SEQ_CST Dekker store-load with g17p_storage_view_created. */
+    * paired via SEQ_CST Dekker store-load with g17p_storage_view_created and
+    * g17p_storage_has_va_alias. */
    uint32_t g17p_storage_ever_compressed;
    /* Atomic, recent tile load/store sweeps of render passes and decompresses,
     * including those that writing uncompressed avoided. While there are few
@@ -184,16 +185,18 @@ struct hk_image {
    /* Atomic bitmask of mip levels (0..31) whose metadata across all array
     * layers is guaranteed tile_uncompressed and not re-compressed since. */
    uint32_t g17p_storage_uncomp_mips;
-   /* Atomic 0/1: another live image overlapped this image's BO range. */
+   /* Atomic 0/1: another live image overlapped this image's BO range.
+    * Monotonic latch; paired with storage_view_gen and ever_compressed. */
    uint32_t g17p_storage_has_va_alias;
 
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;
 
    /* Live non-disjoint image VA interval tracking on va_bind_mem->image_va_binds
-    * for exact ALIAS_BIT att_bloom (hk_sync.c). Tree linkage and va_bind_mem are
-    * protected by hk_device::image_va_binds_lock; has_va_alias is monotonic
-    * atomic (0 -> 1 on any overlapping or untracked image bind on the same
+    * for exact ALIAS_BIT att_bloom (hk_sync.c) and byte-range buffer-alias
+    * checks on placed heaps. Tree linkage and va_bind_mem are protected by
+    * hk_device::image_va_binds_lock; has_va_alias and has_buffer_va_alias are
+    * monotonic atomics (0 -> 1 on overlapping or poisoned binds on the same
     * VkDeviceMemory). */
    struct uinterval_node va_bind_node;
    uint64_t va_bind_lo;
@@ -201,6 +204,7 @@ struct hk_image {
    struct hk_device_memory *va_bind_mem;
    bool va_bind_tracked;
    uint8_t has_va_alias;
+   uint8_t has_buffer_va_alias;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)

@@ -599,8 +599,9 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
     *          (non-deferred clear_attachment_as_image) -> must decompress.
     * Mode 13: Replacement clear GENERAL -> TRANSFER_DST_OPTIMAL -> 0 decomps.
     * Mode 14: Replacement clear TRANSFER_DST_OPTIMAL -> GENERAL -> decompress.
-    * Mode 15: Hidden clear on buffer-bound memory -> must still drain. */
-   for (unsigned mode = 0; mode < 16; ++mode) {
+    * Mode 15: Hidden clear with overlapping buffer alias -> must still drain.
+    * Mode 16: Hidden clear with disjoint buffer on same heap -> 0 decomps. */
+   for (unsigned mode = 0; mode < 17; ++mode) {
       const uint32_t mips = (mode == 9 || mode == 10) ? 2 : 1;
       const uint32_t layers = (mode == 11 || mode == 12) ? 2 : 1;
       const VkImageCreateInfo img_info = {
@@ -623,7 +624,7 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
       PROC(GetImageMemoryRequirements)(device, img_h, &req);
       const VkMemoryAllocateInfo alloc = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-         .allocationSize = req.size + (mode == 15 ? 4096 : 0),
+         .allocationSize = req.size + (mode == 16 ? 4096 : 0),
          .memoryTypeIndex = ffs(req.memoryTypeBits) - 1,
       };
       VkDeviceMemory mem_h;
@@ -631,7 +632,7 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
       CHECK(PROC(BindImageMemory)(device, img_h, mem_h, 0) == VK_SUCCESS);
 
       VkBuffer shared_buf = VK_NULL_HANDLE;
-      if (mode == 15) {
+      if (mode == 15 || mode == 16) {
          const VkBufferCreateInfo bci = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .size = 256,
@@ -639,7 +640,8 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
          };
          CHECK(PROC(CreateBuffer)(device, &bci, NULL, &shared_buf) ==
                VK_SUCCESS);
-         CHECK(PROC(BindBufferMemory)(device, shared_buf, mem_h, req.size) ==
+         CHECK(PROC(BindBufferMemory)(device, shared_buf, mem_h,
+                                      mode == 16 ? req.size : 0) ==
                VK_SUCCESS);
       }
 
@@ -668,7 +670,7 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
       CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
 
       if (mode == 0 || mode == 3 || mode == 6 || mode == 7 || mode == 11 ||
-          mode == 12 || mode == 15) {
+          mode == 12 || mode == 15 || mode == 16) {
          const VkRenderingAttachmentInfo att = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView = view_h,
@@ -765,7 +767,8 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
       const unsigned fc = count_fast_clears();
       const unsigned decomp = count_agx3_decompresses();
       const bool expect_hidden =
-         (mode == 0 || mode == 1 || mode == 9 || mode == 11 || mode == 13);
+         (mode == 0 || mode == 1 || mode == 9 || mode == 11 || mode == 13 ||
+          mode == 16);
       bool ok = fc >= 1;
       if (expect_hidden) {
          ok &= (effective == &submit && decomp == 0);

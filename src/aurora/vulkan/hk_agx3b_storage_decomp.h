@@ -65,8 +65,9 @@ struct hk_g17p_storage_use {
 struct hk_g17p_storage_intra_cb_entry {
    struct hk_g17p_storage_dirty_entry entry;
    /* Stream in cmd->control_streams strictly after which this entry must be
-    * decompressed if entry.image->g17p_storage_view_created != 0 at submit.
-    * NULL means before the first stream of this CB. */
+    * decompressed if entry.image became active (STORAGE_BIT view created or
+    * overlapping VA image alias bound) before submit. NULL means before the
+    * first stream of this CB. */
    struct hk_cs *after_cs;
 };
 
@@ -136,7 +137,7 @@ struct hk_g17p_storage_dev_state {
    uint32_t dormant_count;         /* atomic count of dormant entries */
    uint32_t inflight_count;        /* atomic count of inflight prep entries */
    uint32_t created_queue_count;   /* atomic count of created non-kick queues */
-   uint32_t storage_view_gen;      /* atomic generation incremented on first STORAGE view */
+   uint32_t storage_view_gen;      /* atomic generation incremented on first STORAGE view or VA alias */
    uint32_t demote_threshold;      /* decompresses before adaptive demotion (0 = off) */
    struct hk_g17p_storage_stats stats;
    bool stats_enabled;

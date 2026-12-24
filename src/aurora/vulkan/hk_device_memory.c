@@ -1725,7 +1725,7 @@ hk_device_memory_note_sparse_buffer_bind(struct hk_device *dev,
    bool should_patch = false;
    simple_mtx_lock(&dev->linear_alias_lock);
    if (!mem->sparse_buffer_bound) {
-      mem->sparse_buffer_bound = true;
+      __atomic_store_n(&mem->sparse_buffer_bound, true, __ATOMIC_RELEASE);
       p_atomic_inc(&mem->bound_buffers);
       if (!mem->linear_image_buffer_aliased &&
           p_atomic_read(&mem->bound_linear_shader_images) > 0) {
