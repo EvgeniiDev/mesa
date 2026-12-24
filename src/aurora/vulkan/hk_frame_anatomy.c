@@ -945,6 +945,9 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    if (cs->cr.stencil.buffer) {
       HK_FA_APPEND(" s=s8:%c%c:%c", zls.s_load ? 'L' : '-',
                    zls.s_store ? 'S' : '-', cs->cr.stencil.meta ? 'c' : 'u');
+      if (zls.s_load && hk_zclear_stream_starts(cs) &&
+          hk_zclear_stencil_starts(cs))
+         HK_FA_APPEND(" sstart=0x%x", cs->zclear.stencil_value);
    }
    if (cs->cr.depth.buffer || cs->cr.stencil.buffer)
       HK_FA_APPEND(" zls=%ux%u", cs->cr.zls_width, cs->cr.zls_height);

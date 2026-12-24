@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "aurora/lib/agx_bo.h"
+#include "agx_pack.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
@@ -510,6 +511,292 @@ test_non_qualifying_render_passes_rejected(void)
    assert(cb.zclear.pending.use == HK_ZCLEAR_USE_NONE);
 }
 
+/* Turn the fixture's image into a combined 3024x1964 D32_SFLOAT_S8_UINT one:
+ * the depth plane at offset 0 and the stencil plane at 32 MiB. */
+static void
+make_depth_stencil(struct test_fixture *f)
+{
+   f->img.vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   f->img.vk.extent = (VkExtent3D){3024, 1964, 1};
+   f->img.vk.array_layers = 1;
+   f->img.plane_count = 2;
+   f->img.planes[0].layout = (struct ail_layout){
+      .width_px = 3024,
+      .height_px = 1964,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .format = PIPE_FORMAT_Z32_FLOAT,
+      .compressed = true,
+      .layer_stride_B = UINT64_C(0x1800000),
+      .metadata_offset_B = UINT64_C(0x1800000),
+      .compression_layer_stride_B = UINT64_C(0x40000),
+      .size_B = UINT64_C(0x1840000),
+   };
+   f->img.planes[1] = f->img.planes[0];
+   f->img.planes[1].bo_offset_B = UINT64_C(0x2000000);
+   f->img.planes[1].addr = f->mem_va.addr + f->img.planes[1].bo_offset_B;
+   f->img.planes[1].layout.format = PIPE_FORMAT_S8_UINT;
+   f->img.planes[1].layout.layer_stride_B = UINT64_C(0x600000);
+   f->img.planes[1].layout.metadata_offset_B = UINT64_C(0x600000);
+   f->img.planes[1].layout.size_B = UINT64_C(0x640000);
+   f->views[0].vk.format = f->img.vk.format;
+}
+
+static void
+record_plane_clear(struct hk_cmd_buffer *cmd, const struct hk_image *img,
+                   unsigned plane, uint32_t word)
+{
+   hk_zclear_internal_begin(cmd);
+   hk_zclear_write_layers(cmd, img, plane, 0, 1);
+   hk_zclear_set(cmd, img, plane, 0, 1, word);
+   hk_zclear_internal_end(cmd);
+}
+
+static void
+attach_depth_stencil_pass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                          const struct test_fixture *f)
+{
+   attach_vdm_pass(cmd, cs, f, 0);
+   cs->cr.stencil.buffer = f->img.planes[1].addr;
+   cs->cr.stencil.meta =
+      f->img.planes[1].addr + f->img.planes[1].layout.metadata_offset_B;
+   cmd->zclear.pass_depth--;
+}
+
+/* What hk_zclear_start_tiles() does to a stream that loads and stores depth
+ * and, as asked, stencil. */
+struct started {
+   bool changed, z_load, z_store, s_load, s_store;
+   uint32_t depth, vals;
+};
+
+static struct started
+start_tiles(const struct hk_cs *cs, bool s_load, bool s_store)
+{
+   struct agx_zls_control_packed word;
+   agx_pack(&word, ZLS_CONTROL, cfg) {
+      cfg.z_load = true;
+      cfg.z_store = true;
+      cfg.s_load = s_load;
+      cfg.s_store = s_store;
+   }
+   struct started r = {.depth = 0x3f800000, .vals = 0x300};
+   r.changed = hk_zclear_start_tiles(cs, &word, &r.depth, &r.vals);
+   agx_unpack(NULL, &word, ZLS_CONTROL, out);
+   r.z_load = out.z_load;
+   r.z_store = out.z_store;
+   r.s_load = out.s_load;
+   r.s_store = out.s_store;
+   return r;
+}
+
+/* A command buffer that ends with the clear of a depth/stencil image, and the
+ * next one that loads both planes. */
+static void
+test_depth_stencil_planes(void)
+{
+   struct test_fixture f;
+   init_fixture(&f);
+   make_depth_stencil(&f);
+
+   struct hk_cmd_buffer cb0, cb1;
+   struct hk_cs pass;
+   struct vk_command_buffer *submit[2] = {&cb0.vk, &cb1.vk};
+   VkRenderingAttachmentInfo z_att;
+   VkRenderingInfo info =
+      make_depth_rendering_info(&z_att, &f.views[0], 3024, 1964);
+   info.pStencilAttachment = &z_att;
+
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   record_plane_clear(&cb0, &f.img, 0, 0);
+   record_plane_clear(&cb0, &f.img, 1, 0x5a);
+   assert(cb0.zclear.layer_count == 2);
+
+   hk_zclear_begin_rendering(&cb1, &info);
+   assert(cb1.zclear.pending.use == HK_ZCLEAR_USE_ENTRY);
+   assert(cb1.zclear.pending.has_stencil);
+   attach_depth_stencil_pass(&cb1, &pass, &f);
+   hk_zclear_resolve_mode(&f.dev, submit, 2, true);
+   assert(pass.zclear.start_from_value);
+   assert(pass.zclear.value == 0);
+   assert(pass.zclear.stencil_value == 0x5a);
+   assert(hk_zclear_stream_starts(&pass) && hk_zclear_stencil_starts(&pass));
+
+   /* Both planes start from their values and are stored as recorded. */
+   struct started r = start_tiles(&pass, true, true);
+   assert(r.changed && !r.z_load && r.z_store && !r.s_load && r.s_store);
+   assert(r.depth == 0 && r.vals == 0x35a);
+
+   /* A stencil plane that the pass turned out not to use has no buffer. */
+   const uint64_t s_buffer = pass.cr.stencil.buffer;
+   pass.cr.stencil.buffer = 0;
+   r = start_tiles(&pass, false, false);
+   assert(r.changed && !r.z_load && r.z_store && !r.s_load && !r.s_store);
+   assert(r.depth == 0 && r.vals == 0x300);
+
+   /* One that cannot start from its value keeps both loads. */
+   r = start_tiles(&pass, true, true);
+   assert(!r.changed && r.z_load && r.s_load);
+   assert(r.depth == 0x3f800000 && r.vals == 0x300);
+   pass.cr.stencil.buffer = s_buffer;
+
+   /* Nor does one whose load was dropped because it held nothing. */
+   r = start_tiles(&pass, false, true);
+   assert(!r.changed && r.z_load && !r.s_load);
+
+   /* A buffer bound over the stencil plane, and a shader that may write it. */
+   cb1.zclear.wrote_shader = true;
+   pass.zclear.stencil.exposed = true;
+   hk_device_memory_note_binding(&f.mem, f.img.planes[1].bo_offset_B,
+                                 f.img.planes[1].bo_offset_B + 4096, false);
+   hk_zclear_resolve_mode(&f.dev, submit, 2, true);
+   assert(!pass.zclear.start_from_value);
+
+   /* Only one of the planes is cleared. */
+   for (unsigned plane = 0; plane < 2; ++plane) {
+      init_fixture(&f);
+      make_depth_stencil(&f);
+      init_cmd(&cb0, &f.dev, true);
+      init_cmd(&cb1, &f.dev, true);
+      record_plane_clear(&cb0, &f.img, plane, 0);
+      hk_zclear_begin_rendering(&cb1, &info);
+      attach_depth_stencil_pass(&cb1, &pass, &f);
+      hk_zclear_resolve_mode(&f.dev, submit, 2, true);
+      assert(!pass.zclear.start_from_value);
+   }
+
+   /* Something writes the stencil plane after the clear. */
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   record_plane_clear(&cb0, &f.img, 0, 0);
+   record_plane_clear(&cb0, &f.img, 1, 0);
+   hk_sync_xfer_begin_dst_bloom(&cb0, f.img.planes[1].addr,
+                                f.img.planes[1].addr + 4096, false, 0);
+   hk_sync_xfer_end(&cb0);
+   hk_zclear_begin_rendering(&cb1, &info);
+   attach_depth_stencil_pass(&cb1, &pass, &f);
+   hk_zclear_resolve_mode(&f.dev, submit, 2, true);
+   assert(!pass.zclear.start_from_value);
+
+   /* Cleared in the command buffer of the pass; one plane is not enough. */
+   init_cmd(&cb1, &f.dev, true);
+   record_plane_clear(&cb1, &f.img, 0, 0);
+   hk_zclear_begin_rendering(&cb1, &info);
+   assert(cb1.zclear.pending.use == HK_ZCLEAR_USE_NONE);
+   assert(!cb1.zclear.pending.has_stencil);
+   init_cmd(&cb1, &f.dev, true);
+   record_plane_clear(&cb1, &f.img, 0, 0);
+   record_plane_clear(&cb1, &f.img, 1, 7);
+   hk_zclear_begin_rendering(&cb1, &info);
+   assert(cb1.zclear.pending.use == HK_ZCLEAR_USE_LOCAL);
+   attach_depth_stencil_pass(&cb1, &pass, &f);
+   hk_zclear_resolve_mode(&f.dev, &submit[1], 1, true);
+   assert(pass.zclear.start_from_value && pass.zclear.stencil_value == 7);
+
+   /* A stencil attachment that clears, or does not store, is not tracked. */
+   VkRenderingAttachmentInfo s_att = z_att;
+   info.pStencilAttachment = &s_att;
+   s_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   init_cmd(&cb1, &f.dev, true);
+   hk_zclear_begin_rendering(&cb1, &info);
+   assert(cb1.zclear.pending.use == HK_ZCLEAR_USE_NONE);
+
+   /* Without a stencil attachment the depth plane alone decides. */
+   info.pStencilAttachment = NULL;
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   record_plane_clear(&cb0, &f.img, 0, 0x3f800000);
+   hk_zclear_begin_rendering(&cb1, &info);
+   attach_vdm_pass(&cb1, &pass, &f, 0);
+   hk_zclear_resolve_mode(&f.dev, submit, 2, true);
+   assert(pass.zclear.start_from_value && !pass.zclear.has_stencil);
+   r = start_tiles(&pass, false, false);
+   assert(r.changed && !r.z_load && r.depth == 0x3f800000 && r.vals == 0x300);
+}
+
+/* Colour attachments are loaded as recorded and do not keep the depth tiles
+ * from starting from their value. */
+static void
+test_color_attachments(void)
+{
+   struct test_fixture f;
+   init_fixture(&f);
+
+   struct hk_image color = {0};
+   struct hk_image_view color_view = {0};
+   color.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   color.vk.image_type = VK_IMAGE_TYPE_2D;
+   color.vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   color.vk.extent = (VkExtent3D){4096, 4096, 1};
+   color.vk.mip_levels = 1;
+   color.vk.array_layers = 1;
+   color.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   color.plane_count = 1;
+   color.planes[0].mem = &f.mem;
+   color.planes[0].bo_offset_B = UINT64_C(0x9000000);
+   color.planes[0].addr = f.mem_va.addr + color.planes[0].bo_offset_B;
+   color.planes[0].layout = (struct ail_layout){
+      .width_px = 4096,
+      .height_px = 4096,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .format = PIPE_FORMAT_R11G11B10_FLOAT,
+      .size_B = UINT64_C(0x4000000),
+   };
+   color_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+   color_view.vk.image = &color.vk;
+   color_view.vk.format = color.vk.format;
+   color_view.vk.level_count = 1;
+   color_view.vk.layer_count = 1;
+
+   VkRenderingAttachmentInfo z_att,
+      c_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&color_view),
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .resolveMode = VK_RESOLVE_MODE_NONE,
+      };
+   VkRenderingInfo info =
+      make_depth_rendering_info(&z_att, &f.views[0], 4096, 4096);
+   info.colorAttachmentCount = 1;
+   info.pColorAttachments = &c_att;
+
+   struct hk_cmd_buffer cb0, cb1;
+   struct hk_cs first, second;
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   record_fast_clear(&cb0, &f.img, 0, 1, 0);
+
+   hk_zclear_begin_rendering(&cb1, &info);
+   assert(cb1.zclear.pending.use == HK_ZCLEAR_USE_ENTRY);
+   attach_vdm_pass(&cb1, &first, &f, 0);
+   cb1.zclear.pass_depth--;
+   /* The first pass wrote the layer. */
+   hk_zclear_begin_rendering(&cb1, &info);
+   assert(cb1.zclear.pending.use == HK_ZCLEAR_USE_NONE);
+   attach_vdm_pass(&cb1, &second, &f, 0);
+   cb1.zclear.pass_depth--;
+
+   struct vk_command_buffer *submit[2] = {&cb0.vk, &cb1.vk};
+   hk_zclear_resolve_mode(&f.dev, submit, 2, true);
+   assert(first.zclear.start_from_value && first.zclear.value == 0);
+   assert(!second.zclear.start_from_value);
+
+   /* A colour attachment that aliases the layer writes it. */
+   color.planes[0].addr = f.img.planes[0].addr;
+   init_cmd(&cb1, &f.dev, true);
+   VkRenderingInfo color_only = info;
+   color_only.pDepthAttachment = NULL;
+   hk_zclear_begin_rendering(&cb1, &color_only);
+   cb1.zclear.pass_depth--;
+   hk_zclear_begin_rendering(&cb1, &info);
+   assert(cb1.zclear.pending.use == HK_ZCLEAR_USE_NONE);
+}
+
 int
 main(void)
 {
@@ -519,6 +806,8 @@ main(void)
    test_pre_gfx_and_stream_starts_guards();
    test_set_guards_events_duplicates_and_sparse();
    test_non_qualifying_render_passes_rejected();
+   test_depth_stencil_planes();
+   test_color_attachments();
    printf("test-hk-zclear: PASS\n");
    return 0;
 }

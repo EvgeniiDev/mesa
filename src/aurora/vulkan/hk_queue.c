@@ -1083,20 +1083,13 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    static_assert(sizeof(c->zls_ctrl) == sizeof(cs->cr.zls_control),
                  "Queued and recorded ZLS control sizes must match");
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(cs->cr.zls_control));
-   /* The layer this pass loads holds one value everywhere (struct
-    * hk_zclear_state): start the tiles from it instead of reading it back.
-    * Only the load bit and the background depth change. */
+   /* The layers this pass loads may hold one value everywhere (struct
+    * hk_zclear_state): start the tiles from it instead of reading it back. */
    if (unlikely(hk_zclear_stream_starts(cs))) {
       struct agx_zls_control_packed word = cs->cr.zls_control;
-      agx_unpack(NULL, &word, ZLS_CONTROL, control);
-      if (control.z_load && !control.s_load && !control.s_store) {
-         control.z_load = false;
-         agx_pack(&word, ZLS_CONTROL, cfg) {
-            cfg = control;
-         }
+      if (hk_zclear_start_tiles(cs, &word, &c->isp_bgobjdepth,
+                                &c->isp_bgobjvals))
          memcpy(&c->zls_ctrl, &word, sizeof(word));
-         c->isp_bgobjdepth = cs->zclear.value;
-      }
    }
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
