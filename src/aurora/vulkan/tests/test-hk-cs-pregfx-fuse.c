@@ -440,18 +440,22 @@ test_multipass_cs_pregfx_fusion_all_chips(void)
 }
 
 /* 3. Promoting indirect_vdm_pre_gfx when non-indirect pre_gfx work joins the
- *    same stream restores fragment/image VDM dependencies. */
+ *    same stream restores image VDM dependencies on non-spilling passes (while
+ *    keeping fragment-only waits off) and restores fragment waits when
+ *    pre_gfx_no_frag_sync is cleared (e.g. vtx_exec). */
 static void
 test_indirect_vdm_pre_gfx_promotion(void)
 {
    static uint8_t b_gfx1[0x1000], b_gfx2[0x1000], b_pre2[0x1000];
    struct fixture *f = &g_fixture;
-   fixture_init(f, AGX_CHIP_G17P);
 
+   /* (a) Non-spilling color pass with image barrier: promotion restores
+    *     HK_SYNC_GFX_IMG (gfx1 VDM wait) and clears pre_gfx_no_img_sync. */
+   fixture_init(f, AGX_CHIP_G17P);
    struct hk_cs *gfx1 = create_stream(f, &f->cmd.current_cs.gfx, false, b_gfx1,
                                       sizeof(b_gfx1), 1, 0x11, true);
    f->cmd.current_cs.gfx = NULL;
-   hk_sync_barrier(&f->cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+   hk_sync_barrier(&f->cmd, HK_SYNC_GFX, HK_SYNC_GFX_IMG);
 
    hk_sync_begin_rendering(&f->cmd, false);
    f->cmd.state.gfx.render.color_att_count = 1;
@@ -462,11 +466,43 @@ test_indirect_vdm_pre_gfx_promotion(void)
                                      b_pre2, sizeof(b_pre2), 1, 0x33, true);
    f->cmd.state.indirect_vdm_recording = false;
    assert(pre->sync.indirect_vdm_pre_gfx);
+   assert(pre->sync.pre_gfx_no_frag_sync);
    assert(pre->sync.dep[HK_SYNC_VDM].cut == NULL);
 
-   /* Non-indirect pre_gfx acquisition must promote and restore gfx1 VDM wait. */
    struct hk_cs *same =
       hk_cmd_buffer_get_cs_general(&f->cmd, &f->cmd.current_cs.pre_gfx, true);
+   assert(same == pre);
+   assert(!pre->sync.indirect_vdm_pre_gfx);
+   assert(!pre->sync.pre_gfx_no_img_sync);
+   assert(pre->sync.dep[HK_SYNC_VDM].cut == gfx1);
+
+   hk_sync_end_rendering(&f->cmd, false);
+   f->cmd.current_cs.gfx = NULL;
+   f->cmd.current_cs.pre_gfx = NULL;
+   fixture_fini(f);
+
+   /* (b) Fragment-only barrier with vtx_exec already set: pre_gfx_no_frag_sync
+    *     is false, so promoting indirect_vdm_pre_gfx restores gfx1 VDM wait. */
+   fixture_init(f, AGX_CHIP_G17P);
+   gfx1 = create_stream(f, &f->cmd.current_cs.gfx, false, b_gfx1,
+                        sizeof(b_gfx1), 1, 0x11, true);
+   f->cmd.current_cs.gfx = NULL;
+   hk_sync_barrier(&f->cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+
+   hk_sync_begin_rendering(&f->cmd, false);
+   f->cmd.state.gfx.render.color_att_count = 1;
+   struct hk_cs *gfx2 = create_stream(f, &f->cmd.current_cs.gfx, false, b_gfx2,
+                                      sizeof(b_gfx2), 1, 0x22, true);
+   gfx2->sync.vtx_exec = true;
+   f->cmd.state.indirect_vdm_recording = true;
+   pre = create_stream(f, &f->cmd.current_cs.pre_gfx, true, b_pre2,
+                       sizeof(b_pre2), 1, 0x33, true);
+   f->cmd.state.indirect_vdm_recording = false;
+   assert(pre->sync.indirect_vdm_pre_gfx);
+   assert(!pre->sync.pre_gfx_no_frag_sync);
+   assert(pre->sync.dep[HK_SYNC_VDM].cut == NULL);
+
+   same = hk_cmd_buffer_get_cs_general(&f->cmd, &f->cmd.current_cs.pre_gfx, true);
    assert(same == pre);
    assert(!pre->sync.indirect_vdm_pre_gfx);
    assert(pre->sync.dep[HK_SYNC_VDM].cut == gfx1);
@@ -475,6 +511,53 @@ test_indirect_vdm_pre_gfx_promotion(void)
    f->cmd.current_cs.gfx = NULL;
    f->cmd.current_cs.pre_gfx = NULL;
    fixture_fini(f);
+}
+
+/* 3b. Non-spilling color pass general pre_gfx (e.g. SW GS/tess/VS preamble)
+ *     skips fragment-only barriers and fuses with preceding compute, whereas
+ *     a spilling color pass retains the fragment wait and stays unfused. */
+static void
+test_non_spilling_color_pre_gfx_fusion(void)
+{
+   static uint8_t b_gfx1[0x1000], b_cs2[0x1000], b_gfx2[0x1000], b_pre2[0x1000];
+   struct fixture *f = &g_fixture;
+
+   for (unsigned spills = 0; spills < 2; ++spills) {
+      fixture_init(f, AGX_CHIP_G17S);
+      struct hk_cs *gfx1 = create_stream(f, &f->cmd.current_cs.gfx, false,
+                                         b_gfx1, sizeof(b_gfx1), 1, 0x11, true);
+      f->cmd.current_cs.gfx = NULL;
+      hk_sync_barrier(&f->cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+
+      struct hk_cs *cs2 = create_stream(f, &f->cmd.current_cs.cs, true, b_cs2,
+                                        sizeof(b_cs2), 2, 0x44, false);
+      assert(cs2->sync.dep[HK_SYNC_VDM].cut == NULL);
+      hk_sync_barrier(&f->cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX | HK_SYNC_COMPUTE);
+      f->cmd.current_cs.cs = NULL;
+
+      hk_sync_begin_rendering(&f->cmd, false);
+      f->cmd.state.gfx.render.color_att_count = 2;
+      f->cmd.state.gfx.render.tilebuffer.spilled[0] = spills != 0;
+      struct hk_cs *gfx2 = create_stream(f, &f->cmd.current_cs.gfx, false,
+                                         b_gfx2, sizeof(b_gfx2), 1, 0x55, true);
+      struct hk_cs *pre2 = create_stream(f, &f->cmd.current_cs.pre_gfx, true,
+                                         b_pre2, sizeof(b_pre2), 1, 0x66, true);
+      if (!spills) {
+         assert(pre2->sync.pre_gfx_no_frag_sync);
+         assert(pre2->sync.dep[HK_SYNC_VDM].cut == NULL);
+      } else {
+         assert(!pre2->sync.pre_gfx_no_frag_sync);
+         assert(pre2->sync.dep[HK_SYNC_VDM].cut == gfx1);
+      }
+      assert(gfx2->sync.dep[HK_SYNC_VDM].cut == gfx1);
+      hk_sync_end_rendering(&f->cmd, false);
+      f->cmd.current_cs.gfx = NULL;
+      f->cmd.current_cs.pre_gfx = NULL;
+
+      hk_cmd_buffer_merge_control_streams(&f->cmd);
+      assert(list_length(&f->cmd.control_streams) == (spills ? 4u : 3u));
+      fixture_fini(f);
+   }
 }
 
 /* 4. Negative guards: incompatible metadata, timestamps/events, intervening
@@ -675,6 +758,7 @@ main(void)
    test_positive_cs_pregfx_fusion_all_chips();
    test_multipass_cs_pregfx_fusion_all_chips();
    test_indirect_vdm_pre_gfx_promotion();
+   test_non_spilling_color_pre_gfx_fusion();
    test_negative_guards();
    printf("test-hk-cs-pregfx-fuse: all tests passed\n");
    return 0;
