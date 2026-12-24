@@ -150,6 +150,33 @@ main(void)
       /* Only M1 and M2 compress this one. It has no SINT form to copy it as. */
       check_view(pipe, PIPE_FORMAT_A8B8G8R8_SNORM, PIPE_FORMAT_R32_UINT,
                  samples, true);
+
+      /* Views with the same channels do, except that M5 stores only some of
+       * them in a compressed multisampled texture. */
+      const bool m5_msaa =
+         samples > 1 && agx_chip_g17_m5(agx_device(screen)->chip);
+      static const struct {
+         enum pipe_format format, view;
+         bool stored;
+      } views[] = {
+         {PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_SRGB, true},
+         {PIPE_FORMAT_R8G8B8A8_SRGB, PIPE_FORMAT_B8G8R8A8_UNORM, true},
+         {PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_SNORM, true},
+         {PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UINT, false},
+         {PIPE_FORMAT_R8G8B8A8_SRGB, PIPE_FORMAT_R8G8B8A8_UINT, false},
+         {PIPE_FORMAT_R8G8B8A8_SNORM, PIPE_FORMAT_R8G8B8A8_SINT, false},
+         {PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_FORMAT_R10G10B10A2_UINT, false},
+         {PIPE_FORMAT_R16G16_FLOAT, PIPE_FORMAT_R16G16_UNORM, false},
+         {PIPE_FORMAT_R16G16_FLOAT, PIPE_FORMAT_R16G16_UINT, false},
+         {PIPE_FORMAT_R32_FLOAT, PIPE_FORMAT_R32_UINT, true},
+         {PIPE_FORMAT_R32_FLOAT, PIPE_FORMAT_R32_SINT, false},
+         {PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_UINT, true},
+         {PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_SINT, false},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(views); ++i) {
+         check_view(pipe, views[i].format, views[i].view, samples,
+                    m5_msaa && !views[i].stored);
+      }
    }
 
    pipe->destroy(pipe);

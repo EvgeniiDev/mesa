@@ -1336,8 +1336,9 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
    /* Legalize compression /before/ calling into u_blitter to avoid recursion.
     * u_blitter bans recursive usage.
     */
-   agx_legalize_compression(ctx, agx_resource(info->dst.resource),
-                            info->dst.format);
+   agx_legalize_render_compression(ctx, agx_resource(info->dst.resource),
+                                   info->dst.format, info->dst.level,
+                                   info->dst.box.z);
 
    agx_legalize_compression(ctx, agx_resource(info->src.resource),
                             info->src.format);
