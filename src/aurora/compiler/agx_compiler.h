@@ -780,6 +780,7 @@ typedef struct agx_block {
 
    BITSET_DECLARE(reg_live_in, AGX_NUM_REGS);
    BITSET_DECLARE(reg_live_out, AGX_NUM_REGS);
+   BITSET_DECLARE(reg_phys_inactive, AGX_NUM_REGS);
 
    /* For visited blocks during register assignment and live-out registers, the
     * mapping of registers to SSA names at the end of the block. Only RA_GPR

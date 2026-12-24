@@ -25384,7 +25384,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
          const bool has_lo = c[0] && c[1];
          const bool has_hi = c[2] && c[3];
          const unsigned need = (has_lo ? 2u : 0u) + (has_hi ? 2u : 0u);
-         if (!need || uses[w] != need)
+         if (!need || uses[w] != need ||
+             def_block[w] < loop_header[block->index])
             continue;
          if (has_lo) {
             agx_instr *anchor = p[0] < p[1] ? c[0] : c[1];
@@ -25478,7 +25479,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
          const bool has_lo = c[0] && c[1];
          const bool has_hi = c[2] && c[3];
          const unsigned need = (has_lo ? 2u : 0u) + (has_hi ? 2u : 0u);
-         if (!need || uses[w] != need)
+         if (!need || uses[w] != need ||
+             def_block[w] < loop_header[block->index])
             continue;
 
          agx_instr *ext[4] = {
