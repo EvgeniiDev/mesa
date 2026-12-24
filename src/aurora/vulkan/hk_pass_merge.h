@@ -675,6 +675,7 @@ struct hk_pass_merge_subset_result {
    bool active_stencil;
    bool is_subset;
    bool color_added;
+   bool zs_added;
    bool color_eot_changed;
    bool zls_changed;
    bool any_resolve;
@@ -788,6 +789,43 @@ hk_pass_merge_att_pnext_is_noop(const void *pNext)
    return true;
 }
 
+/* Whether depth and stencil planes that `next` binds may join a render of
+ * `prev`, which has neither: NULL, or why not. The draws of `prev` don't test
+ * or write them, so planes loaded at the start of the tiles still hold what
+ * `next` would have loaded. The caller has to keep the render from writing the
+ * planes, because the draws of `prev` may sample the same image. */
+static inline const char *
+hk_pass_merge_zs_add_refusal(const struct hk_pass_merge_pass_desc *prev,
+                             const struct hk_pass_merge_pass_desc *next)
+{
+   if (prev->samples != 1 || prev->layer_count != 1 || !prev->whole_attachments)
+      return "presence";
+
+   const struct hk_pass_merge_att_desc *const planes[] = {&next->depth,
+                                                          &next->stencil};
+   for (unsigned i = 0; i < 2; ++i) {
+      const struct hk_pass_merge_att_desc *p = planes[i];
+      if (!p->iview)
+         continue;
+      if (p->samples != 1)
+         return "sample count";
+      if (p->load_op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+          (p->load_op != VK_ATTACHMENT_LOAD_OP_NONE ||
+           p->store_op != VK_ATTACHMENT_STORE_OP_NONE))
+         return "load op";
+      if (p->resolve_mode != VK_RESOLVE_MODE_NONE)
+         return "resolve";
+      if (p->flags != 0)
+         return "flags";
+      if (p->feedback_loop ||
+          p->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
+         return "feedback loop";
+      if (p->aliasable)
+         return "aliasable image";
+   }
+   return NULL;
+}
+
 /* Evaluate whether `next` may continue `prev` in the same tile pass, allowing
  * `next` to bind any non-empty subset of `prev`'s tile-resident attachments
  * on chips where hk_pass_merge_subset_supported() holds. Returns NULL if
@@ -817,24 +855,37 @@ hk_pass_merge_eval_subset(enum agx_chip chip,
        next->color_count > HK_PASS_MERGE_MAX_COLOR)
       return "geometry";
 
-   const char *why = hk_pass_merge_slot_continues(
-      &next->depth, &prev->depth, prev->samples, false, prev->zls_precise,
-      prev->whole_attachments, prev->width, prev->height, allow_subset,
-      &out->active_depth, &out->is_subset, &out->zls_changed,
-      &out->any_resolve);
-   if (why) {
-      out->slot = "depth";
-      return why;
-   }
+   const char *why;
+   if (allow_subset && prev->color_count > 0 && !prev->depth.iview &&
+       !prev->stencil.iview && (next->depth.iview || next->stencil.iview)) {
+      why = hk_pass_merge_zs_add_refusal(prev, next);
+      if (why) {
+         out->slot = next->depth.iview ? "depth" : "stencil";
+         return why;
+      }
+      out->zs_added = true;
+      out->active_depth = next->depth.iview != NULL;
+      out->active_stencil = next->stencil.iview != NULL;
+   } else {
+      why = hk_pass_merge_slot_continues(
+         &next->depth, &prev->depth, prev->samples, false, prev->zls_precise,
+         prev->whole_attachments, prev->width, prev->height, allow_subset,
+         &out->active_depth, &out->is_subset, &out->zls_changed,
+         &out->any_resolve);
+      if (why) {
+         out->slot = "depth";
+         return why;
+      }
 
-   why = hk_pass_merge_slot_continues(
-      &next->stencil, &prev->stencil, prev->samples, false, prev->zls_precise,
-      prev->whole_attachments, prev->width, prev->height, allow_subset,
-      &out->active_stencil, &out->is_subset, &out->zls_changed,
-      &out->any_resolve);
-   if (why) {
-      out->slot = "stencil";
-      return why;
+      why = hk_pass_merge_slot_continues(
+         &next->stencil, &prev->stencil, prev->samples, false,
+         prev->zls_precise, prev->whole_attachments, prev->width, prev->height,
+         allow_subset, &out->active_stencil, &out->is_subset, &out->zls_changed,
+         &out->any_resolve);
+      if (why) {
+         out->slot = "stencil";
+         return why;
+      }
    }
 
    /* Depth/stencil-only Pass 1 -> Color(CLEAR/DONT_CARE) + Depth/Stencil Pass 2:
@@ -931,6 +982,14 @@ hk_pass_merge_eval_subset(enum agx_chip chip,
 
    if (!out->active_color_mask && !out->active_depth && !out->active_stencil)
       return "no active attachments";
+
+   /* Only a colour attachment that both instances keep in the tiles makes up
+    * for the planes that are loaded for the draws of `prev` as well. */
+   if (out->zs_added && (!out->active_color_mask || out->deferred_color_mask ||
+                         out->any_resolve)) {
+      out->slot = next->depth.iview ? "depth" : "stencil";
+      return "presence";
+   }
 
    if (out->deferred_color_mask &&
        (out->active_color_mask != 0 ||
