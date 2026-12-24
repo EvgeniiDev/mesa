@@ -1,0 +1,86 @@
+name: shaders that change what is rasterized, Vulkan
+on:
+  push:
+    branches: [test/gl-depth-program]
+    paths: ['.github/workflows/objtype.yml']
+permissions:
+  contents: read
+env:
+  WIP: da01e73e2af78368d548b6d9c09c0318123520c0
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: object-type, ref: 670e9f869a151794cc8bafcc7e51adaa8ccdd902 }
+          - { name: line-width, ref: e2e4196f7cc7ff8c67fef7c693bb54cd255f20d2 }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 60
+    env:
+      NAME: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}', persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD"
+          export CCACHE_COMPILERCHECK=content CCACHE_NAMESPACE=mesa-asahi
+          meson setup build -Dgallium-drivers=aurora -Dvulkan-drivers=aurora -Dplatforms=wayland,x11 \
+            -Dbuild-tests=true -Dtools=drm-shim >/dev/null
+          ninja -C build -t targets all | sed 's/: [^:]*$//' | grep -E '/(libasahi_noop_drm_shim\.so|hk_line_width_device_test|hk_object_type_device_test)$' | sort -u | tee want.txt
+          bad=0
+          # t TITLE TESTS right|wrong
+          t() { echo "=== $1"; ninja -C build $(cat want.txt) 2>&1 | grep -E "warning|error|FAILED|undefined" | head -30 || true
+                meson test -C build --no-rebuild -t 3 $(meson test -C build --list 2>/dev/null | sed -n 's/.*[:/ ]\(hk[-_][a-z0-9_-]*\)$/\1/p' | grep -E "$2" | sort -u) 2>&1 | tee t.txt | grep -E "^ *[0-9]+/[0-9]+ .*(OK|FAIL|TIMEOUT|ERROR|SKIP)|^(Ok|Fail)" | sort -u || true
+                grep -hE "^FAIL|cannot|refused|exceeds" build/meson-logs/testlog.txt | sort | uniq -c | head -60 || true
+                if grep -qE '^Fail: +0' t.txt; then r=right; else r=wrong; fi
+                [ $r = $3 ] || { echo "NOT AS EXPECTED: $r"; bad=1; }; }
+          t "as it is" 'line-width|object-type' right
+          grep -hE "^G1|draws$|done$" build/meson-logs/testlog.txt | sort | uniq -c || true
+          s=src/aurora/vulkan/hk_cmd_draw.c; cp $s keep.c
+          no() { git diff --no-index -U0 keep.c $s | grep '^[-+] ' || true; ! git diff --no-index --quiet keep.c $s; }
+          u() { no; t "$1" "$2" wrong; cp keep.c $s; }
+          if [ $NAME = object-type ]; then
+            git fetch -q --depth 1 origin $WIP; git show $WIP:$s > $s; u "without the change in the driver" object-type
+            sed -i 's/ || linked_fs_dirty || object_dirty,/ || linked_fs_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY),/' $s; u "only the type is not sent again" object-type
+            sed -i 's/IS_DIRTY(DS_STENCIL_TEST_ENABLE) || object_dirty ||/IS_DIRTY(DS_STENCIL_TEST_ENABLE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||/' $s; u "only the fragment control is not sent again" object-type
+            r='/bool object_dirty =/,/;/'
+            sed -i "$r s/IS_SHADER_DIRTY(TESS_CTRL)/false/" $s; u "not after a change of the control shader" object-type
+            sed -i "$r s/IS_SHADER_DIRTY(TESS_EVAL)/false/" $s; u "not after a change of the evaluation shader" object-type
+            sed -i "$r s/IS_SHADER_DIRTY(GEOMETRY)/false/" $s; u "not after a change of the geometry shader" object-type
+          else
+            sed -i 's/VK_POLYGON_MODE_POINT && object_dirty)/VK_POLYGON_MODE_POINT \&\& (IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_SHADER_DIRTY(TESS_EVAL) || IS_SHADER_DIRTY(GEOMETRY)))/' $s; u "the corners as on aurora-wip" object-type
+            sed -i 's/VK_POLYGON_MODE_POINT && object_dirty)/VK_POLYGON_MODE_POINT \&\& false)/' $s; u "the corners not sent again at all" 'line-width|object-type'
+            sed -i 's/return agx_pack_line_width(1.0f);/return agx_pack_line_width(dyn->rs.line.width);/' $s; u "the corners as wide as lines" 'line-width|object-type'
+          fi
+          exit $bad
+  all:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: object-type, ref: 670e9f869a151794cc8bafcc7e51adaa8ccdd902 }
+          - { name: line-width, ref: e2e4196f7cc7ff8c67fef7c693bb54cd255f20d2 }
+    name: all tests, ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}', persist-credentials: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
+      - run: bash .github/ci/mesa-arm64.sh
