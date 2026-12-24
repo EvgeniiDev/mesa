@@ -5995,7 +5995,8 @@ split_remat_hot_ro_loads(nir_shader *shader, nir_function_impl *impl,
             continue;
 
          nir_block **ub_arr = util_dynarray_begin(&ublks);
-         util_dynarray_resize(&suffix_lca, nir_block *, m);
+         if (!util_dynarray_resize(&suffix_lca, nir_block *, m))
+            continue;
          nir_block **slca = util_dynarray_begin(&suffix_lca);
          slca[m - 1] = ub_arr[m - 1];
          for (unsigned k = m - 1; k-- > 0;)

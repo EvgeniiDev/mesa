@@ -1466,14 +1466,12 @@ TEST(NirIntegerLicm, Agx3SinkToLcaSplitsWideReadonlyLoadsAcrossHotPeak)
       nir_store_global(&b, nir_channel(&b, row, 0), ptr, .align_mul = 4);
 
       /* Intervening high-pressure region (>= 128 halves). */
-      nir_push_if(&b, cond);
+      nir_if *hot_if = nir_push_if(&b, cond);
       nir_store_global(
          &b, nir_f2u32(&b, emit_readonly_pressure_chain(&b, ptr, x, 64)),
          nir_iadd_imm(&b, ptr, 16), .align_mul = 4);
-      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, hot_if);
 
-      /* Post-hot merge / preheader block (expected LCA for all late uses). */
-      nir_block *late_lca = nir_cursor_current_block(b.cursor);
       nir_block *loop_body = NULL;
 
       unsigned late_comp = c.num_components > 1 ? 1 : 0;
@@ -1500,6 +1498,12 @@ TEST(NirIntegerLicm, Agx3SinkToLcaSplitsWideReadonlyLoadsAcrossHotPeak)
                                nir_iadd(&b, lo, hi));
          nir_store_global(&b, u, nir_iadd_imm(&b, ptr, 32), .align_mul = 4);
       }
+
+      /* Post-hot merge / preheader block (expected LCA for all late uses).
+       * Read after emitting any following if/loop because nir_cf_node_insert()
+       * at nir_before_block() splits off a new predecessor block after hot_if. */
+      nir_block *late_lca =
+         nir_cf_node_as_block(nir_cf_node_next(&hot_if->cf_node));
 
       /* When !pack_base, also keep `base` itself live past the hot region. */
       if (!c.pack_base)
@@ -1536,10 +1540,12 @@ TEST(NirIntegerLicm, Agx3SinkToLcaSplitsWideReadonlyLoadsAcrossHotPeak)
 
       EXPECT_EQ(nir_def_instr(row)->block, entry);
       EXPECT_EQ(count_wide_loads(late_lca), c.expects_split ? 1u : 0u);
-      if (c.pack_base)
+      if (c.pack_base) {
          EXPECT_EQ(count_packs(late_lca), c.expects_split ? 1u : 0u);
-      if (loop_body)
+      }
+      if (loop_body) {
          EXPECT_EQ(count_wide_loads(loop_body), 0u);
+      }
       ralloc_free(b.shader);
    }
 }
@@ -1582,7 +1588,7 @@ TEST(NirIntegerLicm, Agx3SinkToLcaRematsHotFanoutUnpack)
                                 nir_imm_float(&b, 0.04f));
       }
 
-      nir_push_if(&b, cond);
+      nir_if *hot_if = nir_push_if(&b, cond);
       nir_def *hot = emit_readonly_pressure_chain(&b, ptr, x, 64);
       nir_store_global(&b, hot, nir_iadd_imm(&b, ptr, 16), .align_mul = 4);
       nir_push_if(&b, cond2);
@@ -1594,9 +1600,8 @@ TEST(NirIntegerLicm, Agx3SinkToLcaRematsHotFanoutUnpack)
       nir_pop_if(&b, NULL);
       nir_push_else(&b, NULL);
       nir_store_global(&b, x, nir_iadd_imm(&b, ptr, 48), .align_mul = 4);
-      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, hot_if);
 
-      nir_block *merge_blk = nir_cursor_current_block(b.cursor);
       nir_loop *loop = nir_push_loop(&b);
       nir_def *l_acc = nir_imm_float(&b, 0.0f);
       for (unsigned i = 0; i < 8; ++i)
@@ -1605,6 +1610,8 @@ TEST(NirIntegerLicm, Agx3SinkToLcaRematsHotFanoutUnpack)
       nir_store_global(&b, l_acc, nir_iadd_imm(&b, ptr, 64), .align_mul = 4);
       nir_jump(&b, nir_jump_break);
       nir_pop_loop(&b, loop);
+      nir_block *merge_blk =
+         nir_cf_node_as_block(nir_cf_node_next(&hot_if->cf_node));
 
       nir_divergence_analysis(b.shader);
       nir_validate_shader(b.shader, "agx3-remat-fanout-2b pre");
