@@ -733,8 +733,7 @@ hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
     * word as a packed float and store it through the format's own class
     * (agx_rg11b10_tile_is_packed_float()), preserving NaN and infinity. */
    const bool color_1_8b = hk_g17p_compression_color_format(info->format) ||
-                           (agx_chip_hal300_path(chip) &&
-                            info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+                           info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
    const bool color_16b = hk_g17p_compression_color_format_16b(info->format);
    if (!color_1_8b && !color_16b)
       return false;

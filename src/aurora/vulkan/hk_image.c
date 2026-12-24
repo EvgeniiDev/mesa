@@ -576,7 +576,7 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
  * stores, shader image stores, clears and uploads all write it through
  * compressed PBE descriptors, and an input attachment reads it as a sampled
  * colour attachment does. The end-of-tile store of B10G11R11 keeps its class
- * on M5 (agx_rt0_pbe_format). Levels of a mipmapped image compress as those of
+ * (agx_rt0_pbe_format). Levels of a mipmapped image compress as those of
  * colour attachments do. Mutable R32G32_* images listing an R64_* view format
  * are excluded from compression by hk_can_compress(). Use
  * ASAHI_MESA_DEBUG=nocompress to disable compression globally. */
