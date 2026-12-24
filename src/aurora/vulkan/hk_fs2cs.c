@@ -16,6 +16,7 @@
 #include "hk_agx3b_compression.h"
 #include "hk_agx3b_decompress.h"
 #include "hk_agx3b_meta_copy_core.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
@@ -437,6 +438,37 @@ hk_fs2cs_pbe_set(const struct hk_shader *vs, const struct hk_shader *fs)
 }
 
 static bool
+fs2cs_tracks_storage_images(const struct hk_device *dev,
+                            const struct hk_shader *vs,
+                            const struct hk_shader *fs)
+{
+   return dev->g17p_storage_decomp.enabled &&
+          (hk_shader_uses_storage_images(vs) ||
+           hk_shader_uses_storage_images(fs));
+}
+
+/* Lazy storage-image decompression runs in hk_cmd_draw.c via
+ * hk_g17p_storage_flush_dirty_gfx(), and hk_fs2cs_try_defer_draw() bypasses it.
+ * A shader that uses storage images must take the normal graphics path as soon
+ * as it can reach a lazily decompressed image: one with a storage view, or one
+ * that this command buffer rendered to and that may get a view before the
+ * submission. Until then there is nothing to decompress. */
+static bool
+fs2cs_storage_images_need_flush(struct hk_cmd_buffer *cmd,
+                                const struct hk_shader *vs,
+                                const struct hk_shader *fs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (likely(!fs2cs_tracks_storage_images(dev, vs, fs)))
+      return false;
+
+   return __atomic_load_n(&dev->g17p_storage_decomp.storage_view_gen,
+                          __ATOMIC_ACQUIRE) != 0 ||
+          cmd->g17p_storage.dormant_dirty.size != 0 ||
+          hk_g17p_storage_cmd_needs_flush(&cmd->g17p_storage);
+}
+
+static bool
 hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
                                struct hk_api_shader **vs_api_out,
                                struct hk_api_shader **fs_api_out,
@@ -536,13 +568,7 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
    if (!vs || !fs || !vs->fs2cs_nir || !fs->fs2cs_nir)
       return false;
 
-   /* AGX3B lazy storage-image decompression runs in hk_cmd_draw.c via
-    * hk_g17p_storage_flush_dirty_gfx(), which hk_fs2cs_try_defer_draw()
-    * bypasses. Refuse FS2CS when either shader uses storage images so the
-    * draw takes the normal graphics path and flushes any dirty compressed
-    * COLOR_ATTACHMENT | STORAGE targets before imageLoad. */
-   if (dev->g17p_storage_decomp.enabled &&
-       (hk_shader_uses_storage_images(vs) || hk_shader_uses_storage_images(fs)))
+   if (fs2cs_storage_images_need_flush(cmd, vs, fs))
       return false;
 
    unsigned pbe_set = hk_fs2cs_pbe_set(vs, fs);
@@ -1282,6 +1308,11 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
       return false;
    }
+
+   /* Nothing is dirty here. This only tells the submission that a descriptor
+    * written after recording may point at a lazily decompressed image. */
+   if (unlikely(fs2cs_tracks_storage_images(dev, vs, fs)))
+      hk_g17p_storage_flush_dirty_gfx(cmd);
 
    const struct vk_dynamic_graphics_state *dyn = &cmd->state.fs2cs.saved_dyn;
 

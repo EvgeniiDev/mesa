@@ -2689,8 +2689,8 @@ check_agx3b_block_store_and_chip_support(void)
 
    /* AGX3B storage-image decompression guard: an FS with read-only
     * bindless_image_load is eligible for FS2CS NIR capture, so
-    * hk_fs2cs_get_bound_shaders() must refuse fusion whenever
-    * g17p_storage_decomp is enabled and either shader uses storage images
+    * hk_fs2cs_get_bound_shaders() must refuse fusion whenever either shader
+    * uses storage images and can reach a lazily decompressed image
     * (preventing hk_fs2cs_try_defer_draw() from bypassing
     * hk_g17p_storage_flush_dirty_gfx()). */
    {
@@ -2730,13 +2730,28 @@ check_agx3b_block_store_and_chip_support(void)
 
       struct hk_shader *vs_out = NULL, *fs_out = NULL;
       dev->g17p_storage_decomp.enabled = true;
+      dev->g17p_storage_decomp.storage_view_gen = 1;
       CHECK(hk_fs2cs_get_bound_shaders(cmd, &vs_out, &fs_out));
 
-      /* FS reading a storage image must be refused while decomp is enabled. */
+      /* FS reading a storage image must be refused once a lazily decompressed
+       * image has a storage view. */
       fs_api->variants[0].info.reads_storage_images = true;
       CHECK(!hk_fs2cs_get_bound_shaders(cmd, &vs_out, &fs_out));
 
-      /* With storage decomp disabled (e.g. M5), the same shader is admitted. */
+      /* No such view exists, so the shader cannot reach a compressed tile. */
+      dev->g17p_storage_decomp.storage_view_gen = 0;
+      CHECK(hk_fs2cs_get_bound_shaders(cmd, &vs_out, &fs_out));
+
+      /* The command buffer rendered to an image that may get a view before the
+       * submission. */
+      const struct hk_g17p_storage_dirty_entry dormant = {0};
+      util_dynarray_append(&cmd->g17p_storage.dormant_dirty, dormant);
+      CHECK(!hk_fs2cs_get_bound_shaders(cmd, &vs_out, &fs_out));
+      util_dynarray_fini(&cmd->g17p_storage.dormant_dirty);
+      cmd->g17p_storage.dormant_dirty = UTIL_DYNARRAY_INIT;
+      dev->g17p_storage_decomp.storage_view_gen = 1;
+
+      /* With storage decomp disabled (AGX2), the same shader is admitted. */
       dev->g17p_storage_decomp.enabled = false;
       CHECK(hk_fs2cs_get_bound_shaders(cmd, &vs_out, &fs_out));
 
