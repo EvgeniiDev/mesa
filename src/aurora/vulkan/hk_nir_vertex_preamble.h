@@ -6,10 +6,10 @@
 
 #include "nir.h"
 
-/* A native ray query owns uniform halves 0..167 of the program that runs it;
+/* A native ray query owns uniform halves 0..39 of the program that runs it;
  * the vertex ABI and the indexed texture/sampler heaps of such a vertex
  * program start here. */
-#define HK_NATIVE_QUERY_STATE_HALFS 168
+#define HK_NATIVE_QUERY_STATE_HALFS 40
 
 /* Move a vertex program's preamble loads up by halves, making room for the
  * indexed texture/sampler heap pointers in front of the vertex ABI that the
