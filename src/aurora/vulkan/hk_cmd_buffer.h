@@ -9451,6 +9451,23 @@ bool hk_agx3_indirect_ioto_prepare(
    uint32_t *ioto_stride_B, struct libagx_indirect_ioto_reloc *relocs,
    uint32_t *reloc_count);
 
+/* Prepare a GPU-patchable Ioto vertex-program template for an alternate
+ * vertex shader variant (such as single_instance_variant) without relying on
+ * or mutating the active vertex launch cache. */
+bool hk_agx3_indirect_ioto_prepare_variant(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   struct hk_linked_shader *linked, uint64_t in_va, uint32_t stride_B,
+   uint32_t param_offset_B, uint64_t draw_ids_va, uint32_t max_draw_count,
+   uint64_t *ioto_template_gpu, uint32_t *ioto_copy_dwords,
+   uint32_t *ioto_stride_B, struct libagx_indirect_ioto_reloc *relocs,
+   uint32_t *reloc_count);
+
+/* Upload a single static Ioto vertex program for an alternate vertex shader
+ * variant that reads neither draw parameters nor gl_DrawID. */
+uint64_t hk_agx3_indirect_ioto_upload_static(struct hk_cmd_buffer *cmd,
+                                             struct hk_shader *s,
+                                             struct hk_linked_shader *linked);
+
 /* Dispatch a 1-thread PREGFX compute kernel to materialize a hoisted AGX3
  * vertex preamble from root_ptr into out_ptr before the render pass runs. */
 bool hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,

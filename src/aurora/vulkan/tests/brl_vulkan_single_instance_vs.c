@@ -87,6 +87,10 @@ enum {
   CONSTANTS = 0,
   INDICES = 1024,
   INDIRECT_ARGS = 2048,
+  INDIRECT_BATCH_DIRECT = 2560,
+  INDIRECT_BATCH_INDEXED = 2880,
+  INDIRECT_BATCH_COUNTS = 3264,
+  INDIRECT_BATCH_SIZE = 16,
   READBACK = 4096,
   BUFFER_SIZE = READBACK + WIDTH * HEIGHT * 4,
 };
@@ -268,8 +272,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "no Vulkan device\n");
     return 2;
   }
+  VkPhysicalDeviceVulkan12Features have12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
   VkPhysicalDeviceVulkan11Features have11 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+      .pNext = &have12};
   VkPhysicalDeviceFeatures2 have = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &have11};
   vkGetPhysicalDeviceFeatures2(pdev, &have);
@@ -277,14 +284,18 @@ int main(int argc, char **argv) {
     printf("SKIP: no draw parameters\n");
     return 77;
   }
+  const bool have_indirect_count = have12.drawIndirectCount;
   CHECK(vkCreateDevice(pdev, &(VkDeviceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &(VkPhysicalDeviceVulkan13Features){
           .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
           .dynamicRendering = VK_TRUE,
-          .pNext = &(VkPhysicalDeviceVulkan11Features){
-              .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
-              .shaderDrawParameters = VK_TRUE}},
+          .pNext = &(VkPhysicalDeviceVulkan12Features){
+              .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+              .drawIndirectCount = have_indirect_count,
+              .pNext = &(VkPhysicalDeviceVulkan11Features){
+                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+                  .shaderDrawParameters = VK_TRUE}}},
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
           .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
@@ -320,16 +331,29 @@ int main(int argc, char **argv) {
   memset(map, 0, BUFFER_SIZE);
   memcpy(map + CONSTANTS, &instances, sizeof(instances));
   memcpy(map + INDICES, (uint16_t[]){0, 1, 2, 3}, 4 * sizeof(uint16_t));
+  uint32_t batch_direct_n = 0, batch_indexed_n = 0;
+  VkDrawIndirectCommand *batch_direct =
+      (VkDrawIndirectCommand *)(map + INDIRECT_BATCH_DIRECT);
+  VkDrawIndexedIndirectCommand *batch_indexed =
+      (VkDrawIndexedIndirectCommand *)(map + INDIRECT_BATCH_INDEXED);
   for (unsigned d = 0; d < DRAWS; d++) {
     uint8_t *args = map + INDIRECT_ARGS + d * 32;
     const uint32_t vertex = draws[d].cell * 4;
-    if (draws[d].indexed)
-      *(VkDrawIndexedIndirectCommand *)args = (VkDrawIndexedIndirectCommand){
+    if (draws[d].indexed) {
+      const VkDrawIndexedIndirectCommand c = {
           4, draws[d].instances, 0, vertex, draws[d].first_instance};
-    else
-      *(VkDrawIndirectCommand *)args = (VkDrawIndirectCommand){
+      *(VkDrawIndexedIndirectCommand *)args = c;
+      batch_indexed[batch_indexed_n++] = c;
+    } else {
+      const VkDrawIndirectCommand c = {
           4, draws[d].instances, vertex, draws[d].first_instance};
+      *(VkDrawIndirectCommand *)args = c;
+      batch_direct[batch_direct_n++] = c;
+    }
   }
+  uint32_t *batch_counts = (uint32_t *)(map + INDIRECT_BATCH_COUNTS);
+  batch_counts[0] = batch_direct_n;
+  batch_counts[1] = batch_indexed_n;
 
   VkDescriptorSetLayout set_layout;
   CHECK(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
@@ -370,9 +394,14 @@ int main(int argc, char **argv) {
   CHECK(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, NULL, &pool));
 
-  /* The first pass shows what the first round alone draws. */
+  /* Pass 0: first round alone.
+   * Pass 1: two rounds exchanging direct and single-record indirect draws.
+   * Pass 2: two rounds where the second uses GPU-built multi-draw indirect
+   * batches (with empty, single-instance, and multi-instance records). */
   bool ok = true;
-  for (unsigned rounds = 1; rounds <= 2; rounds++) {
+  for (unsigned pass = 0; pass < 3; pass++) {
+    const unsigned rounds = pass == 0 ? 1 : 2;
+    const bool multi_indirect = pass == 2;
     VkCommandBuffer cmd;
     CHECK(vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -427,6 +456,30 @@ int main(int argc, char **argv) {
                                         : VK_COMPARE_OP_LESS);
       vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                          sizeof(float), &(float){round});
+      if (multi_indirect && round == 1) {
+        vkCmdClearAttachments(cmd, 1, &(VkClearAttachment){
+            VK_IMAGE_ASPECT_COLOR_BIT, 0,
+            {.color.float32 = {cleared[0], cleared[1], cleared[2],
+                               cleared[3]}}},
+            1, &(VkClearRect){
+            {{CLEARED_CELL % COLUMNS * CELL, CLEARED_CELL / COLUMNS * CELL},
+             {CELL, CELL}}, 0, 1});
+        vkCmdDrawIndirect(cmd, buf, INDIRECT_BATCH_DIRECT, INDIRECT_BATCH_SIZE,
+                          sizeof(VkDrawIndirectCommand));
+        vkCmdDrawIndexedIndirect(cmd, buf, INDIRECT_BATCH_INDEXED,
+                                 INDIRECT_BATCH_SIZE,
+                                 sizeof(VkDrawIndexedIndirectCommand));
+        if (have_indirect_count) {
+          vkCmdDrawIndirectCount(cmd, buf, INDIRECT_BATCH_DIRECT, buf,
+                                 INDIRECT_BATCH_COUNTS, INDIRECT_BATCH_SIZE,
+                                 sizeof(VkDrawIndirectCommand));
+          vkCmdDrawIndexedIndirectCount(
+              cmd, buf, INDIRECT_BATCH_INDEXED, buf,
+              INDIRECT_BATCH_COUNTS + sizeof(uint32_t), INDIRECT_BATCH_SIZE,
+              sizeof(VkDrawIndexedIndirectCommand));
+        }
+        continue;
+      }
       for (unsigned d = 0; d < DRAWS; d++) {
         if (d == CLEAR_BEFORE)
           vkCmdClearAttachments(cmd, 1, &(VkClearAttachment){

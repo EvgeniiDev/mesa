@@ -1038,6 +1038,357 @@ test_gpu_vdm_builder_raw32(void)
    CHECK(decoded_target == return_compact);
 }
 
+static void
+test_gpu_vdm_builder_single_instance(enum agx_chip chip, bool indexed,
+                                     bool republishes, bool uses_draw_id,
+                                     bool coalesce, bool allow_merge)
+{
+   const uint32_t in_stride = indexed ? 24u : 20u;
+   const uint32_t param_off = indexed ? 12u : 8u;
+   const uint64_t index_va = UINT64_C(0x1500002000);
+   const uint64_t return_compact = UINT64_C(0x0012345678);
+   const uint32_t max_draws = 10u;
+   const uint32_t runtime_count = 9u;
+   const uint32_t draw_id_base = 100u;
+
+   /* Mix empty, single-instance (contiguous and non-contiguous), and
+    * multi-instance draws so both direct and coalesced builders select
+    * between the main and single-instance programs. */
+   const struct libagx_indirect_cmd_u32 cmds[10] = {
+      {6u, 1u, 0u, 0u, 0u},  /* 0: 1 inst (contiguous with 1 if merged) */
+      {6u, 1u, 0u, 0u, 1u},  /* 1: 1 inst (merges with 0 -> 2 insts -> main) */
+      {0u, 1u, 0u, 0u, 2u},  /* 2: empty (dropped in coalesce) */
+      {12u, 1u, 3u, 1u, 4u}, /* 3: 1 inst standalone -> single */
+      {12u, 3u, 3u, 1u, 6u}, /* 4: 3 insts -> main */
+      {18u, 0u, 0u, 0u, 9u}, /* 5: empty (instanceCount == 0) */
+      {24u, 1u, 6u, 2u, 10u},/* 6: 1 inst standalone -> single */
+      {24u, 2u, 9u, 2u, 11u},/* 7: 2 insts -> main */
+      {30u, 1u, 0u, 0u, 20u},/* 8: 1 inst standalone -> single */
+      {30u, 1u, 0u, 0u, 21u},/* 9: past runtime_count */
+   };
+
+   uint8_t in_buf[10 * 24] __attribute__((aligned(16)));
+   memset(in_buf, 0, sizeof(in_buf));
+   for (uint32_t i = 0; i < max_draws; ++i) {
+      uint32_t *w = (uint32_t *)(in_buf + (size_t)i * in_stride);
+      w[0] = cmds[i].count;
+      w[1] = cmds[i].instance_count;
+      w[2] = cmds[i].first;
+      if (indexed) {
+         w[3] = cmds[i].bias;
+         w[4] = cmds[i].first_instance;
+      } else {
+         w[3] = cmds[i].first_instance;
+      }
+   }
+
+   const uint64_t in_va = (uintptr_t)in_buf;
+   const uint32_t main_raw_tmpl = 3u << 3;
+   const uint32_t single_raw_tmpl = 7u << 3;
+   const uint64_t main_static_prog = UINT64_C(0x1000040000);
+   const uint64_t single_static_prog = UINT64_C(0x1000080000);
+
+   uint8_t vdm_tmpl[160] __attribute__((aligned(16)));
+   uint8_t vdm_tmpl_single[160] __attribute__((aligned(16)));
+   memset(vdm_tmpl, 0, sizeof(vdm_tmpl));
+   memset(vdm_tmpl_single, 0, sizeof(vdm_tmpl_single));
+
+   struct agx_vdm_state_vertex_pipeline_pair main_pair, single_pair;
+   CHECK(agx_vdm_state_vertex_pipeline_pair_pack(
+      chip, main_static_prog, main_raw_tmpl, &main_pair));
+   CHECK(agx_vdm_state_vertex_pipeline_pair_pack(
+      chip, single_static_prog, single_raw_tmpl, &single_pair));
+   for (unsigned i = 0; i < AGX_VDM_STATE_UPDATE_LENGTH; ++i) {
+      vdm_tmpl[i] = (uint8_t)(0xa0u + i);
+      vdm_tmpl_single[i] = (uint8_t)(0x40u + i);
+   }
+   memcpy(vdm_tmpl + 8, main_pair.bytes, sizeof(main_pair.bytes));
+   memcpy(vdm_tmpl_single + 8, single_pair.bytes, sizeof(single_pair.bytes));
+
+   uint32_t pos = AGX_VDM_STATE_UPDATE_LENGTH;
+   const uint32_t body_off = pos;
+   const enum agx_chip rec_chip = agx_vdm_index_list_record_chip(chip);
+   if (indexed) {
+      struct agx_vdm_index_list_indirect_indexed pkt;
+      const struct agx_vdm_index_list_indirect_indexed_info info = {
+         .primitive = AGX_PRIMITIVE_TRIANGLES,
+         .restart_enable = false,
+         .index_size = AGX_VDM_INDEX_LIST_INDEX_SIZE_U32,
+         .index_buffer = index_va,
+         .indirect_buffer = in_va,
+         .index_buffer_size_word = 0x3ffu,
+      };
+      CHECK(agx_vdm_index_list_indirect_indexed_pack(rec_chip, &info, &pkt));
+      memcpy(vdm_tmpl + pos, pkt.bytes, pkt.length);
+      memcpy(vdm_tmpl_single + pos, pkt.bytes, pkt.length);
+      pos += pkt.length;
+   } else {
+      struct agx_vdm_index_list_indirect_nonindexed pkt;
+      const struct agx_vdm_index_list_indirect_nonindexed_info info = {
+         .primitive = AGX_PRIMITIVE_TRIANGLES,
+         .indirect_buffer = in_va,
+      };
+      CHECK(agx_vdm_index_list_indirect_nonindexed_pack(rec_chip, &info, &pkt));
+      memcpy(vdm_tmpl + pos, pkt.bytes, pkt.length);
+      memcpy(vdm_tmpl_single + pos, pkt.bytes, pkt.length);
+      pos += pkt.length;
+   }
+   CHECK((pos % 4u) == 0);
+   const uint32_t vdm_record_dwords = pos / 4u;
+   const uint32_t vdm_indirect_word_off = body_off / 4u + (indexed ? 4u : 1u);
+
+   uint8_t main_ioto_tmpl[128] __attribute__((aligned(16)));
+   uint8_t single_ioto_tmpl[128] __attribute__((aligned(16)));
+   memset(main_ioto_tmpl, 0x55, sizeof(main_ioto_tmpl));
+   memset(single_ioto_tmpl, 0x77, sizeof(single_ioto_tmpl));
+   const uint32_t main_ioto_len = 82u;
+   const uint32_t single_ioto_len = 94u;
+   const uint32_t main_copy_dwords = ALIGN_POT(main_ioto_len, 16u) / 4u;
+   const uint32_t single_copy_dwords = ALIGN_POT(single_ioto_len, 16u) / 4u;
+   const uint32_t ioto_stride_B = 128u;
+
+   struct hk_g17p_patch_plan main_plan = {
+      .range_count = 3,
+      .reloc_count = uses_draw_id ? 2 : 1,
+      .relocs = {
+         {.dest = {agx_ioto_load_ldimm_long_dest(4),
+                   agx_ioto_load_ldimm_long_dest(6)},
+          .delta = 0u,
+          .offset = 12u,
+          .range = 1,
+          .short_mask = 0u},
+         {.dest = {agx_ioto_load_ldimm_long_dest(8),
+                   agx_ioto_load_ldimm_long_dest(10)},
+          .delta = 0u,
+          .offset = 36u,
+          .range = 2,
+          .short_mask = 0u},
+      },
+   };
+   struct hk_g17p_patch_plan single_plan = {
+      .range_count = 3,
+      .reloc_count = uses_draw_id ? 2 : 1,
+      .relocs = {
+         {.dest = {agx_ioto_load_ldimm_long_dest(12),
+                   agx_ioto_load_ldimm_long_dest(14)},
+          .delta = 4u,
+          .offset = 20u,
+          .range = 1,
+          .short_mask = 0u},
+         {.dest = {agx_ioto_load_ldimm_long_dest(16),
+                   agx_ioto_load_ldimm_long_dest(18)},
+          .delta = 0u,
+          .offset = 54u,
+          .range = 2,
+          .short_mask = 0u},
+      },
+   };
+
+   struct libagx_indirect_vdm_single_desc sdesc = {
+      .vdm_template = (uintptr_t)vdm_tmpl_single,
+      .ioto_template = republishes ? (uintptr_t)single_ioto_tmpl : 0,
+      .vdm_pipeline_raw_template = single_raw_tmpl,
+      .ioto_copy_dwords = republishes ? single_copy_dwords : 0,
+      .reloc_count = republishes ? single_plan.reloc_count : 0,
+   };
+   for (unsigned r = 0; r < sdesc.reloc_count; ++r) {
+      sdesc.relocs[r] = (struct libagx_indirect_ioto_reloc){
+         .dest_lo = single_plan.relocs[r].dest[0],
+         .dest_hi = single_plan.relocs[r].dest[1],
+         .delta = single_plan.relocs[r].delta,
+         .offset = single_plan.relocs[r].offset,
+         .kind = single_plan.relocs[r].range == 1 ? 0u : 1u,
+         .short_mask = single_plan.relocs[r].short_mask,
+      };
+   }
+
+   uint32_t draw_ids[16];
+   memset(draw_ids, 0xee, sizeof(draw_ids));
+   uint8_t ioto_out[16 * 128] __attribute__((aligned(64)));
+   memset(ioto_out, 0xcc, sizeof(ioto_out));
+   uint32_t sub_vdm[16 * 40 + 16] __attribute__((aligned(16)));
+   memset(sub_vdm, 0xaa, sizeof(sub_vdm));
+   uint32_t coalesced_cmds[16 * 5] __attribute__((aligned(16)));
+   memset(coalesced_cmds, 0xdd, sizeof(coalesced_cmds));
+   uint32_t count_val = coalesce ? runtime_count : (draw_id_base + runtime_count);
+
+   struct libagx_indirect_vdm_desc desc = {
+      .sub_vdm = (uintptr_t)sub_vdm,
+      .vdm_template = (uintptr_t)vdm_tmpl,
+      .in_buffer = in_va,
+      .count_buffer = (uintptr_t)&count_val,
+      .return_link_compact = return_compact,
+      .ioto_out = republishes ? (uintptr_t)ioto_out : 0,
+      .ioto_template = republishes ? (uintptr_t)main_ioto_tmpl : 0,
+      .draw_ids_out =
+         (republishes && uses_draw_id && !coalesce) ? (uintptr_t)draw_ids : 0,
+      .single_desc = (uintptr_t)&sdesc,
+      .max_draw_count = max_draws,
+      .in_stride_B = in_stride,
+      .vdm_record_dwords = vdm_record_dwords,
+      .vdm_indirect_word_off = vdm_indirect_word_off,
+      .vdm_pipeline_word_off = republishes ? 2u : UINT32_MAX,
+      .vdm_pipeline_raw_template = main_raw_tmpl,
+      .param_offset_B = param_off,
+      .ioto_copy_dwords = republishes ? main_copy_dwords : 0,
+      .ioto_stride_B = ioto_stride_B,
+      .reloc_count = republishes ? main_plan.reloc_count : 0,
+      .draw_id_base = coalesce ? 0u : draw_id_base,
+   };
+   for (unsigned r = 0; r < desc.reloc_count; ++r) {
+      desc.relocs[r] = (struct libagx_indirect_ioto_reloc){
+         .dest_lo = main_plan.relocs[r].dest[0],
+         .dest_hi = main_plan.relocs[r].dest[1],
+         .delta = main_plan.relocs[r].delta,
+         .offset = main_plan.relocs[r].offset,
+         .kind = main_plan.relocs[r].range == 1 ? 0u : 1u,
+         .short_mask = main_plan.relocs[r].short_mask,
+      };
+   }
+
+   uint32_t expected_records = 0;
+   uint64_t expected_src_base = in_va;
+   uint32_t expected_src_stride = in_stride;
+   bool expected_single[16] = {false};
+
+   if (coalesce) {
+      const uint32_t cmd_stride_B = indexed ? 20u : 16u;
+      struct libagx_indirect_vdm_coalesce_desc cdesc = {
+         .base = desc,
+         .coalesced_cmds_out = (uintptr_t)coalesced_cmds,
+         .sub_vdm_compact = UINT64_C(0x0040000000),
+         .chunk_vdm_stride_B =
+            (uint32_t)ALIGN_POT((size_t)max_draws * pos +
+                                   AGX_VDM_STREAM_LINK_CORE_LENGTH,
+                                16u),
+         .indexed =
+            (indexed ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED : 0u) |
+            (allow_merge ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE : 0u),
+      };
+      const uint32_t ec = libagx_indirect_vdm_coalesce_count(&cdesc);
+      CHECK(ec == runtime_count);
+      struct libagx_indirect_cmd_u32 sh_cmd[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+      uint16_t sh_s[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+      uint16_t sh_e[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+      uint32_t nne = 0u, nruns = 0u;
+      for (uint32_t l = 0; l < LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE; ++l) {
+         struct libagx_indirect_cmd_u32 c = {0};
+         if (libagx_indirect_vdm_coalesce_chunk_load(&cdesc, 0, l, ec, &c))
+            sh_cmd[nne++] = c;
+      }
+      for (uint32_t l = 0; l < nne; ++l) {
+         uint32_t is_s = 0, is_e = 0;
+         libagx_indirect_vdm_coalesce_chunk_classify(sh_cmd, l, nne,
+                                                     allow_merge, &is_s, &is_e);
+         const uint32_t rid = nruns;
+         if (is_s) {
+            sh_s[rid] = (uint16_t)l;
+            nruns++;
+         }
+         if (is_e)
+            sh_e[(rid + is_s) - 1u] = (uint16_t)l;
+      }
+      for (uint32_t l = 0; l < LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE; ++l) {
+         libagx_indirect_vdm_coalesce_chunk_emit(&cdesc, 0, l, ec, nruns,
+                                                 sh_cmd, sh_s, sh_e);
+      }
+
+      /* Non-empty draws in [0, 9): 0(1i), 1(1i), 3(1i), 4(3i), 6(1i), 7(2i), 8(1i).
+       * When allow_merge: 0+1 merge to 2i (main), leaving 6 runs. */
+      expected_records = allow_merge ? 6u : 7u;
+      CHECK(nruns == expected_records);
+      expected_src_base = (uintptr_t)coalesced_cmds;
+      expected_src_stride = cmd_stride_B;
+      for (uint32_t r = 0; r < nruns; ++r) {
+         const uint32_t *cw =
+            (const uint32_t *)((const uint8_t *)coalesced_cmds +
+                               (size_t)r * cmd_stride_B);
+         expected_single[r] = cw[1] == 1u;
+      }
+      if (allow_merge) {
+         CHECK(!expected_single[0]); /* merged 0+1 -> 2 instances */
+         CHECK(expected_single[1]);  /* draw 3 -> 1 instance */
+         CHECK(!expected_single[2]); /* draw 4 -> 3 instances */
+         CHECK(expected_single[3]);  /* draw 6 -> 1 instance */
+         CHECK(!expected_single[4]); /* draw 7 -> 2 instances */
+         CHECK(expected_single[5]);  /* draw 8 -> 1 instance */
+      } else {
+         CHECK(expected_single[0]);  /* draw 0 -> 1 instance */
+         CHECK(expected_single[1]);  /* draw 1 -> 1 instance */
+         CHECK(expected_single[2]);  /* draw 3 -> 1 instance */
+         CHECK(!expected_single[3]); /* draw 4 -> 3 instances */
+         CHECK(expected_single[4]);  /* draw 6 -> 1 instance */
+         CHECK(!expected_single[5]); /* draw 7 -> 2 instances */
+         CHECK(expected_single[6]);  /* draw 8 -> 1 instance */
+      }
+   } else {
+      for (uint32_t tid = 0;
+           tid < (max_draws + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW; ++tid)
+         libagx_build_indirect_vdm_sublane(&desc, tid);
+      expected_records = runtime_count;
+      for (uint32_t i = 0; i < runtime_count; ++i)
+         expected_single[i] = cmds[i].instance_count == 1u;
+   }
+
+   for (uint32_t i = 0; i < expected_records; ++i) {
+      const bool single = expected_single[i];
+      const uint8_t *rec = (const uint8_t *)&sub_vdm[i * vdm_record_dwords];
+      const uint8_t *want_hdr = single ? vdm_tmpl_single : vdm_tmpl;
+      CHECK(!memcmp(rec, want_hdr, 8));
+      CHECK(!memcmp(rec + 16, want_hdr + 16, AGX_VDM_STATE_UPDATE_LENGTH - 16));
+
+      const uint64_t expected_draw_va =
+         expected_src_base + (uint64_t)i * expected_src_stride;
+      uint64_t decoded_prog = 0;
+      uint32_t decoded_tmpl = 0;
+      CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(
+         chip, rec + 8, 8, &decoded_prog, &decoded_tmpl));
+      CHECK(decoded_tmpl == (single ? single_raw_tmpl : main_raw_tmpl));
+
+      if (republishes) {
+         CHECK(decoded_prog ==
+               (uintptr_t)ioto_out + (uint64_t)i * ioto_stride_B);
+         if (uses_draw_id && !coalesce)
+            CHECK(draw_ids[i] == draw_id_base + i);
+
+         uint8_t expected_ioto[128];
+         const uint32_t want_len = single ? single_ioto_len : main_ioto_len;
+         memcpy(expected_ioto, single ? single_ioto_tmpl : main_ioto_tmpl,
+                want_len);
+         struct hk_g17p_patch_plan cpu_plan = single ? single_plan : main_plan;
+         struct agx3_ioto_uniform_range ranges[3] = {
+            {.address = 0},
+            {.address = expected_draw_va + param_off},
+            {.address = (uintptr_t)draw_ids + (uint64_t)i * 4u},
+         };
+         hk_g17p_patch_plan_apply(&cpu_plan, ranges, expected_ioto);
+         CHECK(!memcmp(ioto_out + i * ioto_stride_B, expected_ioto, want_len));
+      } else {
+         CHECK(decoded_prog == (single ? single_static_prog : main_static_prog));
+      }
+
+      const uint8_t *body = rec + body_off;
+      const size_t body_len = pos - body_off;
+      if (indexed) {
+         struct agx_vdm_index_list_indirect_indexed_info unpacked;
+         CHECK(agx_vdm_index_list_indirect_indexed_unpack(
+            rec_chip, body, body_len, &unpacked));
+         CHECK(unpacked.indirect_buffer == expected_draw_va);
+      } else {
+         struct agx_vdm_index_list_indirect_nonindexed_info unpacked;
+         CHECK(agx_vdm_index_list_indirect_nonindexed_unpack(
+            rec_chip, body, body_len, &unpacked));
+         CHECK(unpacked.indirect_buffer == expected_draw_va);
+      }
+   }
+
+   const uint8_t *term =
+      (const uint8_t *)&sub_vdm[expected_records * vdm_record_dwords];
+   uint64_t decoded_target = 0;
+   CHECK(agx_vdm_stream_link_core_unpack(chip, term, 8, &decoded_target));
+   CHECK(decoded_target == return_compact);
+}
+
 int
 main(void)
 {
@@ -1047,6 +1398,20 @@ main(void)
    test_gpu_vdm_builder_raw32();
 
    const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G17S};
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned indexed = 0; indexed < 2; ++indexed) {
+         for (unsigned repub = 0; repub < 2; ++repub) {
+            for (unsigned draw_id = 0; draw_id <= repub; ++draw_id) {
+               test_gpu_vdm_builder_single_instance(
+                  chips[c], indexed, repub, draw_id, false, false);
+            }
+            test_gpu_vdm_builder_single_instance(
+               chips[c], indexed, repub, false, true, false);
+            test_gpu_vdm_builder_single_instance(
+               chips[c], indexed, repub, false, true, true);
+         }
+      }
+   }
    const uint32_t counts[] = {0u, 1u, 3u, 8u, 20u};
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {

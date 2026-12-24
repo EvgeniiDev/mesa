@@ -19911,8 +19911,9 @@ hk_compile_single_instance_variant(
       return;
    }
 
-   /* Only indirect draws hoist the constant program
-    * (hk_maybe_hoist_vertex_preamble()), and they bind the main shader. */
+   /* Hoisting a vertex preamble across an indirect multi-draw only runs for the
+    * main shader; single-instance draws run their own per-draw constant
+    * program. */
    free(variant->preamble_nir);
    variant->preamble_nir = NULL;
    variant->preamble_nir_size = 0;
