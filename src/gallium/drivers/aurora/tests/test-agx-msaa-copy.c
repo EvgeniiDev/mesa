@@ -204,6 +204,8 @@ main(void)
    real_draw = pipe->draw_vbo;
    pipe->draw_vbo = count_draw;
 
+   /* SNORM is copied as SINT, and off M1 and M2 stencil is copied as R8_UINT:
+    * two views that M5 cannot store in a compressed multisampled image. */
    static const enum pipe_format formats[] = {
       PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_SRGB,
       PIPE_FORMAT_R8G8B8A8_UINT,  PIPE_FORMAT_R8_UINT,
@@ -211,6 +213,9 @@ main(void)
       PIPE_FORMAT_R16G16B16A16_FLOAT,
       PIPE_FORMAT_Z16_UNORM,      PIPE_FORMAT_Z32_FLOAT,
       PIPE_FORMAT_A8B8G8R8_SNORM,
+      PIPE_FORMAT_R8G8B8A8_SNORM, PIPE_FORMAT_R16G16B16A16_SNORM,
+      PIPE_FORMAT_S8_UINT,        PIPE_FORMAT_Z24_UNORM_S8_UINT,
+      PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
    };
    for (unsigned samples = 2; samples <= 4; samples *= 2) {
       for (unsigned i = 0; i < ARRAY_SIZE(formats); ++i) {
