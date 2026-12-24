@@ -964,12 +964,16 @@ test_g17p_background_f16_clear_narrowing(void)
    };
    struct agx_shader_part part = {0};
    const bool compiled = agx_compile_shader_nir(nir, &key, &part);
+   /* AGX3B local dual-issue scheduling overlaps the first two uniform copies
+    * (mov r0, u2; mov r1, u3) ahead of their fadd.f16 narrowing consumers to
+    * hide RAW latency at identical code size (56 B) and within the 48-half
+    * minimum register granule. */
    static const uint8_t expected[] =
-      "\x0b\x04\x01\x08\x01\x01\x1c\x81\x00\x02"
-      "\x1b\x06\x01\x08\x01\x03\x1c\x81\x04\x02"
-      "\x1b\x08\x01\x08\x11\x03\x1c\x81\x00\x02"
-      "\x2b\x0a\x01\x08\x11\x05\x1c\x81\x04\x02"
-      "\xe7\x06\x54\x00\x00\x00\x01\x0e\x00\x00\x00\x00"
+      "\x0b\x04\x01\x08\x1b\x06\x01\x08"
+      "\x21\x01\x1c\x81\x00\x02\x21\x03\x1c\x81\x04\x02"
+      "\x0b\x08\x01\x08\x31\x01\x1c\x81\x00\x02"
+      "\x0b\x0a\x01\x08\x31\x01\x1c\x81\x04\x02"
+      "\xe7\x06\x54\x04\x00\x00\x01\x0e\x00\x00\x00\x00"
       "\x0e\x00\x00\x00";
    bool ok = compiled && part.binary != NULL &&
              part.info.binary_size == sizeof(expected) - 1 &&

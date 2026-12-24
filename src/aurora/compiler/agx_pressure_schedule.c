@@ -188,6 +188,12 @@ struct sched_dag_state {
    uint64_t *preload_mask;
    unsigned tile_bank;
    unsigned tile_reserved;
+
+   /* Blocks already scheduled (or explicitly guarded) by an earlier path in
+    * agx_ilp_schedule() so the zero-growth dual-issue pass does not disturb
+    * boundary-capped integer loops or already-scheduled blocks. */
+   bool *scheduled_blocks;
+   unsigned nr_blocks;
 };
 
 enum sched_mem_space {
@@ -2788,6 +2794,28 @@ enum ilp_alu_pipe {
    ILP_PIPE_IC,
 };
 
+/* Zero-cost SSA/register plumbing that emits no hardware ALU instruction and
+ * therefore must not erase the previously issued ALU pipe during dual-issue
+ * alternation. */
+static bool
+ilp_instr_preserves_prev_pipe(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_PHI:
+   case AGX_OPCODE_SPLIT:
+   case AGX_OPCODE_COLLECT:
+      return true;
+   case AGX_OPCODE_MOV:
+      /* Plain SSA-to-SSA moves without abs/neg modifiers usually coalesce away
+       * in RA; moves with modifiers or uniform/immediate/register sources emit
+       * real FP or SCIB instructions. */
+      return I->nr_srcs >= 1 && I->src[0].type == AGX_INDEX_NORMAL &&
+             !I->src[0].abs && !I->src[0].neg;
+   default:
+      return false;
+   }
+}
+
 static enum ilp_alu_pipe
 ilp_instr_pipe(const agx_instr *I, bool split_int_pipes)
 {
@@ -2799,10 +2827,40 @@ ilp_instr_pipe(const agx_instr *I, bool split_int_pipes)
    case AGX_OPCODE_FADD:
    case AGX_OPCODE_FMUL:
    case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_F2BF_AGX3:
+   case AGX_OPCODE_FADD_BF16_AGX3:
+   case AGX_OPCODE_FMUL_BF16_AGX3:
+   case AGX_OPCODE_FFMA_BF16_AGX3:
+   case AGX_OPCODE_ST_VARY_MUL_AGX3:
+   case AGX_OPCODE_ST_VARY_FMA_AGX3:
+   case AGX_OPCODE_PERSP_MUL_AGX3:
       return ILP_PIPE_F32;
+   case AGX_OPCODE_MOV:
+      if (I->nr_srcs >= 1 && I->nr_dests >= 1 &&
+          (I->src[0].abs || I->src[0].neg)) {
+         if (I->src[0].size == AGX_SIZE_32 && I->dest[0].size == AGX_SIZE_32)
+            return ILP_PIPE_F32;
+         if (I->src[0].size == AGX_SIZE_16 && I->dest[0].size == AGX_SIZE_16)
+            return ILP_PIPE_F16;
+      }
+      if (I->nr_srcs >= 1 && I->src[0].type != AGX_INDEX_NORMAL)
+         return ILP_PIPE_SCIB;
+      return ILP_PIPE_OTHER;
    case AGX_OPCODE_IADD:
    case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_NOT:
+   case AGX_OPCODE_SIGNEXT:
    case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_ICMP:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_FCMP:
+   case AGX_OPCODE_BITTEST_SELECT_AGX3:
+   case AGX_OPCODE_CONVERT:
+   case AGX_OPCODE_INTL:
+   case AGX_OPCODE_BITREV:
+   case AGX_OPCODE_POPCOUNT:
+   case AGX_OPCODE_FFS:
+   case AGX_OPCODE_MOV_IMM:
       return ILP_PIPE_SCIB;
    case AGX_OPCODE_IMAD:
    case AGX_OPCODE_BFI:
@@ -2810,9 +2868,77 @@ ilp_instr_pipe(const agx_instr *I, bool split_int_pipes)
    case AGX_OPCODE_EXTR:
    case AGX_OPCODE_ASR:
       return split_int_pipes ? ILP_PIPE_IC : ILP_PIPE_SCIB;
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_RCP:
+   case AGX_OPCODE_RSQRT:
+   case AGX_OPCODE_SRSQRT:
+   case AGX_OPCODE_LOG2:
+   case AGX_OPCODE_EXP2:
+   case AGX_OPCODE_SIN_PT_1:
+   case AGX_OPCODE_SIN_PT_2:
+   case AGX_OPCODE_SINC_AGX3:
+   case AGX_OPCODE_PERSP_RCP_AGX3:
+      return split_int_pipes ? ILP_PIPE_IC : ILP_PIPE_OTHER;
    default:
       return ILP_PIPE_OTHER;
    }
+}
+
+/* Tie-breaker for AGX3B dual-issue and 1/4-rate IC pacing inside latency- and
+ * pressure-driven schedules (width_mode, hoist_samples, pin_tile_loads). Only
+ * reorders between two classified ALU instructions when candidate i does not
+ * increase forward live pressure over best and stays within a bounded local
+ * window of best's original order. */
+static bool
+ilp_dual_issue_tiebreak(const struct sched_node *ni,
+                        const struct sched_node *nb,
+                        unsigned ready_i, unsigned ready_b,
+                        signed grow_i, signed grow_b,
+                        unsigned cycle, unsigned ic_ready,
+                        enum ilp_alu_pipe prev_pipe,
+                        bool split_int_pipes)
+{
+   const enum ilp_alu_pipe pi = ilp_instr_pipe(ni->instr, split_int_pipes);
+   const enum ilp_alu_pipe pb = ilp_instr_pipe(nb->instr, split_int_pipes);
+   if (pi == ILP_PIPE_OTHER || pb == ILP_PIPE_OTHER)
+      return false;
+
+   if (grow_i > grow_b)
+      return false;
+   if (grow_i > 0 && ni->index > nb->index + 24)
+      return false;
+
+   const bool ic_wait_i =
+      split_int_pipes && pi == ILP_PIPE_IC && cycle < ic_ready;
+   const bool ic_wait_b =
+      split_int_pipes && pb == ILP_PIPE_IC && cycle < ic_ready;
+   if (ic_wait_i != ic_wait_b)
+      return !ic_wait_i;
+
+   const unsigned ti = MAX2(ready_i, cycle);
+   const unsigned tb = MAX2(ready_b, cycle);
+   if (ti != tb)
+      return ti < tb;
+
+   const bool alt_i = prev_pipe != ILP_PIPE_OTHER && pi != prev_pipe;
+   const bool alt_b = prev_pipe != ILP_PIPE_OTHER && pb != prev_pipe;
+   if (alt_i != alt_b)
+      return alt_i;
+
+   /* In 3-pipe blocks (e.g. F32 + SCIB + IC), once both candidates alternate
+    * with prev_pipe, hide two fast-pipe ops behind each 1/4-rate IC op
+    * (IC -> F32 -> SCIB -> IC) and launch the next IC once the 2-op window
+    * has elapsed. */
+   if (split_int_pipes && alt_i && alt_b && pi != pb &&
+       (pi == ILP_PIPE_IC || pb == ILP_PIPE_IC)) {
+      const bool want_ic = cycle >= ic_ready + 1;
+      return want_ic ? (pi == ILP_PIPE_IC) : (pi != ILP_PIPE_IC);
+   }
+
+   return false;
 }
 
 /* True only for pure integer/bitwise/control/SSA ops so no FP, SFU, conversion,
@@ -3674,6 +3800,11 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
       }
    }
 
+   const bool dual_issue_tiebreak =
+      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      !ctx->is_preamble && (width_mode || hoist_samples || pin_tile_loads);
+   const bool eff_split_int = split_int_pipes || dual_issue_tiebreak;
+
    /* With a register cap, track pressure forward: a value defined in this
     * block occupies its halves from its definition until its last use here,
     * or to the end when it is live out. Values from earlier blocks are not
@@ -3685,7 +3816,7 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
    bool *dies = NULL;
    signed live = 0;
    signed eff_fwd_cap = fwd_cap;
-   if (fwd_cap > 0 || width_mode) {
+   if (fwd_cap > 0 || width_mode || dual_issue_tiebreak) {
       uses_left = rzalloc_array(memctx, unsigned, MAX2(ctx->alloc, 1));
       dies = rzalloc_array(memctx, bool, MAX2(ctx->alloc, 1));
       if (!uses_left || !dies)
@@ -3940,7 +4071,7 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             t = MAX2(t, ic_ready);
          signed dest_grow = 0;
          signed grow = 0;
-         if (fwd_cap > 0) {
+         if (fwd_cap > 0 || dual_issue_tiebreak) {
             const agx_instr *I = nodes[i]->instr;
             agx_foreach_ssa_dest(I, d)
                dest_grow += agx_index_size_16(I->dest[d]);
@@ -4068,6 +4199,10 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             } else if (hoist_i) {
                if (ord_i != ord_b)
                   better = ord_i < ord_b;
+               else if (dual_issue_tiebreak)
+                  better = ilp_dual_issue_tiebreak(
+                     nodes[i], nodes[best], ready[i], ready[best], grow,
+                     best_grow, cycle, ic_ready, prev_pipe, eff_split_int);
                else
                   better = false;
             } else {
@@ -4126,6 +4261,11 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                      }
                      if (drain_i != drain_b)
                         better = drain_i > drain_b;
+                     else if (dual_issue_tiebreak)
+                        better = ilp_dual_issue_tiebreak(
+                           nodes[i], nodes[best], ready[i], ready[best], grow,
+                           best_grow, cycle, ic_ready, prev_pipe,
+                           eff_split_int);
                      else
                         better = false;
                   }
@@ -4160,6 +4300,13 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                 * ALU consumer stalled on an earlier load) or ready work that
                 * consumes no load, prefer what is ready earlier. */
                better = t < best_t;
+            else if (dual_issue_tiebreak &&
+                     ((hoist_i && first_sample[i] == first_sample[best]) ||
+                      (!hoist_i && first_sample[i] == ~0u &&
+                       first_sample[best] == ~0u)))
+               better = ilp_dual_issue_tiebreak(
+                  nodes[i], nodes[best], ready[i], ready[best], grow,
+                  best_grow, cycle, ic_ready, prev_pipe, eff_split_int);
             else
                better = false;
          } else if (pin_tile_loads) {
@@ -4171,8 +4318,13 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
              * channel SFU chains launch together. */
             if (t != best_t)
                better = t < best_t;
-            else if (fwd_cap > 0 && live + 12 <= eff_fwd_cap)
+            else if (fwd_cap > 0 && live + 12 <= eff_fwd_cap &&
+                     height[i] != height[best])
                better = height[i] > height[best];
+            else if (dual_issue_tiebreak)
+               better = ilp_dual_issue_tiebreak(
+                  nodes[i], nodes[best], ready[i], ready[best], grow,
+                  best_grow, cycle, ic_ready, prev_pipe, eff_split_int);
             else
                better = false;
          } else if (!interleave_alu) {
@@ -4186,10 +4338,12 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             better = height[i] > height[best];
          } else {
             /* Among ready instructions within one ALU latency of each other:
-             * 1. Alternate ALU execution pipes (F16 / F32 / integer) so
-             *    mixed-precision loops interleave functional units and avoid
-             *    long homogeneous bursts that evict shared cached operands.
-             * 2. Prefer consuming a ready in-block result over launching an
+             * 1. Alternate ALU execution pipes (F16 / F32 / SCIB / IC) so
+             *    mixed-precision and mixed-pipe loops interleave functional
+             *    units and avoid long homogeneous bursts.
+             * 2. In 3-pipe blocks with split IC/SCIB, hide two fast-pipe ops
+             *    behind each 1/4-rate IC op (IC -> F32 -> SCIB -> IC).
+             * 3. Prefer consuming a ready in-block result over launching an
              *    unbounded wave of independent producers, keeping producer-to-
              *    consumer distance within the hardware register cache. */
             const enum ilp_alu_pipe pi = ilp_instr_pipe(nodes[i]->instr, split_int_pipes);
@@ -4204,7 +4358,11 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             const bool dep_b = has_alu_dep[best];
             if (alt_i != alt_b)
                better = alt_i;
-            else if (dep_i != dep_b)
+            else if (split_int_pipes && alt_i && alt_b && pi != pb &&
+                     (pi == ILP_PIPE_IC || pb == ILP_PIPE_IC)) {
+               const bool want_ic = cycle >= ic_ready + 1;
+               better = want_ic ? (pi == ILP_PIPE_IC) : (pi != ILP_PIPE_IC);
+            } else if (dep_i != dep_b)
                better = dep_i;
             else if (dep_i && ready[i] != ready[best])
                better = ready[i] < ready[best];
@@ -4222,11 +4380,14 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
 
       BITSET_CLEAR(ready_bits, best);
       ready_count--;
-      prev_pipe = ilp_instr_pipe(nodes[best]->instr, split_int_pipes);
-      if (split_int_pipes && prev_pipe == ILP_PIPE_IC)
+      const enum ilp_alu_pipe best_pipe =
+         ilp_instr_pipe(nodes[best]->instr, eff_split_int);
+      if (!ilp_instr_preserves_prev_pipe(nodes[best]->instr))
+         prev_pipe = best_pipe;
+      if (eff_split_int && best_pipe == ILP_PIPE_IC)
          ic_ready = best_t + 2;
 
-      if (fwd_cap > 0 || width_mode) {
+      if (fwd_cap > 0 || width_mode || dual_issue_tiebreak) {
          const agx_instr *B = nodes[best]->instr;
          if (fwd_cap > 0)
             live += best_dest_grow;
@@ -4405,6 +4566,9 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
       else
          list_addtail(&order[i]->instr->link, &block->instructions);
    }
+   if (dag_state && dag_state->scheduled_blocks &&
+       block->index < dag_state->nr_blocks)
+      dag_state->scheduled_blocks[block->index] = true;
    return true;
 }
 
@@ -4427,6 +4591,381 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
       hoist_samples, hoist_past_writes, hoist_loads, loads_in_flight,
       interleave_alu, split_int_pipes, interleave_in_flight, chained_loads,
       sfu_ilp, pin_tile_loads, strict_ra_cap, vertex_sfu_ilp, 0, dag_state);
+}
+
+/* True when the block has classified ALU instructions across at least two
+ * distinct hardware pipes (including IC vs SCIB) that can benefit from
+ * zero-growth dual-issue interleaving and IC pacing. */
+static bool
+ilp_block_has_dual_issue_mix(const agx_block *block)
+{
+   unsigned alu_count = 0;
+   unsigned pipe_mask = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      const enum ilp_alu_pipe p = ilp_instr_pipe(I, true);
+      if (p != ILP_PIPE_OTHER && agx_opcodes_info[I->op].can_eliminate &&
+          agx_opcodes_info[I->op].can_reorder) {
+         alu_count++;
+         pipe_mask |= 1u << p;
+         if (alu_count >= 4 && util_bitcount(pipe_mask) >= 2)
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Zero-growth local dual-issue and 1/4-rate IC pacing pass for AGX3B blocks
+ * that were not rewritten by earlier load/sample/loop scheduling (for example
+ * straight-line compute/fragment blocks, store-containing ALU blocks, and
+ * pressure-constrained blocks without load-hoist headroom).
+ *
+ * Non-ALU instructions (loads, stores, texture samples, barriers, exports)
+ * remain anchored in their exact original relative order and issue immediately
+ * on reaching the frontier. Ready ALU instructions within a bounded local
+ * window are interleaved across pipes (F16 / F32 / SCIB / IC) only when exact
+ * forward raw pressure and allocator-compatible RA demand stay <= the block's
+ * original peaks, followed by an authoritative full-block peak check. */
+static bool
+ilp_schedule_block_dual_issue(agx_context *ctx, agx_block *block, void *memctx,
+                              bool native_uniforms, unsigned alu_latency,
+                              const uint8_t *size16, const uint8_t *ra_size16,
+                              struct sched_dag_state *dag_state)
+{
+   struct util_dynarray all;
+   struct dag *dag = create_dag(ctx, block, memctx, native_uniforms, &all,
+                                dag_state, false, false);
+   if (!dag)
+      return false;
+
+   memctx = dag;
+   const unsigned n = util_dynarray_num_elements(&all, struct sched_node *);
+   if (n < 4)
+      return false;
+   struct sched_node **nodes = all.data;
+
+   /* Keep PHIs pinned in order at the top of the block and keep all non-ALU
+    * non-pseudo instructions anchored in their exact original order so loads,
+    * samples, stores, barriers, and exports never reorder or stretch. */
+   int last_anchor = -1;
+   for (unsigned i = 0; i < n; ++i) {
+      const agx_instr *I = nodes[i]->instr;
+      if (I->op == AGX_OPCODE_PHI) {
+         if (i > 0)
+            add_dep(nodes[i], nodes[i - 1]);
+         continue;
+      }
+      const bool is_side_effect = !agx_opcodes_info[I->op].can_eliminate ||
+                                  !agx_opcodes_info[I->op].can_reorder;
+      if (is_side_effect ||
+          (ilp_instr_pipe(I, true) == ILP_PIPE_OTHER &&
+           !ilp_instr_preserves_prev_pipe(I))) {
+         if (last_anchor >= 0)
+            add_dep(nodes[i], nodes[last_anchor]);
+         last_anchor = (int)i;
+      }
+   }
+
+   unsigned *ndeps = rzalloc_array(memctx, unsigned, n);
+   unsigned *ready = rzalloc_array(memctx, unsigned, n);
+   bool *scheduled = rzalloc_array(memctx, bool, n);
+   const unsigned ready_words = BITSET_WORDS(n);
+   BITSET_WORD ready_bits_stack[BITSET_WORDS(2048)];
+   BITSET_WORD *ready_bits =
+      ready_words <= ARRAY_SIZE(ready_bits_stack)
+         ? ready_bits_stack
+         : ralloc_array(memctx, BITSET_WORD, ready_words);
+   struct util_dynarray *dependents =
+      rzalloc_array(memctx, struct util_dynarray, n);
+   struct sched_node **order = rzalloc_array(memctx, struct sched_node *, n);
+   if (!ndeps || !ready || !scheduled || !ready_bits || !dependents || !order)
+      return false;
+   memset(ready_bits, 0, ready_words * sizeof(BITSET_WORD));
+
+   for (unsigned i = 0; i < n; ++i)
+      util_dynarray_init(&dependents[i], memctx);
+
+   for (unsigned i = 0; i < n; ++i) {
+      util_dynarray_foreach(&nodes[i]->dag.edges, struct dag_edge, edge) {
+         const struct sched_node *child = (const struct sched_node *)edge->child;
+         ndeps[i]++;
+         util_dynarray_append(&dependents[child->index], i);
+      }
+   }
+
+   /* Compute exact live_end and original raw/RA peaks once up front. */
+   const unsigned live_words = BITSET_WORDS(ctx->alloc);
+   const size_t live_bytes = live_words * sizeof(BITSET_WORD);
+   BITSET_WORD live_end_stack[BITSET_WORDS(2048)];
+   BITSET_WORD scratch_stack[BITSET_WORDS(2048)];
+   BITSET_WORD *live_end = live_words <= ARRAY_SIZE(live_end_stack)
+                              ? live_end_stack
+                              : ralloc_array(memctx, BITSET_WORD, live_words);
+   BITSET_WORD *scratch = live_words <= ARRAY_SIZE(scratch_stack)
+                             ? scratch_stack
+                             : ralloc_array(memctx, BITSET_WORD, live_words);
+   if (!live_end || !scratch)
+      return false;
+   memset(live_end, 0, live_bytes);
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
+      BITSET_SET(live_end, v);
+   agx_instr *first_after = NULL;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I)) {
+         first_after = I;
+         break;
+      }
+   }
+   if (first_after) {
+      agx_foreach_instr_in_block_rev(block, I) {
+         sched_liveness_update_dense(live_end, I);
+         if (I == first_after)
+            break;
+      }
+   }
+
+   const signed orig_raw_peak =
+      ilp_max_pressure(nodes, n, live_end, scratch, live_bytes);
+   const signed orig_ra_peak =
+      ilp_order_ra_demand(ctx, nodes, n, live_end, ra_size16, scratch, live_bytes);
+
+   /* ilp_order_ra_demand() leaves scratch holding the exact live set right
+    * after all leading PHIs (before the first non-PHI instruction). */
+   signed live_ra = ilp_ra_reserved_halves(ctx);
+   signed live_raw = 0;
+   unsigned v;
+   BITSET_FOREACH_SET(v, scratch, ctx->alloc) {
+      live_ra += ra_size16[v];
+      live_raw += size16[v];
+   }
+   BITSET_FOREACH_SET(v, live_end, ctx->alloc)
+      live_raw -= size16[v];
+
+   unsigned *uses_left = rzalloc_array(memctx, unsigned, MAX2(ctx->alloc, 1));
+   bool *dies = rzalloc_array(memctx, bool, MAX2(ctx->alloc, 1));
+   if (!uses_left || !dies)
+      return false;
+   for (unsigned ssa = 0; ssa < ctx->alloc; ++ssa)
+      dies[ssa] = !BITSET_TEST(live_end, ssa);
+   for (unsigned i = 0; i < n; ++i) {
+      if (nodes[i]->instr->op == AGX_OPCODE_PHI)
+         continue;
+      agx_foreach_ssa_src(nodes[i]->instr, si)
+         uses_left[nodes[i]->instr->src[si].value]++;
+   }
+
+   unsigned ready_count = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      if (ndeps[i] == 0) {
+         BITSET_SET(ready_bits, i);
+         ready_count++;
+      }
+   }
+
+   unsigned min_unsched = 0;
+   unsigned cycle = 0;
+   unsigned ic_ready = 0;
+   bool changed = false;
+   enum ilp_alu_pipe prev_pipe = ILP_PIPE_OTHER;
+
+   for (unsigned step = 0; step < n; ++step) {
+      if (ready_count == 0)
+         return false;
+      while (min_unsched < n && scheduled[min_unsched])
+         min_unsched++;
+      if (min_unsched >= n)
+         return false;
+
+      int best = -1;
+      signed best_grow_ra = 0;
+      signed best_read_dest_ra = 0, best_kill_ra = 0;
+      signed best_read_dest_raw = 0, best_kill_raw = 0;
+      bool best_safe = false;
+
+      /* Always issue leading PHIs, non-ALU anchors, and zero-cost pseudos
+       * immediately when they reach the frontier. */
+      const agx_instr *front = nodes[min_unsched]->instr;
+      const enum ilp_alu_pipe front_pipe = ilp_instr_pipe(front, true);
+      const bool front_side_effect =
+         !agx_opcodes_info[front->op].can_eliminate ||
+         !agx_opcodes_info[front->op].can_reorder;
+      const bool front_immediate =
+         BITSET_TEST(ready_bits, min_unsched) &&
+         (front->op == AGX_OPCODE_PHI || front_pipe == ILP_PIPE_OTHER ||
+          front_side_effect);
+
+      const unsigned max_scan =
+         front_immediate ? min_unsched + 1 : MIN2(n, min_unsched + 32);
+
+      for (unsigned i = min_unsched; i < max_scan; ++i) {
+         if (!BITSET_TEST(ready_bits, i))
+            continue;
+         const agx_instr *I = nodes[i]->instr;
+         const enum ilp_alu_pipe pi = ilp_instr_pipe(I, true);
+         if (i > min_unsched &&
+             (pi == ILP_PIPE_OTHER || !agx_opcodes_info[I->op].can_eliminate ||
+              !agx_opcodes_info[I->op].can_reorder))
+            continue;
+
+         signed dest_ra = 0, read_dest_ra = 0, kill_ra = 0;
+         signed read_dest_raw = 0, kill_raw = 0;
+         if (I->op != AGX_OPCODE_PHI) {
+            agx_foreach_ssa_dest(I, d) {
+               const unsigned dv = I->dest[d].value;
+               dest_ra += ra_size16[dv];
+               if (uses_left[dv] > 0 || !dies[dv]) {
+                  read_dest_ra += ra_size16[dv];
+                  read_dest_raw += size16[dv];
+               }
+            }
+            agx_foreach_ssa_src(I, si) {
+               const unsigned sv = I->src[si].value;
+               if (!dies[sv])
+                  continue;
+               unsigned occ = 0;
+               bool seen_before = false;
+               agx_foreach_ssa_src(I, sj) {
+                  if (I->src[sj].value == sv) {
+                     if (sj < si) {
+                        seen_before = true;
+                        break;
+                     }
+                     occ++;
+                  }
+               }
+               if (!seen_before && uses_left[sv] == occ) {
+                  kill_ra += ra_size16[sv];
+                  kill_raw += size16[sv];
+               }
+            }
+         }
+         const signed grow_ra = read_dest_ra - kill_ra;
+         const signed demand_ra = live_ra + dest_ra;
+         const signed next_live_raw = live_raw + read_dest_raw - kill_raw;
+         const bool safe_i =
+            demand_ra <= orig_ra_peak && next_live_raw <= orig_raw_peak;
+
+         if (i > min_unsched && !safe_i && best >= 0 && best_safe)
+            continue;
+
+         bool better = false;
+         if (best < 0) {
+            better = true;
+         } else if (safe_i != best_safe) {
+            better = safe_i;
+         } else if (!safe_i) {
+            better = grow_ra < best_grow_ra;
+         } else if (live_ra + 6 > orig_ra_peak && grow_ra != best_grow_ra) {
+            /* Near the block's RA peak, prioritize draining live registers
+             * before alternating pipes so later frontier ops stay safe. */
+            better = grow_ra < best_grow_ra;
+         } else {
+            const enum ilp_alu_pipe pb =
+               ilp_instr_pipe(nodes[best]->instr, true);
+            const bool ic_wait_i = pi == ILP_PIPE_IC && cycle < ic_ready;
+            const bool ic_wait_b = pb == ILP_PIPE_IC && cycle < ic_ready;
+            const unsigned ti = MAX2(ready[i], cycle);
+            const unsigned tb = MAX2(ready[best], cycle);
+            const bool alt_i = prev_pipe != ILP_PIPE_OTHER && pi != prev_pipe;
+            const bool alt_b = prev_pipe != ILP_PIPE_OTHER && pb != prev_pipe;
+            if (ic_wait_i != ic_wait_b) {
+               better = !ic_wait_i;
+            } else if (ti != tb) {
+               better = ti < tb;
+            } else if (alt_i != alt_b) {
+               better = alt_i;
+            } else if (alt_i && alt_b && pi != pb &&
+                       (pi == ILP_PIPE_IC || pb == ILP_PIPE_IC)) {
+               const bool want_ic = cycle >= ic_ready + 1;
+               better = want_ic ? (pi == ILP_PIPE_IC) : (pi != ILP_PIPE_IC);
+            } else if (grow_ra != best_grow_ra) {
+               better = grow_ra < best_grow_ra;
+            }
+         }
+
+         if (better) {
+            best = (int)i;
+            best_grow_ra = grow_ra;
+            best_read_dest_ra = read_dest_ra;
+            best_kill_ra = kill_ra;
+            best_read_dest_raw = read_dest_raw;
+            best_kill_raw = kill_raw;
+            best_safe = safe_i;
+         }
+      }
+
+      if (best < 0)
+         return false;
+
+      BITSET_CLEAR(ready_bits, best);
+      scheduled[best] = true;
+      ready_count--;
+
+      const agx_instr *B = nodes[best]->instr;
+      const unsigned best_t = MAX2(ready[best], cycle);
+      const enum ilp_alu_pipe best_pipe = ilp_instr_pipe(B, true);
+      if (!ilp_instr_preserves_prev_pipe(B))
+         prev_pipe = best_pipe;
+      if (best_pipe == ILP_PIPE_IC)
+         ic_ready = best_t + 2;
+
+      if (B->op != AGX_OPCODE_PHI) {
+         live_ra += best_read_dest_ra - best_kill_ra;
+         live_raw += best_read_dest_raw - best_kill_raw;
+         agx_foreach_ssa_src(B, si)
+            uses_left[B->src[si].value]--;
+      }
+
+      order[step] = nodes[best];
+      changed |= (unsigned)best != step;
+      cycle = best_t + (B->op != AGX_OPCODE_SPLIT);
+      const unsigned lat =
+         B->op == AGX_OPCODE_PHI
+            ? 0
+            : ilp_latency(ctx, B, alu_latency, 4 * alu_latency, false, false);
+      util_dynarray_foreach(&dependents[best], unsigned, d) {
+         if (--ndeps[*d] == 0) {
+            BITSET_SET(ready_bits, *d);
+            ready_count++;
+         }
+         ready[*d] = MAX2(ready[*d], best_t + lat);
+      }
+   }
+
+   for (unsigned i = 0; i < n; ++i)
+      changed |= order[i]->index != i;
+   if (agx_isa_is_agx3(ctx->key->dev.encoding)) {
+      ilp_sink_pixel_waits(order, n, dependents);
+      changed = false;
+      for (unsigned i = 0; i < n; ++i)
+         changed |= order[i]->index != i;
+   }
+   if (!changed)
+      return false;
+
+   const signed after =
+      ilp_max_pressure(order, n, live_end, scratch, live_bytes);
+   const signed ra_after =
+      ilp_order_ra_demand(ctx, order, n, live_end, ra_size16, scratch, live_bytes);
+   if (after > orig_raw_peak || ra_after > orig_ra_peak)
+      return false;
+   if (ilp_tile_store_bank_overflows(ctx, nodes, order, n, live_end, scratch,
+                                     memctx, dag_state))
+      return false;
+
+   for (unsigned i = 0; i < n; ++i)
+      agx_remove_instruction(order[i]->instr);
+   for (unsigned i = 0; i < n; ++i) {
+      if (first_after)
+         list_addtail(&order[i]->instr->link, &first_after->link);
+      else
+         list_addtail(&order[i]->instr->link, &block->instructions);
+   }
+   if (dag_state && dag_state->scheduled_blocks &&
+       block->index < dag_state->nr_blocks)
+      dag_state->scheduled_blocks[block->index] = true;
+   return true;
 }
 
 /* Only pure-ALU loop bodies are interleaved. Offline, scheduling the
@@ -5326,7 +5865,9 @@ agx_ilp_schedule(agx_context *ctx)
    agx_foreach_block(ctx, block)
       nr_blocks = MAX2(nr_blocks, block->index + 1);
    bool *in_loop = rzalloc_array(memctx, bool, MAX2(nr_blocks, 1));
-   if (!in_loop) {
+   dag_state.scheduled_blocks = rzalloc_array(memctx, bool, MAX2(nr_blocks, 1));
+   dag_state.nr_blocks = nr_blocks;
+   if (!in_loop || !dag_state.scheduled_blocks) {
       ralloc_free(memctx);
       return;
    }
@@ -5461,6 +6002,8 @@ agx_ilp_schedule(agx_context *ctx)
    const bool agx3b_fragment_ilp =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
       !ctx->is_preamble && ctx->stage == MESA_SHADER_FRAGMENT;
+   const bool agx3b_dual_issue =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble;
 
    uint8_t *size16 = NULL;
    uint8_t *ra_size16 = NULL;
@@ -5470,7 +6013,7 @@ agx_ilp_schedule(agx_context *ctx)
    const bool measure_peak =
       m5_compute || shared_compute_loads || geometry_copy || m5_fragment ||
       agx3b_fragment_ilp || agx3b_vertex_ilp;
-   if (measure_peak || ctx->is_preamble) {
+   if (measure_peak || agx3b_dual_issue || ctx->is_preamble) {
       size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
       ra_size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
       if (!size16 || !ra_size16) {
@@ -5527,7 +6070,7 @@ agx_ilp_schedule(agx_context *ctx)
          frag_step_ra_size16 = ra_size16;
       }
    }
-   if (measure_peak) {
+   if (measure_peak || agx3b_dual_issue) {
       agx_foreach_block(ctx, block) {
          program_peak = MAX2(program_peak,
                              ilp_block_peak(ctx, block, size16, memctx));
@@ -5597,7 +6140,7 @@ agx_ilp_schedule(agx_context *ctx)
     * rather than walking every instruction for each fragment block.
     */
    const signed file_budget =
-      (dynamic || m5_fragment_ilp || agx3b_fragment_ilp)
+      (dynamic || m5_fragment_ilp || agx3b_fragment_ilp || agx3b_dual_issue)
          ? (signed)agx3_register_budget(ctx)
          : 0;
    const signed agx3b_frag_max =
@@ -7110,18 +7653,21 @@ agx_ilp_schedule(agx_context *ctx)
                   break;
                }
                const enum ilp_alu_pipe pipe = ilp_instr_pipe(I, true);
-               if (pipe == ILP_PIPE_SCIB || pipe == ILP_PIPE_IC)
+               if (I->op != AGX_OPCODE_MOV && I->op != AGX_OPCODE_MOV_IMM &&
+                   (pipe == ILP_PIPE_SCIB || pipe == ILP_PIPE_IC))
                   int_ops++;
             }
-            /* Only widen loop lookahead and split IC/SCIB pipes for pure
-             * integer compute loops; any FP, SFU, conversion, matrix, or
-             * subgroup op disqualifies the block so mixed-precision and SFU
-             * loops keep legacy single-bucket integer scheduling. */
+            /* Only widen loop lookahead (+8h) for pure integer compute loops;
+             * mixed-precision and cross-stage AGX3B loops split IC/SCIB pipes
+             * separately below within their current register granule. */
             int_alu_loop = only_int_ops && int_ops >= 8;
          }
          bool alu_strict_ra = false;
          bool split_int_pipes = false;
          if (int_alu_loop) {
+            if (dag_state.scheduled_blocks &&
+                block->index < dag_state.nr_blocks)
+               dag_state.scheduled_blocks[block->index] = true;
             const signed ra_peak =
                ilp_block_ra_demand(ctx, block, ra_size16, memctx);
             /* Size the granule tier from allocator-compatible demand
@@ -7154,6 +7700,33 @@ agx_ilp_schedule(agx_context *ctx)
                alu_size16 = ra_size16;
                alu_strict_ra = true;
             }
+         } else if (agx3b_dual_issue && ra_size16) {
+            /* Split 1/4-rate IC from full-rate SCIB/F32/F16 across mixed
+             * FP/INT/SFU and cross-stage AGX3B pure-ALU loops while keeping
+             * AGX_ILP_SLACK latency hiding strictly inside the block's
+             * register granule/occupancy step (do not clamp to program_ra_peak,
+             * which collapses slack to zero whenever the loop is the peak
+             * block). */
+            const signed ra_peak =
+               ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+            const signed tier_cap = agx_ilp_agx3b_compute_granule_cap(ra_peak);
+            const signed max_budget =
+               agx3b_fragment_ilp ? MIN2(file_budget, agx3b_frag_max)
+                                  : file_budget;
+            const signed max_cap =
+               max_budget > AGX_ILP_M5_OCCUPANCY_MARGIN
+                  ? MIN2(max_budget - AGX_ILP_M5_OCCUPANCY_MARGIN, tier_cap)
+                  : 0;
+            split_int_pipes = true;
+            alu_size16 = ra_size16;
+            alu_strict_ra = true;
+            if (ra_peak <= max_cap) {
+               alu_cap = MIN2(max_cap, ra_peak + AGX_ILP_SLACK);
+               alu_slack = MAX2(0, alu_cap - ra_peak);
+            } else {
+               alu_cap = ra_peak;
+               alu_slack = 0;
+            }
          }
          ilp_schedule_block(ctx, block, memctx, native_uniforms, alu_latency,
                             4 * alu_latency, alu_slack, alu_cap, alu_size16,
@@ -7164,8 +7737,9 @@ agx_ilp_schedule(agx_context *ctx)
          /* Hardware-qualified color-only budget; leave loop pressure alone. */
          ilp_schedule_block(ctx, block, memctx, native_uniforms, alu_latency,
                             4 * alu_latency, 8, 0, NULL, is_agx3, false, 0, 0,
-                            false, false, false, false, false, false, false,
-                            false, false, false, false, &dag_state);
+                            false, false, false, agx3b_dual_issue,
+                            agx3b_dual_issue, false, false, false, false, false,
+                            false, &dag_state);
       } else if (ilp_agx3b_tile_read_sfu_block(ctx, block)) {
          /* Keep the load/sample prefix pinned and schedule post-load SFU/ALU
           * chains strictly inside the block's 48-half register granule
@@ -7667,7 +8241,7 @@ agx_ilp_schedule(agx_context *ctx)
                ilp_schedule_block(ctx, block, memctx, native_uniforms,
                                   alu_latency, 4 * alu_latency, sfu_slack,
                                   sfu_cap, size16, false, false, 0, 0,
-                                  false, false, false, false, false, false,
+                                  false, false, false, true, true, false,
                                   false, true, false, false, false, &dag_state);
             }
          }
@@ -7703,6 +8277,34 @@ agx_ilp_schedule(agx_context *ctx)
                                cprog_cap - 16, 0, false, false, false,
                                false, false, false, false, false, false, false,
                                false, &dag_state);
+         }
+      }
+   }
+
+   /* Zero-growth local dual-issue and 1/4-rate IC pacing pass for AGX3B blocks
+    * not already rewritten by the load/sample/loop schedules above. */
+   if (agx3b_dual_issue && !pf_subpeak_only && !ctx->ra_budget_cut &&
+       !ctx->any_interlock && size16 && ra_size16 &&
+       dag_state.scheduled_blocks) {
+      const signed max_budget =
+         agx3b_fragment_ilp ? MIN2(file_budget, agx3b_frag_max) : file_budget;
+      if (max_budget > 0 && program_ra_peak <= max_budget) {
+         const uint8_t *dual_ra_sizes =
+            frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+         agx_foreach_block(ctx, block) {
+            if (block->index >= nr_blocks ||
+                dag_state.scheduled_blocks[block->index])
+               continue;
+            if (ilp_block_has_wait_pix_or_zs(block) ||
+                !ilp_block_has_dual_issue_mix(block))
+               continue;
+            const signed block_ra =
+               ilp_block_ra_demand(ctx, block, dual_ra_sizes, memctx);
+            if (block_ra <= 0 || block_ra > max_budget)
+               continue;
+            ilp_schedule_block_dual_issue(ctx, block, memctx, native_uniforms,
+                                          alu_latency, size16, dual_ra_sizes,
+                                          &dag_state);
          }
       }
    }

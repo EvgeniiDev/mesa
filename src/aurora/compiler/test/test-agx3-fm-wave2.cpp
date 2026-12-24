@@ -1828,65 +1828,72 @@ TEST(FmWave2IlpSchedule, Agx3bComputeIntLoopEnforces8HalfGrowthBound)
    ralloc_free(mem);
 }
 
-/* The IC/SCIB pipe split and 2-cycle IC pacing must stay strictly gated to
- * AGX3B compute integer-ALU loops and must not alter vertex/fragment loops or
- * mixed FP/int compute loops. */
+/* On AGX3B, IC/SCIB pipe splitting and 2-cycle IC pacing extend across
+ * vertex/fragment loops and mixed FP/SFU/select compute loops (while staying
+ * strictly disabled on AGX3C). */
 TEST(FmWave2IlpSchedule, Agx3bPipeSplitAndIcPacingDoNotLeakOutsideComputeIntLoops)
 {
-   /* Case 1 & 2: G16G vertex and fragment loops with BFEIL, BFEIL, IADD must
-    * keep BFEIL, BFEIL, IADD (legacy single integer pipe, no IC pacing). */
-   for (mesa_shader_stage stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
-      void *mem = ralloc_context(NULL);
-      agx_shader_key key = {};
-      agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3B,
-                                       AGX_CHIP_G16G, stage, false);
+   /* Case 1 & 2: G16G (AGX3B) vertex and fragment loops with BFEIL, BFEIL, IADD
+    * pace IC ops as BFEIL, IADD, BFEIL at zero register growth, while G17S
+    * (AGX3C) keeps BFEIL, BFEIL, IADD unchanged. */
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      const enum agx_chip chip =
+         enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G16G : AGX_CHIP_G17S;
+      for (mesa_shader_stage stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key = {};
+         agx_builder *b = fm_test_builder(mem, &key, enc, chip, stage, false);
 
-      agx_block *pre = agx_start_block(b->shader);
-      agx_block *body = agx_test_block(b->shader);
-      agx_block *latch = agx_test_block(b->shader);
-      agx_block *exit = agx_test_block(b->shader);
-      body->loop_header = true;
-      agx_block_add_successor(pre, body);
-      agx_block_add_successor(body, latch);
-      agx_block_add_successor(latch, body);
-      agx_block_add_successor(body, exit);
+         agx_block *pre = agx_start_block(b->shader);
+         agx_block *body = agx_test_block(b->shader);
+         agx_block *latch = agx_test_block(b->shader);
+         agx_block *exit = agx_test_block(b->shader);
+         body->loop_header = true;
+         agx_block_add_successor(pre, body);
+         agx_block_add_successor(body, latch);
+         agx_block_add_successor(latch, body);
+         agx_block_add_successor(body, exit);
 
-      b->cursor = agx_after_block(pre);
-      agx_index a = agx_preload(b, agx_register(0, AGX_SIZE_32));
-      agx_index c = agx_preload(b, agx_register(2, AGX_SIZE_32));
-      agx_index d = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         b->cursor = agx_after_block(pre);
+         agx_index a = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index c = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index d = agx_preload(b, agx_register(4, AGX_SIZE_32));
 
-      b->cursor = agx_after_block(body);
-      agx_index b0 = agx_temp(b->shader, AGX_SIZE_32);
-      agx_bfeil_to(b, b0, agx_zero(), a, agx_immediate(9), 0);
-      agx_index b1 = agx_temp(b->shader, AGX_SIZE_32);
-      agx_bfeil_to(b, b1, agx_zero(), c, agx_immediate(9), 0);
-      agx_index ad = agx_iadd(b, d, agx_immediate(1), 0);
+         b->cursor = agx_after_block(body);
+         agx_index b0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_bfeil_to(b, b0, agx_zero(), a, agx_immediate(9), 0);
+         agx_index b1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_bfeil_to(b, b1, agx_zero(), c, agx_immediate(9), 0);
+         agx_index ad = agx_iadd(b, d, agx_immediate(1), 0);
 
-      b->cursor = agx_after_block(exit);
-      agx_unit_test(b, b0);
-      agx_unit_test(b, b1);
-      agx_unit_test(b, ad);
+         b->cursor = agx_after_block(exit);
+         agx_unit_test(b, b0);
+         agx_unit_test(b, b1);
+         agx_unit_test(b, ad);
 
-      agx_ilp_schedule(b->shader);
+         agx_ilp_schedule(b->shader);
 
-      std::vector<enum agx_opcode> ops;
-      agx_foreach_instr_in_block(body, I)
-         ops.push_back(I->op);
-      ASSERT_EQ(ops.size(), 3u) << "stage=" << stage;
-      EXPECT_EQ(ops[0], AGX_OPCODE_BFEIL) << "stage=" << stage;
-      EXPECT_EQ(ops[1], AGX_OPCODE_BFEIL) << "stage=" << stage;
-      EXPECT_EQ(ops[2], AGX_OPCODE_IADD) << "stage=" << stage;
-      ralloc_free(mem);
+         std::vector<enum agx_opcode> ops;
+         agx_foreach_instr_in_block(body, I)
+            ops.push_back(I->op);
+         ASSERT_EQ(ops.size(), 3u) << "enc=" << enc << " stage=" << stage;
+         if (enc == AGX_ISA_ENCODING_AGX3B) {
+            EXPECT_EQ(ops[0], AGX_OPCODE_BFEIL) << "stage=" << stage;
+            EXPECT_EQ(ops[1], AGX_OPCODE_IADD) << "stage=" << stage;
+            EXPECT_EQ(ops[2], AGX_OPCODE_BFEIL) << "stage=" << stage;
+         } else {
+            EXPECT_EQ(ops[0], AGX_OPCODE_BFEIL) << "stage=" << stage;
+            EXPECT_EQ(ops[1], AGX_OPCODE_BFEIL) << "stage=" << stage;
+            EXPECT_EQ(ops[2], AGX_OPCODE_IADD) << "stage=" << stage;
+         }
+         ralloc_free(mem);
+      }
    }
 
-   /* Case 3, 4, 5: Non-vacuous mixed FP/SFU + integer G16G compute loops
-    * with >= 8 integer ops (so int_ops >= 8 is satisfied and ONLY the pure-int
-    * filter keeps split_int_pipes disabled):
-    * - Case 3: FADD + 7 BFEIL + 2 IADD must keep FADD, BFEIL, BFEIL (not
-    *   promote IADD to ops[2] via IC pacing).
-    * - Case 4, 5 & 6: RCP / FCMPSEL / BITTEST_SELECT_AGX3 + 7 BFEIL + 2 IADD must keep BFEIL, BFEIL
-    *   at ops[0..1] (not promote IADD to ops[1] via IC pacing). */
+   /* Case 3..6: Mixed FP/SFU/FCMPSEL/BITTEST_SELECT + integer G16G compute
+    * loops now split IC/SCIB pipes and pace 1/4-rate IC ops with ready SCIB
+    * ops (IADD, FCMPSEL, BITTEST_SELECT_AGX3), while AGX3C stays untouched. */
    enum mixed_kind { MIXED_FADD, MIXED_RCP, MIXED_FCMPSEL, MIXED_BITTEST_SELECT };
    for (mixed_kind kind : {MIXED_FADD, MIXED_RCP, MIXED_FCMPSEL, MIXED_BITTEST_SELECT}) {
       void *mem = ralloc_context(NULL);
@@ -1947,15 +1954,461 @@ TEST(FmWave2IlpSchedule, Agx3bPipeSplitAndIcPacingDoNotLeakOutsideComputeIntLoop
       if (kind == MIXED_FADD) {
          EXPECT_EQ(ops[0], AGX_OPCODE_FADD) << "kind=" << kind;
          EXPECT_EQ(ops[1], AGX_OPCODE_BFEIL) << "kind=" << kind;
-         EXPECT_EQ(ops[2], AGX_OPCODE_BFEIL) << "kind=" << kind;
+         EXPECT_EQ(ops[2], AGX_OPCODE_IADD) << "kind=" << kind;
       } else if (kind == MIXED_RCP) {
          EXPECT_EQ(ops[0], AGX_OPCODE_RCP) << "kind=" << kind;
-         EXPECT_EQ(ops[1], AGX_OPCODE_BFEIL) << "kind=" << kind;
+         EXPECT_EQ(ops[1], AGX_OPCODE_IADD) << "kind=" << kind;
          EXPECT_EQ(ops[2], AGX_OPCODE_BFEIL) << "kind=" << kind;
+         EXPECT_EQ(ops[3], AGX_OPCODE_IADD) << "kind=" << kind;
       } else {
+         /* Both IADDs and the FCMPSEL / BITTEST_SELECT_AGX3 act as SCIB ops
+          * and pace the first three IC BFEILs with zero back-to-back IC. */
          EXPECT_EQ(ops[0], AGX_OPCODE_BFEIL) << "kind=" << kind;
-         EXPECT_EQ(ops[1], AGX_OPCODE_BFEIL) << "kind=" << kind;
+         EXPECT_EQ(ops[1], AGX_OPCODE_IADD) << "kind=" << kind;
+         EXPECT_EQ(ops[2], AGX_OPCODE_BFEIL) << "kind=" << kind;
+         EXPECT_EQ(ops[3], AGX_OPCODE_IADD) << "kind=" << kind;
+         EXPECT_EQ(ops[4], AGX_OPCODE_BFEIL) << "kind=" << kind;
+         EXPECT_EQ(ops[5],
+                   kind == MIXED_FCMPSEL ? AGX_OPCODE_FCMPSEL
+                                         : AGX_OPCODE_BITTEST_SELECT_AGX3)
+            << "kind=" << kind;
       }
+      ralloc_free(mem);
+   }
+}
+
+/* Expanded pipe classification (FCMPSEL, CONVERT, NOT, FLOOR, LOG2, EXP2) and
+ * prev_pipe preservation across zero-cost SPLIT/COLLECT plumbing must interleave
+ * F32/SCIB and pace IC ops in straight-line AGX3B blocks without growing peak
+ * registers or touching AGX3C. */
+TEST(FmWave2IlpSchedule, Agx3bExpandedPipeMapAndPseudoPreservation)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      agx_builder *b = fm_test_builder(
+         mem, &key, enc,
+         enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G16G : AGX_CHIP_G17S,
+         MESA_SHADER_COMPUTE, true);
+
+      agx_block *blk = agx_start_block(b->shader);
+      b->cursor = agx_after_block(blk);
+
+      agx_index vec = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index vec1 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index u = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index v2 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, v2, 2);
+      col->src[0] = vec;
+      col->src[1] = vec1;
+      agx_instr *sp = agx_split(b, 2, v2);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index a = sp->dest[0];
+      agx_index c = sp->dest[1];
+
+      /* Clustered F32 burst followed by SCIB (FCMPSEL, CONVERT, NOT) and IC
+       * (FLOOR, LOG2, EXP2) bursts. */
+      agx_index f0 = agx_fadd(b, a, c);
+      agx_index f1 = agx_fmul(b, a, c);
+      agx_index f2 = agx_ffma(b, a, c, a);
+      agx_index s0 = agx_fcmpsel(b, a, c, a, c, AGX_FCOND_GT);
+      agx_index s1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, s1, agx_immediate(AGX_CONVERT_U32_TO_F), u,
+                     AGX_ROUND_RTE);
+      agx_index s2 = agx_not(b, u);
+      agx_index ic0 = agx_floor(b, a);
+      agx_index ic1 = agx_log2(b, c);
+      agx_index ic2 = agx_exp2(b, a);
+
+      agx_unit_test(b, f0);
+      agx_unit_test(b, f1);
+      agx_unit_test(b, f2);
+      agx_unit_test(b, s0);
+      agx_unit_test(b, s1);
+      agx_unit_test(b, s2);
+      agx_unit_test(b, ic0);
+      agx_unit_test(b, ic1);
+      agx_unit_test(b, ic2);
+      agx_unit_test(b, a);
+      agx_unit_test(b, c);
+      agx_unit_test(b, u);
+
+      agx_validate(b->shader, "expanded pipe before");
+      const int before = fm_block_peak_halves(b->shader, blk);
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "expanded pipe after");
+      const int after = fm_block_peak_halves(b->shader, blk);
+      EXPECT_LE(after, before);
+
+      auto pipe_of = [](enum agx_opcode op) -> int {
+         switch (op) {
+         case AGX_OPCODE_FADD:
+         case AGX_OPCODE_FMUL:
+         case AGX_OPCODE_FFMA:
+            return 1; /* F32 */
+         case AGX_OPCODE_FCMPSEL:
+         case AGX_OPCODE_CONVERT:
+         case AGX_OPCODE_NOT:
+            return 2; /* SCIB */
+         case AGX_OPCODE_FLOOR:
+         case AGX_OPCODE_LOG2:
+         case AGX_OPCODE_EXP2:
+            return 3; /* IC */
+         default:
+            return 0;
+         }
+      };
+
+      unsigned same_pairs = 0;
+      unsigned b2b_ic = 0;
+      int prev = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         int p = pipe_of(I->op);
+         if (!p)
+            continue;
+         if (prev == p) {
+            same_pairs++;
+            if (p == 3)
+               b2b_ic++;
+         }
+         prev = p;
+      }
+
+      if (enc == AGX_ISA_ENCODING_AGX3B) {
+         EXPECT_EQ(same_pairs, 0u);
+         EXPECT_EQ(b2b_ic, 0u);
+      } else {
+         /* Unscheduled baseline has 2+2+2 = 6 same-pipe pairs and 2 b2b ICs. */
+         EXPECT_EQ(same_pairs, 6u);
+         EXPECT_EQ(b2b_ic, 2u);
+      }
+      ralloc_free(mem);
+   }
+}
+
+/* In 3-pipe mixed blocks (IC + F32 + SCIB) including store-containing blocks
+ * skipped by pure-ALU loop scheduling, AGX3B hides two fast-pipe ops behind
+ * each 1/4-rate IC op (IC -> F32 -> SCIB -> IC), keeps DEVICE_STORE anchored,
+ * and grows peak pressure by 0 halves. */
+TEST(FmWave2IlpSchedule, Agx3bTriplePipeIcPacingAndStoreBlock)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3B,
+                                    AGX_CHIP_G16G, MESA_SHADER_COMPUTE, true);
+
+   agx_block *blk = agx_start_block(b->shader);
+   b->cursor = agx_after_block(blk);
+
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index a = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index c = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   agx_index u = agx_preload(b, agx_register(8, AGX_SIZE_32));
+
+   std::vector<agx_index> vals;
+   /* 3 independent IC ops followed by 3 F32 and 3 SCIB ops, then a store. */
+   for (unsigned i = 0; i < 3; ++i)
+      vals.push_back(agx_imad(b, u, agx_immediate(3 + i), a, 0));
+   for (unsigned i = 0; i < 3; ++i)
+      vals.push_back(agx_ffma(b, a, c, a));
+   for (unsigned i = 0; i < 3; ++i)
+      vals.push_back(agx_iadd(b, u, agx_immediate(1 + i), 0));
+
+   agx_index sum = vals[0];
+   for (unsigned i = 1; i < vals.size(); ++i)
+      sum = agx_iadd(b, sum, vals[i], 0);
+   agx_instr *st = agx_device_store(b, sum, base, agx_immediate(0),
+                                    AGX_FORMAT_I32, 0x1, 0, false);
+
+   agx_validate(b->shader, "triple pipe before");
+   const int before = fm_block_peak_halves(b->shader, blk);
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "triple pipe after");
+   const int after = fm_block_peak_halves(b->shader, blk);
+   EXPECT_LE(after, before);
+
+   std::vector<int> ic_pos;
+   int idx = 0, st_pos = -1, total = 0;
+   agx_foreach_instr_in_block(blk, I) {
+      if (I->op == AGX_OPCODE_IMAD)
+         ic_pos.push_back(idx);
+      if (I == st)
+         st_pos = idx;
+      idx++;
+      total++;
+   }
+   ASSERT_EQ(ic_pos.size(), 3u);
+   EXPECT_EQ(st_pos, total - 1);
+   /* Each IC is separated by at least 2 non-IC instructions (dist >= 3). */
+   EXPECT_GE(ic_pos[1] - ic_pos[0], 3);
+   EXPECT_GE(ic_pos[2] - ic_pos[1], 3);
+   ralloc_free(mem);
+}
+
+/* High-pressure (g96..160) straight-line and sample-hoisting AGX3B blocks must
+ * interleave F32/SCIB/IC ALU pipes while keeping post-RA allocation and spills
+ * at zero regressions. */
+TEST(FmWave2IlpSchedule, Agx3bHighPressureAndSampleHoistDualIssueZeroGrowth)
+{
+   /* Part A: High-pressure (~112 halves live across) straight-line compute
+    * block with clustered F32 + SCIB + IC ALU and a trailing store. */
+   for (bool run_ilp : {false, true}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3B,
+                                       AGX_CHIP_G16G, MESA_SHADER_COMPUTE, true);
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index a = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index c = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < 48; ++i)
+         held.push_back(agx_mov_imm(b, 32, 0x3f800000 + i));
+
+      b->cursor = agx_after_block(body);
+      agx_index f0 = agx_ffma(b, a, c, a);
+      agx_index f1 = agx_fadd(b, f0, c);
+      agx_index f2 = agx_fmul(b, f1, a);
+      agx_index s0 = agx_fcmpsel(b, a, c, a, c, AGX_FCOND_GT);
+      agx_index s1 = agx_iadd(b, s0, agx_immediate(3), 0);
+      agx_index s2 = agx_not(b, s1);
+      agx_index ic0 = agx_imad(b, a, agx_immediate(5), c, 0);
+      agx_index ic1 = agx_floor(b, f2);
+      agx_index res = agx_iadd(b, agx_iadd(b, s2, ic0, 0), ic1, 0);
+      agx_device_store(b, res, base, agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                       false);
+
+      b->cursor = agx_after_block(exit);
+      for (agx_index h : held)
+         agx_unit_test(b, h);
+
+      agx_validate(b->shader, "high pressure before");
+      agx_pressure_schedule(b->shader);
+      const int peak_before = fm_block_peak_halves(b->shader, body);
+      if (run_ilp)
+         agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "high pressure after");
+      const int peak_after = fm_block_peak_halves(b->shader, body);
+      EXPECT_LE(peak_after, peak_before);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      EXPECT_EQ(b->shader->scratch_size_B, 0u);
+      EXPECT_LE(b->shader->max_reg + 1, 128u);
+
+      if (run_ilp) {
+         unsigned b2b_ic = 0;
+         bool prev_ic = false;
+         agx_foreach_instr_in_block(body, I) {
+            bool is_ic = I->op == AGX_OPCODE_IMAD || I->op == AGX_OPCODE_FLOOR;
+            if (is_ic && prev_ic)
+               b2b_ic++;
+            prev_ic = is_ic;
+         }
+         EXPECT_EQ(b2b_ic, 0u);
+      }
+      ralloc_free(mem);
+   }
+
+   /* Part B: AGX3B fragment sample-hoisting block interleaves post-sample
+    * F32 and SCIB ALU without losing sample batching or growing peak regs. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3B,
+                                       AGX_CHIP_G16G, MESA_SHADER_FRAGMENT,
+                                       false);
+      agx_block *blk = agx_start_block(b->shader);
+      b->cursor = agx_after_block(blk);
+
+      agx_index u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = u;
+      col->src[1] = v;
+
+      agx_index ch[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_instr *tex = agx_texture_sample_to(
+            b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), coords, agx_zero(),
+            agx_zero(), agx_immediate(i), agx_immediate(0), agx_null(),
+            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf, false, false, false,
+            AGX_GATHER_NONE, false);
+         agx_instr *sp = agx_split(b, 4, tex->dest[0]);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         ch[i] = sp->dest[0];
+      }
+
+      /* Clustered post-sample F32 ops followed by SCIB FCMPSEL/IADD ops. */
+      agx_index f0 = agx_ffma(b, ch[0], ch[1], ch[2]);
+      agx_index f1 = agx_fadd(b, ch[1], ch[2]);
+      agx_index f2 = agx_fmul(b, ch[2], ch[3]);
+      agx_index s0 = agx_fcmpsel(b, ch[0], ch[1], ch[2], ch[3], AGX_FCOND_GT);
+      agx_index s1 = agx_iadd(b, ch[0], ch[3], 0);
+      agx_index s2 = agx_not(b, ch[1]);
+      agx_unit_test(b, f0);
+      agx_unit_test(b, f1);
+      agx_unit_test(b, f2);
+      agx_unit_test(b, s0);
+      agx_unit_test(b, s1);
+      agx_unit_test(b, s2);
+
+      agx_validate(b->shader, "sample hoist dual issue before");
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "sample hoist dual issue after");
+
+      unsigned same_pairs = 0;
+      int prev = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         int p = 0;
+         if (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
+             I->op == AGX_OPCODE_FMUL)
+            p = 1;
+         else if (I->op == AGX_OPCODE_FCMPSEL || I->op == AGX_OPCODE_IADD ||
+                  I->op == AGX_OPCODE_NOT)
+            p = 2;
+         if (!p)
+            continue;
+         if (prev == p)
+            same_pairs++;
+         prev = p;
+      }
+      /* Original clustered order had 4 same-pipe pairs (f0-f1, f1-f2, s0-s1, s1-s2). */
+      EXPECT_LE(same_pairs, 1u);
+      ralloc_free(mem);
+   }
+}
+
+/* Peak-pressure AGX3B pure-ALU loops must keep AGX_ILP_SLACK latency hiding
+ * when well inside their current register granule (do not clamp alu_cap to
+ * program_ra_peak, which forces alu_slack = 0 on peak loop blocks), while
+ * enforcing zero growth when already within the 4-half granule margin. */
+TEST(FmWave2IlpSchedule, Agx3bPeakPureAluLoopRetainsSlackWithinGranule)
+{
+   /* Part A: Low-pressure peak fragment loop (well inside 48-half granule)
+    * hoists independent DFDX ahead of the dependent quad_shuffle_xor add. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3B,
+                                       AGX_CHIP_G17P, MESA_SHADER_FRAGMENT,
+                                       false);
+
+      agx_block *pre = agx_start_block(b->shader);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *latch = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      body->loop_header = true;
+      agx_block_add_successor(pre, body);
+      agx_block_add_successor(body, latch);
+      agx_block_add_successor(latch, body);
+      agx_block_add_successor(body, exit);
+
+      b->cursor = agx_after_block(pre);
+      agx_index init_i = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index init_f = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index init_k = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+      b->cursor = agx_after_block(body);
+      agx_index q = agx_quad_shuffle_xor(b, init_i, agx_immediate(1));
+      agx_index next_i = agx_iadd(b, init_i, q, 0);
+      agx_index d = agx_dfdx(b, init_f);
+      agx_index next_f = agx_fadd(b, init_f, d);
+      agx_index next_k = agx_iadd(b, init_k, agx_immediate(1), 0);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, next_i);
+      agx_unit_test(b, next_f);
+      agx_unit_test(b, next_k);
+
+      agx_validate(b->shader, "peak alu loop low before");
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "peak alu loop low after");
+
+      int pos_q = -1, pos_add_i = -1, pos_dfdx = -1, idx = 0;
+      agx_foreach_instr_in_block(body, I) {
+         if (I->op == AGX_OPCODE_QUAD_SHUFFLE_XOR)
+            pos_q = idx;
+         else if (I->op == AGX_OPCODE_IADD && I->dest[0].value == next_i.value)
+            pos_add_i = idx;
+         else if (I->op == AGX_OPCODE_DFDX)
+            pos_dfdx = idx;
+         idx++;
+      }
+      ASSERT_GE(pos_q, 0);
+      ASSERT_GE(pos_add_i, 0);
+      ASSERT_GE(pos_dfdx, 0);
+      EXPECT_LT(pos_dfdx, pos_add_i);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      EXPECT_LT(b->shader->max_reg, 48u);
+      ralloc_free(mem);
+   }
+
+   /* Part B: Peak fragment loop at 46 halves (within the 4-half margin of the
+    * 48-half granule) enforces zero growth so RA stays inside 48 halves. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3B,
+                                       AGX_CHIP_G17P, MESA_SHADER_FRAGMENT,
+                                       false);
+
+      agx_block *pre = agx_start_block(b->shader);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *latch = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      body->loop_header = true;
+      agx_block_add_successor(pre, body);
+      agx_block_add_successor(body, latch);
+      agx_block_add_successor(latch, body);
+      agx_block_add_successor(body, exit);
+
+      b->cursor = agx_after_block(pre);
+      agx_index init_i = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index init_f = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index init_k = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < 17; ++i)
+         held.push_back(agx_mov_imm(b, 32, 0x3f800000 + i));
+
+      b->cursor = agx_after_block(body);
+      agx_index q = agx_quad_shuffle_xor(b, init_i, agx_immediate(1));
+      agx_index next_i = agx_iadd(b, init_i, q, 0);
+      agx_index d = agx_dfdx(b, init_f);
+      agx_index next_f = agx_fadd(b, init_f, d);
+      agx_index next_k = agx_iadd(b, init_k, agx_immediate(1), 0);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, next_i);
+      agx_unit_test(b, next_f);
+      agx_unit_test(b, next_k);
+      for (agx_index h : held)
+         agx_unit_test(b, h);
+
+      agx_validate(b->shader, "peak alu loop boundary before");
+      const int peak_before = fm_block_peak_halves(b->shader, body);
+      EXPECT_GE(peak_before, 45);
+      EXPECT_LE(peak_before, 48);
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "peak alu loop boundary after");
+      const int peak_after = fm_block_peak_halves(b->shader, body);
+      EXPECT_LE(peak_after, peak_before);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      EXPECT_LT(b->shader->max_reg, 48u);
       ralloc_free(mem);
    }
 }
