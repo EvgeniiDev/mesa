@@ -753,6 +753,19 @@ if with_tests
     suite : ['asahi'],
   )
 
+  # Reads and writes the same memory through several types, as the GPU does.
+  test(
+    'hk_agx3c_as_copy',
+    executable(
+      'hk_agx3c_as_copy_test',
+      files('tests/test-hk-agx3c-as-copy.c'),
+      include_directories : [inc_include, inc_src],
+      c_args : [c_msvc_compat_args, no_override_init_args,
+                '-fno-strict-aliasing'],
+    ),
+    suite : ['asahi'],
+  )
+
   test(
     'hk_agx3c_as_precomp',
     executable(

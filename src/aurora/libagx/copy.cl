@@ -564,18 +564,6 @@ libagx_fill_uint4(global uint4 *address, uint layer_stride_uint4,
 #define AGX3_AS_INSTANCE_RECORD  26
 
 static uint64_t
-agx3_as_bytes(global uint64_t *image)
-{
-   return image[9] ? image[9] : LIBAGX_M5_AS_EMPTY_IMAGE_BYTES;
-}
-
-static struct libagx_m5_as_metadata
-agx3_as_metadata(global uint64_t *image, uint64_t image_bytes)
-{
-   return *(global struct libagx_m5_as_metadata *)(image + image_bytes / 8);
-}
-
-static uint64_t
 agx3_as_storage_bytes(uint64_t image_and_metadata_bytes,
                      struct libagx_m5_as_metadata metadata)
 {
@@ -628,23 +616,6 @@ agx3_as_instance_record(global uint64_t *image, uint32_t index)
    return record;
 }
 
-static void
-agx3_as_copy_words(global uint64_t *dst, global uint64_t *src, uint32_t chunk,
-                   uint64_t bytes, uint32_t dst_id, bool relocate)
-{
-   uint64_t first = (uint64_t)chunk * 2;
-   for (uint64_t w = first; w < first + 2; ++w) {
-      if (w * 8 >= bytes)
-         return;
-      uint64_t value = src[w];
-      if (relocate && w == 18)
-         value = (uint64_t)dst;
-      else if (relocate && w == 22)
-         value = (value & 0xffffffff00000000ul) | dst_id;
-      dst[w] = value;
-   }
-}
-
 #define AGX3_AS_COPY_WG_SIZE 128u
 
 static uint32_t
@@ -662,18 +633,6 @@ agx3_as_copy_span_bytes(global uint64_t *image, uint64_t max_bytes)
    uint64_t span = max(bytes + LIBAGX_M5_AS_METADATA_BYTES,
                        metadata.retained_bytes);
    return min(span, max_bytes);
-}
-
-KERNEL(1)
-libagx_agx3_as_copy_indirect_setup(global uint32_t *out_groups,
-                                   global uint64_t *src,
-                                   uint64_t max_bytes)
-{
-   uint64_t span = agx3_as_copy_span_bytes(src, max_bytes);
-   uint64_t chunks = (span + 15ul) / 16ul;
-   out_groups[0] = max(agx3_as_copy_groups(chunks, AGX3_AS_COPY_WG_SIZE), 1u);
-   out_groups[1] = 1u;
-   out_groups[2] = 1u;
 }
 
 KERNEL(1)
@@ -710,18 +669,10 @@ libagx_agx3_as_deserialize_indirect_setup(global uint32_t *out_copy_groups,
 KERNEL(128)
 libagx_agx3_as_copy(global uint64_t *dst, global uint64_t *src,
                     global uint64_t *dst_base, global uint64_t *src_base,
-                    uint32_t dst_id)
+                    uint64_t max_bytes, uint32_t dst_id, uint32_t threads)
 {
-   uint32_t i = cl_global_id.x;
-   uint64_t bytes = agx3_as_bytes(src);
-   struct libagx_m5_as_metadata metadata = agx3_as_metadata(src, bytes);
-   agx3_as_copy_words(dst, src, i, bytes + LIBAGX_M5_AS_METADATA_BYTES,
-                      dst_id, src[9] != 0);
-   if ((uint64_t)i * 16 < metadata.retained_bytes) {
-      uint64_t offset = metadata.retained_offset / 8;
-      agx3_as_copy_words(dst_base + offset, src_base + offset, i,
-                         metadata.retained_bytes, 0, false);
-   }
+   agx3_as_copy_share(dst, src, dst_base, src_base, max_bytes, dst_id,
+                      cl_global_id.x, threads);
 }
 
 KERNEL(128)

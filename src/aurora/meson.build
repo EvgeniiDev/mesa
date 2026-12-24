@@ -179,7 +179,8 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   endforeach
 
   # Buffer copies, fills and updates run beside the launch before them unless a
-  # barrier or the bytes they share order the two.
+  # barrier or the bytes they share order the two. So do copies of M5 and M6
+  # acceleration structures, unless a barrier does.
   foreach chip : ['g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
     test(
       'hk-' + chip + '-xfer-overlap',
@@ -188,7 +189,11 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim, hk_xfer_overlap_device_test,
       ],
-      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
       suite : ['asahi'],
     )
   endforeach

@@ -3,9 +3,8 @@
  * SPDX-License-Identifier: MIT
  *
  * Verify that every M5 acceleration-structure precompiled kernel (including
- * indirect dispatch sizing helpers used by compaction, cloning, serialization,
- * and deserialization) is compiled for G17G/M5 with valid launch metadata and
- * zero scratch spills.
+ * indirect dispatch sizing helpers used by serialization and deserialization)
+ * is compiled for G17G/M5 with valid launch metadata and zero scratch spills.
  */
 #include "aurora/compiler/agx_compile.h"
 #include "libagx.h"
@@ -40,7 +39,6 @@ main(void)
       uint32_t wg_x;
    } kernels[] = {
       {LIBAGX_AGX3_AS_PROPERTY, "libagx_agx3_as_property", 1},
-      {LIBAGX_AGX3_AS_COPY_INDIRECT_SETUP, "libagx_agx3_as_copy_indirect_setup", 1},
       {LIBAGX_AGX3_AS_SERIALIZE_INDIRECT_SETUP, "libagx_agx3_as_serialize_indirect_setup", 1},
       {LIBAGX_AGX3_AS_DESERIALIZE_INDIRECT_SETUP, "libagx_agx3_as_deserialize_indirect_setup", 1},
       {LIBAGX_AGX3_AS_COPY, "libagx_agx3_as_copy", 128},

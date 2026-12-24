@@ -2,8 +2,9 @@
  * Copyright 2026 Aurora Silicon contributors
  * SPDX-License-Identifier: MIT
  *
- * Which buffer copies, fills and updates run beside the launch before them
- * (run under the no-op DRM shim, one run per chip).
+ * Which buffer copies, fills and updates, and on M5 and M6 which copies of
+ * acceleration structures, run beside the launch before them (run under the
+ * no-op DRM shim, one run per chip).
  *
  * A launch ends in a record that holds the next launch until it has finished.
  * Vulkan orders transfers only through dependencies, so a transfer with none
@@ -71,6 +72,8 @@ static const uint32_t copy_word[] = {
 #define BIG_SIZE   (32u << 20)
 
 static VkBuffer a, b, big;
+/* Quarters of big, far larger than the structures that fit in them may be. */
+static VkAccelerationStructureKHR structures[4];
 static VkImage texture;
 static VkDeviceMemory memory[4];
 static unsigned nr_memory;
@@ -530,11 +533,102 @@ check_limits(void)
    end("a fill through the image hardware stays alone", !before && !after);
 }
 
+static void
+copy_structure(unsigned src, unsigned dst)
+{
+   const VkCopyAccelerationStructureInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
+      .src = structures[src],
+      .dst = structures[dst],
+      .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
+   };
+   PROC(CmdCopyAccelerationStructureKHR)(cb, &info);
+}
+
+static void
+check_structure_copies(void)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(structures); ++i) {
+      const VkAccelerationStructureCreateInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+         .buffer = big,
+         .offset = i * (BIG_SIZE / ARRAY_SIZE(structures)),
+         .size = BIG_SIZE / ARRAY_SIZE(structures),
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+      };
+      CHECK(PROC(CreateAccelerationStructureKHR)(device, &info, NULL,
+                                                 &structures[i]) == VK_SUCCESS);
+   }
+
+   begin();
+   copy_structure(0, 1);
+   const struct hk_cs *cs = stream();
+   const bool one = cs->stats.cmds == 1 && !cs->stats.flushes &&
+                    (agx_chip_is_agx3d(chip) ||
+                     cs->current != cs->strong_flush_end);
+   end("a structure copy is one launch with no flush", one);
+
+   begin();
+   copy_structure(0, 1);
+   mark();
+   copy_structure(2, 3);
+   expect("structure copies overlap", true);
+
+   const VkPipelineStageFlags2 build =
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+   const VkAccessFlags2 read = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+   const VkAccessFlags2 write =
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+
+   begin();
+   copy_structure(0, 1);
+   mark();
+   barrier(build, write, build, read, false);
+   copy_structure(1, 2);
+   expect("a dependency orders structure copies", false);
+
+   begin();
+   copy_structure(0, 1);
+   mark();
+   barrier(build, write, build, 0, false);
+   copy_structure(1, 2);
+   expect("an execution dependency orders structure copies", false);
+
+   begin();
+   fill(big, 0, 64);
+   mark();
+   barrier(STAGE(ALL_TRANSFER), ACCESS(TRANSFER_WRITE), build, read, false);
+   copy_structure(0, 1);
+   expect("a dependency orders a structure copy after a fill", false);
+
+   begin();
+   copy_structure(0, 1);
+   mark();
+   barrier(build, write, STAGE(COPY), ACCESS(TRANSFER_READ), false);
+   copy(big, BIG_SIZE / ARRAY_SIZE(structures), a, 0);
+   expect("a dependency orders a buffer copy after a structure copy", false);
+
+   begin();
+   copy_structure(0, 1);
+   mark();
+   barrier(build, write, STAGE(COMPUTE_SHADER), read, false);
+   dispatch();
+   expect("a dependency orders a dispatch after a structure copy", false);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(structures); ++i)
+      PROC(DestroyAccelerationStructureKHR)(device, structures[i], NULL);
+}
+
 static VkDeviceMemory
 allocate(const VkMemoryRequirements *req)
 {
+   const VkMemoryAllocateFlagsInfo flags = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+   };
    const VkMemoryAllocateInfo info = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &flags,
       .allocationSize = req->size,
       .memoryTypeIndex = ffs(req->memoryTypeBits) - 1,
    };
@@ -552,7 +646,9 @@ create_buffer(VkDeviceSize size)
       .size = size,
       .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+               VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
    };
    VkBuffer buffer;
    CHECK(PROC(CreateBuffer)(device, &info, NULL, &buffer) == VK_SUCCESS);
@@ -687,15 +783,41 @@ main(void)
       .queueCount = 1,
       .pQueuePriorities = &priority,
    };
+   VkPhysicalDeviceAccelerationStructureFeaturesKHR as_features = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+   };
+   VkPhysicalDeviceFeatures2 supported = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+      .pNext = &as_features,
+   };
+   IPROC(GetPhysicalDeviceFeatures2)(pdev, &supported);
+   as_features = (VkPhysicalDeviceAccelerationStructureFeaturesKHR){
+      .sType = as_features.sType,
+      .accelerationStructure = as_features.accelerationStructure,
+   };
+   VkPhysicalDeviceVulkan12Features f12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = as_features.accelerationStructure ? &as_features : NULL,
+      .bufferDeviceAddress = VK_TRUE,
+   };
    const VkPhysicalDeviceVulkan13Features f13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &f12,
       .synchronization2 = VK_TRUE,
+   };
+   const char *extensions[] = {
+      VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+      VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
    };
    const VkDeviceCreateInfo device_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &f13,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue,
+      .enabledExtensionCount =
+         as_features.accelerationStructure ? ARRAY_SIZE(extensions) : 0,
+      .ppEnabledExtensionNames = extensions,
    };
    CHECK(IPROC(CreateDevice)(pdev, &device_info, NULL, &device) == VK_SUCCESS);
    gdpa = IPROC(GetDeviceProcAddr);
@@ -721,6 +843,10 @@ main(void)
    check_skipped_flush();
    check_updates();
    check_limits();
+   const bool native = hk_device_from_handle(device)->m5_native_as;
+   CHECK(native || !(agx_chip_g17_m5(chip) || agx_chip_is_agx3d(chip)));
+   if (native)
+      check_structure_copies();
 
    PROC(DestroyPipeline)(device, pipeline, NULL);
    PROC(DestroyPipelineLayout)(device, layout, NULL);

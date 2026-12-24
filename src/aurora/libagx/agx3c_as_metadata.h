@@ -88,6 +88,60 @@ libagx_m5_as_relink_instance(GLOBAL uint64_t *record, uint64_t reference)
    record[LIBAGX_M5_AS_INSTANCE_IMAGE_WORD] = image;
    return image;
 }
+
+static inline uint64_t
+agx3_as_bytes(GLOBAL uint64_t *image)
+{
+   return image[9] ? image[9] : LIBAGX_M5_AS_EMPTY_IMAGE_BYTES;
+}
+
+static inline struct libagx_m5_as_metadata
+agx3_as_metadata(GLOBAL uint64_t *image, uint64_t image_bytes)
+{
+   return *(GLOBAL struct libagx_m5_as_metadata *)(image + image_bytes / 8);
+}
+
+static inline void
+agx3_as_copy_words(GLOBAL uint64_t *dst, GLOBAL uint64_t *src, uint32_t chunk,
+                   uint64_t bytes, uint32_t dst_id, bool relocate)
+{
+   uint64_t first = (uint64_t)chunk * 2;
+   for (uint64_t w = first; w < first + 2; ++w) {
+      if (w * 8 >= bytes)
+         return;
+      uint64_t value = src[w];
+      if (relocate && w == 18)
+         value = (uint64_t)(uintptr_t)dst;
+      else if (relocate && w == 22)
+         value = (value & ~(uint64_t)UINT32_MAX) | dst_id;
+      dst[w] = value;
+   }
+}
+
+/* Copies every threads-th 16-byte chunk of a structure, starting with chunk
+ * thread. Only the GPU knows how much of its memory a structure takes up, up to
+ * max_bytes. With the shares of a launch that does not depend on it, a copy
+ * needs no launch before it to find the size, and no wait for one.
+ */
+static inline void
+agx3_as_copy_share(GLOBAL uint64_t *dst, GLOBAL uint64_t *src,
+                   GLOBAL uint64_t *dst_base, GLOBAL uint64_t *src_base,
+                   uint64_t max_bytes, uint32_t dst_id, uint32_t thread,
+                   uint32_t threads)
+{
+   uint64_t bytes = agx3_as_bytes(src);
+   struct libagx_m5_as_metadata metadata = agx3_as_metadata(src, bytes);
+   uint64_t offset = metadata.retained_offset / 8;
+   bool relocate = src[9] != 0;
+   bytes += LIBAGX_M5_AS_METADATA_BYTES;
+   uint64_t span = MIN2(MAX2(bytes, metadata.retained_bytes), max_bytes);
+
+   for (uint64_t i = thread; i * 16 < span; i += threads) {
+      agx3_as_copy_words(dst, src, i, bytes, dst_id, relocate);
+      agx3_as_copy_words(dst_base + offset, src_base + offset, i,
+                         metadata.retained_bytes, 0, false);
+   }
+}
 #endif
 
 #endif

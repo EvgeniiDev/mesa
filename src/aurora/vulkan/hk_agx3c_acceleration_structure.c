@@ -4011,9 +4011,16 @@ hk_m5_backend_GetDeviceAccelerationStructureCompatibilityKHR(
  * native header and the driver metadata that follows it.
  * This keeps build -> copy -> trace entirely on the GPU, including builds
  * recorded earlier in this same command buffer. */
-/* Small allocations (<= 64 KiB, <= 4096 threads) launch directly without the
- * indirect setup kernel; larger allocations (such as suballocated heap tails)
- * size the copy grid on the GPU from the native header and metadata. */
+/* Clones and compactions launch one thread for each 16 bytes of the allocation,
+ * up to this many, and each thread copies its share of what the GPU finds
+ * there. An allocation may reach to the end of a heap and hold a small
+ * structure: that costs a launch of threads with nothing to do, but no launch
+ * before it to size the copy, and no flush in between. */
+#define HK_M5_AS_COPY_MAX_THREADS 16384u
+/* To serialize and deserialize, small allocations (<= 64 KiB, <= 4096 threads)
+ * launch directly without the indirect setup kernel; larger allocations (such
+ * as suballocated heap tails) size the copy grid on the GPU from the native
+ * header and metadata. */
 #define HK_M5_AS_COPY_DIRECT_MAX_B 65536u
 
 static bool
@@ -4051,26 +4058,17 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
    uint64_t max_bytes = 0;
    if (!hk_as_copy_max_bytes(cmd, src, &max_bytes))
       return;
-   const uint64_t src_native = hk_as_native_va(src);
-   struct agx_grid grid;
-   if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
-      grid = agx_1d((uint32_t)DIV_ROUND_UP(max_bytes, 16));
-   } else {
-      struct agx_ptr groups =
-         hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
-      if (!groups.cpu) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-      libagx_agx3_as_copy_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                         groups.gpu, src_native, max_bytes);
-      grid = agx_grid_indirect(groups.gpu);
-   }
-   libagx_agx3_as_copy(cmd, grid, AGX_BARRIER_NONE,
-                       hk_as_native_va(dst), src_native,
+   /* The structure has to fit in the destination too. */
+   max_bytes = MIN2(max_bytes, dst->size);
+   const uint32_t threads =
+      MIN2(DIV_ROUND_UP(max_bytes, 16), HK_M5_AS_COPY_MAX_THREADS);
+   /* Vulkan orders copies only through dependencies, and applications compact
+    * many structures between two of those. Let them run side by side. */
+   libagx_agx3_as_copy(cmd, agx_1d(threads), AGX_BARRIER_OVERLAP,
+                       hk_as_native_va(dst), hk_as_native_va(src),
                        vk_acceleration_structure_get_va(dst),
-                       vk_acceleration_structure_get_va(src),
-                       dst->driver_resource_id);
+                       vk_acceleration_structure_get_va(src), max_bytes,
+                       dst->driver_resource_id, threads);
 }
 
 VKAPI_ATTR void VKAPI_CALL
