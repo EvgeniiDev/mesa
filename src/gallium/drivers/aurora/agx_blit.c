@@ -1578,12 +1578,14 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
 
    agx_finish_late_resolve(agx_context(pctx));
 
-   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip)) {
-      /* Copy through transfer maps, which synchronize with the GPU: G17G
-       * has no precompiled copy kernels (agx_launch_precomp refuses the
-       * batch), and a copy blit's render target is mostly outside the
-       * native PBE profile (mip levels, layers, most formats), so its batch
-       * would be dropped while the blit reported success. */
+   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
+       util_res_sample_count(src) <= 1) {
+      /* M5 copies buffers and single-sample images through transfer maps,
+       * which synchronize with the GPU. The kernels that copy buffers on the
+       * other chips are refused there (agx_launch_precomp). Maps cannot copy a
+       * multisampled image: its map is a resolved image with one sample per
+       * pixel, so all samples of a pixel would come out equal. The blit below
+       * copies each sample. */
       util_resource_copy_region(pctx, dst, dst_level, dstx, dsty, dstz, src,
                                 src_level, src_box);
       return;
