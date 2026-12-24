@@ -4205,6 +4205,9 @@ struct hk_g17p_pending_indirect {
    /* The shader writes images. No flush recorded before the batch is emitted
     * covers those writes. */
    bool writes_images;
+   /* Likewise for a launch of an acceleration-structure build. The build may
+    * be over when the batch is emitted, so the launch has to remember it. */
+   bool as_build;
    /* What hk_cmd_buffer_add_lazy_twin_site() returned for this launch, or 0.
     * hk_flush_pending_indirect() gives that site its record. */
    uint32_t lazy_twin_site;
@@ -5733,6 +5736,18 @@ struct hk_cmd_buffer {
       /* An event is set, reset or waited on: the host or another queue can
        * observe this recording before its submission completes. */
       bool uses_events;
+
+      /* A dependency made writes available to the host, and an event is set
+       * behind it: the host may read them as soon as it sees the event
+       * (hk_event_write()). */
+      bool host_dep, host_event;
+
+      /* Set by vkEndCommandBuffer: a compute command does not end with the
+       * flush that hk_cdm_publish_flush() records, so the CPU may see what it
+       * wrote only once the kernel has retired it. The number of the first
+       * such stream (hk_sync_stream::seq). */
+      bool unpublished_cdm;
+      uint32_t unpublished_cdm_seq;
 
       /* A wait for an event the host may set: its barriers name HOST or no
        * device stage as their source (hk_CmdWaitEvents2()). */
