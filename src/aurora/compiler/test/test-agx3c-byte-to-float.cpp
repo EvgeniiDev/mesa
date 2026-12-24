@@ -589,11 +589,13 @@ TEST(M5ByteToFloat, AGX3BNormfltLoopKeepsScaleInGpr)
       agx_block_add_successor(loop, exit_blk);
 
       b->cursor = agx_after_block(entry);
-      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index seed = agx_preload(b, agx_register(0, AGX_SIZE_16));
       agx_index weight = agx_preload(b, agx_register(2, AGX_SIZE_32));
       agx_index acc = agx_preload(b, agx_register(4, AGX_SIZE_32));
 
+      /* normflt needs a half that the loop defines. */
       b->cursor = agx_after_block(loop);
+      agx_index h0 = agx_mov(b, seed);
       agx_index mask = agx_mov_imm(b, 16, 0xff);
       agx_index zero = agx_mov_imm(b, 16, 0);
       agx_index sh8 = agx_mov_imm(b, 16, 8);
@@ -1177,6 +1179,7 @@ TEST(M5ByteToFloat, AGX3ScaledBytesReadNormflt)
 
          agx_opt_agx3_normflt_byte_pairs(b->shader);
          agx_opt_agx3_unorm8(b->shader);
+         agx_compute_liveness(b->shader);
 
          unsigned normflt = 0, fmul = 0, ffma = 0, converts = 0, scaled = 0;
          agx_foreach_instr_global(b->shader, I) {
@@ -1185,6 +1188,7 @@ TEST(M5ByteToFloat, AGX3ScaledBytesReadNormflt)
                EXPECT_EQ(I->format, AGX_FORMAT_U8NORM);
                EXPECT_EQ(I->dest[0].size, AGX_SIZE_32);
                EXPECT_EQ(I->dest[0].channels_m1, c != UNORM8_BYTE);
+               EXPECT_TRUE(I->src[0].kill);
             }
             fmul += I->op == AGX_OPCODE_FMUL;
             ffma += I->op == AGX_OPCODE_FFMA;
@@ -1204,6 +1208,95 @@ TEST(M5ByteToFloat, AGX3ScaledBytesReadNormflt)
          }
          agx_validate(b->shader, "scaled bytes");
          ralloc_free(mem);
+      }
+   }
+}
+
+/* normflt drops its source register. A half that the next iteration of a loop
+ * reads again keeps its conversions, whether one byte is unpacked or both.
+ */
+TEST(M5ByteToFloat, AGX3NormfltKeepsHalvesLiveAroundLoops)
+{
+   /* Blocks 1 to 5 are a loop, and 2 to 4 are a loop in it. Block 3 is behind
+    * an if. */
+   const unsigned edges[][2] = {{0, 1}, {1, 2}, {2, 3}, {2, 4}, {3, 4},
+                                {4, 2}, {4, 5}, {5, 1}, {5, 6}};
+   const struct {
+      unsigned def, use;
+      bool dies;
+   } cases[] = {
+      {0, 0, true},  /* no loop */
+      {0, 6, true},  /* read once, after the loops */
+      {2, 3, true},  /* read in a branch, in the loop that defines it */
+      {1, 5, true},  /* read after the inner loop, in the outer one */
+      {2, 5, true},  /* defined in the inner loop, read after it */
+      {0, 3, false}, /* defined before both loops, read in a branch */
+      {0, 5, false}, /* defined before the outer loop */
+      {1, 4, false}, /* defined in the outer loop, read in the inner one */
+   };
+
+   for (agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G17P,
+                         AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      for (bool pair : {false, true}) {
+         for (auto c : cases) {
+            SCOPED_TRACE(chip);
+            SCOPED_TRACE(pair ? "both bytes" : "one byte");
+            SCOPED_TRACE(testing::Message() << c.def << " to " << c.use);
+            void *mem = ralloc_context(NULL);
+            agx_builder *b = agx_test_builder(mem);
+            agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, chip);
+            b->shader->key = &key;
+
+            agx_block *blocks[7] = {agx_start_block(b->shader)};
+            for (unsigned i = 1; i < ARRAY_SIZE(blocks); ++i)
+               blocks[i] = agx_test_block(b->shader);
+            blocks[1]->loop_header = blocks[2]->loop_header = true;
+            for (auto &e : edges)
+               agx_block_add_successor(blocks[e[0]], blocks[e[1]]);
+
+            agx_index seed = agx_preload(b, agx_register(0, AGX_SIZE_16));
+            b->cursor = agx_after_block(blocks[c.def]);
+            agx_index half = agx_mov(b, seed);
+
+            b->cursor = agx_after_block(blocks[c.use]);
+            agx_index scale = agx_mov_imm(b, 32, fui(1.0f / 255.0f));
+            for (unsigned byte = 0; byte < (pair ? 2 : 1); ++byte) {
+               agx_index src = half;
+               if (byte) {
+                  src =
+                     agx_bfeil(b, agx_immediate(0), half, agx_immediate(8), 0);
+               }
+               agx_index f = agx_temp(b->shader, AGX_SIZE_32);
+               agx_convert_to(b, f,
+                              agx_immediate(byte ? AGX_CONVERT_U16_TO_F
+                                                 : AGX_CONVERT_U8_TO_F),
+                              src, AGX_ROUND_RTE);
+               agx_unit_test(b, agx_fmul(b, f, scale));
+            }
+
+            auto count = [b](enum agx_opcode op) {
+               unsigned n = 0;
+               agx_foreach_instr_global(b->shader, I)
+                  n += I->op == op;
+               return n;
+            };
+            agx_opt_agx3_normflt_byte_pairs(b->shader);
+            EXPECT_EQ(count(AGX_OPCODE_NORMFLT_AGX3), pair && c.dies ? 1u : 0u);
+            agx_opt_agx3_unorm8(b->shader);
+            EXPECT_EQ(count(AGX_OPCODE_NORMFLT_AGX3), c.dies ? 1u : 0u);
+            EXPECT_EQ(count(AGX_OPCODE_CONVERT),
+                      c.dies ? 0u : pair ? 2u : 1u);
+
+            agx_compute_liveness(b->shader);
+            agx_foreach_instr_global(b->shader, I) {
+               if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
+                  EXPECT_EQ(I->src[0].value, half.value);
+                  EXPECT_TRUE(I->src[0].kill);
+               }
+            }
+            ralloc_free(mem);
+         }
       }
    }
 }

@@ -617,6 +617,15 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
                   reg_epoch[r] = epoch;
                }
             }
+            /* normflt drops its source register. Loading the same value there
+             * again is not redundant. */
+            if (I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+                I->src[0].type == AGX_INDEX_REGISTER) {
+               for (unsigned c = 0; c < agx_index_size_16(I->src[0]); ++c) {
+                  value[I->src[0].value + c] = ++serial;
+                  reg_epoch[I->src[0].value + c] = epoch;
+               }
+            }
          }
       }
    }
@@ -1077,7 +1086,11 @@ instr_writes_reg_range(const agx_instr *I, unsigned reg, unsigned count)
       if (reg_overlaps(I->dest[d].value, agx_index_size_16(I->dest[d]), reg, count))
          return true;
    }
-   return false;
+   /* normflt drops its source register, so its old value is gone too. */
+   return I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+          I->src[0].type == AGX_INDEX_REGISTER &&
+          reg_overlaps(I->src[0].value, agx_index_size_16(I->src[0]), reg,
+                       count);
 }
 
 static bool
@@ -1119,6 +1132,22 @@ reg_is_live_after(const agx_block *block, const agx_instr *after, unsigned half)
          return false;
    }
    return BITSET_TEST(block->reg_live_out, half);
+}
+
+/* Whether the thread that runs I is done with the registers of its source s,
+ * other than those I writes. Needs the liveness of agx_compute_register_cache().
+ * Unlike the discard hint, this is known for every block on every target. */
+bool
+agx_postra_source_dies(const agx_block *block, const agx_instr *I, unsigned s)
+{
+   assert(I->src[s].type == AGX_INDEX_REGISTER && !I->src[s].memory);
+
+   for (unsigned c = 0; c < agx_index_size_16(I->src[s]); ++c) {
+      const unsigned reg = I->src[s].value + c;
+      if (!writes_reg(I, reg) && reg_is_live_after(block, I, reg))
+         return false;
+   }
+   return true;
 }
 
 /* Bound full-shader per-candidate fallback trials on AGX3B so large shaders

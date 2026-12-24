@@ -2038,6 +2038,8 @@ void agx_insert_waits(agx_context *ctx);
 void agx_opt_empty_else(agx_context *ctx);
 void agx_opt_register_cache(agx_context *ctx);
 void agx_compute_register_cache(agx_context *ctx);
+bool agx_postra_source_dies(const agx_block *block, const agx_instr *I,
+                            unsigned s);
 void agx_opt_break_if(agx_context *ctx);
 void agx_opt_jmp_none(agx_context *ctx);
 void agx_pack_binary(agx_context *ctx, struct util_dynarray *emission);
@@ -2356,6 +2358,7 @@ void agx_lower_agx3_half_converts(agx_context *ctx);
 bool agx_opt_agx3_fsel_immediates(agx_context *ctx);
 void agx_opt_agx3_normflt_byte_pairs(agx_context *ctx);
 void agx_opt_agx3_unorm8(agx_context *ctx);
+void agx_lower_agx3_normflt_sources(agx_context *ctx);
 void agx_materialize_agx3_alu_constants(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
 void agx_lower_m5_sign_moves(agx_context *ctx);
