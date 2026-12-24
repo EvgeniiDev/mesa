@@ -385,6 +385,12 @@ struct hk_device {
     * AGX3 one more page follows, with the switch that sends native 64-bit
     * min/max to the locks (hk_device_lock_minmax64()). */
    struct agx_bo *shared_atomic64_locks;
+   /* Serializes the one-time 0 -> 1 flip of the min/max switch against active
+    * queue submissions so preambles hoisted out of loops never overlap a
+    * locked 64-bit atomic with an earlier native min/max kick. */
+   struct u_rwlock minmax64_submit_lock;
+   simple_mtx_t minmax64_switch_mtx;
+   bool minmax64_locks_init;
    bool minmax64_locked;
    struct agxdecode_ctx *decode_ctx;
    /* Opt-in frame anatomy profiler (hk_frame_anatomy.h); NULL unless the

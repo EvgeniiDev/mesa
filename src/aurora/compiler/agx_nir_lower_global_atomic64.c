@@ -400,9 +400,10 @@ lower_global_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
       nir_instr_remove(&intr->instr);
 }
 
-/* Native or locked min/max, chosen when it runs. The switch is read right
- * before each atomic, not once per shader, so that a long shader doesn't keep
- * the native way after the switch is set. */
+/* Native or locked min/max, chosen once per launch from the switch dword behind
+ * the lock table. Marked non-writeable and reorderable so preambles and LICM
+ * hoist the read out of loops and off the per-atomic path; the driver drains
+ * any already-running work when flipping the switch from 0 to 1. */
 static void
 lower_switched_minmax64(nir_builder *b, nir_intrinsic_instr *intr,
                         uint32_t lock_table_root_offset)
@@ -412,7 +413,11 @@ lower_switched_minmax64(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *switch_va =
       nir_iadd_imm(b, build_lock_table_va(b, lock_table_root_offset),
                    AGX_GLOBAL_ATOMIC64_SWITCH * sizeof(uint32_t));
-   nir_def *native = nir_ieq_imm(b, load_word(b, switch_va, 0), 0);
+   nir_def *switch_val = nir_load_global(
+      b, 1, 32, switch_va, .align_mul = 4,
+      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                ACCESS_CAN_SPECULATE);
+   nir_def *native = nir_ieq_imm(b, switch_val, 0);
 
    nir_if *nif = nir_push_if(b, native);
    {

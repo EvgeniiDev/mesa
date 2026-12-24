@@ -698,6 +698,29 @@ TEST(GlobalAtomic64, SwitchedMinMax)
       EXPECT_TRUE(b.shader->info.writes_memory);
       EXPECT_FALSE(agx_nir_has_atomic64_lock_rmw(b.shader));
 
+      /* The switch read must be preamble- and LICM-hoistable (not volatile or
+       * coherent), otherwise loops stall on every atomic. */
+      unsigned hoistable_switch_loads = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global &&
+                intr->def.bit_size == 32 &&
+                (nir_intrinsic_access(intr) &
+                 (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                  ACCESS_CAN_SPECULATE)) ==
+                   (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                    ACCESS_CAN_SPECULATE) &&
+                !(nir_intrinsic_access(intr) &
+                  (ACCESS_COHERENT | ACCESS_VOLATILE))) {
+               hoistable_switch_loads++;
+            }
+         }
+      }
+      EXPECT_EQ(hoistable_switch_loads, 2u);
+
       EXPECT_FALSE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
                                                     AGX_MINMAX64_SWITCHED));
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 2u);

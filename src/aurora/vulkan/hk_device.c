@@ -1451,6 +1451,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
          result = vk_error(dev, VK_ERROR_DEVICE_LOST);
          goto fail_dev;
       }
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         u_rwlock_init(&dev->minmax64_submit_lock);
+         simple_mtx_init(&dev->minmax64_switch_mtx, mtx_plain);
+         dev->minmax64_locks_init = true;
+      }
    }
 
    result = hk_init_sampler_heap(dev, &dev->samplers);
@@ -1734,6 +1739,10 @@ fail_dev:
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
    agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
+   if (dev->minmax64_locks_init) {
+      u_rwlock_destroy(&dev->minmax64_submit_lock);
+      simple_mtx_destroy(&dev->minmax64_switch_mtx);
+   }
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    dev->code_heap.chunk = NULL;
    agx_close_device(&dev->dev);
@@ -1954,6 +1963,10 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->linear_alias_lock);
    if (dev->pack_atomics_lock_init)
       u_rwlock_destroy(&dev->pack_atomics_lock);
+   if (dev->minmax64_locks_init) {
+      u_rwlock_destroy(&dev->minmax64_submit_lock);
+      simple_mtx_destroy(&dev->minmax64_switch_mtx);
+   }
    u_rwlock_destroy(&dev->host_alias.patch_lock);
    simple_mtx_destroy(&dev->lazy_twin_patch_lock);
    agx_close_device(&dev->dev);

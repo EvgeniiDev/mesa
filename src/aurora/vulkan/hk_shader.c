@@ -14101,29 +14101,6 @@ hk_minmax64_mode(const struct hk_device *dev)
                                      : AGX_MINMAX64_NATIVE;
 }
 
-/* Send native 64-bit min/max to the locks for the rest of the device's life.
- * Any thread may call this; they all write the same value. */
-static bool
-hk_device_lock_minmax64(struct hk_device *dev)
-{
-   if (hk_minmax64_mode(dev) != AGX_MINMAX64_SWITCHED ||
-       p_atomic_read(&dev->minmax64_locked))
-      return true;
-
-   uint32_t *map = agx_bo_map(dev->shared_atomic64_locks);
-   if (!map)
-      return false;
-
-   p_atomic_set(&map[AGX_GLOBAL_ATOMIC64_SWITCH], 1);
-   if (agx_bo_sync_for_device(dev->shared_atomic64_locks,
-                              AGX_GLOBAL_ATOMIC64_SWITCH * sizeof(uint32_t),
-                              sizeof(uint32_t)))
-      return false;
-
-   p_atomic_set(&dev->minmax64_locked, true);
-   return true;
-}
-
 static bool
 hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                       const struct vk_pipeline_robustness_state *rs,
