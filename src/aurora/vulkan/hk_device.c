@@ -1426,8 +1426,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
        dev->vk.enabled_features.shaderSharedFloat64Atomics ||
        dev->vk.enabled_features.shaderSharedFloat64AtomicAdd ||
        dev->vk.enabled_features.shaderSharedFloat64AtomicMinMax) {
+      /* The switch gets a page of its own: the host writes it while shaders
+       * use the locks. */
       const size_t lock_table_size =
-         AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t);
+         AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t) +
+         (agx_chip_agx3_path(dev->dev.chip) ? AIL_PAGESIZE : 0);
       static_assert(
          (AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t)) % AIL_PAGESIZE == 0,
          "Atomic64 spinlock table must be a whole number of pages");

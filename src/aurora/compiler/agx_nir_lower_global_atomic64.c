@@ -31,10 +31,23 @@
  * before acquiring the spinlock and after each backoff retry, and all 64-bit
  * min/max atomics skip redundant coherent stores when the value is unchanged.
  *
+ * Native 64-bit min/max (AGX3) doesn't know the lock: landing between the load
+ * and the stores of a locked operation, it is lost. A shader can't see what
+ * other shaders do with the same address, so AGX_MINMAX64_SWITCHED emits both
+ * ways and picks one by a dword behind the lock table. The driver sets it for
+ * good once the device has a shader that modifies memory under the lock
+ * (agx_nir_has_atomic64_lock_rmw()). Plain loads and stores don't count:
+ * reading or clearing an image must not send min/max back to the lock, which
+ * can hang AGX3B under load.
+ *
  * Fragment shaders guard the entire spinlock with !nir_is_helper_invocation()
  * so helper and demoted lanes never spin on or mutate memory (returning 0).
  */
 
+/* Private marks on scalar global atomics, where this flag has no meaning: on a
+ * 64-bit min/max, that it is the native half of a switched one; on the 32-bit
+ * cmpxchg that takes a lock, that the switch must be set for this shader. */
+#define ATOMIC64_MARK ACCESS_KEEP_SCALAR
 
 static bool
 atomic64_result_unused(const nir_def *def, unsigned depth)
@@ -157,15 +170,19 @@ store_value(nir_builder *b, nir_def *value, nir_def *addr, nir_def *addr_hi,
 }
 
 static nir_def *
-build_lock_va(nir_builder *b, nir_def *addr, uint32_t lock_table_root_offset)
+build_lock_table_va(nir_builder *b, uint32_t lock_table_root_offset)
 {
    nir_def *root_ptr =
       nir_iadd_imm(b, nir_load_root_agx(b), lock_table_root_offset);
-   nir_def *table_va = nir_load_global(
-      b, 1, 64, root_ptr, .align_mul = 8,
-      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
-                ACCESS_CAN_SPECULATE);
+   return nir_load_global(b, 1, 64, root_ptr, .align_mul = 8,
+                          .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                    ACCESS_CAN_SPECULATE);
+}
 
+static nir_def *
+build_lock_va(nir_builder *b, nir_def *addr, uint32_t lock_table_root_offset)
+{
+   nir_def *table_va = build_lock_table_va(b, lock_table_root_offset);
    nir_def *addr64 = nir_ushr_imm(b, addr, 3);
    nir_def *lo = nir_unpack_64_2x32_split_x(b, addr64);
    nir_def *hi = nir_unpack_64_2x32_split_y(b, addr64);
@@ -178,7 +195,7 @@ build_lock_va(nir_builder *b, nir_def *addr, uint32_t lock_table_root_offset)
 static nir_def *
 emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
                    uint32_t lock_table_root_offset,
-                   enum gl_access_qualifier extra_access)
+                   enum gl_access_qualifier extra_access, bool switched)
 {
    const bool store = intr->intrinsic == nir_intrinsic_store_global;
    const bool swap = intr->intrinsic == nir_intrinsic_global_atomic_swap;
@@ -187,6 +204,8 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
       ACCESS_COHERENT | ACCESS_VOLATILE | extra_access;
    const nir_atomic_op rmw_op =
       rmw ? nir_intrinsic_atomic_op(intr) : nir_atomic_op_iadd;
+   const enum gl_access_qualifier mark =
+      (rmw || swap) && !switched ? ATOMIC64_MARK : 0;
    const bool minmax = rmw && is_minmax_atomic_op(rmw_op);
    const bool minmax_unused = minmax && atomic64_result_unused(&intr->def, 0);
 
@@ -233,7 +252,7 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
       {
          nir_def *prev = nir_global_atomic_swap(
             b, 32, lock_addr, nir_imm_int(b, 0), nir_imm_int(b, 1),
-            .atomic_op = nir_atomic_op_cmpxchg, .access = lock_access);
+            .atomic_op = nir_atomic_op_cmpxchg, .access = lock_access | mark);
 
          nir_if *acquired = nir_push_if(b, nir_ieq_imm(b, prev, 0));
          {
@@ -330,12 +349,12 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
    return store ? NULL : nir_load_var(b, result_var);
 }
 
-static void
-lower_global_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
-                           uint32_t lock_table_root_offset)
+/* Emit the locked form of intr at the cursor. Returns the old value, or NULL
+ * for a store. */
+static nir_def *
+emit_locked(nir_builder *b, nir_intrinsic_instr *intr,
+            uint32_t lock_table_root_offset, bool switched)
 {
-   b->cursor = nir_before_instr(&intr->instr);
-
    const bool store = intr->intrinsic == nir_intrinsic_store_global;
    nir_def *addr = nir_get_io_offset_src(intr)->ssa;
    nir_def *old_val = NULL;
@@ -350,7 +369,7 @@ lower_global_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
       nir_if *active_if = nir_push_if(b, active);
       {
          old_val = emit_spinlock_body(b, intr, addr, lock_table_root_offset,
-                                      ACCESS_INCLUDE_HELPERS);
+                                      ACCESS_INCLUDE_HELPERS, switched);
       }
       if (!store) {
          nir_push_else(b, active_if);
@@ -361,14 +380,53 @@ lower_global_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
       if (!store)
          old_val = nir_if_phi(b, old_val, zero);
    } else {
-      old_val = emit_spinlock_body(b, intr, addr, lock_table_root_offset, 0);
+      old_val =
+         emit_spinlock_body(b, intr, addr, lock_table_root_offset, 0, switched);
    }
 
-   if (store) {
-      nir_instr_remove(&intr->instr);
-   } else {
+   return old_val;
+}
+
+static void
+lower_global_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
+                           uint32_t lock_table_root_offset)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *old_val = emit_locked(b, intr, lock_table_root_offset, false);
+
+   if (old_val)
       nir_def_replace(&intr->def, old_val);
+   else
+      nir_instr_remove(&intr->instr);
+}
+
+/* Native or locked min/max, chosen when it runs. The switch is read right
+ * before each atomic, not once per shader, so that a long shader doesn't keep
+ * the native way after the switch is set. */
+static void
+lower_switched_minmax64(nir_builder *b, nir_intrinsic_instr *intr,
+                        uint32_t lock_table_root_offset)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *switch_va =
+      nir_iadd_imm(b, build_lock_table_va(b, lock_table_root_offset),
+                   AGX_GLOBAL_ATOMIC64_SWITCH * sizeof(uint32_t));
+   nir_def *native = nir_ieq_imm(b, load_word(b, switch_va, 0), 0);
+
+   nir_if *nif = nir_push_if(b, native);
+   {
+      nir_global_atomic(b, 64, intr->src[0].ssa, intr->src[1].ssa,
+                        .atomic_op = nir_intrinsic_atomic_op(intr),
+                        .access = nir_intrinsic_access(intr) | ATOMIC64_MARK);
    }
+   nir_push_else(b, nif);
+   {
+      emit_locked(b, intr, lock_table_root_offset, true);
+   }
+   nir_pop_if(b, nif);
+
+   nir_instr_remove(&intr->instr);
 }
 
 static bool
@@ -383,7 +441,7 @@ is_native_minmax64(const nir_intrinsic_instr *intr)
 bool
 agx_nir_lower_global_atomic64_ex(nir_shader *shader,
                                  uint32_t lock_table_root_offset,
-                                 bool native_minmax64)
+                                 enum agx_minmax64_mode minmax64)
 {
    if (lock_table_root_offset == 0)
       return false;
@@ -400,7 +458,7 @@ agx_nir_lower_global_atomic64_ex(nir_shader *shader,
             if (!is_global_atomic64(intr))
                continue;
             util_dynarray_append(&targets, intr);
-            if (!native_minmax64 || !is_native_minmax64(intr))
+            if (minmax64 == AGX_MINMAX64_LOCK || !is_native_minmax64(intr))
                has_sw_atomic64 = true;
          }
       }
@@ -420,19 +478,32 @@ agx_nir_lower_global_atomic64_ex(nir_shader *shader,
     * lower every 64-bit atomic in the shader through the spinlock so mixed
     * operations on the same address cannot tear. */
    if (!has_sw_atomic64) {
-      bool progress = false;
+      bool progress = false, switched = false;
       util_dynarray_foreach(&targets, nir_intrinsic_instr *, intr_ptr) {
          nir_intrinsic_instr *intr = *intr_ptr;
-         if (list_is_empty(&intr->def.uses))
-            continue;
          nir_function_impl *impl =
             nir_cf_node_get_function(&intr->instr.block->cf_node);
-         nir_builder b = nir_builder_at(nir_after_instr(&intr->instr));
-         nir_def_rewrite_uses(&intr->def, nir_undef(&b, 1, 64));
-         nir_progress(true, impl, nir_metadata_control_flow);
-         progress = true;
+         if (!list_is_empty(&intr->def.uses)) {
+            nir_builder b = nir_builder_at(nir_after_instr(&intr->instr));
+            nir_def_rewrite_uses(&intr->def, nir_undef(&b, 1, 64));
+            nir_progress(true, impl, nir_metadata_control_flow);
+            progress = true;
+         }
+
+         /* The pass runs twice on most shaders, so skip what it has done. */
+         if (minmax64 == AGX_MINMAX64_SWITCHED &&
+             !(nir_intrinsic_access(intr) & ATOMIC64_MARK)) {
+            nir_builder b = nir_builder_create(impl);
+            lower_switched_minmax64(&b, intr, lock_table_root_offset);
+            nir_progress(true, impl, nir_metadata_none);
+            progress = switched = true;
+         }
       }
       util_dynarray_fini(&targets);
+      if (switched) {
+         shader->info.writes_memory = true;
+         nir_lower_vars_to_ssa(shader);
+      }
       return progress;
    }
 
@@ -460,5 +531,27 @@ agx_nir_lower_global_atomic64(nir_shader *shader,
                               uint32_t lock_table_root_offset)
 {
    return agx_nir_lower_global_atomic64_ex(shader, lock_table_root_offset,
-                                           false);
+                                           AGX_MINMAX64_LOCK);
+}
+
+/* Whether a lowered shader modifies memory under the lock, so that min/max on
+ * the same device must take the lock too. */
+bool
+agx_nir_has_atomic64_lock_rmw(const nir_shader *shader)
+{
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_global_atomic_swap ||
+                 intr->intrinsic == nir_intrinsic_global_atomic_swap_agx) &&
+                intr->def.bit_size == 32 &&
+                (nir_intrinsic_access(intr) & ATOMIC64_MARK))
+               return true;
+         }
+      }
+   }
+   return false;
 }

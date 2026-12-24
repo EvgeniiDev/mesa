@@ -380,9 +380,12 @@ struct hk_device {
     * here and later reads of unbound pages see it; guard stores with the
     * residency map if that ever matters. */
    struct agx_bo *sparse_fill;
-   /* Zero-initialized 16 KiB (AIL_PAGESIZE, 4096 32-bit slots) spinlock page
-    * for 64-bit global atomics and 32 KiB overflow 64-bit shared atomics. */
+   /* Zero-initialized spinlock table (AGX_GLOBAL_ATOMIC64_LOCKS 32-bit slots)
+    * for 64-bit global atomics and 32 KiB overflow 64-bit shared atomics. On
+    * AGX3 one more page follows, with the switch that sends native 64-bit
+    * min/max to the locks (hk_device_lock_minmax64()). */
    struct agx_bo *shared_atomic64_locks;
+   bool minmax64_locked;
    struct agxdecode_ctx *decode_ctx;
    /* Opt-in frame anatomy profiler (hk_frame_anatomy.h); NULL unless the
     * HK_FRAME_ANATOMY environment variable is set. */

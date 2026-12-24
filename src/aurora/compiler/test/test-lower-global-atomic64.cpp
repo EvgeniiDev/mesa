@@ -596,8 +596,8 @@ TEST(GlobalAtomic64, NativeAgx3MinMaxEndToEnd)
          (void)nir_if_phi(&b, pred, zero);
 
          /* Dead phi use is rewritten to undef, while all 4 atomics stay native. */
-         ASSERT_TRUE(
-            agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset, true))
+         ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                      AGX_MINMAX64_NATIVE))
             << t.name << " op=" << op;
          EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 4u)
             << t.name << " op=" << op;
@@ -631,8 +631,8 @@ TEST(GlobalAtomic64, NativeAgx3MinMaxEndToEnd)
                            .atomic_op = nir_atomic_op_umax);
          b.shader->info.writes_memory = true;
 
-         EXPECT_FALSE(
-            agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset, true))
+         EXPECT_FALSE(agx_nir_lower_global_atomic64_ex(
+            b.shader, kLockRootOffset, AGX_MINMAX64_NATIVE))
             << t.name;
          EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 1u)
             << t.name;
@@ -670,10 +670,86 @@ TEST(GlobalAtomic64, NativeAgx3MinMaxEndToEnd)
       nir_store_global(&b, old, nir_iadd_imm(&b, addr, 64), .write_mask = 1,
                        .align_mul = 8);
 
-      ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset, true));
+      ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                   AGX_MINMAX64_NATIVE));
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 0u);
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 2u);
       nir_validate_shader(b.shader, "mixed_minmax_and_iadd");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Switched min/max holds the native and the locked form, survives a second run
+ * of the pass, and doesn't ask for the switch itself. */
+TEST(GlobalAtomic64, SwitchedMinMax)
+{
+   for (bool fs : {false, true}) {
+      nir_builder b = fs ? make_fs("switched_fs") : make_cs("switched_cs");
+      nir_def *addr = nir_imm_int64(&b, 0x2000000);
+      for (nir_atomic_op op : {nir_atomic_op_umax, nir_atomic_op_imin}) {
+         nir_global_atomic(&b, 64, addr, nir_imm_int64(&b, 5), .atomic_op = op);
+      }
+
+      ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                   AGX_MINMAX64_SWITCHED));
+      nir_validate_shader(b.shader, "switched_minmax");
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 2u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 2u);
+      EXPECT_TRUE(b.shader->info.writes_memory);
+      EXPECT_FALSE(agx_nir_has_atomic64_lock_rmw(b.shader));
+
+      EXPECT_FALSE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                    AGX_MINMAX64_SWITCHED));
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 2u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 2u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Every locked read-modify-write asks for the switch, also after address
+ * lowering. Locked loads and stores don't: reading or clearing an image must
+ * not send min/max to the lock. */
+TEST(GlobalAtomic64, LockRmwNeedsSwitch)
+{
+   enum { ADD, CMPXCHG, MAX_USED, LOAD, STORE, CASES };
+   for (unsigned c = 0; c < CASES; ++c) {
+      nir_builder b = make_cs("lock_rmw");
+      nir_def *addr = nir_imm_int64(&b, 0x2000000);
+      nir_def *out = nir_imm_int64(&b, 0x3000000);
+      nir_def *one = nir_imm_int64(&b, 1);
+      nir_def *val = NULL;
+      const auto access =
+         (enum gl_access_qualifier)(ACCESS_ATOMIC | ACCESS_COHERENT);
+
+      if (c == ADD) {
+         nir_global_atomic(&b, 64, addr, one, .atomic_op = nir_atomic_op_iadd);
+      } else if (c == CMPXCHG) {
+         nir_global_atomic_swap(&b, 64, addr, one, one,
+                                .atomic_op = nir_atomic_op_cmpxchg);
+      } else if (c == MAX_USED) {
+         val = nir_global_atomic(&b, 64, addr, one,
+                                 .atomic_op = nir_atomic_op_umax);
+      } else if (c == LOAD) {
+         val =
+            nir_load_global(&b, 1, 64, addr, .align_mul = 8, .access = access);
+      } else {
+         nir_store_global(&b, one, addr, .write_mask = 1, .align_mul = 8,
+                          .access = access);
+      }
+      if (val)
+         nir_store_global(&b, val, out, .write_mask = 1, .align_mul = 8);
+
+      ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset,
+                                                   AGX_MINMAX64_SWITCHED))
+         << c;
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 1u)
+         << c;
+      EXPECT_EQ(agx_nir_has_atomic64_lock_rmw(b.shader), c <= MAX_USED) << c;
+
+      nir_shader_intrinsics_pass(b.shader, lower_root_for_compile,
+                                 nir_metadata_control_flow, nullptr);
+      agx_preprocess_nir_native(b.shader, AGX_CHIP_G17G);
+      EXPECT_EQ(agx_nir_has_atomic64_lock_rmw(b.shader), c <= MAX_USED) << c;
       ralloc_free(b.shader);
    }
 }

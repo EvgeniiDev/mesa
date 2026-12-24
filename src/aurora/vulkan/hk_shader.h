@@ -314,6 +314,10 @@ struct hk_shader_info {
     */
    bool default_layer_zero;
 
+   /* Does 64-bit read-modify-writes under the lock, which native min/max
+    * ignores (hk_device_lock_minmax64()). */
+   bool atomic64_lock_rmw;
+
    /* External API memory writes (stores, atomics, transform feedback). */
    bool writes_external_memory;
 
