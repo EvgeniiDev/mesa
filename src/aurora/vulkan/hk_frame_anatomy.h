@@ -7,8 +7,9 @@
  * and firmware GPU timestamps.
  *
  * Controlled by HK_FRAME_ANATOMY=<path|"-" for stderr>,
- * HK_FRAME_ANATOMY_EVERY=<N> (default 200), and
- * HK_FRAME_ANATOMY_TS=<"all"|"edges"|"none"> (default "all").
+ * HK_FRAME_ANATOMY_EVERY=<N> (default 200),
+ * HK_FRAME_ANATOMY_TS=<"all"|"edges"|"none"> (default "all"), and
+ * HK_FRAME_ANATOMY_SPLIT_TRACES=<0|1> (default 0).
  *
  * Timing caveats:
  * - "all" makes each cross-engine step wait on the host first (on M5 the
@@ -18,6 +19,11 @@
  * - Start timestamps precede barrier resolution, so durations include waits.
  * - Dense sampling adds overhead (HK_FRAME_ANATOMY_EVERY=1 cost ~23% fps on
  *   G17P); keep HK_FRAME_ANATOMY_EVERY sparse.
+ * - HK_FRAME_ANATOMY_SPLIT_TRACES records every vkCmdTraceRays* as a control
+ *   stream of its own, ordered after the compute work before it and before the
+ *   work after it, so that it gets its own timestamps. This applies to all
+ *   frames, sampled or not: compare the traces with each other, and take frame
+ *   times without it.
  * When unset, hk_device::frame_anatomy is NULL and hooks are single NULL checks.
  */
 #pragma once
@@ -93,6 +99,13 @@ void hk_frame_anatomy_note_vs(struct hk_cs *cs, const struct hk_shader *vs);
 void hk_frame_anatomy_note_m5_fragment(struct hk_cs *cs);
 void hk_frame_anatomy_note_m5_rt(struct hk_cs *cs, bool is_trace_rays,
                                  bool uses_m5_rq, uint8_t as_mode);
+/* Count one vkCmdTraceRays* whose ray generation shader is one of kernels. Its
+ * size is 0 if only the GPU knows it. */
+void hk_frame_anatomy_note_trace(struct hk_cs *cs,
+                                 const struct hk_shader *const *kernels,
+                                 unsigned kernel_count, const uint32_t size[3]);
+/* Whether each trace is to be recorded as a control stream of its own. */
+bool hk_frame_anatomy_splits_traces(const struct hk_device *dev);
 void hk_frame_anatomy_note_grid(struct hk_cs *cs, const struct hk_shader *cs_shader,
                                  uint64_t threads, uint64_t groups, bool indirect);
 

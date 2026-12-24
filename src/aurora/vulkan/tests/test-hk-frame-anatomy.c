@@ -125,10 +125,48 @@ test_rt_ops(void)
    return 0;
 }
 
+static int
+test_traces(void)
+{
+   const uint32_t code[2] = {1, 2};
+   struct hk_shader first = {.code_ptr = &code[0], .code_size = 4};
+   struct hk_shader second = {.code_ptr = &code[1], .code_size = 4};
+   const struct hk_shader *kernels[] = {&first, &second};
+   const uint32_t size[3] = {960, 540, 1}, unknown[3] = {0};
+   char buf[1024], expected[128];
+   struct hk_cs cs = {.type = HK_CS_CDM}, other = {.type = HK_CS_CDM};
+
+   hk_frame_anatomy_format_compute(buf, sizeof(buf), NULL, 1, 0, 0, &cs, false,
+                                   0);
+   CHECK(!strstr(buf, " traces=") && !strstr(buf, " rt="));
+
+   /* The first trace is described, the others are counted. */
+   hk_frame_anatomy_note_trace(&cs, kernels, 2, size);
+   hk_frame_anatomy_note_trace(&cs, &kernels[1], 1, unknown);
+   hk_frame_anatomy_format_compute(buf, sizeof(buf), NULL, 1, 0, 0, &cs, false,
+                                   0);
+   CHECK(strstr(buf, " traces=2:k2:960x540x1 rt="));
+   snprintf(expected, sizeof(expected), " rt=%08x:", _mesa_hash_data(&code[0], 4));
+   CHECK(strstr(buf, expected));
+   snprintf(expected, sizeof(expected), " rt=%08x:", _mesa_hash_data(&code[1], 4));
+   CHECK(strstr(buf, expected));
+
+   /* More kernels than a stream has room for. */
+   const struct hk_shader *many[HK_FA_FS_MAX + 1];
+   for (unsigned i = 0; i < ARRAY_SIZE(many); ++i)
+      many[i] = &first;
+   hk_frame_anatomy_note_trace(&other, many, ARRAY_SIZE(many), unknown);
+   hk_frame_anatomy_format_compute(buf, sizeof(buf), NULL, 1, 0, 0, &other,
+                                   false, 0);
+   CHECK(strstr(buf, " traces=1:k5:0x0x0 rt="));
+   return 0;
+}
+
 int
 main(void)
 {
    CHECK(test_shader_hash() == 0);
+   CHECK(test_traces() == 0);
    CHECK(test_rt_ops() == 0);
 
    /* 1. Ordinary compute stream: rq=0 m5_rq=0 and no M5 RT phase tags. */

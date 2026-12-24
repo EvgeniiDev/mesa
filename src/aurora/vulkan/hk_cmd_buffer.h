@@ -3702,6 +3702,14 @@ struct hk_cs {
     * and M5 AS build / update dispatches. */
    uint32_t anatomy_m5_rt_trace_rays;
    uint32_t anatomy_m5_rt_inline_rq;
+
+   /* Frame anatomy profiler only: vkCmdTraceRays* commands of the stream, and
+    * the kernels and the size of the first of them. */
+   uint32_t anatomy_traces;
+   uint32_t anatomy_trace_kernel_count;
+   const struct hk_shader *anatomy_trace_kernels[HK_FA_FS_MAX];
+   uint32_t anatomy_trace_size[3];
+
    uint32_t anatomy_m5_as_build;
    uint32_t anatomy_m5_as_update;
 
@@ -4912,6 +4920,14 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->anatomy_precomp[i].dispatches += b->anatomy_precomp[j].dispatches;
    }
    a->anatomy_precomp_other += b->anatomy_precomp_other;
+   if (!a->anatomy_traces) {
+      a->anatomy_trace_kernel_count = b->anatomy_trace_kernel_count;
+      memcpy(a->anatomy_trace_kernels, b->anatomy_trace_kernels,
+             sizeof(a->anatomy_trace_kernels));
+      memcpy(a->anatomy_trace_size, b->anatomy_trace_size,
+             sizeof(a->anatomy_trace_size));
+   }
+   a->anatomy_traces += b->anatomy_traces;
    a->anatomy_m5_rt_trace_rays += b->anatomy_m5_rt_trace_rays;
    a->anatomy_m5_rt_inline_rq += b->anatomy_m5_rt_inline_rq;
    a->anatomy_m5_as_build += b->anatomy_m5_as_build;

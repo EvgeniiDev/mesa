@@ -426,6 +426,45 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
    }
 }
 
+/* Frame anatomy profiler only: end the open compute stream and order the next
+ * one after it, so that the trace between two calls has a stream, and with it
+ * timestamps, of its own. */
+static void
+hk_rt_anatomy_split(struct hk_cmd_buffer *cmd)
+{
+   if (likely(!hk_frame_anatomy_splits_traces(hk_cmd_buffer_device(cmd))))
+      return;
+
+   hk_cmd_buffer_end_compute(cmd);
+   hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+}
+
+static void
+hk_rt_anatomy_note(struct hk_cmd_buffer *cmd,
+                   const struct hk_ray_tracing_pipeline *pipeline,
+                   uint32_t width, uint32_t height, uint32_t depth)
+{
+   struct hk_cs *cs = cmd->current_cs.cs;
+   if (likely(!hk_cmd_buffer_device(cmd)->frame_anatomy) || !cs)
+      return;
+
+   const struct hk_shader *kernels[HK_FA_FS_MAX] = {NULL};
+   const unsigned count = MAX2(pipeline->kernel_count, 1);
+   for (unsigned k = 0; k < MIN2(count, HK_FA_FS_MAX); ++k) {
+      struct hk_api_shader *api = count > 1 ? pipeline->kernels[k].shader
+                                            : hk_rt_single_kernel(pipeline);
+      kernels[k] = api ? hk_only_variant(api) : NULL;
+   }
+   hk_frame_anatomy_note_trace(cs, kernels, count,
+                               (const uint32_t[3]){width, height, depth});
+}
+
+static void
+hk_trace_rays_direct(struct hk_cmd_buffer *cmd,
+                     struct hk_ray_tracing_pipeline *pipeline,
+                     uint64_t record_addr, uint32_t width, uint32_t height,
+                     uint32_t depth);
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
                    const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable,
@@ -454,6 +493,18 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
    if (!record_addr)
       return;
 
+   hk_rt_anatomy_split(cmd);
+   hk_trace_rays_direct(cmd, pipeline, record_addr, width, height, depth);
+   hk_rt_anatomy_note(cmd, pipeline, width, height, depth);
+   hk_rt_anatomy_split(cmd);
+}
+
+static void
+hk_trace_rays_direct(struct hk_cmd_buffer *cmd,
+                     struct hk_ray_tracing_pipeline *pipeline,
+                     uint64_t record_addr, uint32_t width, uint32_t height,
+                     uint32_t depth)
+{
    if (pipeline->kernel_count > 1) {
       /* The record already holds the dimensions; only the selection is
        * execution-time work. */
@@ -628,10 +679,13 @@ hk_CmdTraceRaysIndirectKHR(
    if (!record_addr)
       return;
 
+   hk_rt_anatomy_split(cmd);
    cmd->sync.indirect = true;
    hk_trace_rays_indirect(cmd, pipeline, record_addr,
                           record_addr + HK_RT_CMD_WIDTH, indirectDeviceAddress);
    cmd->sync.indirect = false;
+   hk_rt_anatomy_note(cmd, pipeline, 0, 0, 0);
+   hk_rt_anatomy_split(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -647,10 +701,13 @@ hk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
 
    /* The application supplied the whole record, so the kernels can read it
     * where it is; only the threadgroup counts still have to be derived. */
+   hk_rt_anatomy_split(cmd);
    cmd->sync.indirect = true;
    hk_trace_rays_indirect(cmd, pipeline, indirectDeviceAddress, 0,
                           indirectDeviceAddress + HK_RT_CMD_WIDTH);
    cmd->sync.indirect = false;
+   hk_rt_anatomy_note(cmd, pipeline, 0, 0, 0);
+   hk_rt_anatomy_split(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL

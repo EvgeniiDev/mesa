@@ -120,6 +120,7 @@ struct hk_frame_anatomy {
    unsigned nr_dumped;
 
    bool merge_notes;
+   bool split_traces;
 
    /* The kernel writes end-stamp copies (DRM_ASAHI_FEATURE_*_TIMESTAMP_COPIES):
     * a query-owned end stamp is then also copied into the profiler's slot. */
@@ -480,6 +481,10 @@ hk_frame_anatomy_init(struct hk_device *dev)
    fa->merge_notes = debug_get_bool_option(
       brl_frame_anatomy_env("BRL_FRAME_ANATOMY_MERGE_NOTES",
                             "HK_FRAME_ANATOMY_MERGE_NOTES"),
+      false);
+   fa->split_traces = debug_get_bool_option(
+      brl_frame_anatomy_env("BRL_FRAME_ANATOMY_SPLIT_TRACES",
+                            "HK_FRAME_ANATOMY_SPLIT_TRACES"),
       false);
    fa->render_end_copies =
       dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES;
@@ -1223,6 +1228,25 @@ hk_frame_anatomy_note_m5_rt(struct hk_cs *cs, bool is_trace_rays,
 }
 
 void
+hk_frame_anatomy_note_trace(struct hk_cs *cs,
+                            const struct hk_shader *const *kernels,
+                            unsigned kernel_count, const uint32_t size[3])
+{
+   if (cs->anatomy_traces++)
+      return;
+   cs->anatomy_trace_kernel_count = kernel_count;
+   for (unsigned i = 0; i < MIN2(kernel_count, HK_FA_FS_MAX); ++i)
+      cs->anatomy_trace_kernels[i] = kernels[i];
+   memcpy(cs->anatomy_trace_size, size, sizeof(cs->anatomy_trace_size));
+}
+
+bool
+hk_frame_anatomy_splits_traces(const struct hk_device *dev)
+{
+   return dev->frame_anatomy && dev->frame_anatomy->split_traces;
+}
+
+void
 hk_frame_anatomy_note_vs(struct hk_cs *cs, const struct hk_shader *vs)
 {
    if (!vs)
@@ -1293,6 +1317,25 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
              cs->m5_matrix_ops ? 1 : 0, has_helper ? 'c' : '-');
    if (cs->anatomy_m5_rt_trace_rays)
       HK_FA_FMT(" m5_rt_trace_rays=%u", cs->anatomy_m5_rt_trace_rays);
+   /* traces=<count>:k<kernels>:<width>x<height>x<depth>, then the kernels of
+    * the first trace, of which the shader binding table picks one. */
+   if (cs->anatomy_traces) {
+      HK_FA_FMT(" traces=%u:k%u:%ux%ux%u", cs->anatomy_traces,
+                cs->anatomy_trace_kernel_count, cs->anatomy_trace_size[0],
+                cs->anatomy_trace_size[1], cs->anatomy_trace_size[2]);
+      for (unsigned i = 0;
+           i < MIN2(cs->anatomy_trace_kernel_count, HK_FA_FS_MAX); ++i) {
+         const struct hk_shader *prog = cs->anatomy_trace_kernels[i];
+         if (!prog)
+            continue;
+         const struct agx2_stats *st = &prog->b.info.stats;
+         const uint32_t hash = hk_fa_shader_hash(prog);
+         if (fa)
+            hk_fa_dump_fs(fa, hash, prog, "cs");
+         HK_FA_FMT(" rt=%08x:i%u:g%u:t%u:sp%u:sc%u", hash, st->instrs,
+                   st->gprs, st->threads, st->spills + st->fills, st->scratch);
+      }
+   }
    if (cs->anatomy_m5_rt_inline_rq)
       HK_FA_FMT(" m5_rt_inline_rq=%u", cs->anatomy_m5_rt_inline_rq);
    if (cs->anatomy_m5_as_build)
