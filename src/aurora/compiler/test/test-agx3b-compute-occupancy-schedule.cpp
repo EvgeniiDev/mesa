@@ -3202,3 +3202,110 @@ TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopWideWindowRespectsModeledRaTie
    EXPECT_LE(high_hoisted, 4u);
    EXPECT_LE(block_peak_halves(hctx, hbody), 208);
 }
+
+/* When a tight-budget compute block holds split 4-channel texture gathers
+ * (e.g. PCF tg4) near an occupancy ceiling, first-channel consumption tracking
+ * can launch the next gather while earlier channels and their ALU consumers
+ * are still live, rejecting every overlapping window under strict RA capping.
+ * Retrying with multi-channel consumption tracking and consumer draining
+ * overlaps >= 2 gathers strictly inside the 104-half (1024-thread) tier. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       MultiChannelGatherDrainsConsumersToOverlapInsideStepCap)
+{
+   struct target_case {
+      enum agx_isa_encoding encoding;
+      enum agx_chip chip;
+   };
+   const target_case cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   };
+
+   for (const target_case &tc : cases) {
+      SCOPED_TRACE(testing::Message() << "chip " << tc.chip);
+      agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, tc.encoding, tc.chip, 64);
+      agx_context *ctx = b->shader;
+      ctx->m5_dense_sample_cap = 104;
+      ctx->occupancy_remat_cap = 104;
+      ctx->sample_sched_mode = agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *blk = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, blk);
+      agx_block_add_successor(blk, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index tex_h = agx_uniform(0, AGX_SIZE_64);
+      agx_index smp_h = agx_uniform(4, AGX_SIZE_64);
+      agx_index base_u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index base_v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index ref_z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+      /* Pin 36 live f32s (72 halves) across blk so the 8-gather block starts
+       * near ~86 halves inside the 104-half (1024-thread) step cap (100 halves
+       * modeled RA cap) with room for 2 in-flight vec4 gathers only if each
+       * gather drains its 4-channel consumer chain before the next gather
+       * launches. */
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < 36; ++i)
+         held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+      b->cursor = agx_after_block(blk);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_index u =
+            agx_fadd(b, base_u, agx_uniform(8 + 4 * i, AGX_SIZE_32));
+         agx_index v =
+            agx_fadd(b, base_v, agx_uniform(10 + 4 * i, AGX_SIZE_32));
+         agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coord, 2);
+         col->src[0] = u;
+         col->src[1] = v;
+
+         agx_index tap = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_texture_sample_to(b, tap, coord, agx_immediate(0),
+                               agx_immediate(0), tex_h, smp_h, agx_null(),
+                               AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false,
+                               false, false, AGX_GATHER_R, false);
+
+         agx_instr *sp = agx_split(b, 4, tap);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+
+         agx_index d0 = agx_fadd(b, sp->dest[0], ref_z);
+         agx_index d1 = agx_fadd(b, sp->dest[1], ref_z);
+         agx_index d2 = agx_fadd(b, sp->dest[2], ref_z);
+         agx_index d3 = agx_fadd(b, sp->dest[3], ref_z);
+         agx_index p0 = agx_ffma(b, d0, d1, d2);
+         agx_index p1 = agx_ffma(b, d2, d3, p0);
+         agx_index p2 = agx_ffma(b, d0, d3, p1);
+         acc = agx_fadd(b, acc, p2);
+      }
+
+      b->cursor = agx_after_block(exit);
+      for (agx_index h : held)
+         acc = agx_fadd(b, acc, h);
+      agx_unit_test(b, acc);
+
+      agx_validate(ctx, "before tight multi-channel gather schedule");
+      const int before = block_peak_halves(ctx, blk);
+      ASSERT_LE(before, 100);
+      ASSERT_EQ(agx_occupancy_for_register_count(before).max_threads, 1024u);
+
+      agx_sample_overlap_stats before_stats = {};
+      agx_measure_sample_overlaps(ctx, &before_stats);
+      ASSERT_EQ(before_stats.nonloop_overlaps, 0u);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after tight multi-channel gather schedule");
+
+      agx_sample_overlap_stats after_stats = {};
+      agx_measure_sample_overlaps(ctx, &after_stats);
+      EXPECT_GE(after_stats.nonloop_overlaps, 4u);
+
+      const int after = block_peak_halves(ctx, blk);
+      EXPECT_LE(after, 104);
+      EXPECT_EQ(agx_occupancy_for_register_count(after).max_threads, 1024u);
+   }
+}
