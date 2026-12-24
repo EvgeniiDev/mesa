@@ -5854,7 +5854,7 @@ refresh_sink_lca_peaks(nir_function_impl *impl, enum agx_isa_encoding encoding,
 }
 
 static bool
-pack_64_remat_cost(const struct licm_estimate *est, const nir_block *hot_blk,
+pack_64_remat_cost(const struct licm_estimate *est, nir_block *hot_blk,
                    const BITSET_WORD *extended_bases, nir_def *sd,
                    nir_def *const *charged, unsigned num_charged,
                    unsigned *cost_out)
