@@ -1488,8 +1488,8 @@ test_failed_decompress_preserves_dirty_and_sets_error(void)
 static void
 test_strict_g17p_isolation_and_deferred_clear_guard(void)
 {
-   /* 1. Non-G17P chips (M5, AGX2): enabled == false, zero tracking/submit work. */
-   static const enum agx_chip non_g17p_chips[] = { AGX_CHIP_G17S, AGX_CHIP_G14G };
+   /* 1. AGX2: enabled == false, zero tracking/submit work. */
+   static const enum agx_chip non_g17p_chips[] = { AGX_CHIP_G13G, AGX_CHIP_G14G };
    for (unsigned i = 0; i < ARRAY_SIZE(non_g17p_chips); ++i) {
       struct mock_device m;
       mock_device_init(&m, non_g17p_chips[i]);
@@ -1560,6 +1560,311 @@ test_strict_g17p_isolation_and_deferred_clear_guard(void)
    assert(cmd.state.deferred_clear_count == 1);
 
    hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   mock_device_finish(&m);
+}
+
+static const enum agx_chip gen10_chips[] = {
+   AGX_CHIP_G17G,
+   AGX_CHIP_G17S,
+   AGX_CHIP_G17C,
+   AGX_CHIP_G18G,
+};
+
+static void
+check_gen10_image(struct mock_device *m, const VkImageCreateInfo *ci,
+                  bool compressed, bool lazy)
+{
+   VkDevice device = hk_device_to_handle(m->dev);
+   VkImage img_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, ci, NULL, &img_h) == VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(img_h);
+   assert(img->planes[0].layout.compressed == compressed);
+   assert(img->g17p_storage_decomp == lazy);
+   hk_DestroyImage(device, img_h, NULL);
+}
+
+/* Gen10: only the R32 formats, which have image atomics, are decompressed for
+ * storage. Every other storage image keeps its compressed storage views. */
+static void
+test_gen10_admission_rules(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(gen10_chips); ++c) {
+      const enum agx_chip chip = gen10_chips[c];
+      struct mock_device m;
+      mock_device_init(&m, chip);
+      assert(m.dev->g17p_storage_decomp.enabled);
+
+      static const VkFormat r32_int[] = {
+         VK_FORMAT_R32_UINT,
+         VK_FORMAT_R32_SINT,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(r32_int); ++i) {
+         VkImageCreateInfo ci = base_storage_rt_info(r32_int[i]);
+         assert(hk_m5_storage_rt_compression_eligible(chip, 0, &ci));
+         assert(!hk_m5_storage_rt_compression_eligible(chip, 1, &ci));
+         assert(!hk_m5_storage_rt_compression_eligible(AGX_CHIP_G17P, 0, &ci));
+         assert(!hk_m5_storage_rt_compression_eligible(AGX_CHIP_G14G, 0, &ci));
+         check_gen10_image(&m, &ci, true, true);
+
+         /* A full-resolution G-buffer target. */
+         ci.extent = (VkExtent3D){ 3024, 1964, 1 };
+         check_gen10_image(&m, &ci, true, true);
+      }
+
+      /* R32_SFLOAT stores into compressed tiles until something can use an
+       * atomic on it: the device's float atomics or an integer view. */
+      {
+         const VkFormat views[] = { VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT };
+         const VkImageFormatListCreateInfo list = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+            .viewFormatCount = ARRAY_SIZE(views),
+            .pViewFormats = views,
+         };
+         VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R32_SFLOAT);
+         check_gen10_image(&m, &ci, true, false);
+
+         ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+         ci.pNext = &list;
+         check_gen10_image(&m, &ci, true, true);
+
+         ci.flags = 0;
+         ci.pNext = NULL;
+         m.dev->vk.enabled_features.shaderImageFloat32Atomics = true;
+         check_gen10_image(&m, &ci, true, true);
+
+         /* Without a render target there is no compressed writer to gain from. */
+         ci.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+         check_gen10_image(&m, &ci, false, false);
+         m.dev->vk.enabled_features.shaderImageFloat32Atomics = false;
+      }
+
+      /* Formats without image atomics keep the native path. */
+      static const VkFormat native[] = {
+         VK_FORMAT_R16G16B16A16_SFLOAT,
+         VK_FORMAT_R16G16_SFLOAT,
+         VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_R8_UNORM,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(native); ++i) {
+         VkImageCreateInfo ci = base_storage_rt_info(native[i]);
+         assert(!hk_m5_storage_rt_compression_eligible(chip, 0, &ci));
+         check_gen10_image(&m, &ci, true, false);
+      }
+
+      /* Refused shapes, flags and usages stay uncompressed. */
+      const VkFormat incompatible[] = {
+         VK_FORMAT_R32_UINT,
+         VK_FORMAT_R8G8B8A8_UNORM,
+      };
+      const VkImageFormatListCreateInfo incompatible_list = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+         .viewFormatCount = ARRAY_SIZE(incompatible),
+         .pViewFormats = incompatible,
+      };
+      const VkExternalMemoryImageCreateInfo external = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      for (unsigned k = 0; k < 13; ++k) {
+         VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R32_UINT);
+         switch (k) {
+         case 0: ci.flags = VK_IMAGE_CREATE_ALIAS_BIT; break;
+         case 1: ci.mipLevels = 2; break;
+         case 2: ci.arrayLayers = 2; break;
+         case 3: ci.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; break;
+         case 4: ci.pNext = &external; break;
+         case 5: ci.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT; break;
+         case 6:
+            ci.usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+            break;
+         case 7: ci.tiling = VK_IMAGE_TILING_LINEAR; break;
+         case 8: ci.samples = VK_SAMPLE_COUNT_4_BIT; break;
+         case 9: ci.extent = (VkExtent3D){ 8, 8, 1 }; break;
+         case 10: ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; break;
+         case 11:
+            ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            ci.pNext = &incompatible_list;
+            break;
+         case 12: m.dev->dev.debug |= AGX_DBG_NOCOMPRESS; break;
+         }
+         check_gen10_image(&m, &ci, false, false);
+         m.dev->dev.debug &= ~AGX_DBG_NOCOMPRESS;
+      }
+
+      mock_device_finish(&m);
+   }
+}
+
+/* Gen10 R32: storage views address plain texels, everything else is compressed.
+ * The storage view of a format without atomics stays compressed. */
+static void
+test_gen10_descriptor_packing(void)
+{
+   static const VkFormat fmts[] = {
+      VK_FORMAT_R32_UINT,
+      VK_FORMAT_R32_SINT,
+      VK_FORMAT_R16G16B16A16_SFLOAT,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(gen10_chips); ++c) {
+      struct mock_device m;
+      mock_device_init(&m, gen10_chips[c]);
+      VkDevice device = hk_device_to_handle(m.dev);
+
+      for (unsigned f = 0; f < ARRAY_SIZE(fmts); ++f) {
+         const bool lazy = fmts[f] != VK_FORMAT_R16G16B16A16_SFLOAT;
+         VkImageCreateInfo ci = base_storage_rt_info(fmts[f]);
+         ci.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+         VkImage img_h = VK_NULL_HANDLE;
+         assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+         struct hk_image *img = hk_image_from_handle(img_h);
+         assert(img->planes[0].layout.compressed);
+         assert(img->g17p_storage_decomp == lazy);
+
+         const uint64_t base_addr = UINT64_C(0x4000100000);
+         const uint64_t meta_addr =
+            base_addr + img->planes[0].layout.metadata_offset_B;
+         img->planes[0].addr = base_addr;
+
+         VkImageViewCreateInfo vi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = img_h,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = fmts[f],
+            .subresourceRange = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .levelCount = 1,
+               .layerCount = 1,
+            },
+         };
+         VkImageView view_h = VK_NULL_HANDLE;
+         assert(hk_CreateImageView(device, &vi, NULL, &view_h) == VK_SUCCESS);
+         struct hk_image_view *view = hk_image_view_from_handle(view_h);
+
+         /* A storage view of a lazy image starts its tracking. */
+         assert((p_atomic_read(&img->g17p_storage_view_created) != 0) == lazy);
+
+         agx_unpack(NULL, &view->planes[0].sampled, TEXTURE_GEN10, sampled_tex);
+         assert(sampled_tex.compressed);
+         assert(sampled_tex.acceleration_buffer == meta_addr);
+
+         agx_unpack(NULL, &view->planes[0].background, TEXTURE_GEN10, bg_tex);
+         assert(bg_tex.compressed);
+         assert(bg_tex.acceleration_buffer == meta_addr);
+
+         agx_unpack(NULL, &view->planes[0].ia, TEXTURE_GEN10, ia_tex);
+         assert(ia_tex.compressed);
+         assert(ia_tex.acceleration_buffer == meta_addr);
+
+         agx_unpack(NULL, &view->planes[0].ro_storage, TEXTURE_GEN10, ro_tex);
+         assert(ro_tex.address == base_addr);
+         assert(ro_tex.compressed == !lazy);
+
+         struct agx_pbe_agx3_2d_fields pbe;
+         assert(view->planes[0].eot_pbe_valid);
+         assert(agx_pbe_agx3_2d_unpack(10, view->planes[0].eot.opaque,
+                                       sizeof(view->planes[0].eot.opaque),
+                                       &pbe));
+         assert(pbe.compressed);
+         assert(pbe.acceleration_buffer == meta_addr);
+
+         /* A demoted target's render passes write plain texels. */
+         struct hk_native_pbe_descriptor plain;
+         assert(hk_image_view_pack_uncompressed_eot_pbe(m.dev, view, 0, false,
+                                                        &plain));
+         assert(agx_pbe_agx3_2d_unpack(10, plain.opaque, sizeof(plain.opaque),
+                                       &pbe));
+         assert(!pbe.compressed);
+         assert(pbe.acceleration_buffer == 0);
+
+         assert(view->planes[0].storage_pbe_valid);
+         assert(agx_pbe_agx3_2d_unpack(10, view->planes[0].storage.opaque,
+                                       sizeof(view->planes[0].storage.opaque),
+                                       &pbe));
+         assert(pbe.compressed == !lazy);
+         assert(pbe.acceleration_buffer == (lazy ? 0 : meta_addr));
+         assert((view->planes[0].storage_atomic_sw != 0) == lazy);
+
+         hk_DestroyImageView(device, view_h, NULL);
+         hk_DestroyImage(device, img_h, NULL);
+      }
+      mock_device_finish(&m);
+   }
+}
+
+/* Gen10: a rendered R32 target is decompressed for the next storage shader, and
+ * a natively compressed storage image never is. */
+static void
+test_gen10_dirty_tracking(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17S);
+   VkDevice device = hk_device_to_handle(m.dev);
+   struct hk_g17p_storage_dev_state *dev_st = &m.dev->g17p_storage_decomp;
+   struct util_dynarray prep = UTIL_DYNARRAY_INIT;
+
+   VkImageCreateInfo lazy_ci = base_storage_rt_info(VK_FORMAT_R32_UINT);
+   VkImageCreateInfo native_ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage lazy_h = VK_NULL_HANDLE, native_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &lazy_ci, NULL, &lazy_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &native_ci, NULL, &native_h) == VK_SUCCESS);
+   struct hk_image *lazy = hk_image_from_handle(lazy_h);
+   struct hk_image *native = hk_image_from_handle(native_h);
+   lazy->planes[0].addr = UINT64_C(0x5000000000);
+   native->planes[0].addr = UINT64_C(0x6000000000);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+
+   /* No storage view of either image exists: rendering leaves nothing to do. */
+   hk_g17p_storage_cmd_mark_dirty(&cmd, native, 0, 1, 0, 1);
+   hk_g17p_storage_cmd_mark_dirty(&cmd, lazy, 0, 1, 0, 1);
+   assert(!hk_g17p_storage_cmd_has_pending_dirty(&cmd));
+
+   hk_g17p_storage_note_storage_view(m.dev, native);
+   assert(p_atomic_read(&dev_st->storage_view_gen) == 0);
+   hk_g17p_storage_note_storage_view(m.dev, lazy);
+   assert(p_atomic_read(&dev_st->storage_view_gen) == 1);
+   assert(hk_g17p_storage_cmd_has_pending_dirty(&cmd));
+
+   /* Sampling the target keeps it compressed, a storage barrier does not. */
+   bool acquire = false;
+   VkImageMemoryBarrier2 srv = make_img_barrier(
+      lazy_h, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+   assert(hk_g17p_storage_classify_barrier(&cmd.g17p_storage, lazy, &srv, 0,
+                                           &acquire) ==
+          HK_G17P_STORAGE_BAR_NONE);
+   VkImageMemoryBarrier2 uav = make_img_barrier(
+      lazy_h, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+   assert(hk_g17p_storage_classify_barrier(&cmd.g17p_storage, lazy, &uav, 0,
+                                           &acquire) ==
+          HK_G17P_STORAGE_BAR_DECOMPRESS);
+
+   /* Across command buffers: only a storage shader takes the target. */
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd.g17p_storage, &prep);
+   assert(prep.size == 0);
+   assert(p_atomic_read(&dev_st->dirty_count) == 1);
+
+   hk_g17p_storage_cmd_reset(&cmd.g17p_storage);
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd.g17p_storage, &prep);
+   assert(prep.size == 0);
+
+   cmd.g17p_storage.uses_storage_shader = true;
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd.g17p_storage, &prep);
+   assert(util_dynarray_num_elements(&prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   assert(((struct hk_g17p_storage_dirty_entry *)prep.data)->image == lazy);
+   assert(p_atomic_read(&dev_st->dirty_count) == 0);
+
+   util_dynarray_fini(&prep);
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   hk_DestroyImage(device, native_h, NULL);
+   hk_DestroyImage(device, lazy_h, NULL);
    mock_device_finish(&m);
 }
 
@@ -5666,6 +5971,9 @@ main(void)
    test_non_alias_va_eviction_and_buffer_alias();
    test_failed_decompress_preserves_dirty_and_sets_error();
    test_strict_g17p_isolation_and_deferred_clear_guard();
+   test_gen10_admission_rules();
+   test_gen10_descriptor_packing();
+   test_gen10_dirty_tracking();
    test_mid_pass_end_graphics_marks_dirty();
    test_gen9_decompress_channel_matched_swizzles();
    test_storage_view_gating_and_late_promotion();

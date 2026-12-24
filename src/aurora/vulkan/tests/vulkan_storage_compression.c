@@ -27,6 +27,9 @@
  * default leaves the R16 class (r16, r16_snorm, r16ui, r16i) plain; run
  * those with ASAHI_M5_STORAGE_COMPRESSION=32767 to test them compressed.
  *
+ * r32ui and r32i have image atomics, so M5 compresses them for the render
+ * passes and decompresses them in place before the compute steps.
+ *
  * The M4 Pro cannot compress storage images this way (2026-11-05): with the
  * M5 selection admitted on G17P, every compressed format failed all three
  * readbacks, also with no fast clear (SC_NOCLEAR=1), while all 22 formats are
@@ -105,6 +108,8 @@ static const struct fmt formats[] = {
    {VK_FORMAT_R8_SNORM, "r8_snorm", 1, SN8, 'f', 1.0f / 127},
    {VK_FORMAT_R8_UINT, "r8ui", 1, U8, 'u', 1},
    {VK_FORMAT_R8_SINT, "r8i", 1, I8, 'i', 1},
+   {VK_FORMAT_R32_UINT, "r32ui", 1, U32, 'u', 1},
+   {VK_FORMAT_R32_SINT, "r32i", 1, I32, 'i', 1},
    {VK_FORMAT_R32G32_UINT, "rg32ui", 2, U32, 'u', 1},
    {VK_FORMAT_R32G32_SINT, "rg32i", 2, I32, 'i', 1},
    {VK_FORMAT_R32G32B32A32_UINT, "rgba32ui", 4, U32, 'u', 1},

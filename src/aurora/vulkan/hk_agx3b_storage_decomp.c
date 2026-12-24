@@ -11,6 +11,7 @@
 #include <strings.h>
 #include <xf86drm.h>
 
+#include "hk_agx3b_compression.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
@@ -739,7 +740,10 @@ hk_g17p_storage_decomp_device_init(struct hk_device *dev, enum agx_chip chip)
    st->sync_signals = UTIL_DYNARRAY_INIT;
    st->demote_threshold = 2;
    st->stats_enabled = (dev->dev.debug & AGX_DBG_PERF) != 0;
-   st->enabled = agx_chip_native_agx3(chip);
+   /* hk_g17p_storage_rt_compression_eligible() and
+    * hk_m5_storage_rt_compression_eligible(). */
+   st->enabled = agx_chip_native_agx3(chip) ||
+                 hk_chip_supports_compressed_storage_pbe(chip);
    st->initialized = true;
 }
 

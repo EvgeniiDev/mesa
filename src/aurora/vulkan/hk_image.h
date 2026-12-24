@@ -160,7 +160,8 @@ struct hk_image {
    bool ax03;
    struct agx_bo *ax03_shadow;
 
-   /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE image: render
+   /* Lazy-decompressed COLOR_ATTACHMENT | STORAGE image (Gen9, and the R32
+    * formats on Gen10): render
     * passes and sampled reads stay compressed; storage descriptors pack
     * uncompressed and decompress lazily on barrier/storage-shader use. */
    bool g17p_storage_decomp;

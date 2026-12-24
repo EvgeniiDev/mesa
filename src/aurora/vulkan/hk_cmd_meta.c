@@ -3939,7 +3939,7 @@ hk_agx3_gen10_mip_blit_supported(const struct hk_device *dev,
     * for AGX3B/C misses AGX3D, which uses the same Gen10 PBE. */
    if (!agx_chip_hal300_path(dev->dev.chip) ||
        !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) ||
-       info->regionCount == 0 ||
+       dst->g17p_storage_decomp || info->regionCount == 0 ||
        (dst->planes[0].layout.compressed && dst->vk.array_layers != 1))
       return false;
 
@@ -7477,6 +7477,9 @@ hk_agx3_compressed_buffer_to_image_supported(
        agx_chip_descriptor_generation(dev->dev.chip) !=
           AGX_DESCRIPTOR_GENERATION_10 ||
        !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) ||
+       /* A render pass records what it leaves compressed
+        * (hk_g17p_storage_mark_render_dirty()). */
+       image->g17p_storage_decomp ||
        info->regionCount == 0 || image->plane_count != 1 ||
        image->vk.image_type != VK_IMAGE_TYPE_2D ||
        image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||

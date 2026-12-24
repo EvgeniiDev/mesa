@@ -467,23 +467,18 @@ hk_g17p_compression_eligible(enum agx_chip chip, unsigned plane,
    return hk_hal200_compression_eligible(chip, 0, plane, info, 0);
 }
 
-/* Gen9/G17P lazy-decompressed colour render-target + storage compression:
- * admits single-sample 2D / 2D-array (and cube-compatible) 1-8 byte colour
- * images carrying BOTH COLOR_ATTACHMENT_BIT and STORAGE_BIT. Render passes
- * and sampled views keep compressed PBE / texture descriptors; storage views
- * pack uncompressed PBE + ro_storage texture descriptors and lazily decompress
- * compressed tiles in place (libagx_agx3_decompress) only when transitioned to
- * storage usage or before a storage-image shader runs.
+/* Shape and usage shared by the lazy-decompressed render-target + storage
+ * policies below: a private, single-sample, optimally tiled 2D image, array or
+ * cube with both COLOR_ATTACHMENT_BIT and STORAGE_BIT.
  *
- * Kept separate from hk_hal200_compression_eligible() so the pure non-storage
- * policy contract stays untouched. */
+ * VK_IMAGE_CREATE_ALIAS_BIT is excluded: an aliased storage-RT image can be
+ * overwritten via an uncompressed storage PBE after a no-init VkMemoryBarrier2
+ * without an UNDEFINED transition, leaving stale aliased compression metadata
+ * behind. Descriptor-buffer capture/replay does not alter non-sparse image
+ * layout. */
 static inline bool
-hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
-                                        const VkImageCreateInfo *info)
+hk_storage_rt_compression_shape(const VkImageCreateInfo *info)
 {
-   if (!agx_chip_native_agx3(chip) || plane != 0 || !info)
-      return false;
-
    for (const void *next = info->pNext; next;) {
       VkStructureType type;
       const void *following;
@@ -502,16 +497,6 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
       next = following;
    }
 
-   if (!hk_g17p_compression_color_format(info->format) &&
-       !hk_g17p_compression_color_format_16b(info->format) &&
-       info->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
-      return false;
-
-   /* Exclude VK_IMAGE_CREATE_ALIAS_BIT on Gen9: an aliased storage-RT image
-    * can be overwritten via an uncompressed storage PBE after a no-init
-    * VkMemoryBarrier2 without an UNDEFINED transition, leaving stale aliased
-    * compression metadata behind. Descriptor-buffer capture/replay does not
-    * alter non-sparse image layout. */
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
       VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
@@ -538,6 +523,31 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
           info->extent.width >= 16 && info->extent.height >= 16;
 }
 
+/* Gen9/G17P lazy-decompressed colour render-target + storage compression:
+ * admits single-sample 2D / 2D-array (and cube-compatible) 1-8 byte colour
+ * images carrying BOTH COLOR_ATTACHMENT_BIT and STORAGE_BIT. Render passes
+ * and sampled views keep compressed PBE / texture descriptors; storage views
+ * pack uncompressed PBE + ro_storage texture descriptors and lazily decompress
+ * compressed tiles in place (libagx_agx3_decompress) only when transitioned to
+ * storage usage or before a storage-image shader runs.
+ *
+ * Kept separate from hk_hal200_compression_eligible() so the pure non-storage
+ * policy contract stays untouched. */
+static inline bool
+hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
+                                        const VkImageCreateInfo *info)
+{
+   if (!agx_chip_native_agx3(chip) || plane != 0 || !info)
+      return false;
+
+   if (!hk_g17p_compression_color_format(info->format) &&
+       !hk_g17p_compression_color_format_16b(info->format) &&
+       info->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
+      return false;
+
+   return hk_storage_rt_compression_shape(info);
+}
+
 /* Whether an AGX3 chip shares single-level colour images compressed through
  * DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED (native AGX3B/Gen9 or HAL300/Gen10:
  * M5 and G18G). */
@@ -558,6 +568,34 @@ static inline bool
 hk_chip_supports_compressed_storage_pbe(enum agx_chip chip)
 {
    return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+}
+
+/* Gen10 lazy-decompressed render-target + storage compression of the R32
+ * formats.
+ *
+ * Shader stores merge into compressed tiles on Gen10, so storage images of
+ * formats without image atomics stay compressed in every use
+ * (hk_m5_storage_compression_eligible()). An image atomic is a memory atomic on
+ * the texel's address, which a compressed tile doesn't have, and any shader may
+ * use one on an R32_UINT or R32_SINT storage image. These images take the
+ * policy above instead: render passes and sampled views are compressed, storage
+ * views are not, and the tiles are decompressed in place before a storage
+ * shader can reach them.
+ *
+ * Restricted to one level and one layer, the shape of the G-buffer targets that
+ * benefit. */
+static inline bool
+hk_m5_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
+                                      const VkImageCreateInfo *info)
+{
+   if (!hk_chip_supports_compressed_storage_pbe(chip) || plane != 0 || !info)
+      return false;
+
+   return (info->format == VK_FORMAT_R32_UINT ||
+           info->format == VK_FORMAT_R32_SINT ||
+           info->format == VK_FORMAT_R32_SFLOAT) &&
+          info->mipLevels == 1 && info->arrayLayers == 1 &&
+          hk_storage_rt_compression_shape(info);
 }
 
 /* Non-atomic colour swapchain/shared formats whose shader storage stores go

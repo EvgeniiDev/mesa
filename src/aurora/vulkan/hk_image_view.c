@@ -504,11 +504,10 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
        * decompressed in place before the render pass and written through an
        * uncompressed eMRT PBE. Keeping emrt_texture uncompressed avoids
        * compressed-read vs uncompressed-write texture-cache hazards during
-       * in-pass blending. Likewise, lazy-decompressed Gen9 storage+RT images
+       * in-pass blending. Likewise, lazy-decompressed storage+RT images
        * pack application HK_DESC_USAGE_STORAGE views uncompressed so storage
        * reads/writes operate directly on tile_uncompressed tiles. */
       const bool g17p_storage_uncompressed =
-         agx_chip_native_agx3(dev->dev.chip) &&
          image->g17p_storage_decomp &&
          usage == HK_DESC_USAGE_STORAGE &&
          !(view->vk.create_flags &
@@ -655,6 +654,11 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
    if (usage == HK_DESC_USAGE_BG_EOT || usage == HK_DESC_USAGE_FS2CS)
       layers = 1;
 
+   /* An application's storage view of a lazy-decompressed storage+RT image. */
+   const bool g17p_storage_uncompressed =
+      image->g17p_storage_decomp && usage == HK_DESC_USAGE_STORAGE &&
+      !(view->vk.create_flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
+
    struct AGX_PBE cfg = {AGX_PBE_header};
    if (atomic_sw_out)
       *atomic_sw_out = 0;
@@ -684,7 +688,8 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
       const bool store_2d =
          layers_as_3d && store_window_out &&
          usage == HK_DESC_USAGE_STORAGE && layout->compressed &&
-         layers == 1 && !msaa && denom.x == 1 && denom.y == 1 &&
+         !g17p_storage_uncompressed && layers == 1 && !msaa &&
+         denom.x == 1 && denom.y == 1 &&
          hk_pack_m5_store_2d(u_minify(layout->width_px, level),
                              u_minify(layout->height_px, level),
                              store_window_out);
@@ -861,13 +866,6 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          if (image->vk.samples > 1)
             cfg.samples = agx_translate_sample_count(image->vk.samples);
       }
-
-      const bool g17p_storage_uncompressed =
-         agx_chip_native_agx3(dev->dev.chip) &&
-         image->g17p_storage_decomp &&
-         usage == HK_DESC_USAGE_STORAGE &&
-         !(view->vk.create_flags &
-           VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
 
       if (layout->compressed && usage != HK_DESC_USAGE_EMRT &&
           !g17p_storage_uncompressed && !force_uncompressed) {

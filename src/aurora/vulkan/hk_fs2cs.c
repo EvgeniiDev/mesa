@@ -1388,6 +1388,11 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             use_block_store = true;
             key.block_fmt = (uint8_t)bfmt;
          }
+      } else if (image->g17p_storage_decomp) {
+         /* The Gen10 PBE compresses what it stores, also while render passes
+          * write the image uncompressed (g17p_uncompressed_eot). */
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+         return false;
       } else if (!supports_compressed_pbe &&
                  ail_is_level_logically_compressed(layout,
                                                    iview->vk.base_mip_level)) {
