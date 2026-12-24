@@ -371,6 +371,13 @@ hk_nir_pre_invariant(nir_shader *nir)
    NIR_PASS(progress, nir, agx_nir_opt_matrix_chain);
    NIR_PASS(progress, nir, agx_nir_contract_invariant);
 
+   /* Inner NIR_PASS() calls check metadata per sub-pass, but if the second
+    * sub-pass returns false it leaves nir_metadata_not_properly_reset set
+    * while progress stays true from the first. Clear it for the outer
+    * NIR_PASS(). */
+   if (progress)
+      nir_shader_preserve_all_metadata(nir);
+
    return progress;
 }
 
