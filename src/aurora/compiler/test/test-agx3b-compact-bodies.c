@@ -457,7 +457,7 @@ static const struct op_range aabb_omit[] = {
 };
 
 static const unsigned instance_push_rebase[] = {
-   8320, 8576, 8580, 8582, 8584, 8586, 9152, 9154, 9156,
+   8320, 9152, 9156,
 };
 
 /* Slot 140 leaves out slot 190's candidate-queue count check at query
