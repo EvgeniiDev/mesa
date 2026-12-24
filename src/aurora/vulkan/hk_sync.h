@@ -989,6 +989,14 @@ hk_sync_stream_vtx_gates(const struct hk_sync_stream *stream)
           (stream->vtx_ubo ? HK_SYNC_GFX_VTX_UBO : 0);
 }
 
+/* The exclusion proof (struct hk_sync_att_list) applies to a render: a
+ * read-only vertex half with a non-empty exclusion list. */
+static inline bool
+hk_sync_stream_excl_ok(const struct hk_sync_stream *stream)
+{
+   return !stream->vtx_img_full && !stream->vtx_exec && stream->excl_atts.count;
+}
+
 static inline uint16_t
 hk_sync_stream_carry(const struct hk_sync_stream *stream, uint16_t kind)
 {
@@ -1381,6 +1389,9 @@ struct hk_sync_queue {
     * tiles an earlier render stores waits for it in its fragment half alone
     * (hk_sync.h, tile hazards). */
    bool load_hazard_frag;
+   /* Tiling that names any render waits for the previous render of the queue
+    * (agx_aurora_v2_tiling_waits_previous()). */
+   bool ta_waits_previous;
 
    uint32_t recent_next, recent_count;
    uint32_t recent_vdm_att_next, recent_vdm_att_count;
@@ -1398,6 +1409,9 @@ struct hk_sync_queue {
    /* G17P: the largest whole render prefix of a render submitted without
     * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS (hk_drm_g17p_tiling_ordered()). */
    uint64_t ta_cover;
+   /* G17P, with ta_waits_previous: the ordinal of the latest render whose
+    * tiling named a render (hk_drm_g17p_tiling_waited()). */
+   uint64_t ta_waited;
    uint64_t recent_max, evicted;
    /* The latest points of dropped render-subqueue footprints, of dropped
     * partial-tile ones among them, and of dropped compute-subqueue ones

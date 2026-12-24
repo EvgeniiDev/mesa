@@ -437,6 +437,8 @@ struct agx_uncompiled_shader {
       bool writes_clip_distance;
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
+      /* agx_nir_notices_samples */
+      bool notices_samples;
 
       /* Static fullscreen-triangle and fullscreen-quad coverage analysis for
        * inputless vertex shaders:
@@ -1065,7 +1067,10 @@ struct asahi_fs_shader_key {
     * inline_uniforms is set.
     */
    uint32_t inlined_uniforms[MAX_INLINABLE_UNIFORMS];
-   uint8_t nr_samples;
+   uint8_t nr_samples : 7;
+   /* The target has several samples, but the draw is not multisampled, and the
+    * shader would notice (agx_nir_lower_multisample_off). */
+   bool multisample_off : 1;
    bool custom_borders;
    /* G17G: keep colour output g17g_mrt_output - 1 alone, at location 0
     * (agx_g17g_split_mrt). Zero keeps every output. */
@@ -1316,6 +1321,9 @@ struct agx_context {
 
    /* Queue handle */
    uint32_t queue_id, virt_ring_idx;
+   /* This context in agx_bo::user. Never reused on the screen, and known before
+    * the queue is. */
+   uint64_t bo_user;
    /* The queue returns from a submission with output syncs before it retires
     * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT). */
    bool async_submit;
@@ -1434,6 +1442,7 @@ struct agx_context {
 
    uint32_t poly_stipple[32];
 
+   /* The render condition, until a look at it says to render */
    struct pipe_query *cond_query;
    bool cond_cond;
    enum pipe_render_cond_flag cond_mode;
@@ -1452,6 +1461,7 @@ struct agx_context {
    bool is_noop;
 
    bool in_tess;
+   bool in_texture_subdata;
 
    /* M5: the part of a patch draw being drawn, when one render cannot hold
     * all of it (agx_draw_patches_split). Zero otherwise.
@@ -1703,6 +1713,8 @@ struct agx_rasterizer {
    struct pipe_rasterizer_state base;
    uint8_t cull[AGX_CULL_LENGTH];
    uint8_t line_width;
+   /* The point size in the format of line_width */
+   uint8_t corner_size;
    uint8_t polygon_mode;
    bool depth_bias;
 };
@@ -1805,6 +1817,10 @@ struct agx_screen {
    /* Monotonic generation bumped on every resource BO/layout swap so peer
     * share-group contexts re-upload descriptors and VBOs. */
    uint64_t desc_generation;
+   /* Monotonic counter bumped whenever any context is created or destroyed on
+    * this screen, paired with agx_resource::create_context_seq to prove no
+    * second context could have touched or bound a resource. */
+   uint64_t context_seq;
    /* Lock to protect (flush_wait_seqid, flush_pub_gen) updates and reads */
    simple_mtx_t flush_seqid_lock;
 
@@ -1891,10 +1907,30 @@ struct agx_resource {
    uint64_t desc_generation;
 
    /* Per-batch sequence number (batch->seq) of the most recent full-surface
-    * in-place decompression of this Gen9 shared compressed resource. Cleared
+    * in-place decompression of this shared compressed resource. Cleared
     * whenever a compressed write targets this resource in the same batch.
     */
    uint64_t last_shared_decompress_seq;
+
+   /* Behavior tracking for small private Gen9 compressed textures: st/mesa
+    * attaches PIPE_BIND_RENDER_TARGET to every renderable GL texture (including
+    * R8/RGBA8 glyph caches), so track whether this resource has ever been bound
+    * as a render target, the screen context_seq at creation, and repeat CPU
+    * subdata uploads. After a sustained run of repeat uploads to a small
+    * single-context never-rendered-to private texture, agx_decompress()
+    * converts it once to uncompressed GPU_TILED (never re-compressed).
+    */
+   uint64_t create_context_seq;
+   uint8_t subdata_uploads;
+   bool rendered_to;
+   /* True if this private Gen9 texture was kept uncompressed at creation or
+    * converted from compression at runtime by the small/dynamic upload gate.
+    * While another context may have seen the resource and this context has an
+    * unsignalled server wait (glWaitSync), synchronized CPU uploads route
+    * through a GPU staging blit so GPU ordering against foreign readers is
+    * preserved without stalling the CPU.
+    */
+   bool upload_uncompressed;
 
    /* Import-only AVD Apple Interchange (AX12/AX03) video plane state.
     * rsrc->bo holds the linear shadow texture seen by descriptors; src_bo
@@ -2012,22 +2048,31 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
           rsrc->layout.tiling == AIL_TILING_INTERCHANGE;
 }
 
-/* Whether the resource is a Gen9 shared/shareable GPU-tiled compressed colour
- * image. Its backing BO cannot be reallocated in agx_decompress() (which would
- * detach it from peer/display dma-buf holders); instead, writable shader-image
- * bindings, incompatible-class views, feedback loops, and spilled render
- * targets decompress it in place via libagx_agx3_decompress. Strictly gated to
- * AGX_DESCRIPTOR_GENERATION_9 so AGX2 (G13/G14) and Gen10 stay unchanged.
+/* Whether the resource is a shared/shareable GPU-tiled compressed image that
+ * is decompressed in place. Its backing BO cannot be reallocated in
+ * agx_decompress() (which would detach it from peer/display dma-buf holders);
+ * instead, writable shader-image bindings, incompatible-class views, feedback
+ * loops, and spilled render targets run agx_decompress_inplace() and use
+ * uncompressed descriptors. That also marks every tile uncompressed in the
+ * metadata, so the modifier does not change and peers keep reading the image
+ * through it.
+ *
+ * AGX2 (G13/G14) decompresses every compressed format this way, Gen9 only
+ * colour. Gen10 has no in-place decompression in Gallium.
  */
 static inline bool
-agx_resource_is_gen9_shared_compressed(const struct agx_resource *rsrc)
+agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
 {
-   return agx_resource_is_shared(rsrc) && rsrc->layout.compressed &&
-          rsrc->layout.tiling == AIL_TILING_GPU &&
-          !util_format_is_depth_or_stencil(rsrc->layout.format) &&
-          agx_chip_descriptor_generation(
-             agx_device(rsrc->base.b.screen)->chip) ==
-             AGX_DESCRIPTOR_GENERATION_9;
+   if (!agx_resource_is_shared(rsrc) || !rsrc->layout.compressed ||
+       rsrc->layout.tiling != AIL_TILING_GPU)
+      return false;
+
+   const enum agx_descriptor_generation generation =
+      agx_chip_descriptor_generation(agx_device(rsrc->base.b.screen)->chip);
+
+   return agx_gallium_shared_compression_supported(generation) ||
+          (generation == AGX_DESCRIPTOR_GENERATION_9 &&
+           !util_format_is_depth_or_stencil(rsrc->layout.format));
 }
 
 static inline bool
@@ -2106,6 +2151,11 @@ void agx_decompress(struct agx_context *ctx, struct agx_resource *rsrc,
 void agx_legalize_compression(struct agx_context *ctx,
                               struct agx_resource *rsrc,
                               enum pipe_format format);
+
+void agx_legalize_render_compression(struct agx_context *ctx,
+                                     struct agx_resource *rsrc,
+                                     enum pipe_format format, unsigned level,
+                                     unsigned layer);
 
 struct agx_transfer {
    struct threaded_transfer base;
@@ -2299,6 +2349,7 @@ agx_batch_add_bo_internal(struct agx_batch *batch, struct agx_bo *bo)
    /* One reference per distinct BO, released when the batch retires. */
    util_dynarray_append(&batch->bo_list.list, bo);
    agx_bo_reference(bo);
+   agx_bo_add_user(bo, batch->ctx->bo_user);
 }
 
 static inline void
@@ -2437,6 +2488,24 @@ void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
 
 void agx_blit_render(struct pipe_context *pipe,
                      const struct pipe_blit_info *info);
+
+/* SNORM does not round trip through a shader, so its bytes are copied as SINT.
+ * The formats that start with alpha or X have no SINT form in the format table.
+ * RGBA does for them too: both sides of a copy use the same format, so the
+ * order of the channels does not matter. */
+static inline enum pipe_format
+agx_snorm_copy_format(enum pipe_format format)
+{
+   if (!util_format_is_snorm(format))
+      return format;
+
+   const enum pipe_format sint = util_format_snorm_to_sint(format);
+   if (ail_is_valid_pixel_format(sint))
+      return sint;
+
+   assert(util_format_get_blocksize(format) == 4);
+   return PIPE_FORMAT_R8G8B8A8_SINT;
+}
 
 void agx_run_late_resolve(struct agx_context *ctx);
 

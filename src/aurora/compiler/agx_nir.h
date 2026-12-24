@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "aurora/lib/agx_chip.h"
+#include "compiler/nir/nir_defines.h"
 #include "util/format/u_formats.h"
 
 struct nir_function_impl;
@@ -106,10 +107,12 @@ bool agx_nir_opt_sink_branch_alu(struct nir_shader *shader,
                                  bool keep_light_phi);
 bool agx_nir_opt_sink_conditional_loads(struct nir_shader *shader);
 bool agx_nir_dce_unused_scs_loads(struct nir_shader *shader);
+bool agx_nir_opt_merge_loop_exits(struct nir_shader *shader);
 bool agx_nir_opt_merge_nested_early_exits(struct nir_shader *shader);
 bool agx_nir_opt_tail_merge_if(struct nir_shader *shader);
 bool agx_nir_opt_tail_merge_loop_pair(struct nir_shader *shader);
 bool agx_nir_opt_hoist_if_common_alu(struct nir_shader *shader);
+bool agx_nir_opt_hoist_if_loads(struct nir_shader *shader);
 bool agx_nir_opt_sink_phi_bcsel(struct nir_shader *shader);
 bool agx_nir_hoist_loop_invariant_guard_bits(struct nir_shader *shader);
 bool agx_nir_opt_guard_chains(struct nir_shader *shader);
@@ -122,6 +125,7 @@ bool agx_nir_opt_affine_iv_sr(struct nir_shader *shader);
 bool agx_nir_opt_affine_iv_sr_for_budget(struct nir_shader *shader,
                                          unsigned max_regs);
 bool agx_nir_opt_uniform_matmul(struct nir_shader *shader, bool preserve_scalar_dma);
+bool agx_nir_opt_matrix_chain(struct nir_shader *shader);
 bool agx_nir_opt_loop_accumulators(struct nir_shader *shader);
 bool agx_nir_opt_unobserved_phis(struct nir_shader *shader);
 void agx_nir_mark_unobserved_phi_srcs(struct nir_function_impl *impl);
@@ -190,6 +194,9 @@ bool agx_nir_opt_sink_past_loops_ex(struct nir_shader *shader,
 bool agx_nir_opt_sink_to_lca(struct nir_shader *shader);
 bool agx_nir_opt_sink_to_lca_for_encoding(struct nir_shader *shader,
                                           enum agx_isa_encoding encoding);
+bool agx_nir_opt_sink_to_lca_ex(struct nir_shader *shader,
+                                enum agx_isa_encoding encoding,
+                                bool sink_loads);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
@@ -247,6 +254,7 @@ bool agx_nir_lower_global_atomic64_ex(struct nir_shader *s,
 bool agx_nir_opt_canonical_minmax(struct nir_shader *s);
 bool agx_nir_opt_fminmax_neg(struct nir_shader *s);
 bool agx_nir_opt_fmulz_abs_min(struct nir_shader *s);
+bool agx_nir_opt_abs_minmax_compare(struct nir_shader *s);
 bool agx_nir_lower_fdiv(struct nir_shader *s);
 bool agx_nir_lower_fdiv_late(struct nir_shader *s);
 bool agx_nir_lower_log(struct nir_shader *s);
@@ -261,6 +269,11 @@ bool agx_nir_lower_g17p_helper_samples(struct nir_shader *s);
 /* The AGX_G17P_BUFFER_TEXTURE_RAW_LONG_* kind of a texel buffer view of
  * `format` past 2^28 texels, or 0 if the format cannot be read as memory. */
 uint32_t agx_texel_buffer_long_kind(enum pipe_format format);
+/* Whether a texel buffer access of this data type can address a view past 2^28
+ * texels. `format` is the one a storage access declares, or PIPE_FORMAT_NONE
+ * for a formatless access or a texel fetch. */
+bool agx_texel_buffer_access_may_be_long(nir_alu_type type, unsigned bit_size,
+                                         enum pipe_format format);
 bool agx_nir_lower_g17p_texture_early(struct nir_shader *s,
                                      bool support_lod_bias,
                                      bool sampler_has_lod_bias);
@@ -298,8 +311,9 @@ bool agx_nir_lower_texture(struct nir_shader *s);
  * (AGX_GEN10_IMAGE_EXTENT_OFFSET, agx_chip_texture_descriptor_spare_word). */
 #define AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT (1u << 11)
 /* No texel buffer view past 2^28 elements exists on this device yet: omit the
- * raw-memory fallback switch for long integer texel buffers (libagx_buffer_raw_*)
- * and let Borealis switch to a long-texel twin if one is created later. */
+ * raw-memory fallback switch for long texel buffers (libagx_buffer_raw_*) and
+ * let Borealis switch to a long-texel twin if one is described later. Gallium
+ * never creates such a view. */
 #define AGX_NIR_TEXTURE_NO_LONG_BUFFER (1u << 12)
 bool agx_nir_lower_texture_for_generation(struct nir_shader *s, unsigned generation);
 /* robust_formatless_images: formatless image loads have not been lowered for
@@ -531,6 +545,7 @@ bool agx_nir_lower_monolithic_msaa_agx2(struct nir_shader *shader, uint8_t nr_sa
 bool agx_nir_lower_denorm_preserve(struct nir_shader *shader);
 bool agx_nir_lower_fma_rte(struct nir_shader *shader, enum agx_chip chip);
 bool agx_nir_lower_ffma_weak(struct nir_shader *shader);
+bool agx_nir_contract_invariant(struct nir_shader *nir);
 /* Which byte-aligned 8-bit fields agx_nir_lower_bitfield_u2f() leaves alone */
 enum agx_keep_u8 {
    AGX_KEEP_U8_NONE,
@@ -610,6 +625,7 @@ bool agx_nir_opt_u8_absdiff_fp(struct nir_shader *shader);
 bool agx_nir_reassoc_const_offsets(struct nir_shader *shader);
 bool agx_nir_fold_aligned_masks(struct nir_shader *shader);
 bool agx_nir_guard_uniform_blend(struct nir_shader *shader);
+bool agx_nir_opt_guard_mix(struct nir_shader *shader);
 bool agx_nir_join_volume_writes(struct nir_shader *shader);
 bool agx_nir_opt_shared_tile_bounds(struct nir_shader *shader);
 bool agx_nir_opt_guard_selected_loads(struct nir_shader *shader);

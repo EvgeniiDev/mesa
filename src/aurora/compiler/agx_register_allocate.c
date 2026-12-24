@@ -296,22 +296,18 @@ agx_values_read(agx_context *ctx)
    return read;
 }
 
-/* Gather the widths and classes that register demand depends on. */
+/* Gather the widths that register demand depends on. */
 void
 agx_demand_info_init(struct agx_demand_info *info, agx_context *ctx, bool remat)
 {
-   static_assert(RA_CLASSES <= UINT8_MAX, "ra_class fits in uint8_t");
    const bool on_stack = ctx->alloc <= ARRAY_SIZE(info->stack_widths);
    info->remat = remat;
    info->widths =
       on_stack ? info->stack_widths : calloc(ctx->alloc, sizeof(uint8_t));
-   info->classes =
-      on_stack ? info->stack_classes : calloc(ctx->alloc, sizeof(uint8_t));
    info->read = NULL;
-   if (on_stack) {
+   info->instrs = NULL;
+   if (on_stack)
       memset(info->widths, 0, ctx->alloc * sizeof(uint8_t));
-      memset(info->classes, 0, ctx->alloc * sizeof(uint8_t));
-   }
 
    agx_foreach_instr_global(ctx, I) {
       if (remat && (I->op == AGX_OPCODE_MOV_IMM ||
@@ -319,12 +315,14 @@ agx_demand_info_init(struct agx_demand_info *info, agx_context *ctx, bool remat)
          continue;
 
       agx_foreach_ssa_dest(I, d) {
+         if (ra_class_for_index(I->dest[d]) != RA_GPR)
+            continue;
+
          unsigned v = I->dest[d].value;
          assert(info->widths[v] == 0 && "broken SSA");
          /* Round up vectors for easier live range splitting */
          info->widths[v] =
             util_next_power_of_two(agx_index_size_16(I->dest[d]));
-         info->classes[v] = ra_class_for_index(I->dest[d]);
       }
    }
 }
@@ -335,8 +333,6 @@ agx_demand_info_fini(struct agx_demand_info *info)
    free(info->read);
    if (info->widths != info->stack_widths)
       free(info->widths);
-   if (info->classes != info->stack_classes)
-      free(info->classes);
 }
 
 /*
@@ -357,8 +353,7 @@ agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
 
    /* Everything live-in */
    U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
-      if (info->classes[i] == RA_GPR)
-         demand += info->widths[i];
+      demand += info->widths[i];
    }
 
    block_max = MAX2(demand, block_max);
@@ -372,7 +367,13 @@ agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
       printf("\n");
    }
 
+   struct agx_instr_demand *next = info->instrs;
+
    agx_foreach_instr_in_block(block, I) {
+      struct agx_instr_demand *instr_demand = next ? next++ : NULL;
+      if (instr_demand)
+         instr_demand->before = instr_demand->after = demand;
+
       /* Phis happen in parallel and are already accounted for in the live-in
        * set, just skip them so we don't double count.
        */
@@ -399,6 +400,8 @@ agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
       /* Handle late-kill registers from last instruction */
       demand -= late_kill_count;
       late_kill_count = 0;
+      if (instr_demand)
+         instr_demand->before = demand;
       const bool split = agx_trial_coalesces_split(ctx, I);
 
       /* Late-kill sources the first time we see them. This simplifies RA. We
@@ -451,6 +454,8 @@ agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
          }
       }
 
+      if (instr_demand)
+         instr_demand->after = demand;
       block_max = MAX2(demand, block_max);
    }
 
@@ -4400,8 +4405,11 @@ agx3_tile_store_bank(agx_context *ctx)
     * So size the bank by what the stores actually need, prefix included, and
     * widen to the same halves 0..63 the plain MRT bank below already uses past
     * four targets rather than inventing a third bank. */
-   if ((ctx->key->g17p_emrt && ctx->agx3_mrt_tile_ops_ordered &&
-        list_length(&ctx->blocks) > 1) ||
+   const bool g18_1x_interlock =
+      agx_is_g18g(&ctx->key->dev) && ctx->key->secondary &&
+      ctx->any_interlock && ctx->key->fs.nr_samples <= 1;
+   if (((ctx->key->g17p_emrt || g18_1x_interlock) &&
+        ctx->agx3_mrt_tile_ops_ordered && list_length(&ctx->blocks) > 1) ||
        ctx->agx3_local_read_tile_ops) {
       const unsigned prefix = ALIGN_POT(reserved_size(ctx), payload_align);
       return prefix + payload_halves > 32 ? 64 : 32;
@@ -5829,19 +5837,25 @@ agx_ra(agx_context *ctx)
       if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           agx_is_texture_publication(I)) {
-         /* Scalar 3D publication can use the full M5 source register field.
-          * Keep every other publication within the original low-bank range.
-          */
+         /* Scalar publications on M5 (AGX3C) use the wide scalar COPY which
+          * reads the full 256-half GPR file for x/y/ref, while an array layer
+          * in src[3] still uses PACK_SMPIR's 7-bit GPR source. */
          bool wide_scalar = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            ctx->stage == MESA_SHADER_FRAGMENT &&
+            !ctx->key->dev.emit_agx3d &&
             I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
-            I->nr_srcs == 3 && !agx_is_null(I->src[2]);
-         for (unsigned s = 0; s < I->nr_srcs && wide_scalar; ++s)
-            wide_scalar &= !agx_is_null(I->src[s]) &&
-                           I->src[s].size == AGX_SIZE_32;
+            (I->nr_srcs == 3 ||
+             (I->nr_srcs == 4 && I->dim == AGX_DIM_2D_ARRAY));
+         for (unsigned s = 0; s < MIN2(I->nr_srcs, 3u) && wide_scalar; ++s) {
+            if (!agx_is_null(I->src[s]) &&
+                (I->src[s].type == AGX_INDEX_NORMAL ||
+                 I->src[s].type == AGX_INDEX_REGISTER))
+               wide_scalar &= I->src[s].size == AGX_SIZE_32;
+         }
          if (!wide_scalar) {
             agx_foreach_ssa_src(I, s)
                BITSET_SET(texture_gpr, I->src[s].value);
+         } else if (I->nr_srcs == 4 && I->src[3].type == AGX_INDEX_NORMAL) {
+            BITSET_SET(texture_gpr, I->src[3].value);
          }
       }
 
@@ -5954,7 +5968,7 @@ agx_ra(agx_context *ctx)
            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           I->op == AGX_OPCODE_IMAGE_WRITE) {
          for (unsigned s = 0; s < I->nr_srcs; ++s) {
-            if ((s == 0 || s == 1 || s == 4) &&
+            if (agx3_image_write_low_source(s) &&
                 I->src[s].type == AGX_INDEX_NORMAL)
                BITSET_SET(texture_gpr, I->src[s].value);
          }
@@ -6347,6 +6361,15 @@ agx_ra(agx_context *ctx)
 
       /* Lower away RA pseudo-instructions */
       agx_builder b = agx_init_builder(ctx, agx_after_instr(ins));
+
+      /* The reciprocal overwrites the RHW it reads, so nothing else can. */
+      if (ins->op == AGX_OPCODE_CENTER_RCP_W_AGX3) {
+         agx_rhw_interp_agx3_to(&b, ins->dest[0], agx_immediate(ins->imm),
+                                agx_zero(), AGX_INTERPOLATION_CENTER);
+         agx_persp_rcp_agx3_to(&b, ins->dest[0], ins->dest[0], ins->imm);
+         agx_remove_instruction(ins);
+         continue;
+      }
 
       if (ins->op == AGX_OPCODE_COLLECT) {
          assert(ins->dest[0].type == AGX_INDEX_REGISTER);

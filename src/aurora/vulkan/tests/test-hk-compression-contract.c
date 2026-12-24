@@ -220,7 +220,7 @@ check_r11g11b10_eot_class(const struct agx_device *dev)
    if (own_class) {
       assert(pbe == PIPE_FORMAT_R11G11B10_FLOAT);
       assert(key == PIPE_FORMAT_R10G10B10A2_UNORM);
-   } else if (agx_chip_g17_m5(dev->chip)) {
+   } else if (agx_rg11b10_tile_is_packed_float(dev->chip)) {
       assert(pbe == PIPE_FORMAT_R11G11B10_FLOAT);
       assert(key == PIPE_FORMAT_R11G11B10_FLOAT);
    } else {
@@ -948,13 +948,11 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    VkDevice device = hk_device_to_handle(dev);
 
    const bool expect_m5 = hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
-   const bool expect_r11 =
-      expect_m5 && agx_rg11b10_tile_is_packed_float(dev->dev.chip);
 
    /* 512x512 and 128x128 6-face B10G11R11_UFLOAT_PACK32 storage cubemaps
-    * (single-level, page-aligned layers) compress on M5 (packed-float R11
-    * tiles) and stay plain on HAL200 and G18G; RGBA16F storage cubemaps
-    * compress across all Gen10 / HAL300 parts (M5 and G18G). */
+    * (single-level, page-aligned layers) and RGBA16F storage cubemaps
+    * compress across all Gen10 / HAL300 parts (M5 and G18G) and stay plain
+    * on HAL200. */
    const uint32_t cube_sizes[] = { 512, 128 };
    for (unsigned i = 0; i < ARRAY_SIZE(cube_sizes); ++i) {
       VkImageCreateInfo cube = {
@@ -978,8 +976,8 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &cube, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
-      assert(layout->compressed == expect_r11);
-      if (expect_r11) {
+      assert(layout->compressed == expect_m5);
+      if (expect_m5) {
          assert(layout->page_aligned_layers);
          assert(!layout->writeable_image);
          assert(layout->compression_layer_stride_B > 0);
@@ -1161,6 +1159,21 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    dev->vk.enabled_features.sparseImageFloat32AtomicAdd = false;
    dev->vk.enabled_features.sparseImageFloat32AtomicMinMax = false;
 
+   /* Of the 16-bit single-channel storage images, only R16_SFLOAT is
+    * compressed (hk_m5_storage_compression_eligible()). */
+   static const VkFormat r16_formats[] = {
+      VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM,
+      VK_FORMAT_R16_UINT,   VK_FORMAT_R16_SINT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(r16_formats); ++i) {
+      VkImageCreateInfo r16 = r32f;
+      r16.format = r16_formats[i];
+      assert(hk_CreateImage(device, &r16, NULL, &image) == VK_SUCCESS);
+      assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+             (expect_m5 && r16.format == VK_FORMAT_R16_SFLOAT));
+      hk_DestroyImage(device, image, NULL);
+   }
+
    vk_object_base_finish(&dev->vk.base);
    vk_object_base_finish(&instance.vk.base);
    pdev->vk.instance = NULL;
@@ -1214,11 +1227,7 @@ check_msaa_stencil_usage(struct hk_device *dev)
       const struct hk_image *img = hk_image_from_handle(image);
       assert(img->plane_count == 2);
       assert(img->planes[0].layout.compressed == cases[i].depth_compressed);
-      const bool expect_stencil_compressed =
-         cases[i].stencil_compressed &&
-         !(cases[i].samples == VK_SAMPLE_COUNT_1_BIT &&
-           agx_chip_is_agx3d(dev->dev.chip));
-      assert(img->planes[1].layout.compressed == expect_stencil_compressed);
+      assert(img->planes[1].layout.compressed == cases[i].stencil_compressed);
       if (info.samples > 1)
          assert(img->vk.stencil_usage & VK_IMAGE_USAGE_SAMPLED_BIT);
       hk_DestroyImage(device, image, NULL);
