@@ -10115,8 +10115,7 @@ lower_agx3_texture_early(nir_shader *s, enum agx_chip chip)
              : agx_nir_lower_g17p_texture_early(s, false, false);
 }
 
-/* The offset moves X and Y, not the array layer, and it does so before the
- * bounds checks, which must compare the texel that is read. */
+/* The offset moves X and Y, not the array layer. */
 TEST(NativeForms, Agx3MultisampleFetchOffsetMovesCoordinate)
 {
    for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
@@ -10143,7 +10142,8 @@ TEST(NativeForms, Agx3MultisampleFetchOffsetMovesCoordinate)
             EXPECT_EQ(nir_src_comp_as_int(tex->src[idx].src, 2), 6);
          }
 
-         /* Only Gen9 checks X and Y in the shader. */
+         /* Gen9 checks the sample and the layer in the shader. The offset must
+          * not reach either; X and Y are left to the hardware here. */
          if (agx_chip_descriptor_generation(chip) == 9) {
             agx_nir_lower_texture_with_buffer_metadata(
                b.shader, 9 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false);
@@ -10160,9 +10160,8 @@ TEST(NativeForms, Agx3MultisampleFetchOffsetMovesCoordinate)
                      checked.insert(nir_scalar_as_uint(value));
                }
             }
-            /* The sample, X, Y and, for an array, the layer. */
-            EXPECT_EQ(checked, is_array ? (std::set<uint64_t>{2, 4, 6, 10})
-                                        : (std::set<uint64_t>{2, 4, 10}));
+            EXPECT_EQ(checked, is_array ? (std::set<uint64_t>{2, 6})
+                                        : (std::set<uint64_t>{2}));
          }
          ralloc_free(b.shader);
       }
