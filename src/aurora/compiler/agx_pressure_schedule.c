@@ -3442,11 +3442,22 @@ struct ilp_dense_eval {
    bool valid;
    bool dry_run;
    bool df_drain; /* depth-first original-order drain vs grow<0 drain */
+   bool measured;
    signed ra_before;
    signed ra_after;
+   unsigned base_ovl;
    unsigned ovl;
    unsigned dist;
 };
+
+static unsigned
+ilp_max_window_overlaps(unsigned samples, unsigned window)
+{
+   if (samples < 2 || window < 2)
+      return 0;
+   const unsigned w = MIN2(samples, window);
+   return (w * (w - 1)) / 2 + (samples - w) * (w - 1);
+}
 
 static void
 ilp_measure_order_overlaps(const agx_context *ctx, struct sched_node **order,
@@ -4698,8 +4709,12 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
          ilp_measure_order_overlaps(ctx, order, n, sctx, &dense_eval->ovl,
                                     &dense_eval->dist);
          ralloc_free(sctx);
-         if (dense_eval->ovl < base_ovl ||
-             (dense_eval->ovl == base_ovl && dense_eval->dist <= base_dist)) {
+         dense_eval->base_ovl = base_ovl;
+         dense_eval->measured = true;
+         /* Require a strict sample-overlap increase over the original block
+          * order; distance-only shuffling stretches live ranges and inflates
+          * post-RA copies without issuing any additional concurrent samples. */
+         if (dense_eval->ovl <= base_ovl) {
             dense_eval->valid = false;
             return false;
          }
@@ -5581,21 +5596,44 @@ ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
    }
 
    /* Evaluate bounded windows up to the 6-slot async scoreboard limit with
-    * adaptive RA headroom and keep the highest sample-overlap schedule within
-    * cap. */
+    * adaptive RA headroom. Prefer higher sample overlap, breaking ties in
+    * favor of depth-first original-order draining (df=0) and lower modeled RA
+    * demand so RA avoids copy inflation, then issue distance. */
    static const unsigned sample_windows[] = {
       AGX_ILP_FS_HOIST_SAMPLES, 4, 3, 2,
    };
+   const unsigned max_total_ovl =
+      samples < 2 ? 0u
+      : (samples < 65536u ? (samples * (samples - 1u)) / 2u : UINT32_MAX);
+   const unsigned max_window_ovl =
+      ilp_max_window_overlaps(samples, AGX_ILP_FS_HOIST_SAMPLES);
    bool have_best = false;
+   bool have_base_ovl = false;
+   unsigned base_ovl = 0;
    unsigned best_w = 0;
    signed best_fwd = 0;
+   signed best_ra = 0;
    bool best_df = true;
    unsigned best_ovl = 0, best_dist = 0;
 
    for (unsigned df = 0; df < 2; ++df) {
+      /* Skip shrink-first draining when depth-first order already saturated
+       * the 6-slot scoreboard window. */
+      if (df == 1 && have_best && best_ovl >= max_window_ovl)
+         break;
       for (unsigned w = 0; w < ARRAY_SIZE(sample_windows); ++w) {
+         /* Windows >= samples all allow the exact same set of samples. */
+         if (w > 0 && sample_windows[w] >= samples)
+            continue;
+         /* Prune smaller windows that cannot improve on the current best. */
+         const unsigned w_max =
+            ilp_max_window_overlaps(samples, sample_windows[w]);
+         const bool need_strict_ovl = df == 1 && best_df;
+         if (have_best && base_ovl <= w_max &&
+             (need_strict_ovl ? best_ovl >= w_max : best_ovl > w_max))
+            break;
          signed fwd = dense_cap;
-         for (unsigned step = 0; step < 5 && fwd > 16; ++step) {
+         for (unsigned step = 0; step < 3 && fwd > 16; ++step) {
             struct ilp_dense_eval ev = {
                .dry_run = true,
                .df_drain = (df == 0),
@@ -5606,12 +5644,26 @@ ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
                true, fwd, sample_windows[w], false, false, true, false, false,
                false, false, false, false, true, false, 0, true, &ev,
                dag_state);
+            if (ev.measured && !have_base_ovl) {
+               base_ovl = ev.base_ovl;
+               have_base_ovl = true;
+               if (base_ovl >= max_total_ovl)
+                  return false;
+            }
             if (ok && ev.valid) {
-               if (!have_best || ev.ovl > best_ovl ||
-                   (ev.ovl == best_ovl && ev.dist > best_dist)) {
+               bool take = false;
+               if (!have_best || ev.ovl > best_ovl) {
+                  take = true;
+               } else if (ev.ovl == best_ovl && (df == 0) == best_df) {
+                  if (ev.ra_after < best_ra ||
+                      (ev.ra_after == best_ra && ev.dist > best_dist))
+                     take = true;
+               }
+               if (take) {
                   have_best = true;
                   best_w = sample_windows[w];
                   best_fwd = fwd;
+                  best_ra = ev.ra_after;
                   best_df = (df == 0);
                   best_ovl = ev.ovl;
                   best_dist = ev.dist;

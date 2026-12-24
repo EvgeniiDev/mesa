@@ -5037,10 +5037,57 @@ TEST(M5DenseSampleSchedule, AcceptanceGateBoundaries)
    full_bad.nr_gprs = 106;
    EXPECT_FALSE(agx_m5_dense_sample_sched_better(&full_base, &full_bad));
 
-   /* Equal overlap + greater issue-to-use distance is accepted. */
+   /* Equal overlap + greater issue-to-use distance is accepted only with zero
+    * extra post-RA instructions or staging copies. */
    cand = base;
    cand.nonloop_sample_issue_dist = 220;
    EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &cand));
+   {
+      auto bad = cand; bad.stats.native = base.stats.native + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.stats.instrs = base.stats.instrs + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.stats.staging_copies = base.stats.staging_copies + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+
+   /* Same occupancy tier: post-RA instruction and staging-copy growth must stay
+    * bounded both proportionally to overlap gain and within ~1.5% relative cap. */
+   {
+      auto small_ovl = base;
+      small_ovl.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 4;
+      small_ovl.stats.native = base.stats.native + 2;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &small_ovl));
+      small_ovl.stats.native = base.stats.native + 3;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &small_ovl));
+   }
+   {
+      auto large_ovl = base;
+      large_ovl.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 30;
+      large_ovl.stats.instrs = base.stats.instrs + 8;
+      large_ovl.stats.native = base.stats.native + 8;
+      large_ovl.stats.staging_copies = base.stats.staging_copies + 2;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &large_ovl));
+
+      auto bloat_native = large_ovl;
+      bloat_native.stats.native = base.stats.native + 16;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bloat_native));
+
+      auto bloat_staging = large_ovl;
+      bloat_staging.stats.staging_copies = base.stats.staging_copies + 3;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bloat_staging));
+   }
+   {
+      /* Strict occupancy tier lift still accepts up to 1/32 native slack. */
+      auto lift = base;
+      lift.nr_gprs = 104;
+      lift.stats.native = base.stats.native + 16;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &lift));
+   }
 
    /* Fewer wait carriers with preserved overlap/distance is accepted, but
     * shortened issue-to-use distance rejects it. */
@@ -5248,6 +5295,81 @@ TEST(M5DenseSampleSchedule, SubPeakBatchingWithinTightDenseCap)
    agx_measure_sample_overlaps(b->shader, &ov);
    EXPECT_GT(ov.nonloop_overlaps, 0u);
    EXPECT_FALSE(s.body->no_hoist_loads);
+   ralloc_free(s.mem);
+}
+
+/* Already-maximally-overlapped blocks must not be reordered purely for
+ * issue-to-use distance, which stretches live ranges and inflates post-RA
+ * copies without adding concurrent samples. */
+TEST(M5DenseSampleSchedule, SkipsAlreadyOverlappedDistOnlyBlock)
+{
+   copy_shader s;
+   copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+   s.key.has_scratch = true;
+   s.key.optional_spills = true;
+   agx_builder *b = s.b;
+   b->shader->sample_sched_mode =
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+   b->shader->occupancy_remat_cap = 16;
+   b->shader->m5_dense_sample_cap = 124;
+   b->cursor = agx_after_block(s.body);
+
+   agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+   agx_index tex[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = cx;
+      col->src[1] = base_y;
+
+      tex[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, tex[i], coords, agx_immediate(0), agx_immediate(0),
+                          agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                          false, false);
+   }
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c3 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sp = agx_split(b, 4, tex[i]);
+      sp->dest[0] = c0;
+      sp->dest[1] = c1;
+      sp->dest[2] = c2;
+      sp->dest[3] = c3;
+      acc = agx_fadd(b, acc, agx_fadd(b, agx_fadd(b, c0, c1), agx_fadd(b, c2, c3)));
+   }
+
+   /* Independent tail ALU that could only increase issue distance, not overlap. */
+   agx_index tail = base_x;
+   for (unsigned i = 0; i < 4; ++i)
+      tail = agx_fadd(b, tail, agx_immediate_f((float)(i + 1)));
+   acc = agx_fadd(b, acc, tail);
+   agx_unit_test(b, acc);
+
+   std::vector<agx_instr *> before_order;
+   agx_foreach_instr_in_block(s.body, I)
+      before_order.push_back(I);
+
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "dense sample skip dist-only");
+
+   std::vector<agx_instr *> after_order;
+   agx_foreach_instr_in_block(s.body, I)
+      after_order.push_back(I);
+
+   EXPECT_EQ(after_order, before_order);
+   EXPECT_FALSE(s.body->no_hoist_loads);
+
+   struct agx_sample_overlap_stats ov = {};
+   agx_measure_sample_overlaps(b->shader, &ov);
+   EXPECT_EQ(ov.nonloop_overlaps, 6u);
    ralloc_free(s.mem);
 }
 
