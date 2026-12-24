@@ -5857,6 +5857,11 @@ struct hk_cmd_buffer {
           * visible or WAW-ordered to non-attachment stages/accesses/layouts,
           * so a disjoint following render pass must flush it first. */
          bool non_att_visible;
+         /* True if the image was cleared outside meta in a layout that storage
+          * descriptors cannot name (hk_g17p_storage_layout_hides_storage()) and
+          * no barrier recorded since then transitioned it or an aliasing image
+          * out of such a layout. Defaults to false (fail-closed). */
+         bool storage_layout_hidden;
          /* Finalized clear-only VDM stream kept alive when an empty clear
           * pass is deferred on native AGX3 / M5. Dropped if every cleared
           * attachment it owns is absorbed or superseded; left in
@@ -7547,11 +7552,17 @@ bool hk_deferred_clear_barrier_flushes(const struct hk_cmd_buffer *cmd,
                                        const VkDependencyInfo *info);
 bool hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
                                     const VkDependencyInfo *info);
+void hk_deferred_clear_note_storage_layout_barrier(struct hk_cmd_buffer *cmd,
+                                                   const VkDependencyInfo *info);
 void hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
                                     uint64_t size);
 bool hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     VkImageAspectFlags aspects, const VkClearValue *value,
                     uint32_t range_count, const VkImageSubresourceRange *ranges);
+bool hk_defer_clear_layout(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                           VkImageAspectFlags aspects, VkImageLayout layout,
+                           const VkClearValue *value, uint32_t range_count,
+                           const VkImageSubresourceRange *ranges);
 void hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd,
                                 struct hk_cs *vdm_cs);
 const VkRenderingInfo *

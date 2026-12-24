@@ -5653,6 +5653,234 @@ test_merged_pass_and_initial_transition_general_decomp(void)
    mock_device_finish(&m);
 }
 
+/* Deferred clears recorded in storage-hiding layouts (COLOR_ATTACHMENT_OPTIMAL,
+ * TRANSFER_DST_OPTIMAL, etc.) must not trigger an early flush/decompress on
+ * unrelated storage compute dispatches, must preserve layout_hidden across
+ * flush/mark_dirty_ex, and must immediately expose on barriers to storage-
+ * capable layouts, queue transfers, VA aliases, or buffer aliases. */
+static void
+test_deferred_clear_layout_hidden_and_barriers(void)
+{
+   const VkImageCreateInfo ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   struct layout_fixture f;
+   layout_fixture_init(&f, &ci);
+   f.m.pdev.queue_family_count = 1;
+   f.m.pdev.queue_families[0].queue_flags =
+      VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+
+   struct vk_command_pool pool = { .queue_family_index = 0 };
+   const VkImageSubresourceRange full_range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   const VkClearValue clear_val = {
+      .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } },
+   };
+
+   struct hk_cmd_buffer cb;
+   layout_cb_init(&f, &cb);
+   cb.vk.pool = &pool;
+   list_inithead(&cb.control_streams);
+
+   /* 1. Hidden layouts via hk_defer_clear_layout() skip early compute flush
+    * (observable via deferred_clear_hold staying true when deferred_clear_flushing
+    * short-circuits GPU emission in this mock). */
+   static const VkImageLayout hidden_layouts[] = {
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(hidden_layouts); ++i) {
+      assert(hk_g17p_storage_layout_hides_storage(hidden_layouts[i]));
+      cb.state.deferred_clear_count = 0;
+      cb.state.deferred_clear_flushing = false;
+      assert(hk_defer_clear_layout(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                   hidden_layouts[i], &clear_val, 1,
+                                   &full_range));
+      assert(cb.state.deferred_clear_count == 1);
+      assert(cb.state.deferred_clear[0].storage_layout_hidden);
+
+      cb.state.deferred_clear_flushing = true;
+      cb.state.deferred_clear_hold = true;
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      assert(cb.state.deferred_clear_hold);
+   }
+
+   /* 2. Storage-capable and unknown layouts MUST flush on compute dispatch. */
+   static const VkImageLayout exposed_layouts[] = {
+      VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+      VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR,
+      VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+      VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(exposed_layouts); ++i) {
+      assert(!hk_g17p_storage_layout_hides_storage(exposed_layouts[i]));
+      cb.state.deferred_clear_count = 0;
+      cb.state.deferred_clear_flushing = false;
+      assert(hk_defer_clear_layout(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                   exposed_layouts[i], &clear_val, 1,
+                                   &full_range));
+      assert(cb.state.deferred_clear_count == 1);
+      assert(!cb.state.deferred_clear[0].storage_layout_hidden);
+
+      cb.state.deferred_clear_flushing = true;
+      cb.state.deferred_clear_hold = true;
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      assert(!cb.state.deferred_clear_hold);
+   }
+
+   /* 3. Replacing a deferred clear on the same subresource updates
+    * storage_layout_hidden in both directions. */
+   cb.state.deferred_clear_count = 0;
+   cb.state.deferred_clear_flushing = false;
+   assert(hk_defer_clear_layout(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                LAYOUT_GENERAL, &clear_val, 1, &full_range));
+   assert(!cb.state.deferred_clear[0].storage_layout_hidden);
+   assert(hk_defer_clear_layout(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                &clear_val, 1, &full_range));
+   assert(cb.state.deferred_clear_count == 1);
+   assert(cb.state.deferred_clear[0].storage_layout_hidden);
+   assert(hk_defer_clear_layout(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                LAYOUT_GENERAL, &clear_val, 1, &full_range));
+   assert(cb.state.deferred_clear_count == 1);
+   assert(!cb.state.deferred_clear[0].storage_layout_hidden);
+
+   /* 4. Barriers: hiding->hiding preserves storage_layout_hidden;
+    * hiding->GENERAL (even for SAMPLED_READ), hiding->LOCAL_READ, QFOT,
+    * NULL image handle, or VA-overlapping image barrier all expose it. */
+   cb.state.deferred_clear_count = 0;
+   cb.state.deferred_clear_flushing = false;
+   assert(hk_defer_clear_layout(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                LAYOUT_COLOR, &clear_val, 1, &full_range));
+   assert(cb.state.deferred_clear[0].storage_layout_hidden);
+
+   /* COLOR -> SHADER_READ_ONLY stays hidden. */
+   VkImageMemoryBarrier2 bar_srv =
+      make_img_barrier(f.img_h, LAYOUT_COLOR, LAYOUT_SRV, ACCESS_SAMPLED);
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar_srv,
+   };
+   hk_deferred_clear_note_storage_layout_barrier(&cb, &dep);
+   assert(cb.state.deferred_clear[0].storage_layout_hidden);
+
+   /* Disjoint mip/layer barrier leaves mip 0 layer 0 hidden. */
+   VkImageMemoryBarrier2 bar_disjoint =
+      make_img_barrier(f.img_h, LAYOUT_SRV, LAYOUT_GENERAL, ACCESS_SAMPLED);
+   bar_disjoint.subresourceRange.baseMipLevel = 1;
+   bar_disjoint.subresourceRange.levelCount = 1;
+   dep.pImageMemoryBarriers = &bar_disjoint;
+   hk_deferred_clear_note_storage_layout_barrier(&cb, &dep);
+   assert(cb.state.deferred_clear[0].storage_layout_hidden);
+
+   /* Transition to GENERAL (even with SAMPLED_READ only) exposes it via
+    * hk_g17p_storage_cmd_note_barrier() and causes compute flush to run. */
+   VkImageMemoryBarrier2 bar_gen =
+      make_img_barrier(f.img_h, LAYOUT_SRV, LAYOUT_GENERAL, ACCESS_SAMPLED);
+   dep.pImageMemoryBarriers = &bar_gen;
+   hk_g17p_storage_cmd_note_barrier(&cb, &dep);
+   assert(!cb.state.deferred_clear[0].storage_layout_hidden);
+   cb.state.deferred_clear_flushing = true;
+   cb.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(!cb.state.deferred_clear_hold);
+
+   /* Queue-family ownership transfer exposes even when newLayout is hiding. */
+   cb.state.deferred_clear[0].storage_layout_hidden = true;
+   VkImageMemoryBarrier2 bar_qfot =
+      make_img_barrier(f.img_h, LAYOUT_COLOR, LAYOUT_SRV, ACCESS_SAMPLED);
+   bar_qfot.srcQueueFamilyIndex = 0;
+   bar_qfot.dstQueueFamilyIndex = 1;
+   dep.pImageMemoryBarriers = &bar_qfot;
+   hk_deferred_clear_note_storage_layout_barrier(&cb, &dep);
+   assert(!cb.state.deferred_clear[0].storage_layout_hidden);
+
+   /* VK_NULL_HANDLE barrier fails closed. */
+   cb.state.deferred_clear[0].storage_layout_hidden = true;
+   VkImageMemoryBarrier2 bar_null = bar_srv;
+   bar_null.image = VK_NULL_HANDLE;
+   dep.pImageMemoryBarriers = &bar_null;
+   hk_deferred_clear_note_storage_layout_barrier(&cb, &dep);
+   assert(!cb.state.deferred_clear[0].storage_layout_hidden);
+
+   /* VA-overlapping other image barrier fails closed. */
+   VkImage alias_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(f.device, &ci, NULL, &alias_h) == VK_SUCCESS);
+   struct hk_image *alias_img = hk_image_from_handle(alias_h);
+   alias_img->planes[0].addr = f.img->planes[0].addr;
+   cb.state.deferred_clear[0].storage_layout_hidden = true;
+   VkImageMemoryBarrier2 bar_alias =
+      make_img_barrier(alias_h, LAYOUT_COLOR, LAYOUT_SRV, ACCESS_SAMPLED);
+   dep.pImageMemoryBarriers = &bar_alias;
+   hk_deferred_clear_note_storage_layout_barrier(&cb, &dep);
+   assert(!cb.state.deferred_clear[0].storage_layout_hidden);
+   hk_DestroyImage(f.device, alias_h, NULL);
+
+   /* 5. VA alias flag or buffer-alias memory forces flush even when
+    * storage_layout_hidden is true. */
+   hk_g17p_storage_cmd_reset(&cb.g17p_storage);
+   cb.state.deferred_clear[0].storage_layout_hidden = true;
+   __atomic_store_n(&f.img->g17p_storage_has_va_alias, 1u, __ATOMIC_RELEASE);
+   cb.state.deferred_clear_flushing = true;
+   cb.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(!cb.state.deferred_clear_hold);
+   __atomic_store_n(&f.img->g17p_storage_has_va_alias, 0u, __ATOMIC_RELEASE);
+
+   struct hk_device_memory buf_mem = {0};
+   p_atomic_set(&buf_mem.has_buffer_binding, 1);
+   struct hk_device_memory *saved_mem = f.img->planes[0].mem;
+   f.img->planes[0].mem = &buf_mem;
+   cb.state.deferred_clear[0].storage_layout_hidden = true;
+   cb.state.deferred_clear_flushing = true;
+   cb.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(!cb.state.deferred_clear_hold);
+   f.img->planes[0].mem = saved_mem;
+
+   cb.state.deferred_clear_count = 0;
+   cb.state.deferred_clear_flushing = false;
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 6. Preserving layout_hidden across clear flush (hk_g17p_storage_cmd_mark_dirty_ex):
+    * flushing a hidden deferred clear leaves dirty.layout_hidden == true so
+    * unrelated storage dispatches in CB1 and CB2 neither decompress nor demote,
+    * while a CB2 barrier to GENERAL exposes and decompresses it. */
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, true);
+   assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(cb.g17p_storage.decompresses.size == 0);
+   assert(layout_submit(&f, &cb) == 0);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(layout_submit(&f, &cb) == 0);
+   assert(p_atomic_read(&f.img->g17p_storage_demoted) == 0);
+
+   layout_cb_init(&f, &cb);
+   assert(layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL,
+                         ACCESS_SAMPLED) == HK_G17P_STORAGE_BAR_NONE);
+   assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(layout_submit(&f, &cb) == 1);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+
+   layout_fixture_finish(&f);
+}
+
 int
 main(void)
 {
@@ -5692,5 +5920,6 @@ main(void)
    test_cross_queue_layout_hidden_targets();
    test_demotion_follows_recent_use();
    test_merged_pass_and_initial_transition_general_decomp();
+   test_deferred_clear_layout_hidden_and_barriers();
    return 0;
 }

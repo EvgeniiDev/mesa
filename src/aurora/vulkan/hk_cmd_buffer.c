@@ -4051,6 +4051,7 @@ hk_barrier_deferred_clears(struct hk_cmd_buffer *cmd,
 {
    if (!cmd->state.deferred_clear_count)
       return;
+   hk_deferred_clear_note_storage_layout_barrier(cmd, info);
    if (hk_deferred_clear_barrier_flushes(cmd, info))
       hk_flush_deferred_clears(cmd);
    else if (hk_deferred_clear_note_barrier(cmd, info) && cmd->sync.in_pass)
@@ -13481,8 +13482,11 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
       slices ? UINT32_MAX : range.baseArrayLayer + MAX2(layer_count, 1);
    hk_sync_pass_fill(cmd, view->vk.image, view->vk.base_mip_level,
                      fill_layer0, fill_layer1);
-   hk_clear_image(cmd, image, vk_format_to_pipe_format(format),
-                  att->clear_colour, &range, false /* partially clear 3D */);
+   const bool layout_hidden =
+      !cmd->in_meta && hk_g17p_storage_layout_hides_storage(att->layout);
+   hk_clear_image_ex(cmd, image, vk_format_to_pipe_format(format),
+                     att->clear_colour, &range, false /* partially clear 3D */,
+                     layout_hidden);
 }
 
 static bool
@@ -13490,7 +13494,7 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
                         VkImageAspectFlags aspects, VkFormat format,
                         const VkClearValue *value, uint32_t range_count,
                         const VkImageSubresourceRange *ranges, bool from_gfx,
-                        bool allow_subresource,
+                        bool allow_subresource, bool storage_layout_hidden,
                         const struct hk_sync_dep *gfx_dep,
                         struct hk_cs *vdm_cs);
 
@@ -13605,6 +13609,7 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       uint32_t base_array_layer;
       VkFormat format;
       VkClearValue value;
+      bool storage_layout_hidden;
    } cands[HK_MAX_RTS + 1];
    unsigned cand_count = 0;
 
@@ -13651,6 +13656,8 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .base_array_layer = view->vk.base_array_layer,
          .format = att->vk_format,
          .value = val,
+         .storage_layout_hidden =
+            !cmd->in_meta && hk_g17p_storage_layout_hides_storage(att->layout),
       };
    }
 
@@ -13757,8 +13764,9 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       };
       bool ok = hk_defer_clear_internal(cmd, cands[i].image, cands[i].aspects,
                                         cands[i].format, &cands[i].value, 1,
-                                        &range, true, true, saved_dep,
-                                        keep_vdm ? cs : NULL);
+                                        &range, true, true,
+                                        cands[i].storage_layout_hidden,
+                                        saved_dep, keep_vdm ? cs : NULL);
       assert(ok);
    }
 
@@ -14038,7 +14046,7 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
                         VkImageAspectFlags aspects, VkFormat format,
                         const VkClearValue *value, uint32_t range_count,
                         const VkImageSubresourceRange *ranges, bool from_gfx,
-                        bool allow_subresource,
+                        bool allow_subresource, bool storage_layout_hidden,
                         const struct hk_sync_dep *gfx_dep,
                         struct hk_cs *vdm_cs)
 {
@@ -14093,6 +14101,7 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
          e->value = *value;
          e->from_gfx = from_gfx;
          e->non_att_visible = false;
+         e->storage_layout_hidden = storage_layout_hidden;
          e->vdm_cs = vdm_cs;
          if (from_gfx && gfx_dep)
             memcpy(e->gfx_dep, gfx_dep, sizeof(e->gfx_dep));
@@ -14117,6 +14126,7 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
       .format = format,
       .value = *value,
       .from_gfx = from_gfx,
+      .storage_layout_hidden = storage_layout_hidden,
       .vdm_cs = vdm_cs,
    };
    if (from_gfx && gfx_dep)
@@ -14125,13 +14135,25 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
 }
 
 bool
+hk_defer_clear_layout(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                      VkImageAspectFlags aspects, VkImageLayout layout,
+                      const VkClearValue *value, uint32_t range_count,
+                      const VkImageSubresourceRange *ranges)
+{
+   const bool storage_layout_hidden =
+      !cmd->in_meta && hk_g17p_storage_layout_hides_storage(layout);
+   return hk_defer_clear_internal(cmd, image, aspects, VK_FORMAT_UNDEFINED,
+                                  value, range_count, ranges, false, false,
+                                  storage_layout_hidden, NULL, NULL);
+}
+
+bool
 hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                VkImageAspectFlags aspects, const VkClearValue *value,
                uint32_t range_count, const VkImageSubresourceRange *ranges)
 {
-   return hk_defer_clear_internal(cmd, image, aspects, VK_FORMAT_UNDEFINED,
-                                  value, range_count, ranges, false, false,
-                                  NULL, NULL);
+   return hk_defer_clear_layout(cmd, image, aspects, VK_IMAGE_LAYOUT_UNDEFINED,
+                                value, range_count, ranges);
 }
 
 static bool
@@ -14280,6 +14302,52 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
       }
    }
    return marked;
+}
+
+void
+hk_deferred_clear_note_storage_layout_barrier(struct hk_cmd_buffer *cmd,
+                                              const VkDependencyInfo *info)
+{
+   if (!cmd || !info || !cmd->state.deferred_clear_count)
+      return;
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      if (b->image == VK_NULL_HANDLE) {
+         for (unsigned k = 0; k < cmd->state.deferred_clear_count; ++k)
+            cmd->state.deferred_clear[k].storage_layout_hidden = false;
+         return;
+      }
+
+      VK_FROM_HANDLE(vk_image, b_vk, b->image);
+      const struct hk_image *b_img = container_of(b_vk, struct hk_image, vk);
+      const bool exposes =
+         !hk_g17p_storage_layout_hides_storage(b->newLayout) ||
+         b->srcQueueFamilyIndex != b->dstQueueFamilyIndex;
+      const uint32_t b_mip0 = b->subresourceRange.baseMipLevel;
+      const uint32_t b_mip_cnt =
+         vk_image_subresource_level_count(&b_img->vk, &b->subresourceRange);
+      const uint32_t b_layer0 = b->subresourceRange.baseArrayLayer;
+      const uint32_t b_layer_cnt =
+         vk_image_subresource_layer_count(&b_img->vk, &b->subresourceRange);
+
+      for (unsigned k = 0; k < cmd->state.deferred_clear_count; ++k) {
+         struct hk_deferred_clear *e = &cmd->state.deferred_clear[k];
+         if (!e->storage_layout_hidden)
+            continue;
+         if (b_img == e->image) {
+            if (exposes &&
+                e->base_mip_level >= b_mip0 &&
+                e->base_mip_level - b_mip0 < b_mip_cnt &&
+                e->base_array_layer >= b_layer0 &&
+                e->base_array_layer - b_layer0 < b_layer_cnt) {
+               e->storage_layout_hidden = false;
+            }
+         } else if (hk_images_va_overlap_exact(e->image, b_img)) {
+            e->storage_layout_hidden = false;
+         }
+      }
+   }
 }
 
 /* Whether a pipeline barrier must flush pending deferred clears so the barrier
@@ -14561,7 +14629,8 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
             before_gfx_batch = cmd->control_streams.prev;
             cmd->sync.kind_override = HK_SYNC_GFX;
          }
-         hk_clear_image(cmd, e->image, clear_fmt, colour, &range, true);
+         hk_clear_image_ex(cmd, e->image, clear_fmt, colour, &range, true,
+                           e->storage_layout_hidden);
          gfx_batch[gfx_batch_count++] = i;
          any_gfx = true;
       } else {
@@ -14572,7 +14641,8 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
             gfx_batch_count = 0;
          }
          hk_sync_xfer_begin(cmd);
-         hk_clear_image(cmd, e->image, clear_fmt, colour, &range, true);
+         hk_clear_image_ex(cmd, e->image, clear_fmt, colour, &range, true,
+                           e->storage_layout_hidden);
          hk_sync_xfer_end(cmd);
          any_xfer = true;
       }

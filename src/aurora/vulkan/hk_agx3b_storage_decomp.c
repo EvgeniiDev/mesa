@@ -449,8 +449,8 @@ entry_has_buf_alias(const struct hk_g17p_storage_dirty_entry *entry)
 
 /* Storage descriptors name an image in GENERAL, RENDERING_LOCAL_READ or
  * SHARED_PRESENT (VUID-VkWriteDescriptorSet-descriptorType-04152). */
-static bool
-layout_hides_storage(VkImageLayout layout)
+bool
+hk_g17p_storage_layout_hides_storage(VkImageLayout layout)
 {
    switch (layout) {
    case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
@@ -463,6 +463,12 @@ layout_hides_storage(VkImageLayout layout)
    default:
       return false;
    }
+}
+
+static bool
+layout_hides_storage(VkImageLayout layout)
+{
+   return hk_g17p_storage_layout_hides_storage(layout);
 }
 
 /* Whether a storage shader can skip decompressing the entry. A buffer or
@@ -1596,6 +1602,17 @@ hk_g17p_storage_cmd_mark_dirty(struct hk_cmd_buffer *cmd,
                   false);
 }
 
+void
+hk_g17p_storage_cmd_mark_dirty_ex(struct hk_cmd_buffer *cmd,
+                                  struct hk_image *image,
+                                  uint32_t base_mip, uint32_t mip_count,
+                                  uint32_t base_layer, uint32_t layer_count,
+                                  bool layout_hidden)
+{
+   cmd_mark_dirty(cmd, image, base_mip, mip_count, base_layer, layer_count,
+                  layout_hidden);
+}
+
 static bool
 cmd_range_is_exposed(const struct hk_g17p_storage_cmd_state *st,
                      const struct hk_image *image, uint32_t base_mip,
@@ -2120,6 +2137,8 @@ hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
    if (dev && !dev->g17p_storage_decomp.enabled)
       return;
 
+   hk_deferred_clear_note_storage_layout_barrier(cmd, info);
+
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *bar = &info->pImageMemoryBarriers[i];
       VK_FROM_HANDLE(hk_image, image, bar->image);
@@ -2520,11 +2539,21 @@ hk_g17p_storage_flush_buf_alias_dirty(struct hk_cmd_buffer *cmd,
 }
 
 static bool
+deferred_clear_is_hidden(const struct hk_deferred_clear *e)
+{
+   return e->storage_layout_hidden && e->image &&
+          !__atomic_load_n(&e->image->g17p_storage_has_va_alias,
+                           __ATOMIC_ACQUIRE) &&
+          !hk_g17p_storage_image_may_alias_buffer(e->image);
+}
+
+static bool
 cmd_has_g17p_storage_deferred_clear(const struct hk_cmd_buffer *cmd)
 {
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
-      const struct hk_image *img = cmd->state.deferred_clear[i].image;
-      if (img && img->g17p_storage_decomp)
+      const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+      if (e->image && e->image->g17p_storage_decomp &&
+          !deferred_clear_is_hidden(e))
          return true;
    }
    return false;
