@@ -10025,7 +10025,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    render->stencil_att.undef_load =
       (undef.zs_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
    /* Nor do the tiles start from the value a filled layer holds. */
-   if (render->depth_att.undef_load)
+   if (render->depth_att.undef_load ||
+       (cmd->zclear.pending.has_stencil && render->stencil_att.undef_load))
       cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
    render->active_depth = render->depth_att.iview != NULL;
    render->active_stencil = render->stencil_att.iview != NULL;

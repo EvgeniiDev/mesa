@@ -2922,7 +2922,7 @@ struct hk_compute_pair_dispatch;
 
 
 /*
- * Depth layers that hold one value.
+ * Depth and stencil layers that hold one value.
  *
  * A whole-layer clear of a depth image, as an image clear or as the load-op
  * clear of a pass that ends without a draw, leaves every texel of the layer
@@ -2934,6 +2934,10 @@ struct hk_compute_pair_dispatch;
  * depth is set to the value. In every other respect the pass stays recorded
  * as one that loads, so it waits for the clear and for everything else a
  * loading pass waits for.
+ *
+ * The planes of a combined depth/stencil image are two layers here, each
+ * filled by its own clear. A pass with a stencil attachment starts from the
+ * values only if both planes hold one. Colour attachments load as recorded.
  *
  * "Nothing has written the layer" is tracked in recording order, per command
  * buffer and by GPU address, so an alias of the memory counts:
@@ -2982,7 +2986,8 @@ struct hk_zclear_range {
 struct hk_zclear_layer {
    /* The layer's texels and its compression metadata. */
    struct hk_zclear_range data, meta;
-   /* The background depth word that equals what every texel holds. */
+   /* The background depth word (or stencil) that equals what every texel
+    * holds. */
    uint32_t value;
    uint32_t width_px, height_px;
    enum pipe_format format;
@@ -3007,10 +3012,12 @@ enum hk_zclear_use {
 /* On the first stream of a pass that loads a layer (hk_cs::zclear). */
 struct hk_zclear_pass {
    uint8_t use;
+   /* The pass has a stencil attachment: `stencil` is its layer. */
+   bool has_stencil;
    /* The decision for the submission being built (hk_zclear_resolve()). */
    bool start_from_value;
-   uint32_t value;
-   struct hk_zclear_layer layer;
+   uint32_t value, stencil_value;
+   struct hk_zclear_layer layer, stencil;
 };
 
 struct hk_zclear_state {
@@ -7082,6 +7089,22 @@ hk_zclear_stream_starts(const struct hk_cs *cs)
           (cs->zclear.layer.meta.lo == 0 ||
            cs->cr.depth.meta == cs->zclear.layer.meta.lo);
 }
+
+/* Whether the stencil tiles of a stream that starts its depth tiles from a
+ * value (hk_zclear_stream_starts()) can start from one too. */
+static inline bool
+hk_zclear_stencil_starts(const struct hk_cs *cs)
+{
+   return cs->zclear.has_stencil &&
+          cs->cr.stencil.buffer == cs->zclear.stencil.data.lo &&
+          cs->cr.stencil.meta != 0 &&
+          (cs->zclear.stencil.meta.lo == 0 ||
+           cs->cr.stencil.meta == cs->zclear.stencil.meta.lo);
+}
+
+bool hk_zclear_start_tiles(const struct hk_cs *cs,
+                           struct agx_zls_control_packed *zls,
+                           uint32_t *bgobjdepth, uint32_t *bgobjvals);
 
 /* Transfer entry points bracket their recording so the streams they create
  * belong to the transfer stage class (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT and

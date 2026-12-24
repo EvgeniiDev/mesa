@@ -174,16 +174,20 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                bytes[i] = bytes[i % blocksize_B];
             }
          }
-         /* The packed depth, which is also the background depth word of a
-          * pass that starts from it. */
+         /* The packed depth or stencil, which is also the background depth
+          * word or stencil of a pass that starts from it. */
          const bool depth_fill =
             !compressed_only &&
             (format == PIPE_FORMAT_R16_UNORM
                 ? layout->format == PIPE_FORMAT_Z16_UNORM
                 : format == PIPE_FORMAT_R32_FLOAT &&
                      layout->format == PIPE_FORMAT_Z32_FLOAT);
-         const uint32_t depth_word =
-            format == PIPE_FORMAT_R16_UNORM ? (c[0] & 0xffff) : c[0];
+         const bool stencil_fill = !compressed_only && stencil &&
+                                   layout->format == PIPE_FORMAT_S8_UINT;
+         const uint32_t fill_word = stencil_fill ? (c[0] & 0xff)
+                                    : format == PIPE_FORMAT_R16_UNORM
+                                       ? (c[0] & 0xffff)
+                                       : c[0];
 
          uint64_t address =
             image->planes[plane].addr +
@@ -264,10 +268,10 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                hk_g17p_storage_cmd_mark_dirty(cmd, image, level, 1,
                                               base_array_layer, layer_count);
             }
-            if (depth_fill && level == 0 &&
+            if ((depth_fill || stencil_fill) && level == 0 &&
                 !vk_command_buffer_has_error(&cmd->vk)) {
                hk_zclear_set(cmd, image, plane, base_array_layer, layer_count,
-                             depth_word);
+                             fill_word);
             }
          } else if (size_uint4 <= UINT32_MAX &&
                     hk_stride_span_fits_u32(size_uint4, layer_stride_uint4_64,
