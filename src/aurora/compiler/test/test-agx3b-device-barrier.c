@@ -98,58 +98,70 @@ compile_and_inspect(enum agx_chip chip, mesa_scope memory_scope,
  * 72-95% of words read stale), so a device fence follows it, as on every
  * AGX3B chip (G15S here). Workgroup memory scope keeps the rendezvous alone.
  *
- * Every native AGX3B chip (G15*, G16G, G17P) also promotes non-coherent
- * compute device stores to stdev f75=1 while keeping the device fence intact. */
+ * Compute device stores on native AGX3B chips (G15*, G16G, G17P) keep
+ * stdev f75=0 for plain stores and set f75=1 only when ACCESS_COHERENT is
+ * present, while keeping the device fence intact. */
 int
 main(void)
 {
    const struct barrier_compile_stats g17p_device =
       compile_and_inspect(AGX_CHIP_G17P, SCOPE_DEVICE, false);
+   const struct barrier_compile_stats g17p_coherent =
+      compile_and_inspect(AGX_CHIP_G17P, SCOPE_DEVICE, true);
    const struct barrier_compile_stats g17p_queue =
       compile_and_inspect(AGX_CHIP_G17P, SCOPE_QUEUE_FAMILY, false);
    const struct barrier_compile_stats g17p_workgroup =
       compile_and_inspect(AGX_CHIP_G17P, SCOPE_WORKGROUP, false);
    const struct barrier_compile_stats g16g_device =
       compile_and_inspect(AGX_CHIP_G16G, SCOPE_DEVICE, false);
+   const struct barrier_compile_stats g16g_coherent =
+      compile_and_inspect(AGX_CHIP_G16G, SCOPE_DEVICE, true);
    const struct barrier_compile_stats g15s_device =
       compile_and_inspect(AGX_CHIP_G15S, SCOPE_DEVICE, false);
    const struct barrier_compile_stats g15s_coherent =
       compile_and_inspect(AGX_CHIP_G15S, SCOPE_DEVICE, true);
 
-   if (g17p_device.fences != 1 || g17p_queue.fences != 1 ||
-       g17p_workgroup.fences != 0 || g16g_device.fences != 1 ||
+   if (g17p_device.fences != 1 || g17p_coherent.fences != 1 ||
+       g17p_queue.fences != 1 || g17p_workgroup.fences != 0 ||
+       g16g_device.fences != 1 || g16g_coherent.fences != 1 ||
        g15s_device.fences != 1 || g15s_coherent.fences != 1) {
       fprintf(stderr,
-              "device fences: G17P device %d, queue family %d, workgroup %d; "
-              "G16G device %d; G15S device %d, G15S coherent %d\n",
-              g17p_device.fences, g17p_queue.fences, g17p_workgroup.fences,
-              g16g_device.fences, g15s_device.fences, g15s_coherent.fences);
+              "device fences: G17P device %d coherent %d, queue family %d, "
+              "workgroup %d; G16G device %d coherent %d; G15S device %d "
+              "coherent %d\n",
+              g17p_device.fences, g17p_coherent.fences, g17p_queue.fences,
+              g17p_workgroup.fences, g16g_device.fences, g16g_coherent.fences,
+              g15s_device.fences, g15s_coherent.fences);
       return 1;
    }
 
    if (!agx_chip_native_agx3(AGX_CHIP_G17P) ||
        !agx_chip_native_agx3(AGX_CHIP_G16G) ||
        !agx_chip_native_agx3(AGX_CHIP_G15S) ||
-       g17p_device.stdev_total < 2 ||
-       g17p_device.stdev_coherent != g17p_device.stdev_total ||
-       g16g_device.stdev_total < 2 ||
-       g16g_device.stdev_coherent != g16g_device.stdev_total ||
-       g15s_device.stdev_total < 2 ||
-       g15s_device.stdev_coherent != g15s_device.stdev_total ||
+       g17p_device.stdev_total < 2 || g17p_device.stdev_coherent != 0 ||
+       g17p_coherent.stdev_total < 2 ||
+       g17p_coherent.stdev_coherent != g17p_coherent.stdev_total ||
+       g16g_device.stdev_total < 2 || g16g_device.stdev_coherent != 0 ||
+       g16g_coherent.stdev_total < 2 ||
+       g16g_coherent.stdev_coherent != g16g_coherent.stdev_total ||
+       g15s_device.stdev_total < 2 || g15s_device.stdev_coherent != 0 ||
        g15s_coherent.stdev_total < 2 ||
        g15s_coherent.stdev_coherent != g15s_coherent.stdev_total) {
       fprintf(stderr,
-              "stdev coherent policy: G17P %d/%d, G16G %d/%d, "
-              "G15S non-coherent %d/%d, G15S coherent %d/%d\n",
+              "stdev coherent policy: G17P plain %d/%d coherent %d/%d, "
+              "G16G plain %d/%d coherent %d/%d, "
+              "G15S plain %d/%d coherent %d/%d\n",
               g17p_device.stdev_coherent, g17p_device.stdev_total,
+              g17p_coherent.stdev_coherent, g17p_coherent.stdev_total,
               g16g_device.stdev_coherent, g16g_device.stdev_total,
+              g16g_coherent.stdev_coherent, g16g_coherent.stdev_total,
               g15s_device.stdev_coherent, g15s_device.stdev_total,
               g15s_coherent.stdev_coherent, g15s_coherent.stdev_total);
       return 1;
    }
 
    puts("agx3_g17p_device_barrier: AGX3B fences device memory after a "
-        "device-scope workgroup barrier and packs compute stdev coherent "
-        "policy via agx_chip_native_agx3()");
+        "device-scope workgroup barrier and sets compute stdev f75=1 only "
+        "for coherent stores");
    return 0;
 }
