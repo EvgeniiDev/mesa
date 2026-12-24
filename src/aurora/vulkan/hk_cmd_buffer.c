@@ -880,6 +880,25 @@ hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
       site->needs_minmax = false;
 }
 
+/* Keep ref alive until hk_cmd_buffer_reset_lazy_twin_sites(). */
+static bool
+hk_cmd_buffer_hold_lazy_twin_ref(struct hk_cmd_buffer *cmd,
+                                 struct hk_lazy_twin_ref *ref)
+{
+   static_assert(ARRAY_SIZE(cmd->lazy_twin_held) == 32, "5-bit index");
+   const unsigned index =
+      ((uint64_t)(uintptr_t)ref * UINT64_C(0x9e3779b97f4a7c15)) >> 59;
+   if (likely(cmd->lazy_twin_held[index] == ref))
+      return true;
+   struct hk_lazy_twin_ref **held =
+      util_dynarray_grow(&cmd->lazy_twin_refs, struct hk_lazy_twin_ref *, 1);
+   if (!held)
+      return false;
+   *held = hk_lazy_twin_ref_ref(ref);
+   cmd->lazy_twin_held[index] = ref;
+   return true;
+}
+
 uint32_t
 hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                  const struct hk_lazy_twin_site *site)
@@ -888,25 +907,26 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
        !site->lod_bias_trigger_mask && !site->long_texel_trigger_mask &&
        !site->min_lod_unemulated_mask)
       return 0;
+   bool held;
    if (site->kind == HK_LAZY_TWIN_SITE_FS2CS) {
       if (!site->fs2cs.vs_ref || !site->fs2cs.fs_ref)
          return 0;
-   } else if (!site->ref) {
-      return 0;
+      held = hk_cmd_buffer_hold_lazy_twin_ref(cmd, site->fs2cs.vs_ref) &&
+             hk_cmd_buffer_hold_lazy_twin_ref(cmd, site->fs2cs.fs_ref);
+   } else {
+      if (!site->ref)
+         return 0;
+      held = hk_cmd_buffer_hold_lazy_twin_ref(cmd, site->ref);
    }
    struct hk_lazy_twin_site *dst =
-      util_dynarray_grow(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, 1);
+      held ? util_dynarray_grow(&cmd->lazy_twin_sites,
+                                struct hk_lazy_twin_site, 1)
+           : NULL;
    if (!dst) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return 0;
    }
    *dst = *site;
-   if (dst->kind == HK_LAZY_TWIN_SITE_FS2CS) {
-      hk_lazy_twin_ref_ref(dst->fs2cs.vs_ref);
-      hk_lazy_twin_ref_ref(dst->fs2cs.fs_ref);
-   } else {
-      hk_lazy_twin_ref_ref(dst->ref);
-   }
    if (dst->needs_border)
       cmd->lazy_twin_needs_border = true;
    if (dst->needs_minmax)
@@ -933,15 +953,13 @@ void
 hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, site) {
-      if (site->kind == HK_LAZY_TWIN_SITE_FS2CS) {
-         hk_lazy_twin_ref_unref(site->fs2cs.vs_ref);
-         hk_lazy_twin_ref_unref(site->fs2cs.fs_ref);
-      } else {
-         hk_lazy_twin_ref_unref(site->ref);
-      }
-   }
    util_dynarray_clear(&cmd->lazy_twin_sites);
+   if (cmd->lazy_twin_refs.size) {
+      util_dynarray_foreach(&cmd->lazy_twin_refs, struct hk_lazy_twin_ref *, ref)
+         hk_lazy_twin_ref_unref(*ref);
+      util_dynarray_clear(&cmd->lazy_twin_refs);
+      memset(cmd->lazy_twin_held, 0, sizeof(cmd->lazy_twin_held));
+   }
    util_dynarray_clear(&cmd->lazy_twin_minmax_uab_sets);
    util_dynarray_foreach(&cmd->lazy_twin_bos, struct agx_bo *, bo)
       agx_bo_unreference(&dev->dev, *bo);
@@ -1550,6 +1568,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->sparse_sites);
    util_dynarray_fini(&cmd->cover_copies);
    util_dynarray_fini(&cmd->lazy_twin_sites);
+   util_dynarray_fini(&cmd->lazy_twin_refs);
    util_dynarray_fini(&cmd->lazy_twin_bos);
    util_dynarray_fini(&cmd->lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&cmd->large_bos);
@@ -1607,6 +1626,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->sparse_sites = UTIL_DYNARRAY_INIT;
    cmd->cover_copies = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_sites = UTIL_DYNARRAY_INIT;
+   cmd->lazy_twin_refs = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_bos = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_minmax_uab_sets = UTIL_DYNARRAY_INIT;
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
@@ -1700,7 +1720,6 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->uploader.root.offset = 0;
    cmd->uploader.root.capacity = 0;
    cmd->uploader.root.cpu_cached = false;
-   cmd->uploader.root.needs_clean = false;
    cmd->uploader.vdm.current_vdm = NULL;
    cmd->uploader.vdm.map = NULL;
    cmd->uploader.vdm.base = 0;
@@ -1898,6 +1917,11 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       for (unsigned i = 0; i < ARRAY_SIZE(cmd->ppp_record_cache); ++i)
          cmd->ppp_record_cache[i].valid = 0;
       cmd->used_ppp_record_cache = false;
+   }
+   if (cmd->used_varying_table_cache) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cmd->varying_table_cache); ++i)
+         cmd->varying_table_cache[i].length = 0;
+      cmd->used_varying_table_cache = false;
    }
    cmd->pass_merge.valid = false;
    cmd->suspended_pass.valid = false;
@@ -2680,8 +2704,8 @@ hk_cmd_buffer_publish_root_uploads(struct hk_cmd_buffer *cmd,
       return;
 
    if (util_has_cache_ops()) {
-      /* Every root range was cleaned when written. Complete those cache
-       * operations once, after recording has made all roots immutable. */
+      /* Roots need no clean (hk_pool_root_alloc()). Complete the stores
+       * once, after recording has made all roots immutable. */
       if (!already_fenced)
          util_post_flush_fence();
       return;
@@ -2749,8 +2773,8 @@ hk_cmd_bo_clean_unlinked_streams(struct hk_cmd_buffer *cmd,
 }
 
 /* Clean everything recording wrote to CPU-cached command memory (see
- * hk_g17p_cached_cmd_memory()) and issue one completion fence covering both
- * these cleans and any per-upload root cleans. */
+ * hk_g17p_cached_cmd_memory()), except root tables (hk_pool_root_alloc()), and
+ * issue one completion fence for these cleans and for the root stores. */
 bool
 hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
 {
@@ -2813,21 +2837,6 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
       }
    }
    cleaned |= hk_ioto_arena_clean(cmd);
-   if (cmd->uploader.root.needs_clean) {
-      list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.root.bos, link) {
-         if (bo->dirty_end > bo->dirty_start) {
-            const uint32_t end = MIN2(bo->dirty_end, bo->size);
-            if (end > bo->dirty_start) {
-               util_flush_range_no_fence((uint8_t *)bo->map + bo->dirty_start,
-                                         end - bo->dirty_start);
-               cleaned = true;
-            }
-            bo->dirty_start = 0;
-            bo->dirty_end = 0;
-         }
-      }
-      cmd->uploader.root.needs_clean = false;
-   }
    if (!cleaned && list_is_empty(&cmd->uploader.root.bos))
       return false;
 
@@ -3081,6 +3090,17 @@ hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
    hk_flush_render_stores(cmd, dst_kinds);
 }
 
+/* Note a compute stream that does not publish its writes to the CPU by its end
+ * (hk_event_set_is_final()). */
+static void
+hk_cmd_note_unpublished_cdm(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
+{
+   if (!cmd->state.unpublished_cdm ||
+       cs->sync.seq < cmd->state.unpublished_cdm_seq)
+      cmd->state.unpublished_cdm_seq = cs->sync.seq;
+   cmd->state.unpublished_cdm = true;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -3168,8 +3188,13 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           * (hk_pack_runs()). The end of a G17P command already
           * publishes its writes to every address (bt xsub with the second
           * address created while the writer runs reads exact), so G17P
-          * streams end with their own records. */
-         if (dev->host_alias.dynamic && agx_chip_g17_m5(dev->dev.chip) &&
+          * streams end with their own records.
+          *
+          * On any AGX3 chip the streams end that way if an event tells the
+          * host to read what they wrote. The flush in front of the event
+          * covers only the command it is in (hk_event_write()). */
+         if (((dev->host_alias.dynamic && agx_chip_g17_m5(dev->dev.chip)) ||
+              cmd->state.host_event) &&
              hk_cdm_visibility_flush_needed(dev, cs, true)) {
             if (cs->current != cs->weak_barrier_end &&
                 cs->current != cs->strong_flush_end)
@@ -3199,7 +3224,12 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
             cs->visible_completion = cs->current == cs->strong_flush_end &&
                                      cs->current == cs->memory_flush_end;
          }
+         if (hk_cdm_visibility_flush_needed(dev, cs, true))
+            hk_cmd_note_unpublished_cdm(cmd, cs);
          cs->current = hk_cmd_buffer_emit_cdm_terminate(cmd, cs->current);
+      } else if (cs->type == HK_CS_CDM && !cs->memory_flush_end) {
+         /* The last launch of a sealed stream decided its flush. */
+         hk_cmd_note_unpublished_cdm(cmd, cs);
       }
    }
 
@@ -3330,28 +3360,155 @@ hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
  * compute CDM stream (current_cs.cs when !gfx_open). Excludes DRAW_INDIRECT,
  * CONDITIONAL_RENDERING, ALL_COMMANDS, HOST, TOP/BOTTOM_OF_PIPE, and any
  * unknown stages so all CDM-capable stages remain fail-closed. */
+#define HK_VDM_ONLY_STAGES                                                     \
+   (VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |                                     \
+    VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |                                      \
+    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |                           \
+    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |                                    \
+    VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |                      \
+    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |                   \
+    VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |                        \
+    VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |                                  \
+    VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |                                  \
+    VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |                           \
+    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |                             \
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |                              \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |                          \
+    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)
+
 bool
 hk_dependency_needs_cdm_cache_flush(const struct hk_cmd_buffer *cmd,
                                     const VkDependencyInfo *info)
 {
-   const VkPipelineStageFlags2 vdm_only_stages =
-      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
-      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
-      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
-      VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
-      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
-   return hk_dependency_needs_cache_flush_impl(cmd, info, vdm_only_stages);
+   return hk_dependency_needs_cache_flush_impl(cmd, info, HK_VDM_ONLY_STAGES);
+}
+
+/* hk_dependency_reads_only() for the scopes of one memory barrier. */
+static bool
+barrier_scopes_read_only(VkPipelineStageFlags2 src_stage,
+                         VkAccessFlags2 src_access,
+                         VkPipelineStageFlags2 dst_stage,
+                         VkAccessFlags2 dst_access, bool gfx_work)
+{
+   /* What compute and transfer commands read. */
+   const VkAccessFlags2 cdm_reads =
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
+      VK_ACCESS_2_TRANSFER_READ_BIT |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+   /* Indirect arguments, descriptor buffers and MEMORY_READ are not here:
+    * they need more than the flags of an earlier deferred flush tell
+    * (hk_cs::pending_indirect_arg_flush). */
+   const VkAccessFlags2 dst_allowed =
+      cdm_reads | VK_ACCESS_2_INDEX_READ_BIT |
+      VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+
+   /* A dependency to the host records no flush in the stream, and one from
+    * the host may extend it. */
+   if ((src_stage | dst_stage) & VK_PIPELINE_STAGE_2_HOST_BIT)
+      return false;
+
+   /* Its source work is in no compute stream. Recorded alone it would not
+    * flush the open one, either. */
+   if (!(hk_sync_kinds_src(src_stage) &
+         (HK_SYNC_COMPUTE | HK_SYNC_XFER | (gfx_work ? HK_SYNC_GFX : 0))))
+      return true;
+
+   const VkPipelineStageFlags2 strip = gfx_work ? 0 : HK_VDM_ONLY_STAGES;
+   const VkPipelineStageFlags2 src_stages =
+      vk_expand_src_stage_flags2(src_stage) & ~strip;
+   if (vk_filter_src_access_flags2(src_stages, src_access))
+      return false;
+
+   const VkPipelineStageFlags2 dst_stages =
+      vk_expand_dst_stage_flags2(dst_stage) & ~strip;
+   if (!vk_filter_dst_access_flags2(dst_stages, dst_access))
+      return true;
+
+   /* A first scope with no accesses at all is the second half of a split
+    * dependency. Keep its flush. */
+   return (src_access & (cdm_reads | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT)) &&
+          !(dst_access & ~dst_allowed);
+}
+
+/* Whether the commands of the open compute stream only read in the first scope
+ * of a dependency, as in a D3D12 transition from a shader resource to an
+ * unordered access view. Its second scope may read: it has nothing to make
+ * visible that an earlier flush did not. The writes of the stream were made
+ * available
+ *  - by a dependency that named them, which flushed or left a pending flag
+ *    that the next launch to need it, or the end of the stream, takes;
+ *  - or by one that did neither, and hk_cs::unflushed_avail is set; the caller
+ *    checks it;
+ *  - or not yet, and then this dependency does not name them.
+ * So the ordering record of the last launch is enough, whatever the stream
+ * wrote and however many addresses that memory has.
+ *
+ * An application often adds the source access of a render to that of a dispatch
+ * in one barrier, for all stages that may read a render target. No compute or
+ * transfer command writes an attachment, so such an access does not count
+ * unless gfx_work says that the stream may hold graphics work: full-screen
+ * passes and clears recorded as dispatches.
+ *
+ * Transitions that discard an image, initialize its metadata or change its
+ * queue family are left out. */
+static bool
+hk_dependency_reads_only(const struct hk_cmd_buffer *cmd,
+                         const VkDependencyInfo *info, bool gfx_work)
+{
+   if (info->pNext != NULL ||
+       (info->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
+      return false;
+
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          !barrier_scopes_read_only(b->srcStageMask, b->srcAccessMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    gfx_work))
+         return false;
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          !barrier_scopes_read_only(b->srcStageMask, b->srcAccessMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    gfx_work))
+         return false;
+   }
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      bool acquire = false;
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+          b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          brl_barrier_needs_metadata_init(cmd, b, &acquire) ||
+          !barrier_scopes_read_only(b->srcStageMask, b->srcAccessMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    gfx_work))
+         return false;
+   }
+
+   return true;
 }
 
 /* Images are compared as whole resources. Subresource-disjoint barriers may
@@ -4016,6 +4173,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    hk_cmd_note_alias_fd_dep(cmd, pDependencyInfo);
 
+   /* For an event behind this one (hk_event_write()). */
+   if (!cmd->state.host_dep)
+      cmd->state.host_dep = hk_sync_host_flush_kinds(pDependencyInfo) != 0;
+
    cmd->suspended_pass.valid = false;
 
    perf_debug(cmd, "Pipeline barrier");
@@ -4166,9 +4327,20 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       !(!gfx_open && !fs2cs_stream
            ? hk_dependency_needs_cdm_cache_flush(cmd, pDependencyInfo)
            : hk_dependency_needs_cache_flush(cmd, pDependencyInfo));
+   /* Nor does a dependency that only reads in its first scope have anything
+    * to flush for. Work that is queued or deferred may write what the queue
+    * itself knows of, and with memory-scoped ordering records a dependency may
+    * rely on the record alone: leave those to the branches below. */
+   const bool reads_only =
+      cs && !exec_only && !init && !chains_fetch && !cs->unflushed_avail &&
+      !cs->has_unflushed_xfer_write && !cs->pending_xfer_visibility_flush &&
+      !cs->imm_writes.size && !cmd->copy_pending.batch.count &&
+      !cmd->tiled_upload_pending.count && !cmd->state.as_build_recording &&
+      !agx_cdm_ordering_memory_scope(&dev->dev) &&
+      hk_dependency_reads_only(cmd, pDependencyInfo, gfx_open || fs2cs_stream);
    const bool no_cache_flush = !HK_PERF(dev, FULLCDMBARRIER) &&
                                agx_chip_is_agx3_single_die(dev->dev.chip) &&
-                               exec_only;
+                               (exec_only || reads_only);
    /* The last link of a dependency chain from the transfers that wait for the
     * deferred flush to a later transfer, such as TRANSFER -> FRAGMENT then
     * FRAGMENT -> TRANSFER with no draw between them. An earlier link made the
@@ -4297,6 +4469,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool one_address_xfer =
       cs && cs->one_address_cmds == cs->stats.cmds &&
       hk_copy_pending_barrier_keeps(pDependencyInfo);
+   bool keeps_record = false;
    if (defer_att) {
       /* No record and no change to what the next launch may overlap: the next
        * pass, launch or dependency decides (hk_cdm_defer_att_barrier()). */
@@ -4342,12 +4515,16 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       /* Keep the preceding launch's weak ordering record in place (do not let
        * the next application dispatch elide it; that of a single-kick trace is
        * in its launch slot, link_weak_end) and skip the flags-5 cache flush
-       * when the barrier is execution-only/WAR, a pure compute-stream SSBO
+       * when the barrier is execution-only/WAR, only reads in its first scope
+       * (hk_dependency_reads_only()), or is a pure compute-stream SSBO
        * barrier (agx_chip_cdm_pure_ssbo_weak() chips, no prior image
        * accesses or buffer-only barrier with no live linear shader images, and
-       * no VA aliasing). Pure execution/WAR barriers have no write availability
-       * or read visibility accesses even under VA aliasing, so they need
-       * neither memory scope now nor a later alias patch site. */
+       * no VA aliasing). The first two make no writes available even under VA
+       * aliasing, so they need neither memory scope now nor a later alias
+       * patch site. */
+      keeps_record = true;
+      if (unlikely(dev->frame_anatomy) && reads_only)
+         cs->anatomy_bar_reads_only++;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (pure_ssbo_weak && !no_cache_flush &&
@@ -4483,6 +4660,14 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+         if (unlikely(dev->frame_anatomy)) {
+            if (alias_scope)
+               cs->anatomy_bar_flush_alias++;
+            else if (cmd->state.cs.cdm_stream_has_images)
+               cs->anatomy_bar_flush_images++;
+            else
+               cs->anatomy_bar_flush_other++;
+         }
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, alias_scope);
       } else if (cs->current == cs->strong_flush_end &&
@@ -4506,15 +4691,22 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->pending_xfer_chain |= chain_fetch;
    }
 
+   const bool unflushed_avail = cs && cs->unflushed_avail;
    hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                  hk_sync_image_class(cmd));
    hk_sync_note_gfx_chain(cs, pDependencyInfo);
 
    /* The dependency was dealt with in the stream above: it is flushed or
-    * pending_att_flush stands for it. */
-   if (cs && cs == cmd->current_cs.cs &&
-       (defer_att || cs->current == cs->strong_flush_end))
-      cs->unflushed_cut = false;
+    * pending_att_flush stands for it. One that kept the ordering record adds
+    * nothing to what was available without a flush. */
+   if (cs && cs == cmd->current_cs.cs) {
+      if (defer_att || cs->current == cs->strong_flush_end) {
+         cs->unflushed_cut = false;
+         cs->unflushed_avail = false;
+      } else if (keeps_record) {
+         cs->unflushed_avail = unflushed_avail;
+      }
+   }
 
    if (init)
       brl_discard_init_record(cmd, pDependencyInfo, init_dst);
@@ -4557,9 +4749,10 @@ hk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
       struct hk_api_shader *shader = shaders[i]
          ? container_of(shaders[i], struct hk_api_shader, vk)
          : NULL;
-      /* A physical pointer may reach any addressable slab, even if its
-       * address was never queried through this particular buffer. */
-      if (unlikely(shader && !shader->cover_no_physical && !cmd->in_meta))
+      /* A write through a physical pointer may reach any addressable slab,
+       * even if its address was never queried through this particular buffer.
+       * Reads can't change the bytes that a coverage proof depends on. */
+      if (unlikely(shader && !shader->cover_no_physical_writes && !cmd->in_meta))
          p_atomic_set(&hk_cmd_buffer_device(cmd)->cover_physical_writes, true);
       if (stages[i] == MESA_SHADER_COMPUTE || stages[i] == MESA_SHADER_KERNEL)
          hk_cmd_bind_compute_shader(cmd, shader);
@@ -7564,32 +7757,95 @@ hk_g17p_ioto_cache_mru_valid(
                AGX3_INLINE_IMM_MAX_PUSH_DWORDS));
 }
 
+/* Digests of the inputs of a published program, to skip history entries that
+ * cannot match. Equal digests do not prove a match. */
+static inline uint32_t
+hk_g17p_ioto_digest_add(uint32_t digest, uint64_t value)
+{
+   const uint64_t mixed = (digest ^ value) * UINT64_C(0x9e3779b97f4a7c15);
+   return (uint32_t)(mixed >> 32);
+}
+
+static inline uint32_t
+hk_g17p_ioto_loader_digest(const struct hk_g17p_gfx_loader *l,
+                           const struct agx3_ioto_uniform_range *ranges,
+                           size_t range_count)
+{
+   uint32_t digest = hk_g17p_ioto_digest_add(0, (uintptr_t)l);
+   for (size_t i = 0; i < range_count; ++i)
+      digest = hk_g17p_ioto_digest_add(digest, ranges[i].address);
+   return digest;
+}
+
+static inline uint32_t
+hk_g17p_ioto_inline_push_digest(const struct hk_g17p_inline_push_loader *il,
+                                const uint32_t *values,
+                                const uint32_t draw_params[2])
+{
+   uint32_t digest = hk_g17p_ioto_digest_add(0, (uintptr_t)il);
+   for (unsigned i = 0; i < il->push_count; ++i)
+      digest = hk_g17p_ioto_digest_add(digest, values[i]);
+   if (il->has_draw_params) {
+      digest = hk_g17p_ioto_digest_add(
+         digest, ((uint64_t)draw_params[1] << 32) | draw_params[0]);
+   }
+   return digest;
+}
+
+/* Store the valid MRU entry in slot, over what was there. */
+static inline void
+hk_g17p_ioto_cache_store_mru(struct hk_g17p_graphics_ioto_cache_entry *cached,
+                             unsigned slot)
+{
+   hk_g17p_ioto_cache_snapshot_mru(cached, &cached->history[slot]);
+   cached->history_digest[slot] =
+      cached->loader
+         ? hk_g17p_ioto_loader_digest(cached->loader, cached->loader_ranges,
+                                      cached->loader->range_count)
+         : hk_g17p_ioto_inline_push_digest(cached->inline_push_loader,
+                                           cached->inline_push_values,
+                                           cached->inline_draw_params);
+}
+
 static inline void
 hk_g17p_ioto_cache_demote_mru(struct hk_g17p_graphics_ioto_cache_entry *cached)
 {
    if (!hk_g17p_ioto_cache_mru_valid(cached))
       return;
+   if (!cached->history_count) {
+      for (unsigned i = 0; i < HK_G17P_IOTO_HISTORY_SLOTS; ++i)
+         cached->history_order[i] = (uint8_t)i;
+   }
+   /* Take a free slot, else that of the least recently used entry. */
    const unsigned keep =
       MIN2((unsigned)cached->history_count, HK_G17P_IOTO_HISTORY_SLOTS - 1u);
+   const uint8_t slot = cached->history_order[keep];
    for (unsigned i = keep; i > 0; --i)
-      cached->history[i] = cached->history[i - 1];
-   hk_g17p_ioto_cache_snapshot_mru(cached, &cached->history[0]);
+      cached->history_order[i] = cached->history_order[i - 1];
+   cached->history_order[0] = slot;
+   hk_g17p_ioto_cache_store_mru(cached, slot);
    cached->history_count = (uint8_t)(keep + 1u);
 }
 
+/* Make the entry at position pos of history_order[] the MRU one. */
 static inline void
 hk_g17p_ioto_cache_promote_history(
-   struct hk_g17p_graphics_ioto_cache_entry *cached, unsigned hit_idx)
+   struct hk_g17p_graphics_ioto_cache_entry *cached, unsigned pos)
 {
-   struct hk_g17p_ioto_history_entry hit = cached->history[hit_idx];
+   const uint8_t slot = cached->history_order[pos];
+   const struct hk_g17p_ioto_history_entry hit = cached->history[slot];
    if (hk_g17p_ioto_cache_mru_valid(cached)) {
-      for (unsigned i = hit_idx; i > 0; --i)
-         cached->history[i] = cached->history[i - 1];
-      hk_g17p_ioto_cache_snapshot_mru(cached, &cached->history[0]);
+      /* The two entries swap places. */
+      for (unsigned i = pos; i > 0; --i)
+         cached->history_order[i] = cached->history_order[i - 1];
+      cached->history_order[0] = slot;
+      hk_g17p_ioto_cache_store_mru(cached, slot);
    } else {
-      for (unsigned i = hit_idx; i + 1u < cached->history_count; ++i)
-         cached->history[i] = cached->history[i + 1];
+      /* The slot becomes the first free one. */
+      for (unsigned i = pos; i + 1u < cached->history_count; ++i)
+         cached->history_order[i] = cached->history_order[i + 1];
       cached->history_count--;
+      cached->history_order[cached->history_count] = slot;
    }
    hk_g17p_ioto_cache_restore_mru(cached, &hit);
 }
@@ -7613,8 +7869,14 @@ hk_g17p_ioto_cache_hit_gfx_history(
    const struct agx3_ioto_uniform_range *ranges, size_t range_count)
 {
    const unsigned count = cached->history_count;
+   if (!count)
+      return 0;
+   const uint32_t digest = hk_g17p_ioto_loader_digest(l, ranges, range_count);
    for (unsigned h = 0; h < count; ++h) {
-      const struct hk_g17p_ioto_history_entry *e = &cached->history[h];
+      const unsigned slot = cached->history_order[h];
+      if (likely(cached->history_digest[slot] != digest))
+         continue;
+      const struct hk_g17p_ioto_history_entry *e = &cached->history[slot];
       if (e->loader == l && e->loader_linked == linked && e->loader_program &&
           e->range_count == range_count &&
           hk_g17p_gfx_loader_addrs_equal(e->loader_ranges, ranges,
@@ -7648,8 +7910,14 @@ hk_g17p_inline_push_loader_publish(
          cached->inline_draw_params[1] == draw_params[1])))
       return cached->loader_program;
 
+   const uint32_t digest =
+      cached->history_count
+         ? hk_g17p_ioto_inline_push_digest(il, values, draw_params) : 0;
    for (unsigned h = 0; h < cached->history_count; ++h) {
-      const struct hk_g17p_ioto_history_entry *e = &cached->history[h];
+      const unsigned slot = cached->history_order[h];
+      if (likely(cached->history_digest[slot] != digest))
+         continue;
+      const struct hk_g17p_ioto_history_entry *e = &cached->history[slot];
       if (e->inline_push_loader == il && e->loader_linked == linked &&
           e->loader_program && e->push_count == il->push_count &&
           e->has_draw_params == il->has_draw_params &&

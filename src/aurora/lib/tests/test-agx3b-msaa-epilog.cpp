@@ -398,7 +398,7 @@ TEST_F(G17PMSAAEpilog, AlphaCoverageInMainLeavesNoUpdateInTheEpilog)
 
 TEST_F(G17PMSAAEpilog, ForceEarlyAppliesApiMaskBeforeSampleCounting)
 {
-   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       for (unsigned samples : {2u, 4u, 8u}) {
          for (bool early : {false, true}) {
             for (bool sample_shading : {false, true}) {
@@ -417,9 +417,7 @@ TEST_F(G17PMSAAEpilog, ForceEarlyAppliesApiMaskBeforeSampleCounting)
                   nir_intrinsic_instr *last = nir_sample_mask_agx(
                      &b, nir_imm_intN_t(&b, 0xff, 16),
                      nir_imm_intN_t(&b, 0, 16));
-                  const bool changed = early &&
-                     (chip == AGX_CHIP_G17P ||
-                      (chip == AGX_CHIP_G17S && !sample_shading));
+                  const bool changed = early && agx_chip_agx3_path(chip);
                   EXPECT_EQ(agx_nir_apply_api_mask_to_force_early(b.shader, chip),
                             changed);
                   unsigned api_loads = 0;
@@ -968,8 +966,9 @@ TEST_F(G17PMSAAEpilog, BroadcastNoopPreservesBoundTargets)
          agx_nir_fs_epilog_g17p(&b, &fs);
          agx_preprocess_nir(b.shader);
          agx_nir_lower_g17p_tile_samples(b.shader, samples);
-         /* A tile load returns one value, so every sample needs its own. */
-         unsigned loads[4] = {}, stores[4] = {};
+         /* At one sample, each target is loaded and stored back. With more,
+          * the lowest covered sample of one target is enough. */
+         unsigned loads = 0, stores = 0;
          nir_foreach_function_impl(impl, b.shader) {
             nir_foreach_block(block, impl) {
                nir_foreach_instr(instr, block) {
@@ -982,30 +981,37 @@ TEST_F(G17PMSAAEpilog, BroadcastNoopPreservesBoundTargets)
                       intr->intrinsic != nir_intrinsic_store_local_pixel_agx)
                      continue;
 
-                  unsigned sample = 0;
-                  if (samples > 1) {
-                     const nir_scalar mask =
-                        nir_scalar_resolved(intr->src[load ? 0 : 1].ssa, 0);
-                     ASSERT_TRUE(nir_scalar_is_alu(mask));
-                     ASSERT_EQ(nir_scalar_alu_op(mask), nir_op_iand);
-                     unsigned bit = 0;
-                     for (unsigned i = 0; i < 2; ++i) {
-                        const nir_scalar arg = nir_scalar_chase_alu_src(mask, i);
-                        if (nir_scalar_is_const(arg))
-                           bit = nir_scalar_as_uint(arg);
-                     }
-                     ASSERT_TRUE(util_is_power_of_two_nonzero(bit));
-                     sample = ffs(bit) - 1;
-                     ASSERT_LT(sample, samples);
-                  }
-                  ++(load ? loads : stores)[sample];
+                  ++(load ? loads : stores);
+                  if (samples == 1)
+                     continue;
+
+                  /* coverage & -coverage */
+                  EXPECT_EQ(nir_intrinsic_target(intr), 0u);
+                  EXPECT_EQ(block->cf_node.parent, &impl->cf_node);
+                  const nir_scalar mask =
+                     nir_scalar_resolved(intr->src[load ? 0 : 1].ssa, 0);
+                  ASSERT_TRUE(nir_scalar_is_alu(mask));
+                  ASSERT_EQ(nir_scalar_alu_op(mask), nir_op_iand);
+                  nir_scalar covered = nir_scalar_chase_alu_src(mask, 0);
+                  nir_scalar negated = nir_scalar_chase_alu_src(mask, 1);
+                  if (nir_scalar_is_alu(covered) &&
+                      nir_scalar_alu_op(covered) == nir_op_ineg)
+                     std::swap(covered, negated);
+                  ASSERT_TRUE(nir_scalar_is_alu(negated));
+                  ASSERT_EQ(nir_scalar_alu_op(negated), nir_op_ineg);
+                  EXPECT_TRUE(nir_scalar_equal(
+                     nir_scalar_chase_alu_src(negated, 0), covered));
+                  while (nir_scalar_is_alu(covered) &&
+                         nir_scalar_alu_op(covered) == nir_op_u2u16)
+                     covered = nir_scalar_chase_alu_src(covered, 0);
+                  ASSERT_TRUE(nir_scalar_is_intrinsic(covered));
+                  EXPECT_EQ(nir_scalar_intrinsic_op(covered),
+                            nir_intrinsic_load_sample_mask);
                }
             }
          }
-         for (unsigned i = 0; i < samples; ++i) {
-            EXPECT_EQ(loads[i], targets) << "sample " << i;
-            EXPECT_EQ(stores[i], targets) << "sample " << i;
-         }
+         EXPECT_EQ(loads, samples == 1 ? targets : 1u);
+         EXPECT_EQ(stores, samples == 1 ? targets : 1u);
          EXPECT_TRUE(b.shader->info.fs.uses_fbfetch_output);
          ralloc_free(b.shader);
       }
@@ -2678,23 +2684,25 @@ TEST(G17PMsaaEpilog, AlreadyRanZsSingleSampleKeepsKillOnlyMask)
 TEST(G17PMsaaEpilog, UnrollForceEarlyPreservesApiSampleMask)
 {
    enum mask_mode { MODE_PLAIN, MODE_SYSVAL, MODE_LOWERED_ROOT };
-   for (unsigned samples : {2u, 4u}) {
-      for (mask_mode mode : {MODE_PLAIN, MODE_SYSVAL, MODE_LOWERED_ROOT}) {
-         nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "force-early-unroll");
-         b.shader->info.fs.early_fragment_tests = true;
-         b.shader->info.fs.uses_sample_shading = true;
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (unsigned samples : {2u, 4u, 8u}) {
+         if (samples == 8u && chip != AGX_CHIP_G17S)
+            continue;
+         for (mask_mode mode : {MODE_PLAIN, MODE_SYSVAL, MODE_LOWERED_ROOT}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "force-early-unroll");
+            b.shader->info.fs.early_fragment_tests = true;
+            b.shader->info.fs.uses_sample_shading = true;
 
-         nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
-                             nir_imm_intN_t(&b, 0xff, 16));
-         nir_def *sid = nir_u2f32(&b, nir_load_sample_id(&b));
-         nir_export_agx(&b, nir_vec4(&b, sid, sid, sid, sid),
-                        .base = AGX_ABI_FOUT_COLOUR(0));
+            nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_imm_intN_t(&b, 0xff, 16));
+            nir_def *sid = nir_u2f32(&b, nir_load_sample_id(&b));
+            nir_export_agx(&b, nir_vec4(&b, sid, sid, sid, sid),
+                           .base = AGX_ABI_FOUT_COLOUR(0));
 
-         if (mode != MODE_PLAIN) {
-            EXPECT_TRUE(agx_nir_apply_api_mask_to_force_early(
-               b.shader, AGX_CHIP_G17P));
-         }
+            if (mode != MODE_PLAIN) {
+               EXPECT_TRUE(agx_nir_apply_api_mask_to_force_early(b.shader, chip));
+            }
          if (mode == MODE_LOWERED_ROOT) {
             /* Simulate a caller that already lowered load_api_sample_mask_agx
              * to a root-table load before unrolling. */
@@ -2719,8 +2727,10 @@ TEST(G17PMsaaEpilog, UnrollForceEarlyPreservesApiSampleMask)
          link.loc_written = 1;
          link.size_32 = 1;
          link.colour_comps = 0xf;
-         EXPECT_TRUE(agx_nir_lower_g17p_sample_shading(b.shader, &link,
-                                                       samples));
+         EXPECT_TRUE(agx_nir_lower_g17p_sample_shading_file(
+            b.shader, &link, samples,
+            agx_chip_hal300_path(chip) ? 256u : 128u,
+            agx_chip_hal300_path(chip)));
          nir_validate_shader(b.shader, "unrolled-force-early");
 
          unsigned mask_updates = 0;
@@ -2767,7 +2777,8 @@ TEST(G17PMsaaEpilog, UnrollForceEarlyPreservesApiSampleMask)
             ASSERT_TRUE(nir_src_is_const(mask_intr->src[1]));
             EXPECT_EQ(nir_src_as_uint(mask_intr->src[1]), 0x5u);
          }
-         ralloc_free(b.shader);
+            ralloc_free(b.shader);
+         }
       }
    }
 }

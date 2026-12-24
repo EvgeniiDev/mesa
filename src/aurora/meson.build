@@ -88,8 +88,10 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # An event a render precedes is set for the host once its data is in memory.
-  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17s-kernel']
+  # An event is set for the host once the data of the renders and the compute
+  # commands ahead of it is in memory.
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17s-kernel', 'g17d',
+                  'g18g']
     test(
       'hk-' + chip + '-event-final',
       prog_python,
@@ -97,7 +99,11 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim, hk_event_final_device_test,
       ],
-      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
       suite : ['asahi'],
     )
   endforeach
@@ -1868,6 +1874,7 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_descriptor_buffer_sizes,
+        'embedded',
       ],
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
@@ -1875,6 +1882,27 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       ],
       depends : [_dev_icd, libvulkan_aurora],
       suite : ['asahi'],
+    )
+  endforeach
+
+  # Records the program that checks on a Mac that shaders read and write through
+  # vkd3d-proton's interleaved heap. The shim's G18G takes no submissions.
+  foreach chip : ['g15g', 'g15s', 'g16g', 'g16s', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-descriptor-interleave',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, aurora_descriptor_interleave, '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+      timeout : 120,
     )
   endforeach
 

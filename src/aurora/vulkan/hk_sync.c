@@ -2035,13 +2035,10 @@ render_written_covered(const struct hk_sync_stream *s,
           hk_sync_atts_covered_by(&s->written_atts, excl);
 }
 
-/* The exclusion proof applies to cs: a read-only vertex half with a
- * non-empty exclusion list. */
 static bool
 vertex_images_excl_ok(const struct hk_cs *cs)
 {
-   return !cs->sync.vtx_img_full && !cs->sync.vtx_exec &&
-          cs->sync.excl_atts.count;
+   return hk_sync_stream_excl_ok(&cs->sync);
 }
 
 void
@@ -2640,8 +2637,10 @@ sync_barrier_with_dep_bloom(struct hk_cmd_buffer *cmd,
    if (cmd->sync.lead_ts_vdm && cmd->sync.lead_ts_vdm != cmd->current_cs.gfx)
       hk_sync_resolve_lead_ts(cmd, false);
    cmd->sync.epoch++;
-   if (dep[HK_SYNC_CDM].cut && dep[HK_SYNC_CDM].cut == cmd->current_cs.cs)
+   if (dep[HK_SYNC_CDM].cut && dep[HK_SYNC_CDM].cut == cmd->current_cs.cs) {
       cmd->current_cs.cs->unflushed_cut = true;
+      cmd->current_cs.cs->unflushed_avail = true;
+   }
 
    /* A dependency from the transfer stage into any graphics stage orders
     * every noted transfer write as the application asked. */
@@ -4867,6 +4866,7 @@ hk_sync_after_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const struct hk_sync_dep dep = {.cut = cs};
 
    cs->unflushed_cut = true;
+   cs->unflushed_avail = true;
    u_foreach_bit(d, hk_sync_second_scope(dst_kinds))
       dep_max(&cmd->sync.req[d][sq], &dep);
    if (sq == HK_SYNC_CDM && (dst_kinds & HK_SYNC_GFX_IMG))

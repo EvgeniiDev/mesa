@@ -111,6 +111,7 @@ bool agx_nir_opt_merge_nested_early_exits(struct nir_shader *shader);
 bool agx_nir_opt_tail_merge_if(struct nir_shader *shader);
 bool agx_nir_opt_tail_merge_loop_pair(struct nir_shader *shader);
 bool agx_nir_opt_hoist_if_common_alu(struct nir_shader *shader);
+bool agx_nir_opt_hoist_if_loads(struct nir_shader *shader);
 bool agx_nir_opt_sink_phi_bcsel(struct nir_shader *shader);
 bool agx_nir_hoist_loop_invariant_guard_bits(struct nir_shader *shader);
 bool agx_nir_opt_guard_chains(struct nir_shader *shader);
@@ -123,6 +124,7 @@ bool agx_nir_opt_affine_iv_sr(struct nir_shader *shader);
 bool agx_nir_opt_affine_iv_sr_for_budget(struct nir_shader *shader,
                                          unsigned max_regs);
 bool agx_nir_opt_uniform_matmul(struct nir_shader *shader, bool preserve_scalar_dma);
+bool agx_nir_opt_matrix_chain(struct nir_shader *shader);
 bool agx_nir_opt_loop_accumulators(struct nir_shader *shader);
 bool agx_nir_opt_unobserved_phis(struct nir_shader *shader);
 void agx_nir_mark_unobserved_phi_srcs(struct nir_function_impl *impl);
@@ -191,6 +193,9 @@ bool agx_nir_opt_sink_past_loops_ex(struct nir_shader *shader,
 bool agx_nir_opt_sink_to_lca(struct nir_shader *shader);
 bool agx_nir_opt_sink_to_lca_for_encoding(struct nir_shader *shader,
                                           enum agx_isa_encoding encoding);
+bool agx_nir_opt_sink_to_lca_ex(struct nir_shader *shader,
+                                enum agx_isa_encoding encoding,
+                                bool sink_loads);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
@@ -552,6 +557,7 @@ bool agx_nir_lower_monolithic_msaa_agx2(struct nir_shader *shader, uint8_t nr_sa
 bool agx_nir_lower_denorm_preserve(struct nir_shader *shader);
 bool agx_nir_lower_fma_rte(struct nir_shader *shader, enum agx_chip chip);
 bool agx_nir_lower_ffma_weak(struct nir_shader *shader);
+bool agx_nir_contract_invariant(struct nir_shader *nir);
 /* Which byte-aligned 8-bit fields agx_nir_lower_bitfield_u2f() leaves alone */
 enum agx_keep_u8 {
    AGX_KEEP_U8_NONE,

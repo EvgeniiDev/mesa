@@ -1385,6 +1385,12 @@ struct hk_render_registers {
    uint8_t color_compressed_mask;
 };
 
+enum PACKED hk_layout_support {
+   HK_LAYOUT_UNKNOWN = 0,
+   HK_LAYOUT_SUPPORTED,
+   HK_LAYOUT_UNSUPPORTED,
+};
+
 struct hk_rendering_state {
    VkRenderingFlagBits flags;
 
@@ -1411,6 +1417,12 @@ struct hk_rendering_state {
     * The layout is immutable after BeginRendering except for the one
     * attachmentless late-sample transition, which refreshes this value. */
    bool g17p_rt0_layout_supported;
+
+   /* Whether M5 can draw to these colour attachments, once a draw has asked
+    * (hk_m5_draw_mrt_layout_supported()). Whoever changes the attachments or
+    * the tilebuffer layout of a pass that has draws sets this back to
+    * HK_LAYOUT_UNKNOWN. */
+   enum hk_layout_support m5_mrt_layout;
 
    uint32_t color_att_count;
    /* Active attachment subset for the current API render pass instance.
@@ -1819,6 +1831,15 @@ struct hk_g17p_graphics_ioto_cache_entry {
    uint8_t inline_push_count;
    bool inline_has_draw_params;
    uint8_t history_count;
+
+   /* If history_count is not 0, history_order[] has all slots of history[]:
+    * first those in use, from the most to the least recently used one, then
+    * the free ones. history_digest[] is by slot, and hashes what the program
+    * in it was published from. Most draws have a new root and match no slot,
+    * and the digests tell that without a read of the large entries. */
+   uint8_t history_order[HK_G17P_IOTO_HISTORY_SLOTS];
+   uint32_t history_digest[HK_G17P_IOTO_HISTORY_SLOTS];
+
    struct agx3_ioto_uniform_range
       loader_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
@@ -1993,7 +2014,15 @@ struct hk_agx3_direct_draw_fast {
    bool is_native_agx3;
    bool is_agx3d;
    bool desc_rebind_ready;
+   /* The vertex program template and everything that
+    * hk_agx3_push_bypass_ioto_prepare() writes are still to be made, by the
+    * first draw that patches the template. */
+   bool vs_template_pending;
+   /* The template no longer has the addresses of the running program. */
    bool vs_template_stale;
+   /* The shaders and the uploaded root let a draw patch the vertex program
+    * instead of uploading the root. */
+   bool root_bypass_ok;
    bool cached_cmd_mem;
    bool vs_has_general_root;
    bool push_bypass_ready;
@@ -2379,6 +2408,7 @@ struct hk_graphics_state {
       enum pipe_format format;
       unsigned interchange_align;
       uint8_t interchange_shift;
+      uint8_t elsize_B;
    } vb_format_memo[AGX_MAX_VBUFS];
 
    /* The last VertexProgramVariant state update this command buffer encoded,
@@ -3149,6 +3179,14 @@ struct hk_cs {
     * not come with a flush of the stream: the driver's own, or one recorded
     * where no flush could be decided. Cleared on any strong flush. */
    bool unflushed_cut;
+   /* AGX3 CDM: such a dependency may have made writes of this stream
+    * available with neither a flush nor a pending flag: an event, or one of
+    * the driver's own. Unlike unflushed_cut, a pipeline barrier that keeps the
+    * ordering record does not set it, since it flushed, left a pending flag or
+    * had no writes to make available. A dependency that only reads may extend
+    * the scope of what this stands for, so it flushes then
+    * (hk_dependency_reads_only()). Cleared on any strong flush. */
+   bool unflushed_avail;
    /* AGX3 CDM: set alongside pending_ssbo_image_flush when a deferred
     * pure_ssbo_weak barrier covers indirect argument reads (DRAW_INDIRECT /
     * ALL_GRAPHICS / ALL_COMMANDS with INDIRECT_COMMAND_READ / MEMORY_READ, or
@@ -3676,6 +3714,15 @@ struct hk_cs {
    uint32_t anatomy_strong_tails;
    uint32_t anatomy_bar_in;
 
+   /* Frame anatomy profiler only: what came of these barriers. Those that kept
+    * the ordering record because their first scope only reads
+    * (hk_dependency_reads_only()), and those that flushed: while memory may
+    * have a second address, else behind image writes, else for the rest. */
+   uint32_t anatomy_bar_reads_only;
+   uint32_t anatomy_bar_flush_alias;
+   uint32_t anatomy_bar_flush_images;
+   uint32_t anatomy_bar_flush_other;
+
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
     * kernel writes both from the firmware's native pass record.
@@ -4158,6 +4205,9 @@ struct hk_g17p_pending_indirect {
    /* The shader writes images. No flush recorded before the batch is emitted
     * covers those writes. */
    bool writes_images;
+   /* Likewise for a launch of an acceleration-structure build. The build may
+    * be over when the batch is emitted, so the launch has to remember it. */
+   bool as_build;
    /* What hk_cmd_buffer_add_lazy_twin_site() returned for this launch, or 0.
     * hk_flush_pending_indirect() gives that site its record. */
    uint32_t lazy_twin_site;
@@ -4631,6 +4681,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
+      a->unflushed_avail = true;
    } else {
       void *link_end =
          hk_cmd_buffer_emit_cs_jump(a->cmd, a->current, b->addr, false);
@@ -4661,6 +4712,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
+      a->unflushed_avail = true;
    }
 
    /* What b's passes read is not merged. */
@@ -4867,6 +4919,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_m5_strong_tails += b->anatomy_m5_strong_tails;
    a->anatomy_strong_tails += b->anatomy_strong_tails;
    a->anatomy_bar_in += b->anatomy_bar_in;
+   a->anatomy_bar_reads_only += b->anatomy_bar_reads_only;
+   a->anatomy_bar_flush_alias += b->anatomy_bar_flush_alias;
+   a->anatomy_bar_flush_images += b->anatomy_bar_flush_images;
+   a->anatomy_bar_flush_other += b->anatomy_bar_flush_other;
    a->anatomy_api_barriers += b->anatomy_api_barriers;
    a->anatomy_api_mem += b->anatomy_api_mem;
    a->anatomy_api_buf += b->anatomy_api_buf;
@@ -4913,8 +4969,8 @@ struct hk_uploader {
    /* Current backing BO is mapped CPU write-back (AGX_BO_WRITEBACK). */
    bool cpu_cached;
 
-   /* Contiguous writes deferred their per-upload cache cleans to
-    * vkEndCommandBuffer() (root uploader). */
+   /* A finished stream chunk was cleaned while recording and still needs the
+    * fence at vkEndCommandBuffer() (stream uploader). */
    bool needs_clean;
 };
 
@@ -5611,6 +5667,18 @@ struct hk_cmd_buffer {
    } ppp_record_cache[HK_PPP_RECORD_CACHE_SIZE];
    bool used_ppp_record_cache;
 
+   /* The varying tables uploaded by this recording, found by their bytes. The
+    * PPP state holds a table's address, so shader pairs that link to the same
+    * table share it (hk_cmd_upload_varying_table()). */
+#define HK_VARYING_TABLE_CACHE_SIZE 32u
+#define HK_VARYING_TABLE_MAX_BYTES  128u
+   struct hk_varying_table_cache_entry {
+      uint64_t gpu_addr;
+      uint32_t length;
+      uint32_t words[HK_VARYING_TABLE_MAX_BYTES / 4u];
+   } varying_table_cache[HK_VARYING_TABLE_CACHE_SIZE];
+   bool used_varying_table_cache;
+
    /* 16-entry direct-mapped cache of packed M5 HAL300 graphics cores, keyed on
     * the zero-initialized fields struct with fragment_program normalized to 0
     * (a pure function of its inputs and the immutable device chip; fragment
@@ -5664,6 +5732,18 @@ struct hk_cmd_buffer {
       /* An event is set, reset or waited on: the host or another queue can
        * observe this recording before its submission completes. */
       bool uses_events;
+
+      /* A dependency made writes available to the host, and an event is set
+       * behind it: the host may read them as soon as it sees the event
+       * (hk_event_write()). */
+      bool host_dep, host_event;
+
+      /* Set by vkEndCommandBuffer: a compute command does not end with the
+       * flush that hk_cdm_publish_flush() records, so the CPU may see what it
+       * wrote only once the kernel has retired it. The number of the first
+       * such stream (hk_sync_stream::seq). */
+      bool unpublished_cdm;
+      uint32_t unpublished_cdm_seq;
 
       /* A wait for an event the host may set: its barriers name HOST or no
        * device stage as their source (hk_CmdWaitEvents2()). */
@@ -6120,6 +6200,13 @@ struct hk_cmd_buffer {
     * lazy twin on a late-sampled-descriptor layout (struct hk_lazy_twin_site),
     * patched before submission if border/minLod emulation activates later. */
    struct util_dynarray lazy_twin_sites;
+   /* A reference on each struct hk_lazy_twin_ref the sites use, until the
+    * sites are dropped. The sites have none of their own: all threads that
+    * record with a shader would write to its counter in each draw. The last
+    * ones added are in lazy_twin_held[], by a hash of the pointer. One that
+    * was replaced there is added again when it is next used. */
+   struct util_dynarray lazy_twin_refs;
+   struct hk_lazy_twin_ref *lazy_twin_held[32];
    struct util_dynarray lazy_twin_bos;
    struct util_dynarray lazy_twin_minmax_uab_sets;
    bool lazy_twin_needs_border;
@@ -8018,6 +8105,39 @@ hk_ppp_record_cache_slot(const void *bytes, uint8_t length)
    for (; i < length; ++i)
       h = (h ^ p[i]) * 16777619u;
    return (h ^ (h >> 16)) & (HK_PPP_RECORD_CACHE_SIZE - 1u);
+}
+
+/* Upload a varying table, or find the one with the same bytes that this
+ * recording has already uploaded. Returns 0 if out of memory. */
+static inline uint64_t
+hk_cmd_upload_varying_table(struct hk_cmd_buffer *cmd, const uint32_t *words,
+                            uint32_t size_B, uint32_t align_B)
+{
+   struct hk_varying_table_cache_entry *e = NULL;
+
+   assert(size_B && !(size_B & 3u));
+   if (likely(size_B <= HK_VARYING_TABLE_MAX_BYTES)) {
+      uint32_t h = 2166136261u ^ size_B;
+      for (uint32_t i = 0; i < size_B / 4u; ++i)
+         h = (h ^ words[i]) * 16777619u;
+      e = &cmd->varying_table_cache[(h ^ (h >> 16)) &
+                                    (HK_VARYING_TABLE_CACHE_SIZE - 1u)];
+      if (e->length == size_B && !memcmp(e->words, words, size_B))
+         return e->gpu_addr;
+   }
+
+   struct agx_ptr t = hk_pool_usc_alloc(cmd, size_B, align_B);
+   if (unlikely(!t.cpu))
+      return 0;
+
+   memcpy(t.cpu, words, size_B);
+   if (likely(e)) {
+      e->gpu_addr = t.gpu;
+      e->length = size_B;
+      memcpy(e->words, words, size_B);
+      cmd->used_varying_table_cache = true;
+   }
+   return t.gpu;
 }
 
 static inline bool
