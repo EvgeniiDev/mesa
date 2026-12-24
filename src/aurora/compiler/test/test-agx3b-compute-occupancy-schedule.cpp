@@ -3202,3 +3202,332 @@ TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopWideWindowRespectsModeledRaTie
    EXPECT_LE(high_hoisted, 4u);
    EXPECT_LE(block_peak_halves(hctx, hbody), 208);
 }
+
+/* Bug 1: Committed non-hoisted live-out (!dies) defs in a compute loop block
+ * with both device loads and multi-channel texture samples must not permanently
+ * exhaust the forward pressure budget, and when load+sample hoisting yields 0
+ * sample overlap we must fall through to sample-only batching inside the
+ * occupancy tier cap. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       Agx3bLiveOutNonHoistedDefsDoNotExhaustForwardBudget)
+{
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, 64);
+   agx_context *ctx = b->shader;
+
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *body = agx_test_block(ctx);
+   body->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, body);
+   agx_block_add_successor(body, body);
+   agx_block_add_successor(body, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index u = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index v = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   agx_index tex_h = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   agx_index smp_h = agx_preload(b, agx_register(10, AGX_SIZE_32));
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 8; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   b->cursor = agx_after_block(body);
+   agx_index ld_acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 2; ++i) {
+      agx_index lv = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, lv, base, agx_immediate(i * 16), AGX_FORMAT_I32, 0xf,
+                         0, false);
+      agx_instr *sp = agx_split(b, 4, lv);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         ld_acc = agx_fadd(b, ld_acc, sp->dest[c]);
+   }
+
+   /* 38 live-out (!dies) f32 defs = 76 halves reused in exit. */
+   std::vector<agx_index> live_outs;
+   for (unsigned i = 0; i < 38; ++i)
+      live_outs.push_back(agx_fadd(b, u, agx_mov_imm(b, 32, 0x3f800000u + i)));
+
+   agx_index acc = ld_acc;
+   for (unsigned i = 0; i < 8; ++i) {
+      agx_index cu = agx_fadd(b, u, agx_immediate_f((float)i * 0.25f));
+      agx_index cv = agx_fadd(b, v, agx_immediate_f((float)i * 0.5f));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = cu;
+      col->src[1] = cv;
+      agx_index tap = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, tap, coord, agx_immediate(0), agx_immediate(0),
+                            tex_h, smp_h, agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_LOD_MIN, 0xf, false, false, false,
+                            AGX_GATHER_R, false);
+      agx_instr *sp = agx_split(b, 4, tap);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+
+   b->cursor = agx_after_block(exit);
+   agx_index out = acc;
+   for (agx_index h : held)
+      out = agx_fadd(b, out, h);
+   for (agx_index lo : live_outs)
+      out = agx_fadd(b, out, lo);
+   agx_unit_test(b, out);
+
+   agx_validate(ctx, "before live-out sample loop");
+   const int before = block_peak_halves(ctx, body);
+   ASSERT_GT(before, 104);
+   ASSERT_LE(before, 136);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after live-out sample loop");
+
+   agx_sample_overlap_stats stats = {};
+   agx_measure_sample_overlaps(ctx, &stats);
+   EXPECT_GT(stats.loop_overlaps, 0u);
+   EXPECT_LE(block_peak_halves(ctx, body), 144);
+   EXPECT_GE(
+      agx_occupancy_for_register_count(block_peak_halves(ctx, body)).max_threads,
+      704u);
+}
+
+/* Bug 2: Multi-channel (xyzw) texture_sample taps with single-use grow==0
+ * per-channel wrappers (fadd 1.0, -ch) before +2h bilinear lerp setup must
+ * not mark a tap consumed on the first channel read or let grow==0 wrappers
+ * starve draining an older tap's lerp setup at eff_fwd_cap. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       MultiChannelSampleBlockAvoidsZombieChannelStallAndOverlaps)
+{
+   struct Case {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      int max_peak;
+      unsigned min_overlaps;
+   };
+   const Case cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, 136, 4u},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, 152, 5u},
+   };
+
+   for (const Case &tc : cases) {
+      agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, tc.enc, tc.chip, 64);
+      agx_context *ctx = b->shader;
+
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *peak_blk = agx_test_block(ctx);
+      agx_block *body = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, peak_blk);
+      agx_block_add_successor(peak_blk, body);
+      agx_block_add_successor(body, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index z_ref = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index tex_h = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index smp_h = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < 26; ++i)
+         held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+      /* Peak sibling block inside the 136h tier. */
+      b->cursor = agx_after_block(peak_blk);
+      std::vector<agx_index> pk;
+      for (unsigned i = 0; i < 24; ++i)
+         pk.push_back(agx_fadd(b, u, agx_mov_imm(b, 32, 0x3f800000u + i)));
+      agx_index seed = pk[0];
+      for (unsigned i = 1; i < pk.size(); ++i)
+         seed = agx_fadd(b, seed, pk[i]);
+
+      b->cursor = agx_after_block(body);
+      agx_index acc = seed;
+      agx_index one = agx_immediate_f(1.0f);
+      agx_index zero = agx_immediate_f(0.0f);
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_index cu = agx_fadd(b, u, agx_immediate_f((float)i * 0.125f));
+         agx_index cv = agx_fadd(b, v, agx_immediate_f((float)i * 0.25f));
+         agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coord, 2);
+         col->src[0] = cu;
+         col->src[1] = cv;
+         agx_index tap = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_texture_sample_to(b, tap, coord, agx_immediate(0),
+                               agx_immediate(0), tex_h, smp_h, agx_null(),
+                               AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false,
+                               false, false, AGX_GATHER_R, false);
+         agx_instr *sp = agx_split(b, 4, tap);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+
+         /* Four grow==0 single-use channel wrappers matching PSSM block23. */
+         agx_index w[4];
+         for (unsigned c = 0; c < 4; ++c)
+            w[c] = agx_fadd(b, one, agx_neg(sp->dest[c]));
+
+         /* +2h bilinear lerp setup before consuming the 4 wrapped channels. */
+         agx_index fu = agx_fadd(b, u, agx_immediate_f((float)i * 0.25f));
+         agx_index inv_u = agx_fadd(b, one, agx_neg(fu));
+         agx_index fv = agx_fadd(b, v, agx_immediate_f((float)i * 0.5f));
+         agx_index inv_v = agx_fadd(b, one, agx_neg(fv));
+
+         agx_index cmp[4];
+         for (unsigned c = 0; c < 4; ++c)
+            cmp[c] = agx_fcmpsel(b, z_ref, w[c], zero, one, AGX_FCOND_LTN);
+
+         agx_index row0 = agx_ffma(b, cmp[0], inv_u, agx_fmul(b, cmp[1], fu));
+         agx_index row1 = agx_ffma(b, cmp[2], inv_u, agx_fmul(b, cmp[3], fu));
+         agx_index bil = agx_ffma(b, row0, inv_v, agx_fmul(b, row1, fv));
+         acc = agx_fadd(b, acc, bil);
+      }
+      agx_unit_test(b, acc);
+
+      b->cursor = agx_after_block(exit);
+      agx_index out = acc;
+      for (agx_index h : held)
+         out = agx_fadd(b, out, h);
+      agx_unit_test(b, out);
+
+      agx_validate(ctx, "before multichannel sample block");
+      const int before = block_peak_halves(ctx, body);
+      ASSERT_LE(before, 136);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after multichannel sample block");
+
+      agx_sample_overlap_stats stats = {};
+      agx_measure_sample_overlaps(ctx, &stats);
+      EXPECT_GE(stats.nonloop_overlaps, tc.min_overlaps);
+      EXPECT_LE(block_peak_halves(ctx, body), tc.max_peak);
+   }
+}
+
+/* Bug 3: In a spilling AGX3B compute shader (program_ra_peak >= 192h in
+ * another block, so sample_growth <= 0), a genuinely sub-peak multi-sample
+ * loop block (ra_peak < file_budget - 4) must still batch its scalar texture
+ * loads under strict RA cap file_budget - 4 without introducing extra spills. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       SpillingComputeSubPeakSampleLoopOverlapsWithinFileBudget)
+{
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, 64);
+   key.has_scratch = true;
+   key.optional_spills = true;
+   agx_context *ctx = b->shader;
+
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *spill_blk = agx_test_block(ctx);
+   agx_block *loop_body = agx_test_block(ctx);
+   loop_body->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, spill_blk);
+   agx_block_add_successor(spill_blk, loop_body);
+   agx_block_add_successor(loop_body, loop_body);
+   agx_block_add_successor(loop_body, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index cz = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index tex_h = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 76; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   /* High-pressure spilling block (> 192h) in another part of the shader. */
+   b->cursor = agx_after_block(spill_blk);
+   std::vector<agx_index> sp_vals;
+   for (unsigned i = 0; i < 32; ++i)
+      sp_vals.push_back(agx_fadd(b, cx, agx_mov_imm(b, 32, 0x3f800000u + i)));
+   agx_index seed = sp_vals[0];
+   for (unsigned i = 1; i < sp_vals.size(); ++i)
+      seed = agx_fadd(b, seed, sp_vals[i]);
+
+   /* Sub-peak loop block with 9 scalar-x texture_load taps (vec3 coords). */
+   b->cursor = agx_after_block(loop_body);
+   agx_index acc = seed;
+   for (unsigned i = 0; i < 9; ++i) {
+      agx_index sx = agx_iadd(b, cx, agx_immediate(i), 0);
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 3);
+      agx_instr *col = agx_collect_to(b, coord, 3);
+      col->src[0] = sx;
+      col->src[1] = cy;
+      col->src[2] = cz;
+      agx_index texel = agx_temp(ctx, AGX_SIZE_32);
+      agx_texture_load_to(b, texel, coord, agx_immediate(0), agx_immediate(0),
+                          tex_h, agx_zero(), agx_null(), AGX_DIM_3D,
+                          AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+      acc = agx_fadd(b, acc, texel);
+   }
+   agx_unit_test(b, acc);
+
+   b->cursor = agx_after_block(exit);
+   agx_index out = acc;
+   for (agx_index h : held)
+      out = agx_fadd(b, out, h);
+   agx_unit_test(b, out);
+
+   auto block_ra_peak = [](agx_context *c, agx_block *blk) {
+      agx_compute_liveness(c);
+      std::vector<uint8_t> ra_sz(MAX2(c->alloc, 1u), 0);
+      agx_foreach_instr_global(c, I) {
+         agx_foreach_ssa_dest(I, d)
+            ra_sz[I->dest[d].value] =
+               util_next_power_of_two(agx_index_size_16(I->dest[d]));
+      }
+      std::vector<bool> live(MAX2(c->alloc, 1u), false);
+      int out_h = 0;
+      U_SPARSE_BITSET_FOREACH_SET(&blk->live_out, v) {
+         live[v] = true;
+         out_h += ra_sz[v];
+      }
+      int pressure = 0, peak = 0;
+      agx_foreach_instr_in_block_rev(blk, I) {
+         int delta = 0;
+         agx_foreach_ssa_dest(I, d) {
+            if (live[I->dest[d].value])
+               delta -= ra_sz[I->dest[d].value];
+         }
+         agx_foreach_ssa_src(I, s) {
+            bool dupe = false;
+            for (unsigned i = 0; i < s; ++i) {
+               if (agx_is_equiv(I->src[i], I->src[s])) {
+                  dupe = true;
+                  break;
+               }
+            }
+            if (!dupe && !live[I->src[s].value])
+               delta += ra_sz[I->src[s].value];
+         }
+         pressure += delta;
+         peak = MAX2(peak, pressure);
+         agx_foreach_ssa_dest(I, d)
+            live[I->dest[d].value] = false;
+         agx_foreach_ssa_src(I, s)
+            live[I->src[s].value] = true;
+      }
+      return out_h + peak;
+   };
+
+   agx_validate(ctx, "before spilling sub-peak sample loop");
+   ASSERT_GT(block_peak_halves(ctx, spill_blk), 192);
+   const int ra_before = block_ra_peak(ctx, loop_body);
+   ASSERT_LT(ra_before, 188);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after spilling sub-peak sample loop");
+
+   agx_sample_overlap_stats stats = {};
+   agx_measure_sample_overlaps(ctx, &stats);
+   EXPECT_GT(stats.loop_overlaps, 0u);
+   EXPECT_LE(block_ra_peak(ctx, loop_body), 188);
+}

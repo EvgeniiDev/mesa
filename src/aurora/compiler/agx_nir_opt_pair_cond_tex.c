@@ -40,7 +40,7 @@
 
 #define AGX_PAIR_COND_TEX_MAX_INSTRS 16
 #define AGX_PAIR_COND_TEX_MAX_ACCUMS 8
-#define AGX_PAIR_COND_TEX_MAX_REWRITES 8
+#define AGX_PAIR_COND_TEX_MAX_REWRITES 16
 
 struct bool_cond {
    nir_def *def;
@@ -229,16 +229,6 @@ static bool
 block_is_empty(nir_block *block)
 {
    return exec_list_is_empty(&block->instr_list);
-}
-
-static bool
-block_has_only_phis(nir_block *block)
-{
-   nir_foreach_instr(instr, block) {
-      if (instr->type != nir_instr_type_phi)
-         return false;
-   }
-   return true;
 }
 
 static nir_def *
@@ -673,6 +663,45 @@ split_one_sided_if(nir_if *nif, nir_block **body_out, nir_block **empty_out,
    return true;
 }
 
+/* Allow a control-flow header/bridge block (b5 or b8) to contain at most one
+ * pure 1-bit scalar inot or mov whose sole use is target_if->condition and
+ * whose operand is defined outside b5 and dominates b5. */
+static bool
+block_match_opt_cond_instr(nir_block *blk, nir_if *target_if, bool allow_phis,
+                           nir_block *dom_blk, nir_instr **cond_instr_out)
+{
+   *cond_instr_out = NULL;
+   nir_foreach_instr(instr, blk) {
+      if (allow_phis && instr->type == nir_instr_type_phi)
+         continue;
+      if (*cond_instr_out || instr->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if ((alu->op != nir_op_inot && alu->op != nir_op_mov) ||
+          alu->def.bit_size != 1 || alu->def.num_components != 1 ||
+          alu->src[0].swizzle[0] != 0)
+         return false;
+      nir_def *src = alu->src[0].src.ssa;
+      if (src->bit_size != 1 || src->num_components != 1 ||
+          nir_def_instr(src)->block == dom_blk ||
+          !def_dominates_block(src, dom_blk))
+         return false;
+
+      unsigned use_count = 0;
+      bool valid_use = true;
+      nir_foreach_use_including_if(use, &alu->def) {
+         use_count++;
+         if (!nir_src_is_if(use) || nir_src_use_if(use) != target_if)
+            valid_use = false;
+      }
+      if (!valid_use || use_count != 1)
+         return false;
+
+      *cond_instr_out = instr;
+   }
+   return true;
+}
+
 static bool
 try_pair_outer_if(nir_builder *b, nir_if *outer_if)
 {
@@ -697,14 +726,16 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
        bool_cond_equal(or_a, or_b))
       return false;
 
-   /* Expect exact CF sequence inside outer_body:
-    *   b5 (empty), if1, b8 (phis only), if2, b11 (phis only). */
+   /* Expect exact CF sequence at the start of outer_body:
+    *   b5 (empty or 1-bit cond inot/mov), if1,
+    *   b8 (phis + optional 1-bit cond inot/mov), if2,
+    *   b11 (phis, optionally followed by trailing ALU and/or nested CF). */
    nir_cf_node *n0 =
       exec_node_data(nir_cf_node, exec_list_get_head(outer_body), node);
    if (!n0 || n0->type != nir_cf_node_block)
       return false;
    nir_block *b5 = nir_cf_node_as_block(n0);
-   if (nir_block_is_unreachable(b5) || !block_is_empty(b5))
+   if (nir_block_is_unreachable(b5))
       return false;
 
    nir_cf_node *n1 = nir_cf_node_next(n0);
@@ -712,29 +743,39 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
       return false;
    nir_if *if1 = nir_cf_node_as_if(n1);
 
+   nir_instr *b5_cond_instr = NULL;
+   if (!block_match_opt_cond_instr(b5, if1, false, b5, &b5_cond_instr))
+      return false;
+
    nir_cf_node *n2 = nir_cf_node_next(n1);
    if (!n2 || n2->type != nir_cf_node_block)
       return false;
    nir_block *b8 = nir_cf_node_as_block(n2);
-   if (!block_has_only_phis(b8))
-      return false;
 
    nir_cf_node *n3 = nir_cf_node_next(n2);
    if (!n3 || n3->type != nir_cf_node_if)
       return false;
    nir_if *if2 = nir_cf_node_as_if(n3);
 
+   nir_instr *b8_cond_instr = NULL;
+   if (!block_match_opt_cond_instr(b8, if2, true, b5, &b8_cond_instr))
+      return false;
+
    nir_cf_node *n4 = nir_cf_node_next(n3);
-   if (!n4 || n4->type != nir_cf_node_block || nir_cf_node_next(n4) != NULL)
+   if (!n4 || n4->type != nir_cf_node_block)
       return false;
    nir_block *b11 = nir_cf_node_as_block(n4);
-   if (!block_has_only_phis(b11))
-      return false;
 
    nir_block *b6 = NULL, *b7 = NULL, *b9 = NULL, *b10 = NULL;
    struct bool_cond c1_cond = {0}, c2_cond = {0};
    if (!split_one_sided_if(if1, &b6, &b7, &c1_cond) ||
        !split_one_sided_if(if2, &b9, &b10, &c2_cond))
+      return false;
+
+   if (nir_def_instr(c1_cond.def)->block == b5 ||
+       nir_def_instr(c2_cond.def)->block == b5 ||
+       !def_dominates_block(c1_cond.def, b5) ||
+       !def_dominates_block(c2_cond.def, b5))
       return false;
 
    if (!((bool_cond_equal(c1_cond, or_a) && bool_cond_equal(c2_cond, or_b)) ||
@@ -759,10 +800,15 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
    if (n_ins1 == 0 || n_ins1 != n_ins2)
       return false;
 
-   /* Collect phis in b8 and pair them with b11 phis via b10 incoming values. */
+   /* Collect phis in b8 and pair them with b11 phis either as chained
+    * accumulators (phi11's else input is phi8) or as independent live-out
+    * outputs (phi8 is live out of outer_if and phi11's else input is its own
+    * dominating init2 at the matching output instruction index). */
    nir_phi_instr *phi8[AGX_PAIR_COND_TEX_MAX_ACCUMS];
    nir_phi_instr *phi11_for_k[AGX_PAIR_COND_TEX_MAX_ACCUMS];
    nir_def *init_vals[AGX_PAIR_COND_TEX_MAX_ACCUMS];
+   nir_def *init2_vals[AGX_PAIR_COND_TEX_MAX_ACCUMS];
+   bool is_independent[AGX_PAIR_COND_TEX_MAX_ACCUMS];
    unsigned accum_out_idx[AGX_PAIR_COND_TEX_MAX_ACCUMS];
    unsigned num_accums = 0;
 
@@ -771,25 +817,42 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
          return false;
       nir_def *v_then = phi_src_for_block(phi, b6);
       nir_def *v_else = phi_src_for_block(phi, b7);
-      if (!v_then || !v_else || !def_dominates_block(v_else, b5))
+      if (!v_then || !v_else || nir_def_instr(v_else)->block == b5 ||
+          !def_dominates_block(v_else, b5))
          return false;
 
       int idx1 = find_instr_index(ins1, n_ins1, v_then);
       if (idx1 < 0)
          return false;
 
-      /* Every use of phi8 must stay inside b9 or b11. */
+      bool used_in_inner = false;
+      bool used_outside = false;
       nir_foreach_use_including_if(use, &phi->def) {
-         if (nir_src_is_if(use))
+         if (nir_src_is_if(use)) {
+            nir_if *uif = nir_src_use_if(use);
+            if (uif == if1 || uif == if2)
+               return false;
+            used_outside = true;
+            continue;
+         }
+         nir_instr *ui = nir_src_use_instr(use);
+         nir_block *ub = ui->block;
+         if (ub == b9 || (ub == b11 && ui->type == nir_instr_type_phi)) {
+            used_in_inner = true;
+         } else if (ub == b5 || ub == b6 || ub == b7 || ub == b8 || ub == b10) {
             return false;
-         nir_block *ub = nir_src_use_instr(use)->block;
-         if (ub != b9 && ub != b11)
-            return false;
+         } else {
+            used_outside = true;
+         }
       }
+      if (used_in_inner && used_outside)
+         return false;
 
       phi8[num_accums] = phi;
       phi11_for_k[num_accums] = NULL;
       init_vals[num_accums] = v_else;
+      init2_vals[num_accums] = NULL;
+      is_independent[num_accums] = used_outside;
       accum_out_idx[num_accums] = (unsigned)idx1;
       num_accums++;
    }
@@ -804,21 +867,43 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
       if (!v_then || !v_else)
          return false;
 
+      int idx2 = find_instr_index(ins2, n_ins2, v_then);
+      if (idx2 < 0)
+         return false;
+
       int k = -1;
       for (unsigned i = 0; i < num_accums; ++i) {
-         if (&phi8[i]->def == v_else) {
+         if (!is_independent[i] && &phi8[i]->def == v_else) {
             k = (int)i;
             break;
          }
       }
-      if (k < 0 || phi11_for_k[k] != NULL)
+      if (k >= 0) {
+         if (phi11_for_k[k] != NULL || (unsigned)idx2 != accum_out_idx[k])
+            return false;
+         phi11_for_k[k] = phi;
+         num_phi11++;
+         continue;
+      }
+
+      if (nir_def_instr(v_else)->block == b5 ||
+          !def_dominates_block(v_else, b5))
          return false;
 
-      int idx2 = find_instr_index(ins2, n_ins2, v_then);
-      if (idx2 < 0 || (unsigned)idx2 != accum_out_idx[k])
+      for (unsigned i = 0; i < num_accums; ++i) {
+         if (is_independent[i] && phi11_for_k[i] == NULL &&
+             accum_out_idx[i] == (unsigned)idx2 &&
+             v_else->num_components == init_vals[i]->num_components &&
+             v_else->bit_size == init_vals[i]->bit_size) {
+            k = (int)i;
+            break;
+         }
+      }
+      if (k < 0)
          return false;
 
       phi11_for_k[k] = phi;
+      init2_vals[k] = v_else;
       num_phi11++;
    }
 
@@ -834,15 +919,17 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
       nir_foreach_use_including_if(use, d1) {
          if (nir_src_is_if(use))
             return false;
-         nir_block *ub = nir_src_use_instr(use)->block;
-         if (ub != b6 && ub != b8)
+         nir_instr *ui = nir_src_use_instr(use);
+         nir_block *ub = ui->block;
+         if (ub != b6 && !(ub == b8 && ui->type == nir_instr_type_phi))
             return false;
       }
       nir_foreach_use_including_if(use, d2) {
          if (nir_src_is_if(use))
             return false;
-         nir_block *ub = nir_src_use_instr(use)->block;
-         if (ub != b9 && ub != b11)
+         nir_instr *ui = nir_src_use_instr(use);
+         nir_block *ub = ui->block;
+         if (ub != b9 && !(ub == b11 && ui->type == nir_instr_type_phi))
             return false;
       }
    }
@@ -1201,30 +1288,66 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
       }
    }
 
+   nir_def *else_out1[AGX_PAIR_COND_TEX_MAX_ACCUMS] = {NULL};
+   nir_def *else_out2[AGX_PAIR_COND_TEX_MAX_ACCUMS] = {NULL};
+   for (unsigned k = 0; k < num_accums; ++k) {
+      if (!is_independent[k])
+         continue;
+      nir_def *else_res = else_defs[accum_out_idx[k]];
+      else_out1[k] = build_scalar_clean_bcsel(b, c1, else_res, init_vals[k]);
+      else_out2[k] = build_scalar_clean_bcsel(b, c1, init2_vals[k], else_res);
+   }
+
    nir_block *new_else_blk = nir_cursor_current_block(b->cursor);
    nir_pop_if(b, new_if);
 
-   /* Insert merge phis right after new_if and redirect b11 phis' uses. */
+   /* Insert merge phis right after new_if and redirect b8/b11 phis' uses. */
    for (unsigned k = 0; k < num_accums; ++k) {
-      nir_def *v_then = then2_defs[accum_out_idx[k]];
-      nir_def *v_else = else_defs[accum_out_idx[k]];
-      nir_phi_instr *mphi = nir_phi_instr_create(b->shader);
-      nir_def_init(&mphi->instr, &mphi->def, v_then->num_components,
-                   v_then->bit_size);
-      nir_phi_instr_add_src(mphi, new_then_blk, v_then);
-      nir_phi_instr_add_src(mphi, new_else_blk, v_else);
-      nir_builder_instr_insert(b, &mphi->instr);
+      if (is_independent[k]) {
+         nir_def *v_then1 = then1_defs[accum_out_idx[k]];
+         nir_phi_instr *mphi1 = nir_phi_instr_create(b->shader);
+         nir_def_init(&mphi1->instr, &mphi1->def, v_then1->num_components,
+                      v_then1->bit_size);
+         nir_phi_instr_add_src(mphi1, new_then_blk, v_then1);
+         nir_phi_instr_add_src(mphi1, new_else_blk, else_out1[k]);
+         nir_builder_instr_insert(b, &mphi1->instr);
+         nir_def_rewrite_uses(&phi8[k]->def, &mphi1->def);
 
-      nir_def_rewrite_uses(&phi11_for_k[k]->def, &mphi->def);
-      nir_instr_remove(&phi11_for_k[k]->instr);
+         nir_def *v_then2 = then2_defs[accum_out_idx[k]];
+         nir_phi_instr *mphi2 = nir_phi_instr_create(b->shader);
+         nir_def_init(&mphi2->instr, &mphi2->def, v_then2->num_components,
+                      v_then2->bit_size);
+         nir_phi_instr_add_src(mphi2, new_then_blk, v_then2);
+         nir_phi_instr_add_src(mphi2, new_else_blk, else_out2[k]);
+         nir_builder_instr_insert(b, &mphi2->instr);
+         nir_def_rewrite_uses(&phi11_for_k[k]->def, &mphi2->def);
+         nir_instr_remove(&phi11_for_k[k]->instr);
+      } else {
+         nir_def *v_then = then2_defs[accum_out_idx[k]];
+         nir_def *v_else = else_defs[accum_out_idx[k]];
+         nir_phi_instr *mphi = nir_phi_instr_create(b->shader);
+         nir_def_init(&mphi->instr, &mphi->def, v_then->num_components,
+                      v_then->bit_size);
+         nir_phi_instr_add_src(mphi, new_then_blk, v_then);
+         nir_phi_instr_add_src(mphi, new_else_blk, v_else);
+         nir_builder_instr_insert(b, &mphi->instr);
+
+         nir_def_rewrite_uses(&phi11_for_k[k]->def, &mphi->def);
+         nir_instr_remove(&phi11_for_k[k]->instr);
+      }
    }
 
-   /* Remove the dead if2, b8 phis, and if1; NIR stitches the merge block onto
-    * b11's outgoing edge and updates outer merge phi predecessors cleanly. */
+   /* Remove the dead if2, b8 cond/phis, if1, and b5 cond; NIR stitches the
+    * merge block onto b11's outgoing edge and updates outer merge phi
+    * predecessors cleanly. */
    nir_cf_node_remove(&if2->cf_node);
+   if (b8_cond_instr)
+      nir_instr_remove(b8_cond_instr);
    for (unsigned k = 0; k < num_accums; ++k)
       nir_instr_remove(&phi8[k]->instr);
    nir_cf_node_remove(&if1->cf_node);
+   if (b5_cond_instr)
+      nir_instr_remove(b5_cond_instr);
 
    return true;
 }
@@ -1245,10 +1368,9 @@ pair_cf_list(nir_builder *b, struct exec_list *list, unsigned *rewrites)
             progress = true;
             nir_progress(true, b->impl, nir_metadata_none);
             nir_metadata_require(b->impl, nir_metadata_dominance);
-         } else {
-            progress |= pair_cf_list(b, &nif->then_list, rewrites);
-            progress |= pair_cf_list(b, &nif->else_list, rewrites);
          }
+         progress |= pair_cf_list(b, &nif->then_list, rewrites);
+         progress |= pair_cf_list(b, &nif->else_list, rewrites);
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
          progress |= pair_cf_list(b, &loop->body, rewrites);

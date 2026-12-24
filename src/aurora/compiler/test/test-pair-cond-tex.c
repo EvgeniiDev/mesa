@@ -1215,6 +1215,295 @@ test_e2e_agx3b_runtime_diff_offset_same_const_lod_compiles(void)
    ralloc_free(b.shader);
 }
 
+static void
+emit_fxaa_search_pair(nir_builder *b, nir_def *done_n, nir_def *done_p,
+                      nir_def *coord_n, nir_def *coord_p, nir_def *tex_off,
+                      nir_def *samp_h, nir_def *lod, nir_def *init_n,
+                      nir_def *init_p, bool add_extra_b5_alu,
+                      nir_def **out_n, nir_def **out_p)
+{
+   nir_def *both_done = nir_bcsel(b, done_n, done_p, nir_imm_false(b));
+   nir_def *outer_cond = nir_inot(b, both_done);
+
+   nir_if *outer = nir_push_if(b, outer_cond);
+   nir_def *b7_init_n = init_n;
+   if (add_extra_b5_alu) {
+      b7_init_n = nir_fadd(b, init_n, init_p);
+   }
+   nir_def *c1 = nir_inot(b, done_n);
+   nir_if *if1 = nir_push_if(b, c1);
+   nir_tex_instr *t1 = nir_tex_instr_create(b->shader, 4);
+   t1->op = nir_texop_txl;
+   t1->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t1->dest_type = nir_type_float32;
+   t1->coord_components = 2;
+   t1->texture_index = 0;
+   t1->sampler_index = 0;
+   t1->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   t1->src[1] = nir_tex_src_for_ssa(nir_tex_src_backend1, coord_n);
+   t1->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_off);
+   t1->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+   nir_def_init(&t1->instr, &t1->def, 4, 32);
+   nir_builder_instr_insert(b, &t1->instr);
+   nir_def *l1 = nir_channel(b, &t1->def, 1);
+   nir_block *b6 = nir_cursor_current_block(b->cursor);
+   nir_push_else(b, if1);
+   nir_block *b7 = nir_cursor_current_block(b->cursor);
+   nir_pop_if(b, if1);
+
+   nir_phi_instr *phi8 = nir_phi_instr_create(b->shader);
+   nir_def_init(&phi8->instr, &phi8->def, 1, 32);
+   nir_phi_instr_add_src(phi8, b6, l1);
+   nir_phi_instr_add_src(phi8, b7, b7_init_n);
+   nir_builder_instr_insert(b, &phi8->instr);
+
+   nir_def *c2 = nir_inot(b, done_p);
+   nir_if *if2 = nir_push_if(b, c2);
+   nir_tex_instr *t2 = nir_tex_instr_create(b->shader, 4);
+   t2->op = nir_texop_txl;
+   t2->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t2->dest_type = nir_type_float32;
+   t2->coord_components = 2;
+   t2->texture_index = 0;
+   t2->sampler_index = 0;
+   t2->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   t2->src[1] = nir_tex_src_for_ssa(nir_tex_src_backend1, coord_p);
+   t2->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_off);
+   t2->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+   nir_def_init(&t2->instr, &t2->def, 4, 32);
+   nir_builder_instr_insert(b, &t2->instr);
+   nir_def *l2 = nir_channel(b, &t2->def, 1);
+   nir_block *b9 = nir_cursor_current_block(b->cursor);
+   nir_push_else(b, if2);
+   nir_block *b10 = nir_cursor_current_block(b->cursor);
+   nir_pop_if(b, if2);
+
+   nir_phi_instr *phi11 = nir_phi_instr_create(b->shader);
+   nir_def_init(&phi11->instr, &phi11->def, 1, 32);
+   nir_phi_instr_add_src(phi11, b9, l2);
+   nir_phi_instr_add_src(phi11, b10, init_p);
+   nir_builder_instr_insert(b, &phi11->instr);
+   nir_block *outer_then_end = nir_cursor_current_block(b->cursor);
+
+   nir_push_else(b, outer);
+   nir_block *outer_else = nir_cursor_current_block(b->cursor);
+   nir_pop_if(b, outer);
+
+   nir_phi_instr *m_n = nir_phi_instr_create(b->shader);
+   nir_def_init(&m_n->instr, &m_n->def, 1, 32);
+   nir_phi_instr_add_src(m_n, outer_then_end, &phi8->def);
+   nir_phi_instr_add_src(m_n, outer_else, init_n);
+   nir_builder_instr_insert(b, &m_n->instr);
+
+   nir_phi_instr *m_p = nir_phi_instr_create(b->shader);
+   nir_def_init(&m_p->instr, &m_p->def, 1, 32);
+   nir_phi_instr_add_src(m_p, outer_then_end, &phi11->def);
+   nir_phi_instr_add_src(m_p, outer_else, init_p);
+   nir_builder_instr_insert(b, &m_p->instr);
+
+   *out_n = &m_n->def;
+   *out_p = &m_p->def;
+}
+
+/* Bug 4a+4b: FXAA search pair with inline 1-bit `inot` condition in b5/b8 and
+ * independent live-out phi8/phi11 outputs rewrites cleanly (and rejects extra
+ * non-condition ALU in b5). */
+static void
+test_fxaa_inline_inot_and_independent_outputs(void)
+{
+   for (int neg = 0; neg < 2; ++neg) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "pair_cond_tex_fxaa_single");
+
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *px = nir_u2f32(&b, nir_channel(&b, gid, 0));
+      nir_def *py = nir_u2f32(&b, nir_channel(&b, gid, 1));
+      nir_def *zero_f = nir_imm_float(&b, 0.0f);
+      nir_def *zero_u = nir_imm_int(&b, 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *samp_h = nir_load_preamble(&b, 1, 32, .base = 4);
+
+      nir_def *done_n = nir_fge(&b, px, nir_imm_float(&b, 0.5f));
+      nir_def *done_p = nir_fge(&b, py, nir_imm_float(&b, 0.5f));
+      nir_def *coord_n = nir_vec3(&b, nir_fsub(&b, px, nir_imm_float(&b, 1.0f)),
+                                  py, zero_f);
+      nir_def *coord_p = nir_vec3(&b, nir_fadd(&b, px, nir_imm_float(&b, 1.0f)),
+                                  py, zero_f);
+      nir_def *init_n = nir_fadd(&b, px, nir_imm_float(&b, 0.25f));
+      nir_def *init_p = nir_fadd(&b, py, nir_imm_float(&b, 0.75f));
+
+      nir_def *out_n = NULL, *out_p = NULL;
+      emit_fxaa_search_pair(&b, done_n, done_p, coord_n, coord_p, tex_off,
+                            samp_h, zero_f, init_n, init_p, neg != 0, &out_n,
+                            &out_p);
+
+      nir_def *packed = nir_vec2(&b, out_n, out_p);
+      nir_store_agx(&b, packed, base, zero_u, .format = PIPE_FORMAT_R32G32_UINT);
+
+      nir_validate_shader(b.shader, "before fxaa pair_cond_tex");
+      bool progress = agx_nir_opt_pair_cond_tex(b.shader);
+      nir_validate_shader(b.shader, "after fxaa pair_cond_tex");
+
+      if (neg == 0) {
+         CHECK(progress);
+         CHECK(count_tex_in_shader(b.shader) == 3);
+         CHECK(has_back_to_back_tex(b.shader));
+         CHECK(!agx_nir_opt_pair_cond_tex(b.shader));
+      } else {
+         CHECK(!progress);
+         CHECK(count_tex_in_shader(b.shader) == 2);
+      }
+
+      ralloc_free(b.shader);
+   }
+}
+
+/* Bug 4c: 10 nested unrolled FXAA search pairs with trailing ALU in b11 and
+ * nested next-step ifs inside outer_body must all rewrite in a single pass
+ * (cap >= 16, exceeding the previous cap of 8). */
+static void
+emit_fxaa_nested_chain(nir_builder *b, unsigned step, unsigned total_steps,
+                       nir_def *px, nir_def *py, nir_def *tex_off,
+                       nir_def *samp_h, nir_def *lod, nir_def *done_n,
+                       nir_def *done_p, nir_def *luma_n, nir_def *luma_p,
+                       nir_def **out_n, nir_def **out_p)
+{
+   nir_def *delta = nir_imm_float(b, (float)(step + 1));
+   nir_def *nx = nir_fsub(b, px, delta);
+   nir_def *px2 = nir_fadd(b, px, delta);
+   nir_def *both_done = nir_bcsel(b, done_n, done_p, nir_imm_false(b));
+   nir_def *outer_cond = nir_inot(b, both_done);
+
+   nir_if *outer = nir_push_if(b, outer_cond);
+   nir_def *c1 = nir_inot(b, done_n);
+   nir_if *if1 = nir_push_if(b, c1);
+   nir_def *coord_n = nir_vec3(b, nx, py, lod);
+   nir_tex_instr *t1 = nir_tex_instr_create(b->shader, 4);
+   t1->op = nir_texop_txl;
+   t1->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t1->dest_type = nir_type_float32;
+   t1->coord_components = 2;
+   t1->texture_index = 0;
+   t1->sampler_index = 0;
+   t1->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   t1->src[1] = nir_tex_src_for_ssa(nir_tex_src_backend1, coord_n);
+   t1->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_off);
+   t1->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+   nir_def_init(&t1->instr, &t1->def, 4, 32);
+   nir_builder_instr_insert(b, &t1->instr);
+   nir_def *l1 = nir_channel(b, &t1->def, 1);
+   nir_block *b6 = nir_cursor_current_block(b->cursor);
+   nir_push_else(b, if1);
+   nir_block *b7 = nir_cursor_current_block(b->cursor);
+   nir_pop_if(b, if1);
+
+   nir_phi_instr *phi8 = nir_phi_instr_create(b->shader);
+   nir_def_init(&phi8->instr, &phi8->def, 1, 32);
+   nir_phi_instr_add_src(phi8, b6, l1);
+   nir_phi_instr_add_src(phi8, b7, luma_n);
+   nir_builder_instr_insert(b, &phi8->instr);
+
+   nir_def *c2 = nir_inot(b, done_p);
+   nir_if *if2 = nir_push_if(b, c2);
+   nir_def *coord_p = nir_vec3(b, px2, py, lod);
+   nir_tex_instr *t2 = nir_tex_instr_create(b->shader, 4);
+   t2->op = nir_texop_txl;
+   t2->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t2->dest_type = nir_type_float32;
+   t2->coord_components = 2;
+   t2->texture_index = 0;
+   t2->sampler_index = 0;
+   t2->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   t2->src[1] = nir_tex_src_for_ssa(nir_tex_src_backend1, coord_p);
+   t2->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_off);
+   t2->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+   nir_def_init(&t2->instr, &t2->def, 4, 32);
+   nir_builder_instr_insert(b, &t2->instr);
+   nir_def *l2 = nir_channel(b, &t2->def, 1);
+   nir_block *b9 = nir_cursor_current_block(b->cursor);
+   nir_push_else(b, if2);
+   nir_block *b10 = nir_cursor_current_block(b->cursor);
+   nir_pop_if(b, if2);
+
+   nir_phi_instr *phi11 = nir_phi_instr_create(b->shader);
+   nir_def_init(&phi11->instr, &phi11->def, 1, 32);
+   nir_phi_instr_add_src(phi11, b9, l2);
+   nir_phi_instr_add_src(phi11, b10, luma_p);
+   nir_builder_instr_insert(b, &phi11->instr);
+
+   /* Trailing ALU in b11 using phi8 and phi11 (FXAA 3.11 edge-end test). */
+   nir_def *adj_n = nir_fsub(b, &phi8->def, nir_imm_float(b, 0.5f));
+   nir_def *next_n = nir_bcsel(b, done_n, &phi8->def, adj_n);
+   nir_def *adj_p = nir_fsub(b, &phi11->def, nir_imm_float(b, 0.5f));
+   nir_def *next_p = nir_bcsel(b, done_p, &phi11->def, adj_p);
+   nir_def *thresh = nir_imm_float(b, 0.1f * (float)(step + 1));
+   nir_def *next_done_n = nir_fge(b, nir_fabs(b, next_n), thresh);
+   nir_def *next_done_p = nir_fge(b, nir_fabs(b, next_p), thresh);
+
+   nir_def *then_n = next_n;
+   nir_def *then_p = next_p;
+   if (step + 1 < total_steps) {
+      emit_fxaa_nested_chain(b, step + 1, total_steps, px, py, tex_off, samp_h,
+                             lod, next_done_n, next_done_p, next_n, next_p,
+                             &then_n, &then_p);
+   }
+   nir_block *outer_then_end = nir_cursor_current_block(b->cursor);
+
+   nir_push_else(b, outer);
+   nir_block *outer_else = nir_cursor_current_block(b->cursor);
+   nir_pop_if(b, outer);
+
+   nir_phi_instr *m_n = nir_phi_instr_create(b->shader);
+   nir_def_init(&m_n->instr, &m_n->def, 1, 32);
+   nir_phi_instr_add_src(m_n, outer_then_end, then_n);
+   nir_phi_instr_add_src(m_n, outer_else, luma_n);
+   nir_builder_instr_insert(b, &m_n->instr);
+
+   nir_phi_instr *m_p = nir_phi_instr_create(b->shader);
+   nir_def_init(&m_p->instr, &m_p->def, 1, 32);
+   nir_phi_instr_add_src(m_p, outer_then_end, then_p);
+   nir_phi_instr_add_src(m_p, outer_else, luma_p);
+   nir_builder_instr_insert(b, &m_p->instr);
+
+   *out_n = &m_n->def;
+   *out_p = &m_p->def;
+}
+
+static void
+test_fxaa_ten_unrolled_pairs_exceeds_old_cap(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "pair_cond_tex_fxaa_10");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *px = nir_u2f32(&b, nir_channel(&b, gid, 0));
+   nir_def *py = nir_u2f32(&b, nir_channel(&b, gid, 1));
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+   nir_def *zero_u = nir_imm_int(&b, 0);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *samp_h = nir_load_preamble(&b, 1, 32, .base = 4);
+
+   nir_def *done_n = nir_fge(&b, nir_fabs(&b, px), nir_imm_float(&b, 0.05f));
+   nir_def *done_p = nir_fge(&b, nir_fabs(&b, py), nir_imm_float(&b, 0.05f));
+   nir_def *luma_n = NULL, *luma_p = NULL;
+   emit_fxaa_nested_chain(&b, 0, 10, px, py, tex_off, samp_h, zero_f, done_n,
+                          done_p, px, py, &luma_n, &luma_p);
+
+   nir_def *packed = nir_vec2(&b, luma_n, luma_p);
+   nir_store_agx(&b, packed, base, zero_u, .format = PIPE_FORMAT_R32G32_UINT);
+
+   nir_validate_shader(b.shader, "before fxaa 10 nested pairs");
+   CHECK(agx_nir_opt_pair_cond_tex(b.shader));
+   nir_validate_shader(b.shader, "after fxaa 10 nested pairs");
+   CHECK(count_tex_in_shader(b.shader) == 30);
+   CHECK(has_back_to_back_tex(b.shader));
+   CHECK(!agx_nir_opt_pair_cond_tex(b.shader));
+
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -1252,6 +1541,10 @@ main(void)
    test_e2e_agx3b_differing_const_offset_txd_compiles();
    /* End-to-end AGX3B compile/pack with distinct runtime offsets + equal const LODs. */
    test_e2e_agx3b_runtime_diff_offset_same_const_lod_compiles();
+   /* FXAA inline inot in b5/b8 + independent live-out phi8/phi11 + negative. */
+   test_fxaa_inline_inot_and_independent_outputs();
+   /* FXAA 10 unrolled pairs exceeding previous 8-rewrite cap. */
+   test_fxaa_ten_unrolled_pairs_exceeds_old_cap();
 
    glsl_type_singleton_decref();
 
