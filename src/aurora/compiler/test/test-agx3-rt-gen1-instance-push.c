@@ -12,10 +12,12 @@
  * misses them by many times that error must not enter.
  *
  * The rest of the program reads two more results of these ops: the larger of
- * the x and y direction, and the error itself.
+ * the x and y direction, and the error itself. The ops that a ray runs first
+ * when it enters choose its main axis and the order of the two others, which
+ * the triangle program takes the winding from. They are run and checked too.
  *
  * The check is checked by giving the program constants that move the bounds
- * too little and too far. Both must be reported.
+ * too little and too far, and that swap two axes. All must be reported.
  */
 
 #include "util/bitscan.h"
@@ -45,9 +47,11 @@ static const uint8_t reg_hi[3] = {32, 34, 62};
 #define REG_LONGER_XY 24
 #define REG_ERROR     36
 #define REG_ENTER     38
+#define REG_AXES      22
 
 /* Dwords of the constants */
-#define CONST_OUTWARD 0
+#define CONST_OUTWARD    0
+#define CONST_POSITIVE_Y 11
 
 struct machine {
    uint16_t half[256];
@@ -128,9 +132,7 @@ read_float(const struct machine *m, const struct agx3_rt_gen1_native_op *op,
            unsigned block, float *value)
 {
    uint32_t bits;
-   const unsigned class = field(op, block + 8);
-   if ((class != 2 && class != 3) || field(op, block + 9) != 2 ||
-       !read_bits(m, op, block, &bits))
+   if (field(op, block + 9) != 2 || !read_bits(m, op, block, &bits))
       return false;
    *value = uif(bits);
    if (field(op, block + 13))
@@ -229,6 +231,34 @@ find_bounds_test(unsigned *first, unsigned *end)
    return false;
 }
 
+/* The choice of the axes is the run of selects behind the second branch, which
+ * a group without a lane that enters takes. */
+static bool
+find_axes(unsigned from, unsigned *first, unsigned *end)
+{
+   while (from < ARRAY_SIZE(OPS) && OPS[from].target == UINT32_MAX)
+      ++from;
+   *first = from + 1;
+   *end = *first;
+   while (*end < ARRAY_SIZE(OPS) && OPS[*end].name == AGX3_MN_fsel)
+      ++*end;
+   return *end < ARRAY_SIZE(OPS) && *end > *first;
+}
+
+/* The main axis in bits 0..1 and the two others from bits 20 and 22. */
+static uint32_t
+ray_axes(const float dir[3])
+{
+   unsigned k = 0;
+   for (unsigned i = 1; i < 3; ++i) {
+      if (fabsf(dir[i]) > fabsf(dir[k]))
+         k = i;
+   }
+   const unsigned next = (k + 1) % 3, last = (k + 2) % 3;
+   return dir[k] > 0 ? k | next << 20 | last << 22
+                     : k | last << 20 | next << 22;
+}
+
 static struct ray
 make_ray(enum scene scene, uint32_t *random)
 {
@@ -314,25 +344,27 @@ passes(const struct ray *ray, double outward)
 }
 
 struct counts {
-   unsigned lost, entered_far, wrong_dir, wrong_error, entered, passed;
+   unsigned lost, entered_far, wrong_dir, wrong_error, wrong_axes, entered,
+      passed;
 };
 
 static bool
-run(uint32_t outward, struct counts *counts)
+run(unsigned constant, uint32_t replacement, struct counts *counts)
 {
    const uint8_t *data;
    size_t length;
-   unsigned first, end;
+   unsigned first, end, axes_first, axes_end;
    struct machine m = {.random = 0x2545f491};
    uint32_t random = 0x9e3779b9;
 
    *counts = (struct counts){0};
    agx3_rt_gen1_instance_push_constants(&data, &length);
-   if (length != sizeof(m.constants) || !find_bounds_test(&first, &end))
+   if (length != sizeof(m.constants) || !find_bounds_test(&first, &end) ||
+       !find_axes(end, &axes_first, &axes_end))
       return false;
    memcpy(m.constants, data, length);
-   if (outward)
-      m.constants[CONST_OUTWARD] = outward;
+   if (replacement)
+      m.constants[constant] = replacement;
 
    for (unsigned n = 0; n < NUM_SCENES * NUM_RAYS; ++n) {
       const struct ray ray = make_ray(n / NUM_RAYS, &random);
@@ -346,7 +378,9 @@ run(uint32_t outward, struct counts *counts)
       write_reg(&m, REG_T_MIN, 2, fui(ray.t_min));
       write_reg(&m, REG_T_MAX, 2, fui(ray.t_max));
 
-      for (unsigned i = first; i < end; ++i) {
+      for (unsigned i = first; i < axes_end; ++i) {
+         if (i == end)
+            i = axes_first;
          if (!step(&m, &OPS[i])) {
             fprintf(stderr, "op %u: this test does not know it\n", i);
             return false;
@@ -354,6 +388,8 @@ run(uint32_t outward, struct counts *counts)
       }
 
       const bool enter = m.half[REG_ENTER];
+      const uint32_t axes =
+         m.half[REG_AXES] | (uint32_t)m.half[REG_AXES + 1] << 16;
       const float longer =
          uif(m.half[REG_LONGER_XY] | (uint32_t)m.half[REG_LONGER_XY + 1] << 16);
       const float error =
@@ -369,6 +405,7 @@ run(uint32_t outward, struct counts *counts)
       counts->wrong_dir +=
          fui(longer) !=
          fui(fabsf(ray.dir[0]) < fabsf(ray.dir[1]) ? ray.dir[1] : ray.dir[0]);
+      counts->wrong_axes += axes != ray_axes(ray.dir);
       counts->wrong_error +=
          !(error >= exact * (1 - 1e-9) && error <= exact * (1 + 0x1p-20));
    }
@@ -381,26 +418,31 @@ main(void)
    struct counts c;
    bool ok = true;
 
-   if (!run(0, &c)) {
+   if (!run(0, 0, &c)) {
       fprintf(stderr, "the bounds test did not run\n");
       return 1;
    }
    printf("%u rays: %u pass the exact test, %u enter\n", NUM_SCENES * NUM_RAYS,
           c.passed, c.entered);
-   if (c.lost || c.entered_far || c.wrong_dir || c.wrong_error) {
+   if (c.lost || c.entered_far || c.wrong_dir || c.wrong_error ||
+       c.wrong_axes) {
       fprintf(stderr,
               "%u rays do not enter though they pass, %u enter though they "
-              "miss by far, %u wrong directions, %u wrong errors\n",
-              c.lost, c.entered_far, c.wrong_dir, c.wrong_error);
+              "miss by far, %u wrong directions, %u wrong errors, %u wrong axes\n",
+              c.lost, c.entered_far, c.wrong_dir, c.wrong_error, c.wrong_axes);
       ok = false;
    }
 
-   if (!run(fui(0.5f), &c) || !c.lost) {
+   if (!run(CONST_OUTWARD, fui(0.5f), &c) || !c.lost) {
       fprintf(stderr, "bounds moved too little were not reported\n");
       ok = false;
    }
-   if (!run(fui(32.0f), &c) || !c.entered_far) {
+   if (!run(CONST_OUTWARD, fui(32.0f), &c) || !c.entered_far) {
       fprintf(stderr, "bounds moved too far were not reported\n");
+      ok = false;
+   }
+   if (!run(CONST_POSITIVE_Y, 1 | 0 << 20 | 2 << 22, &c) || !c.wrong_axes) {
+      fprintf(stderr, "swapped axes were not reported\n");
       ok = false;
    }
 
