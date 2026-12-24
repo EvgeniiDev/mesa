@@ -1724,11 +1724,14 @@ agx_pressure_schedule(agx_context *ctx)
 
       if (has_spill_budget && block_peak > ssa_spill_budget &&
           ra_size16 && remat_size16) {
+         signed best_remat =
+            ilp_block_ra_demand_live(ctx, block, remat_size16, live);
          unsigned nr_orig = 0;
-         agx_instr **orig_order = save_block_order(block, &nr_orig);
+         agx_instr **orig_order =
+            (block_peak > spill_budget || best_remat > spill_budget)
+               ? save_block_order(block, &nr_orig)
+               : NULL;
          if (orig_order) {
-            signed best_remat =
-               ilp_block_ra_demand_live(ctx, block, remat_size16, live);
             int64_t best_excess =
                block_remat_excess(ctx, block, remat_size16, spill_budget, live);
             signed best_ra =
