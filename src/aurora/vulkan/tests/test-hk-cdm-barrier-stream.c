@@ -7433,6 +7433,60 @@ test_agx3_dgc_pregfx_deferred_flush(void)
 
       fixture_fini(&f);
    }
+
+   /* 3. G18G keeps an inline strong flush at the tail of overlapping DGC
+    *    launches (stats.flushes == 0). Adjacent DGC launches retain
+    *    overlap_precomp_end; a non-DGC launch clears overlap_precomp_end so
+    *    it cannot rewind the prior DGC barrier; and stream close upgrades
+    *    the trailing strong barrier to memory scope in place when visible
+    *    completion is enabled. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      assert(agx_chip_elide_app_dispatch_barrier(AGX_CHIP_G18G));
+
+      uint8_t strong_dev[AGX3_CDM_BARRIER_SIZE];
+      uint8_t strong_mem[AGX3_CDM_BARRIER_SIZE];
+      assert(hk_cdm_pack_visibility_flush(&f.dev, false, strong_dev));
+      assert(hk_cdm_pack_visibility_flush(&f.dev, true, strong_mem));
+
+      f.cs.current = f.stream + 64;
+      memcpy((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE, strong_dev,
+             AGX3_CDM_BARRIER_SIZE);
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.overlap_precomp_end = f.cs.current;
+      f.cs.weak_barrier_end = NULL;
+      f.cs.memory_flush_end = NULL;
+      f.cs.stats.cmds = 2;
+      f.cs.stats.flushes = 0;
+      f.cs.pending_dgc_flush = true;
+      f.cmd.state.dgc_pregfx_recording = true;
+
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, true);
+      assert(f.cs.pending_dgc_flush);
+      assert(f.cs.overlap_precomp_end == f.cs.current);
+      assert(f.cs.stats.flushes == 0);
+
+      f.cmd.state.dgc_pregfx_recording = false;
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      assert(!f.cs.pending_dgc_flush);
+      assert(f.cs.overlap_precomp_end == NULL);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.stats.flushes == 0);
+
+      f.dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+      f.cs.pending_dgc_flush = true;
+      f.cs.overlap_precomp_end = f.cs.current;
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(!f.cs.pending_dgc_flush);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(memcmp((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE, strong_mem,
+                    AGX3_CDM_BARRIER_SIZE) == 0);
+
+      fixture_fini(&f);
+   }
 }
 
 static void

@@ -12808,6 +12808,29 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       if (cs->compute_pair)
          hk_cs_invalidate_compute_pair(cs);
 
+      const bool flush_robust =
+         cs->pending_robust_index_flush && !cmd->state.robust_index_recording;
+      const bool flush_indirect_vdm =
+         cs->pending_indirect_vdm_flush && !cmd->state.indirect_vdm_recording;
+      const bool flush_dgc =
+         cs->pending_dgc_flush && !cmd->state.dgc_pregfx_recording;
+      if (flush_robust || flush_indirect_vdm || flush_dgc) {
+         const bool need_mem =
+            (flush_indirect_vdm || flush_dgc) && hk_cdm_visible_completion(dev);
+         if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
+            hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+            hk_cdm_visibility_flush(dev, cs, need_mem);
+         }
+         cs->overlap_precomp_end = NULL;
+         cs->app_dispatch_end = NULL;
+         if (flush_robust)
+            cs->pending_robust_index_flush = false;
+         if (flush_indirect_vdm)
+            cs->pending_indirect_vdm_flush = false;
+         if (flush_dgc)
+            cs->pending_dgc_flush = false;
+      }
+
       hk_ensure_cs_has_space(cmd, cs, 0x200);
       struct agx3_compute_dispatch_sink sink = {
          .data = cs->current,

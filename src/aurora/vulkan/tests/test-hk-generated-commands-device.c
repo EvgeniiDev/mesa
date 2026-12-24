@@ -1137,7 +1137,21 @@ check_counted_vdm_truncate_and_overlap(void)
             if (agx3_overlap) {
                CHECK(cs->anatomy_strong_tails == 0);
                CHECK(cs->anatomy_m5_strong_tails == 0);
-               CHECK(cs->stats.flushes == 1);
+               /* Every AGX3 overlap chip packs all 8 direct launches back to
+                * back with zero intervening barriers, followed by one trailing
+                * strong visibility flush and stream terminate. G15/G16/G17P/M5
+                * upgrade a weak tail in hk_cdm_end_stream_flush()
+                * (stats.flushes == 1); AGX3D (G18G) rewinds the earlier 7
+                * inline strong tails and keeps the last (stats.flushes == 0). */
+               CHECK(!cs->stream_linked);
+               CHECK(cs->weak_barrier_end == NULL);
+               CHECK(cs->strong_flush_end ==
+                     (uint8_t *)cs->current - AGX3_CDM_STREAM_TERMINATE_SIZE);
+               CHECK((size_t)((uint8_t *)cs->current - (uint8_t *)cs->start) ==
+                     cs->stats.cmds * AGX3_CDM_DIRECT_LAUNCH_SIZE +
+                        AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE);
+               CHECK(cs->stats.flushes ==
+                     (agx_chip_is_agx3d(dev->dev.chip) ? 0u : 1u));
             }
          }
       }
@@ -1178,7 +1192,15 @@ check_counted_vdm_truncate_and_overlap(void)
             if (agx3_overlap) {
                CHECK(cs->anatomy_strong_tails == 0);
                CHECK(cs->anatomy_m5_strong_tails == 0);
-               CHECK(cs->stats.flushes == 1);
+               CHECK(!cs->stream_linked);
+               CHECK(cs->weak_barrier_end == NULL);
+               CHECK(cs->strong_flush_end ==
+                     (uint8_t *)cs->current - AGX3_CDM_STREAM_TERMINATE_SIZE);
+               CHECK((size_t)((uint8_t *)cs->current - (uint8_t *)cs->start) ==
+                     cs->stats.cmds * AGX3_CDM_DIRECT_LAUNCH_SIZE +
+                        AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE);
+               CHECK(cs->stats.flushes ==
+                     (agx_chip_is_agx3d(dev->dev.chip) ? 0u : 1u));
             }
          }
       }

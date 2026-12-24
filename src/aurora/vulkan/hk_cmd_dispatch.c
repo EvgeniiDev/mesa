@@ -2968,6 +2968,8 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, false);
       }
+      cs->overlap_precomp_end = NULL;
+      cs->app_dispatch_end = NULL;
       cs->pending_robust_index_flush = false;
    }
    const bool flush_indirect_vdm =
@@ -2978,6 +2980,8 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, need_mem);
       }
+      cs->overlap_precomp_end = NULL;
+      cs->app_dispatch_end = NULL;
       cs->pending_indirect_vdm_flush = false;
    }
    const bool flush_dgc =
@@ -2988,6 +2992,8 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, need_mem);
       }
+      cs->overlap_precomp_end = NULL;
+      cs->app_dispatch_end = NULL;
       cs->pending_dgc_flush = false;
    }
    /* hk_fs2cs_order_in_stream() takes the flag from a pass it let through. */
