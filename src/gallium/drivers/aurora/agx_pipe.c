@@ -914,10 +914,10 @@ agx_gen10_private_compression_allowed(const struct agx_device *dev,
        (templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)))
       return false;
 
-   /* G18G stores R11G11B10_FLOAT through an R32_UINT EOT PBE, matching
-    * Borealis (agx_rg11b10_tile_is_packed_float()), so keep it uncompressed. */
+   /* Compressed R11G11B10_FLOAT hasn't been tested with OpenGL on G18G yet, so
+    * keep it uncompressed there. Borealis does compress it. */
    if (templ->format == PIPE_FORMAT_R11G11B10_FLOAT &&
-       !agx_rg11b10_tile_is_packed_float(dev->chip))
+       agx_chip_is_agx3d(dev->chip))
       return false;
 
    const bool color_le8b = agx_g17p_compression_color_format(templ->format);
