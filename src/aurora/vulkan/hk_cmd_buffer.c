@@ -986,7 +986,7 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
 {
    if (!site->needs_border && !site->needs_minmax &&
        !site->lod_bias_trigger_mask && !site->long_texel_trigger_mask &&
-       !site->min_lod_unemulated_mask)
+       !site->m5_store_window_unemulated_mask && !site->min_lod_unemulated_mask)
       return 0;
    bool held;
    if (site->kind == HK_LAZY_TWIN_SITE_FS2CS) {
@@ -1023,6 +1023,8 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
    cmd->lazy_twin_lod_bias_mask |= dst->lod_bias_trigger_mask;
    cmd->lazy_twin_long_texel_mask |=
       dst->long_texel_trigger_mask & HK_LONG_TEXEL_MASK;
+   cmd->lazy_twin_m5_store_window_mask |=
+      dst->m5_store_window_unemulated_mask & HK_M5_STORE_WINDOW_MASK;
    cmd->lazy_twin_min_lod_mask |= dst->min_lod_unemulated_mask;
    if (dst->cs && hk_lazy_twin_site_is_cdm(dst->kind))
       dst->cs->lazy_twin_sites++;
@@ -1058,6 +1060,7 @@ hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
    cmd->lazy_twin_needs_minmax = false;
    cmd->lazy_twin_lod_bias_mask = 0;
    cmd->lazy_twin_long_texel_mask = 0;
+   cmd->lazy_twin_m5_store_window_mask = 0;
    cmd->lazy_twin_min_lod_mask = 0;
    p_atomic_set(&cmd->lazy_twin_patched_border, 0);
    p_atomic_set(&cmd->lazy_twin_border_checked_gen, 0);
@@ -1065,6 +1068,7 @@ hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
    p_atomic_set(&cmd->lazy_twin_minmax_checked_gen, 0);
    p_atomic_set(&cmd->lazy_twin_patched_lod_bias_mask, 0);
    p_atomic_set(&cmd->lazy_twin_patched_long_texel_mask, 0);
+   p_atomic_set(&cmd->lazy_twin_patched_m5_store_window_mask, 0);
    p_atomic_set(&cmd->lazy_twin_patched_min_lod_mask, 0);
 }
 
@@ -1148,6 +1152,7 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
                                     bool *need_minmax_out,
                                     bool *need_lod_bias_out,
                                     bool *need_long_texel_out,
+                                    uint8_t *target_m5_store_window_out,
                                     uint32_t *target_min_lod_out)
 {
    if (!cmd->lazy_twin_sites.size)
@@ -1233,6 +1238,20 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
          : 0;
    const bool need_long_texel =
       (target_long_texel & ~patched_long_texel) != 0;
+   const uint8_t target_m5_store_window =
+      cmd->lazy_twin_m5_store_window_mask
+         ? (force_full
+               ? cmd->lazy_twin_m5_store_window_mask
+               : (hk_m5_store_window_effective_mask(
+                     hk_physical_device_m5_store_window_mask_relaxed(pdev)) &
+                  cmd->lazy_twin_m5_store_window_mask))
+         : 0;
+   const uint32_t patched_m5_store_window =
+      target_m5_store_window
+         ? p_atomic_read(&cmd->lazy_twin_patched_m5_store_window_mask)
+         : 0;
+   const bool need_m5_store_window =
+      (target_m5_store_window & ~patched_m5_store_window) != 0;
    const uint32_t target_min_lod =
       cmd->lazy_twin_min_lod_mask
          ? (force_full
@@ -1251,10 +1270,12 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
       *need_lod_bias_out = need_lod_bias;
    if (need_long_texel_out)
       *need_long_texel_out = need_long_texel;
+   if (target_m5_store_window_out)
+      *target_m5_store_window_out = target_m5_store_window;
    if (target_min_lod_out)
       *target_min_lod_out = target_min_lod;
    return need_border || need_minmax || need_lod_bias || need_long_texel ||
-          need_min_lod;
+          need_m5_store_window || need_min_lod;
 }
 
 static void
@@ -1324,7 +1345,7 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, NULL, NULL,
-                                            NULL, NULL, NULL))
+                                            NULL, NULL, NULL, NULL))
       return VK_SUCCESS;
 
    simple_mtx_lock(&dev->lazy_twin_patch_lock);
@@ -1333,10 +1354,12 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    bool need_minmax = false;
    bool need_lod_bias = false;
    bool need_long_texel = false;
+   uint8_t target_m5_store_window = 0;
    uint32_t target_min_lod = 0;
    if (!hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, &need_border,
                                             &need_minmax, &need_lod_bias,
                                             &need_long_texel,
+                                            &target_m5_store_window,
                                             &target_min_lod)) {
       simple_mtx_unlock(&dev->lazy_twin_patch_lock);
       return VK_SUCCESS;
@@ -1347,6 +1370,8 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
       p_atomic_read(&cmd->lazy_twin_patched_lod_bias_mask);
    const uint32_t prev_patched_long_texel =
       p_atomic_read(&cmd->lazy_twin_patched_long_texel_mask);
+   const uint32_t prev_patched_m5_store_window =
+      p_atomic_read(&cmd->lazy_twin_patched_m5_store_window_mask);
    const uint32_t prev_patched_min_lod =
       p_atomic_read(&cmd->lazy_twin_patched_min_lod_mask);
    const uint8_t target_lod_bias =
@@ -1362,6 +1387,14 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
                ? cmd->lazy_twin_long_texel_mask
                : (hk_physical_device_long_texel_mask(pdev) &
                   cmd->lazy_twin_long_texel_mask))
+         : 0;
+   target_m5_store_window =
+      cmd->lazy_twin_m5_store_window_mask
+         ? (force_full
+               ? cmd->lazy_twin_m5_store_window_mask
+               : (hk_m5_store_window_effective_mask(
+                     hk_physical_device_m5_store_window_mask(pdev)) &
+                  cmd->lazy_twin_m5_store_window_mask))
          : 0;
 
    const unsigned site_count =
@@ -1415,12 +1448,17 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
       const bool site_need_long_texel =
          hk_lazy_twin_site_needs_long_texel(site, target_long_texel,
                                             prev_patched_long_texel);
+      const uint8_t site_target_m5_store_window =
+         target_m5_store_window & site->m5_store_window_unemulated_mask;
+      const bool site_need_m5_store_window =
+         (site_target_m5_store_window & ~prev_patched_m5_store_window) != 0;
       const uint32_t site_target_min_lod =
          target_min_lod & site->min_lod_unemulated_mask;
       const bool site_need_min_lod =
          (site_target_min_lod & ~prev_patched_min_lod) != 0;
       if (!site_need_border && !site_need_minmax && !site_need_lod_bias &&
-          !site_need_long_texel && !site_need_min_lod)
+          !site_need_long_texel && !site_need_m5_store_window &&
+          !site_need_min_lod)
          continue;
 
       struct hk_lazy_twin_staged_patch *p = &staged[staged_count];
@@ -1644,6 +1682,11 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
                           prev_patched_long_texel | target_long_texel,
                           __ATOMIC_RELEASE);
       }
+      if (target_m5_store_window) {
+         __atomic_store_n(&cmd->lazy_twin_patched_m5_store_window_mask,
+                          prev_patched_m5_store_window | target_m5_store_window,
+                          __ATOMIC_RELEASE);
+      }
       if (target_min_lod) {
          __atomic_store_n(&cmd->lazy_twin_patched_min_lod_mask,
                           prev_patched_min_lod | target_min_lod,
@@ -1666,7 +1709,7 @@ hk_submit_patch_lazy_twin_sites(struct hk_device *dev,
    for (unsigned i = 0; i < count; ++i) {
       struct hk_cmd_buffer *cmd = (struct hk_cmd_buffer *)cmds[i];
       if (!hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, NULL,
-                                               NULL, NULL, NULL, NULL))
+                                               NULL, NULL, NULL, NULL, NULL))
          continue;
       VkResult res = hk_cmd_buffer_patch_lazy_twin_sites(cmd, force_full);
       if (res != VK_SUCCESS)
@@ -12401,7 +12444,7 @@ hk_gfx_fs_late_lazy(struct hk_cmd_buffer *cmd)
             hk_descriptor_state_may_need_late_minmax(&gfx->descriptors,
                                                      api->minmax_set_mask)) ||
            api->min_lod_source || api->lod_bias_source ||
-           api->long_texel_source);
+           api->long_texel_source || api->m5_store_window_source);
 }
 
 bool
@@ -12461,7 +12504,7 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
           (vs_api->minmax_source &&
            hk_descriptor_state_may_need_late_minmax(desc, vs_api->minmax_set_mask)) ||
           vs_api->min_lod_source || vs_api->lod_bias_source ||
-          vs_api->long_texel_source);
+          vs_api->long_texel_source || vs_api->m5_store_window_source);
       const bool fs_late_lazy = hk_gfx_fs_late_lazy(cmd);
       need_root_upload = !fast->root_growth_ok || other_non_sets ||
                          vs_needs_root || fs_needs_root ||
@@ -12663,7 +12706,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        (vs_api->minmax_source &&
         hk_descriptor_state_may_need_late_minmax(desc, vs_api->minmax_set_mask)) ||
        vs_api->min_lod_source || vs_api->lod_bias_source ||
-       vs_api->long_texel_source);
+       vs_api->long_texel_source || vs_api->m5_store_window_source);
    if (vs_late_lazy &&
        (dirty_mask & ~(HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_VB_BASE |
                        HK_ROOT_DIRTY_VB_CLAMP)))

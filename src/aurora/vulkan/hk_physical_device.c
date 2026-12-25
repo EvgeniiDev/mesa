@@ -2295,6 +2295,7 @@ static const char hk_sparse_bda_hint[] = "sparse_bda";
 static const char hk_lod_bias_hint[] = "lod_bias";
 /* Was "long_texel", whose bit 0 stood for a long view of any type. */
 static const char hk_long_texel_hint[] = "long_texel_types";
+static const char hk_m5_store_window_hint[] = "m5_store_window";
 
 void
 hk_min_lod_emulation_recall(struct hk_physical_device *pdev)
@@ -2359,6 +2360,35 @@ hk_long_texel_buffer_remember(struct hk_physical_device *pdev)
                        HK_LONG_TEXEL_MASK);
 }
 
+void
+hk_m5_store_window_recall(struct hk_physical_device *pdev)
+{
+   const uint32_t mask =
+      hk_hint_recall(pdev, hk_m5_store_window_hint, HK_M5_STORE_WINDOW_MASK);
+   if (mask)
+      __atomic_fetch_or(&pdev->m5_store_window, mask, __ATOMIC_RELEASE);
+}
+
+void
+hk_m5_store_window_remember(struct hk_physical_device *pdev)
+{
+   hk_hint_remember(pdev, hk_m5_store_window_hint,
+                    p_atomic_read(&pdev->m5_store_window) &
+                       HK_M5_STORE_WINDOW_MASK);
+}
+
+void
+hk_note_m5_store_window(struct hk_physical_device *pdev, uint32_t bits)
+{
+   bits &= HK_M5_STORE_WINDOW_MASK;
+   if (!bits || (p_atomic_read(&pdev->m5_store_window) & bits) == bits)
+      return;
+   const uint32_t prev =
+      __atomic_fetch_or(&pdev->m5_store_window, bits, __ATOMIC_ACQ_REL);
+   if ((prev & bits) != bits)
+      hk_m5_store_window_remember(pdev);
+}
+
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
@@ -2415,6 +2445,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    hk_sparse_bda_residency_recall(pdev);
    hk_lod_bias_emulation_recall(pdev);
    hk_long_texel_buffer_recall(pdev);
+   hk_m5_store_window_recall(pdev);
 #endif
 }
 
