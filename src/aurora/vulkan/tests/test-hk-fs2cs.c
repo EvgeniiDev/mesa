@@ -4001,6 +4001,7 @@ check_agx3b_block_store_rmw_draw_shape(void)
    const enum agx_chip blk_cap_chips[] = {
       AGX_CHIP_G15S,
       AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
    };
    imgs[0]->planes[0].layout.compressed = true;
    imgs[0]->planes[0].layout.tiling = AIL_TILING_GPU;

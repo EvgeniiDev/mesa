@@ -61,12 +61,12 @@ enum hk_fs2cs_topology {
  * 512x512 (262k px) without splitting chains into extra VDM/CDM handoffs. */
 #define HK_FS2CS_MAX_PIXELS_AGX3D_STANDALONE 32768u
 #define HK_FS2CS_MAX_PIXELS_AGX3D_COALESCED  262144u
-/* AGX3B (G15/G16, HAL200) compressed 32x32 block-store writes through IMGWBLK
- * directly. When coalescing into an already-open compute stream, admitting up
- * to 1280x720 (921,600 px) folds trailing 720p tonemap and 1440p half-res
- * upsample passes into the open compute batch instead of splitting off a new
- * VDM render pass and inter-pass bubble. Standalone passes keep the 1024x640
- * cap so heavy standalone 720p passes stay on hardware 3D. */
+/* AGX3B (G15/G16/G17P, HAL200) compressed 32x32 block-store writes through
+ * IMGWBLK directly. When coalescing into an already-open compute stream,
+ * admitting up to 1280x720 (921,600 px) folds trailing 720p tonemap and 1440p
+ * half-res upsample passes into the open compute batch instead of splitting off
+ * a new VDM render pass and inter-pass bubble. Standalone passes keep the
+ * 1024x640 cap so heavy standalone 720p passes stay on hardware 3D. */
 #define HK_FS2CS_MAX_PIXELS_AGX3B_BLOCK_STORE_COALESCED (1280u * 720u)
 #define HK_FS2CS_MAX_PIXELS (1024u * 640u)
 
