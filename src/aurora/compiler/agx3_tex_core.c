@@ -687,7 +687,11 @@ sample_ok(enum agx_isa_encoding enc, const struct agx3_tex_sample_desc *d)
     *   depth.gather_compare(s, uv, r)             05800ca490002000010000001200  f144=1
     *
     * A comparison gather returns four texels, so it carries the full f75
-    * mask the ordinary gather does; every other comparison returns one.
+    * mask the ordinary gather does. Metal's other comparisons return a
+    * scalar, so mask 1 is all it witnesses. GLSL's shadow2D() and the
+    * fixed-function pipeline return a vec4, the result put through the
+    * texture swizzle. AGX3B does that for every f75 mask, as it does for a
+    * colour sample (run on G16G); AGX3C has not been tried.
     *
     * The array and cube comparisons here use their own separately packed
     * layer / CEM operands (f77 = 2, f76 = 4) rather than the register-layer
@@ -706,7 +710,9 @@ sample_ok(enum agx_isa_encoding enc, const struct agx3_tex_sample_desc *d)
         (enc == AGX_ISA_ENCODING_AGX3C && !d->g18g && d->offset && d->array &&
          (d->offset_register ||
           (d->offset_staged && !d->offset_staged_array))) ||
-        d->mask != (d->gather != AGX3_TEX_GATHER_NONE ? 15u : 1u) ||
+        (d->gather != AGX3_TEX_GATHER_NONE
+            ? d->mask != 15
+            : (d->mask != 1 && enc != AGX_ISA_ENCODING_AGX3B)) ||
         (((d->cube && !staged_register_lod) ||
           (d->array && !d->offset && !d->vertex_stage &&
            !staged_register_lod)) &&
@@ -1153,11 +1159,14 @@ agx3_tex_encode_image_write_2d(
       d->image_kind ? d->image_kind : AGX3_TEX_OPERAND_IMMEDIATE;
    const bool immediate = kind == AGX3_TEX_OPERAND_IMMEDIATE;
    const bool reg = kind == AGX3_TEX_OPERAND_REGISTER;
+   const bool uniform = kind == AGX3_TEX_OPERAND_UNIFORM;
    if (enc != AGX_ISA_ENCODING_AGX3B ||
        (uniform_base & 3) || uniform_base > 508 ||
        staging_slot < 1 || staging_slot > 6 ||
        (d->wait_mask & ~UINT16_C(0x3f)) != 0 ||
-       (!immediate && !reg) ||
+       (!immediate && !reg && !uniform) ||
+       (uniform && (d->image_kill || (d->image_value & 1) ||
+                    d->image_value > 254)) ||
        (immediate && (d->image_kill ||
           !((d->image_value == 0 && !d->normalized) ||
             d->image_value == 1))) ||
@@ -1226,6 +1235,10 @@ agx3_tex_encode_image_write_2d(
       fields[n++] = (struct agx3_field_kv)KV(91, d->image_value);
       fields[n++] = (struct agx3_field_kv)KV(99, 1);
       fields[n++] = (struct agx3_field_kv)KV(100, 1);
+   } else if (uniform) {
+      fields[n++] = (struct agx3_field_kv)KV(93, d->image_value);
+      fields[n++] = (struct agx3_field_kv)KV(99, 3);
+      fields[n++] = (struct agx3_field_kv)KV(100, 2);
    } else if (d->image_kill) {
       fields[n++] = (struct agx3_field_kv)KV(92, d->image_value);
       fields[n++] = (struct agx3_field_kv)KV(99, 2);

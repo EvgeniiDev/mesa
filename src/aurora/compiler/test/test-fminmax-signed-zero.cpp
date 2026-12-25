@@ -154,6 +154,159 @@ TEST(FminmaxSignedZero, MatchesIEEE)
    }
 }
 
+namespace {
+
+/* Source shapes whose classes the analysis knows. */
+enum shape {
+   SHAPE_ANY,     /* x */
+   SHAPE_SAT,     /* fsat(x): [+0, 1], never NaN */
+   SHAPE_NEG_SAT, /* -fsat(x): [-1, -0], never NaN */
+   SHAPE_ABS,     /* |x|: no -0, but maybe NaN */
+   SHAPE_COUNT,
+};
+
+nir_def *
+build_shape(nir_builder *b, nir_def *x, enum shape shape)
+{
+   switch (shape) {
+   case SHAPE_SAT:
+      return nir_fsat(b, x);
+   case SHAPE_NEG_SAT:
+      return nir_fneg(b, nir_fsat(b, x));
+   case SHAPE_ABS:
+      return nir_fabs(b, x);
+   default:
+      return x;
+   }
+}
+
+uint32_t
+apply_shape(uint32_t x, enum shape shape)
+{
+   if (shape == SHAPE_ABS)
+      return x & 0x7fffffffu;
+   if (shape == SHAPE_ANY)
+      return x;
+   /* fsat keeps a positive denormal here: the folder does not flush. */
+   uint32_t sat = is_nan(x) || (x >> 31) ? 0u
+                  : x > 0x3f800000u      ? 0x3f800000u
+                                         : x;
+   return shape == SHAPE_NEG_SAT ? (sat | 0x80000000u) : sat;
+}
+
+/* Opposite-signed zeros cannot tie when neither operand can be +0 while the
+ * other can be -0, so a bare commutative fmin_agx/fmax_agx is exact. */
+bool
+bare_op(enum shape a, enum shape b)
+{
+   const bool a_nonneg = a == SHAPE_SAT || a == SHAPE_ABS;
+   const bool b_nonneg = b == SHAPE_SAT || b == SHAPE_ABS;
+   return (a_nonneg && b_nonneg) || (a == SHAPE_NEG_SAT && b == SHAPE_NEG_SAT);
+}
+
+/* One select suffices if either source can be the one a tie returns. */
+bool
+one_select(enum shape a, enum shape b, bool is_max)
+{
+   if (is_max) {
+      /* sat holds the +0 a tie needs. Two -sat have no +0 to miss. */
+      return a == SHAPE_SAT || b == SHAPE_SAT ||
+             (a == SHAPE_NEG_SAT && b == SHAPE_NEG_SAT);
+   }
+   /* -sat holds the -0 a tie needs. sat has no -0 to miss against a source
+    * without one. |x| may be NaN, so sat must be the one returned. */
+   return a == SHAPE_NEG_SAT || b == SHAPE_NEG_SAT ||
+          (a == SHAPE_SAT && (b == SHAPE_SAT || b == SHAPE_ABS)) ||
+          (a == SHAPE_ABS && b == SHAPE_SAT);
+}
+
+} // namespace
+
+/* Where the classes of the sources order the zeros, one compare and select is
+ * exact, whichever source has the known class. */
+TEST(FminmaxSignedZero, KnownClassesNeedOneSelect)
+{
+   for (unsigned sa = 0; sa < SHAPE_COUNT; ++sa) {
+      for (unsigned sb = 0; sb < SHAPE_COUNT; ++sb) {
+         for (bool is_max : {false, true}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "classed minmax");
+            nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+            nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+            b.fp_math_ctrl = nir_fp_preserve_sz_inf_nan;
+            nir_def *s0 = build_shape(&b, x, (enum shape)sa);
+            nir_def *s1 = build_shape(&b, y, (enum shape)sb);
+            nir_def *out = is_max ? nir_fmax(&b, s0, s1) : nir_fmin(&b, s0, s1);
+            agx_test_store_output(&b, out, nir_imm_int(&b, 0), nir_type_float32,
+                                  FRAG_RESULT_DATA0);
+
+            SCOPED_TRACE(testing::Message()
+                         << "shapes " << sa << " " << sb << " max " << is_max);
+            ASSERT_TRUE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
+            nir_validate_shader(b.shader, "classed minmax");
+
+            const bool bare = bare_op((enum shape)sa, (enum shape)sb);
+            const bool one = !bare && one_select((enum shape)sa, (enum shape)sb, is_max);
+            EXPECT_EQ(count(b.shader, nir_op_bcsel), bare ? 0u : 1u);
+            EXPECT_EQ(count(b.shader, nir_op_flt), one ? 1u : 0u);
+            EXPECT_EQ(count(b.shader, nir_op_feq), (bare || one) ? 0u : 1u);
+            EXPECT_EQ(count(b.shader, nir_op_imax) +
+                         count(b.shader, nir_op_imin),
+                      (bare || one) ? 0u : 1u);
+            EXPECT_EQ(count(b.shader, nir_op_fmax_agx) +
+                         count(b.shader, nir_op_fmin_agx),
+                      one ? 0u : 1u);
+
+            for (uint32_t xv : values) {
+               for (uint32_t yv : values) {
+                  nir_shader *clone = nir_shader_clone(NULL, b.shader);
+                  nir_function_impl *impl = nir_shader_get_entrypoint(clone);
+                  nir_builder cb = nir_builder_at(nir_before_impl(impl));
+                  uint32_t got = ~0u;
+                  nir_foreach_block(block, impl) {
+                     nir_foreach_instr_safe(instr, block) {
+                        if (instr->type != nir_instr_type_intrinsic)
+                           continue;
+                        nir_intrinsic_instr *intr =
+                           nir_instr_as_intrinsic(instr);
+                        if (intr->intrinsic == nir_intrinsic_load_preamble) {
+                           nir_def_rewrite_uses(
+                              &intr->def,
+                              nir_imm_int(&cb,
+                                          nir_intrinsic_base(intr) ? yv : xv));
+                        }
+                     }
+                  }
+                  nir_opt_constant_folding(clone);
+                  nir_foreach_block(block, impl) {
+                     nir_foreach_instr(instr, block) {
+                        if (instr->type == nir_instr_type_intrinsic &&
+                            nir_instr_as_intrinsic(instr)->intrinsic ==
+                               nir_intrinsic_store_output) {
+                           nir_src *src =
+                              &nir_instr_as_intrinsic(instr)->src[0];
+                           ASSERT_TRUE(nir_src_is_const(*src));
+                           got = nir_src_as_uint(*src);
+                        }
+                     }
+                  }
+                  ralloc_free(clone);
+
+                  const uint32_t expected =
+                     reference(apply_shape(xv, (enum shape)sa),
+                               apply_shape(yv, (enum shape)sb), is_max, false);
+                  if (is_nan(expected))
+                     EXPECT_TRUE(is_nan(got)) << std::hex << xv << " " << yv;
+                  else
+                     EXPECT_EQ(got, expected) << std::hex << xv << " " << yv;
+               }
+            }
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 /* A tie with a nonzero constant is between identical bits: no tie select. */
 TEST(FminmaxSignedZero, NonzeroConstantIsBare)
 {
@@ -186,6 +339,72 @@ TEST(FminmaxSignedZero, IgnoresNoSignedZero)
                          FRAG_RESULT_DATA0);
    EXPECT_FALSE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
    ralloc_free(b.shader);
+}
+
+/* When fp-class analysis proves opposite-signed zeros cannot tie (e.g.
+ * |x| + 1.0 vs arbitrary y, or x*x vs y*y), lower_signed_zero emits a single
+ * bare fmin_agx/fmax_agx. Opposite-signed non-zero-free operands (|x| vs -|y|)
+ * can tie +0/-0 and must keep a tiebreak select. */
+TEST(FminmaxSignedZero, OppositeZeroTieFreeIsBare)
+{
+   for (bool is_max : {false, true}) {
+      /* Positive 1: (|x| + 1.0) cannot be any zero or subnormal. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "non-zero class bare");
+         nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+         nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+         b.fp_math_ctrl = nir_fp_preserve_sz_inf_nan;
+         nir_def *ge1 = nir_fadd_imm(&b, nir_fabs(&b, x), 1.0);
+         nir_def *out = is_max ? nir_fmax(&b, ge1, y) : nir_fmin(&b, ge1, y);
+         agx_test_store_output(&b, out, nir_imm_int(&b, 0), nir_type_float32,
+                               FRAG_RESULT_DATA0);
+         ASSERT_TRUE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
+         EXPECT_EQ(count(b.shader, is_max ? nir_op_fmax_agx : nir_op_fmin_agx),
+                   1u);
+         EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+         nir_validate_shader(b.shader, "non-zero class bare");
+         ralloc_free(b.shader);
+      }
+
+      /* Positive 2: x*x vs y*y can only produce +0, never -0. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "squares bare");
+         nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+         nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+         b.fp_math_ctrl = nir_fp_preserve_sz_inf_nan;
+         nir_def *xx = nir_fmul(&b, x, x);
+         nir_def *yy = nir_fmul(&b, y, y);
+         nir_def *out = is_max ? nir_fmax(&b, xx, yy) : nir_fmin(&b, xx, yy);
+         agx_test_store_output(&b, out, nir_imm_int(&b, 0), nir_type_float32,
+                               FRAG_RESULT_DATA0);
+         ASSERT_TRUE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
+         EXPECT_EQ(count(b.shader, is_max ? nir_op_fmax_agx : nir_op_fmin_agx),
+                   1u);
+         EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+         nir_validate_shader(b.shader, "squares bare");
+         ralloc_free(b.shader);
+      }
+
+      /* Negative: |x| (+0 possible) vs -|y| (-0 possible) can tie +0/-0. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "opposite zero tie");
+         nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+         nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+         b.fp_math_ctrl = nir_fp_preserve_sz_inf_nan;
+         nir_def *pos = nir_fabs(&b, x);
+         nir_def *neg = nir_fneg(&b, nir_fabs(&b, y));
+         nir_def *out = is_max ? nir_fmax(&b, pos, neg) : nir_fmin(&b, pos, neg);
+         agx_test_store_output(&b, out, nir_imm_int(&b, 0), nir_type_float32,
+                               FRAG_RESULT_DATA0);
+         ASSERT_TRUE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
+         EXPECT_EQ(count(b.shader, nir_op_bcsel), 1u);
+         nir_validate_shader(b.shader, "opposite zero tie");
+         ralloc_free(b.shader);
+      }
+   }
 }
 
 static uint32_t
@@ -380,6 +599,102 @@ TEST(FminmaxSignedZero, PushOutNegBitExactAndSquaring)
       EXPECT_EQ(count(b.shader, nir_op_fmin_agx), 0u);
       EXPECT_EQ(count(b.shader, nir_op_fneg), 0u);
       nir_validate_shader(b.shader, "fminmax neg consecutive");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(FminmaxSignedZero, PushOutNegTwoNegatedOperands)
+{
+   /* Bit-exact equivalence of fmax_agx(-x, -y) vs -fmin_agx(x, y) and
+    * fmin_agx(-x, -y) vs -fmax_agx(x, y) across all IEEE-754 special values
+    * including ±0, denormals, ±inf, and NaNs. */
+   for (bool is_max : {false, true}) {
+      for (uint32_t x : values) {
+         for (uint32_t y : values) {
+            uint32_t orig =
+               eval_fminmax_agx(x ^ 0x80000000u, y ^ 0x80000000u, is_max);
+            uint32_t flipped = eval_fminmax_agx(x, y, !is_max) ^ 0x80000000u;
+            EXPECT_EQ(flipped, orig) << std::hex << x << " " << y;
+         }
+      }
+   }
+
+   /* Canceling fneg consumer folds even when both negated inputs have other
+    * uses: fneg(fmin_agx(-x, -y)) -> fmax_agx(x, y). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "both neg cancel");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+      nir_def *nx = nir_fneg(&b, x);
+      nir_def *ny = nir_fneg(&b, y);
+      nir_def *m = nir_fmin_agx(&b, nx, ny);
+      agx_test_store_output(&b, nir_fneg(&b, m), nir_imm_int(&b, 0),
+                            nir_type_float32, FRAG_RESULT_DATA0);
+      agx_test_store_output(&b, nx, nir_imm_int(&b, 0), nir_type_float32,
+                            FRAG_RESULT_DATA1);
+      agx_test_store_output(&b, ny, nir_imm_int(&b, 0), nir_type_float32,
+                            FRAG_RESULT_DATA2);
+      ASSERT_TRUE(agx_nir_opt_fminmax_neg(b.shader));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count(b.shader, nir_op_fmax_agx), 1u);
+      EXPECT_EQ(count(b.shader, nir_op_fmin_agx), 0u);
+      EXPECT_EQ(count(b.shader, nir_op_fneg), 2u);
+      nir_validate_shader(b.shader, "both neg cancel");
+      ralloc_free(b.shader);
+   }
+
+   /* Non-foldable consumer (store_output) still rewrites when both distinct
+    * fnegs are single-use, chaining a 3-way max(-a, max(-b, -c)) down to a
+    * single fneg in one pass. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "both neg chain");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+      nir_def *z = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *m1 = nir_fmax_agx(&b, nir_fneg(&b, y), nir_fneg(&b, z));
+      nir_def *m2 = nir_fmax_agx(&b, nir_fneg(&b, x), m1);
+      agx_test_store_output(&b, m2, nir_imm_int(&b, 0), nir_type_float32,
+                            FRAG_RESULT_DATA0);
+      ASSERT_TRUE(agx_nir_opt_fminmax_neg(b.shader));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count(b.shader, nir_op_fmin_agx), 2u);
+      EXPECT_EQ(count(b.shader, nir_op_fmax_agx), 0u);
+      EXPECT_EQ(count(b.shader, nir_op_fneg), 1u);
+      nir_validate_shader(b.shader, "both neg chain");
+      ralloc_free(b.shader);
+   }
+
+   /* Negative 1: non-foldable consumer with a multi-use fneg input must not
+    * rewrite (would keep 2 fnegs). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "both neg multiuse");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+      nir_def *nx = nir_fneg(&b, x);
+      nir_def *ny = nir_fneg(&b, y);
+      nir_def *m = nir_fmax_agx(&b, nx, ny);
+      agx_test_store_output(&b, m, nir_imm_int(&b, 0), nir_type_float32,
+                            FRAG_RESULT_DATA0);
+      agx_test_store_output(&b, nx, nir_imm_int(&b, 0), nir_type_float32,
+                            FRAG_RESULT_DATA1);
+      EXPECT_FALSE(agx_nir_opt_fminmax_neg(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* Negative 2: duplicate fneg input fmax_agx(-x, -x) feeding a non-foldable
+    * consumer only has 1 fneg instruction and must not rewrite. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "both neg same def");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *nx = nir_fneg(&b, x);
+      nir_def *m = nir_fmax_agx(&b, nx, nx);
+      agx_test_store_output(&b, m, nir_imm_int(&b, 0), nir_type_float32,
+                            FRAG_RESULT_DATA0);
+      EXPECT_FALSE(agx_nir_opt_fminmax_neg(b.shader));
       ralloc_free(b.shader);
    }
 }
@@ -703,10 +1018,10 @@ TEST(FminmaxSignedZero, ComputeDefersAndPreservesSignedZero)
          struct agx_shader_part out = {};
          ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
 
-         /* AGX3B and AGX3C defer signed-zero fmin/fmax past preprocess so
-          * nir_opt_algebraic folds fmin(fmax(x, 0.0), 1.0) into fsat(x),
-          * which the backend emits as plain fadd.sat(x, -0.0). */
-         if (agx_chip_agx3bc_path(c.chip)) {
+         /* AGX3B, AGX3C, and AGX3D (G18G) defer signed-zero fmin/fmax past
+          * preprocess so nir_opt_algebraic folds fmin(fmax(x, 0.0), 1.0) into
+          * fsat(x), which the backend emits as plain fadd.sat(x, -0.0). */
+         if (agx_chip_agx3_path(c.chip)) {
             EXPECT_GT(count(b.shader, nir_op_fsat), 0u);
             EXPECT_EQ(count(b.shader, nir_op_flt), 0u);
             EXPECT_TRUE(binary_has_fadd_sat_zero(&out, &key.dev, true));
