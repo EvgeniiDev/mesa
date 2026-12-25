@@ -32092,6 +32092,30 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    return cs;
 }
 
+static inline bool
+hk_cmd_ensure_buffer_ro_shadow(struct hk_cmd_buffer *cmd,
+                               struct hk_buffer *buffer)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   VkResult res = hk_buffer_require_ro_shadow(dev, buffer);
+   if (unlikely(res != VK_SUCCESS)) {
+      vk_command_buffer_set_error(&cmd->vk, res);
+      return false;
+   }
+   return true;
+}
+
+static inline bool
+hk_cmd_ensure_addr_ro_shadow(struct hk_cmd_buffer *cmd, uint64_t address,
+                             VkAddressCommandFlagsKHR flags)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   uint64_t offset_B = 0;
+   const struct hk_buffer *buf =
+      hk_address_command_buffer(dev, address, flags, &offset_B);
+   return hk_cmd_ensure_buffer_ro_shadow(cmd, (struct hk_buffer *)buf);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                           VkDeviceSize offset, VkDeviceSize size,
@@ -32102,6 +32126,8 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
+   if (unlikely(!hk_cmd_ensure_buffer_ro_shadow(cmd, buffer)))
+      return;
 
    const struct hk_addr_range addr_range =
       hk_buffer_addr_range(buffer, offset, size, true);
@@ -39728,6 +39754,8 @@ hk_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
+   if (unlikely(!hk_cmd_ensure_buffer_ro_shadow(cmd, buffer)))
+      return;
 
    hk_draw_indirect_inner(commandBuffer, hk_buffer_address_ro(buffer, offset),
                           0, drawCount, stride, true);
@@ -39959,6 +39987,8 @@ hk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
+   if (unlikely(!hk_cmd_ensure_buffer_ro_shadow(cmd, buffer)))
+      return;
 
    hk_draw_indexed_indirect_inner(
       commandBuffer, hk_buffer_address_ro(buffer, offset), 0, drawCount, stride,
@@ -40862,6 +40892,9 @@ hk_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    hk_cmd_note_alias_fd_buffer(cmd, count_buffer);
    hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
    hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), count_buffer);
+   if (unlikely(!hk_cmd_ensure_buffer_ro_shadow(cmd, buffer) ||
+                !hk_cmd_ensure_buffer_ro_shadow(cmd, count_buffer)))
+      return;
 
    hk_draw_indirect_count(
       commandBuffer, hk_buffer_address_ro(buffer, offset),
@@ -40883,6 +40916,9 @@ hk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    hk_cmd_note_alias_fd_buffer(cmd, count_buffer);
    hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
    hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), count_buffer);
+   if (unlikely(!hk_cmd_ensure_buffer_ro_shadow(cmd, buffer) ||
+                !hk_cmd_ensure_buffer_ro_shadow(cmd, count_buffer)))
+      return;
 
    hk_draw_indirect_count(
       commandBuffer, hk_buffer_address_ro(buffer, offset),
@@ -41335,6 +41371,10 @@ hk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_before_state_change(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (pInfo->addressRange.size &&
+       unlikely(!hk_cmd_ensure_addr_ro_shadow(cmd, pInfo->addressRange.address,
+                                              pInfo->addressFlags)))
+      return;
 
    vk_cmd_set_index_buffer_type(&cmd->vk, pInfo->indexType);
 
@@ -41381,6 +41421,9 @@ hk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (unlikely(!hk_cmd_ensure_addr_ro_shadow(cmd, pInfo->addressRange.address,
+                                              pInfo->addressFlags)))
+      return;
 
    hk_draw_indirect_inner(
       commandBuffer,
@@ -41395,6 +41438,9 @@ hk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (unlikely(!hk_cmd_ensure_addr_ro_shadow(cmd, pInfo->addressRange.address,
+                                              pInfo->addressFlags)))
+      return;
 
    hk_draw_indexed_indirect_inner(
       commandBuffer,
@@ -41409,6 +41455,12 @@ hk_draw_indirect_count2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (unlikely(!hk_cmd_ensure_addr_ro_shadow(cmd, pInfo->addressRange.address,
+                                              pInfo->addressFlags) ||
+                !hk_cmd_ensure_addr_ro_shadow(cmd,
+                                              pInfo->countAddressRange.address,
+                                              pInfo->countAddressFlags)))
+      return;
 
    hk_draw_indirect_count(
       commandBuffer,
