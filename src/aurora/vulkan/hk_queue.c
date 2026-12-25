@@ -1089,32 +1089,35 @@ asahi_fill_vdm_command_ex(struct hk_device *dev, struct hk_cs *cs,
    static_assert(sizeof(c->zls_ctrl) == sizeof(cs->cr.zls_control),
                  "Queued and recorded ZLS control sizes must match");
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(cs->cr.zls_control));
-   if (unlikely(cover_elide_z_load)) {
-      /* Buffered first draw proved to cover the whole attachment and overwrite
-       * every sample's depth: drop the initial DRAM depth load at submit time
-       * without mutating the shared recording. */
+   const bool zclear_z = !cover_elide_z_load && hk_zclear_stream_starts(cs);
+   const bool zclear_s = hk_sclear_stream_starts(cs);
+   if (unlikely(cover_elide_z_load || zclear_z || zclear_s)) {
+      /* Buffered first draw proved to cover the whole attachment, or the
+       * depth/stencil layer holds one value everywhere (struct hk_zclear_state):
+       * start the tiles from the clear value instead of reading it back from
+       * DRAM without mutating the shared recording. */
       struct agx_zls_control_packed word = cs->cr.zls_control;
       agx_unpack(NULL, &word, ZLS_CONTROL, control);
-      if (control.z_load) {
+      bool changed = false;
+      if (cover_elide_z_load && control.z_load) {
          control.z_load = false;
-         agx_pack(&word, ZLS_CONTROL, cfg) {
-            cfg = control;
-         }
-         memcpy(&c->zls_ctrl, &word, sizeof(word));
-      }
-   } else if (unlikely(hk_zclear_stream_starts(cs))) {
-      /* The layer this pass loads holds one value everywhere (struct
-       * hk_zclear_state): start the tiles from it instead of reading it back.
-       * Only the load bit and the background depth change. */
-      struct agx_zls_control_packed word = cs->cr.zls_control;
-      agx_unpack(NULL, &word, ZLS_CONTROL, control);
-      if (control.z_load && !control.s_load && !control.s_store) {
+         changed = true;
+      } else if (zclear_z && control.z_load) {
          control.z_load = false;
-         agx_pack(&word, ZLS_CONTROL, cfg) {
-            cfg = control;
-         }
-         memcpy(&c->zls_ctrl, &word, sizeof(word));
          c->isp_bgobjdepth = cs->zclear.value;
+         changed = true;
+      }
+      if (zclear_s && control.s_load) {
+         control.s_load = false;
+         c->isp_bgobjvals =
+            (c->isp_bgobjvals & ~0xffu) | (cs->sclear.value & 0xffu);
+         changed = true;
+      }
+      if (changed) {
+         agx_pack(&word, ZLS_CONTROL, cfg) {
+            cfg = control;
+         }
+         memcpy(&c->zls_ctrl, &word, sizeof(word));
       }
    }
 

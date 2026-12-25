@@ -170,40 +170,50 @@ hk_zclear_write_view(struct hk_cmd_buffer *cmd, VkImageView _view)
    }
 }
 
-/* Whether a layer of the image can be tracked: one single-sample depth plane
- * without mip levels, bound to a memory object and not sparse. */
+/* Whether a plane of the image can be tracked: a single-sample compressed
+ * depth or stencil plane without mip levels, bound to a memory object and not
+ * sparse. */
 static bool
-hk_zclear_image_ok(const struct hk_image *image)
+hk_zclear_plane_ok(const struct hk_image *image, unsigned plane)
 {
-   const struct ail_layout *layout = &image->planes[0].layout;
-   return image->vk.image_type == VK_IMAGE_TYPE_2D &&
-          image->plane_count == 1 && image->vk.mip_levels == 1 &&
-          image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
-          !(image->vk.create_flags &
-            (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) &&
-          image->planes[0].addr && image->planes[0].mem &&
-          !image->planes[0].va && layout->compressed &&
-          layout->depth_px == image->vk.array_layers &&
-          !layout->sparse_residency &&
-          layout->sample_count_sa == 1 &&
-          (layout->format == PIPE_FORMAT_Z16_UNORM ||
-           layout->format == PIPE_FORMAT_Z32_FLOAT);
+   if (image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       plane >= image->plane_count || image->vk.mip_levels != 1 ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       (image->vk.create_flags &
+        (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+         VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+      return false;
+
+   const struct hk_image_plane *p = &image->planes[plane];
+   const struct ail_layout *layout = &p->layout;
+   if (!p->addr || !p->mem || p->va || !layout->compressed ||
+       layout->depth_px != image->vk.array_layers ||
+       layout->sparse_residency || layout->sample_count_sa != 1)
+      return false;
+
+   if (plane == 0) {
+      return layout->format == PIPE_FORMAT_Z16_UNORM ||
+             layout->format == PIPE_FORMAT_Z32_FLOAT ||
+             (image->plane_count == 1 &&
+              layout->format == PIPE_FORMAT_S8_UINT);
+   }
+   return plane == 1 && image->plane_count == 2 &&
+          layout->format == PIPE_FORMAT_S8_UINT;
 }
 
 static void
-hk_zclear_describe(const struct hk_image *image, unsigned layer,
+hk_zclear_describe(const struct hk_image *image, unsigned plane, unsigned layer,
                    struct hk_zclear_layer *out)
 {
-   const struct ail_layout *layout = &image->planes[0].layout;
+   const struct ail_layout *layout = &image->planes[plane].layout;
    *out = (struct hk_zclear_layer){
       .width_px = layout->width_px,
       .height_px = layout->height_px,
       .format = layout->format,
-      .mem = image->planes[0].mem,
+      .mem = image->planes[plane].mem,
    };
-   hk_zclear_layer_ranges(image, 0, layer, 1, &out->data, &out->meta);
+   hk_zclear_layer_ranges(image, plane, layer, 1, &out->data, &out->meta);
 }
 
 /* Whether the layer's value can be relied on when its work is submitted:
@@ -291,22 +301,85 @@ hk_zclear_set(struct hk_cmd_buffer *cmd, const struct hk_image *image,
       if (open[i] && open[i]->imm_writes.size)
          return;
    }
-   if (plane != 0 || !hk_zclear_image_ok(image) || !count ||
+   if (!hk_zclear_plane_ok(image, plane) || !count ||
        count > HK_ZCLEAR_LAYERS || first > image->vk.array_layers ||
        count > image->vk.array_layers - first)
       return;
 
    for (unsigned i = 0; i < count; ++i) {
       struct hk_zclear_layer layer;
-      hk_zclear_describe(image, first + i, &layer);
+      hk_zclear_describe(image, plane, first + i, &layer);
       layer.value = value;
       hk_zclear_add(z->layers, &z->layer_count, &layer);
    }
    hk_zclear_stat_inc(HK_ZCLEAR_STAT_SET);
 }
 
-/* A pass begins: decide whether its depth tiles may start from a value its
- * layer holds, then note what its attachments write. */
+static void
+hk_zclear_check_attachment(struct hk_zclear_state *z,
+                           const VkRenderingInfo *info,
+                           const VkRenderingAttachmentInfo *att,
+                           bool is_stencil, struct hk_zclear_pass *out)
+{
+   if (!att || att->imageView == VK_NULL_HANDLE ||
+       att->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD ||
+       att->storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
+       att->resolveMode != VK_RESOLVE_MODE_NONE)
+      return;
+
+   VK_FROM_HANDLE(hk_image_view, view, att->imageView);
+   const struct hk_image *image =
+      container_of(view->vk.image, struct hk_image, vk);
+   const unsigned plane = is_stencil ? (image->plane_count - 1) : 0;
+
+   if (!hk_zclear_plane_ok(image, plane))
+      return;
+   const enum pipe_format pfmt = image->planes[plane].layout.format;
+   if (is_stencil ? (pfmt != PIPE_FORMAT_S8_UINT)
+                  : (pfmt != PIPE_FORMAT_Z16_UNORM &&
+                     pfmt != PIPE_FORMAT_Z32_FLOAT))
+      return;
+
+   if (view->vk.layer_count != 1 || view->vk.base_mip_level != 0 ||
+       view->vk.base_array_layer >= image->vk.array_layers ||
+       view->vk.format != image->vk.format ||
+       info->renderArea.offset.x != 0 || info->renderArea.offset.y != 0 ||
+       info->renderArea.extent.width != image->vk.extent.width ||
+       info->renderArea.extent.height != image->vk.extent.height)
+      return;
+
+   struct hk_zclear_layer want;
+   hk_zclear_describe(image, plane, view->vk.base_array_layer, &want);
+
+   for (unsigned i = 0; i < z->layer_count; ++i) {
+      if (hk_zclear_same_layer(&z->layers[i], &want)) {
+         out->use = HK_ZCLEAR_USE_LOCAL;
+         out->layer = z->layers[i];
+         break;
+      }
+   }
+
+   if (!out->use && !z->wrote_unknown) {
+      bool written = false;
+      for (unsigned i = 0; i < z->range_count && !written; ++i) {
+         written =
+            hk_zclear_overlaps(&want.data, z->ranges[i].lo, z->ranges[i].hi) ||
+            hk_zclear_overlaps(&want.meta, z->ranges[i].lo, z->ranges[i].hi);
+      }
+      if (!written) {
+         out->use = HK_ZCLEAR_USE_ENTRY;
+         out->layer = want;
+         out->layer.exposed = z->wrote_shader;
+      }
+   }
+
+   hk_zclear_stat_inc(out->use == HK_ZCLEAR_USE_LOCAL   ? HK_ZCLEAR_STAT_PASS_LOCAL
+                      : out->use == HK_ZCLEAR_USE_ENTRY ? HK_ZCLEAR_STAT_PASS_ENTRY
+                                                        : HK_ZCLEAR_STAT_PASS_NONE);
+}
+
+/* A pass begins: decide whether its depth/stencil tiles may start from a value
+ * their layer holds, then note what its attachments write. */
 void
 hk_zclear_begin_rendering(struct hk_cmd_buffer *cmd,
                           const VkRenderingInfo *info)
@@ -315,65 +388,17 @@ hk_zclear_begin_rendering(struct hk_cmd_buffer *cmd,
    if (!z->enabled)
       return;
    z->pending = (struct hk_zclear_pass){0};
+   z->pending_stencil = (struct hk_zclear_pass){0};
    if (z->pass_depth != UINT8_MAX)
       z->pass_depth++;
 
    const VkRenderingAttachmentInfo *depth = info->pDepthAttachment;
    const VkRenderingAttachmentInfo *stencil = info->pStencilAttachment;
 
-   /* A whole pass of its own that draws depth only, to one whole layer it
-    * loads and stores. */
    if (!cmd->in_meta && !cmd->sync.xfer_depth && !z->internal_depth &&
-       !info->flags && !info->viewMask && info->layerCount == 1 &&
-       info->colorAttachmentCount == 0 &&
-       (!stencil || stencil->imageView == VK_NULL_HANDLE) && depth &&
-       depth->imageView != VK_NULL_HANDLE &&
-       depth->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
-       depth->storeOp == VK_ATTACHMENT_STORE_OP_STORE &&
-       depth->resolveMode == VK_RESOLVE_MODE_NONE) {
-      VK_FROM_HANDLE(hk_image_view, view, depth->imageView);
-      const struct hk_image *image =
-         container_of(view->vk.image, struct hk_image, vk);
-
-      if (hk_zclear_image_ok(image) && view->vk.layer_count == 1 &&
-          view->vk.base_mip_level == 0 &&
-          view->vk.base_array_layer < image->vk.array_layers &&
-          view->vk.format == image->vk.format &&
-          info->renderArea.offset.x == 0 && info->renderArea.offset.y == 0 &&
-          info->renderArea.extent.width == image->vk.extent.width &&
-          info->renderArea.extent.height == image->vk.extent.height) {
-         struct hk_zclear_layer want;
-         hk_zclear_describe(image, view->vk.base_array_layer, &want);
-
-         for (unsigned i = 0; i < z->layer_count; ++i) {
-            if (hk_zclear_same_layer(&z->layers[i], &want)) {
-               z->pending.use = HK_ZCLEAR_USE_LOCAL;
-               z->pending.layer = z->layers[i];
-               break;
-            }
-         }
-
-         if (!z->pending.use && !z->wrote_unknown) {
-            bool written = false;
-            for (unsigned i = 0; i < z->range_count && !written; ++i) {
-               written =
-                  hk_zclear_overlaps(&want.data, z->ranges[i].lo,
-                                     z->ranges[i].hi) ||
-                  hk_zclear_overlaps(&want.meta, z->ranges[i].lo,
-                                     z->ranges[i].hi);
-            }
-            if (!written) {
-               z->pending.use = HK_ZCLEAR_USE_ENTRY;
-               z->pending.layer = want;
-               z->pending.layer.exposed = z->wrote_shader;
-            }
-         }
-
-         hk_zclear_stat_inc(
-            z->pending.use == HK_ZCLEAR_USE_LOCAL   ? HK_ZCLEAR_STAT_PASS_LOCAL
-            : z->pending.use == HK_ZCLEAR_USE_ENTRY ? HK_ZCLEAR_STAT_PASS_ENTRY
-                                                    : HK_ZCLEAR_STAT_PASS_NONE);
-      }
+       !info->flags && !info->viewMask && info->layerCount == 1) {
+      hk_zclear_check_attachment(z, info, depth, false, &z->pending);
+      hk_zclear_check_attachment(z, info, stencil, true, &z->pending_stencil);
    }
 
    for (unsigned i = 0; i < info->colorAttachmentCount; ++i) {
@@ -453,31 +478,38 @@ hk_zclear_resolve_mode(struct hk_device *dev,
          }
 
          list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-            if (cs->type != HK_CS_VDM || !cs->zclear.use)
+            if (cs->type != HK_CS_VDM)
                continue;
 
-            cs->zclear.start_from_value = false;
-            if (!once)
-               continue;
-            bool filled = false, exposed = cs->zclear.layer.exposed;
-            if (cs->zclear.use == HK_ZCLEAR_USE_LOCAL) {
-               filled = true;
-               cs->zclear.value = cs->zclear.layer.value;
-            } else {
-               for (unsigned i = 0; i < live_count; ++i) {
-                  if (hk_zclear_same_layer(&live[i], &cs->zclear.layer)) {
-                     filled = true;
-                     exposed |= live[i].exposed;
-                     cs->zclear.value = live[i].value;
-                     break;
+            struct hk_zclear_pass *passes[2] = {&cs->zclear, &cs->sclear};
+            for (unsigned p = 0; p < ARRAY_SIZE(passes); ++p) {
+               struct hk_zclear_pass *pass = passes[p];
+               if (!pass->use)
+                  continue;
+
+               pass->start_from_value = false;
+               if (!once)
+                  continue;
+               bool filled = false, exposed = pass->layer.exposed;
+               if (pass->use == HK_ZCLEAR_USE_LOCAL) {
+                  filled = true;
+                  pass->value = pass->layer.value;
+               } else {
+                  for (unsigned i = 0; i < live_count; ++i) {
+                     if (hk_zclear_same_layer(&live[i], &pass->layer)) {
+                        filled = true;
+                        exposed |= live[i].exposed;
+                        pass->value = live[i].value;
+                        break;
+                     }
                   }
                }
+               pass->start_from_value =
+                  filled && hk_zclear_layer_intact(&pass->layer, exposed);
+               hk_zclear_stat_inc(pass->start_from_value
+                                     ? HK_ZCLEAR_STAT_SUBMIT_VALUE
+                                     : HK_ZCLEAR_STAT_SUBMIT_LOAD);
             }
-            cs->zclear.start_from_value =
-               filled && hk_zclear_layer_intact(&cs->zclear.layer, exposed);
-            hk_zclear_stat_inc(cs->zclear.start_from_value
-                                  ? HK_ZCLEAR_STAT_SUBMIT_VALUE
-                                  : HK_ZCLEAR_STAT_SUBMIT_LOAD);
          }
       }
 

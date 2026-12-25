@@ -412,7 +412,7 @@ check_end_of_command_buffer(unsigned image)
    report(render_clear ? renders(a) > 0 : launches(a) > 0,
           render_clear ? "the clear is a render" : "the clear is a fill");
 
-   const unsigned rts = image != COMPRESSED;
+   const unsigned rts = !render_clear;
    SUBMIT(a, b);
    expect(cs, rts, 7);
 
@@ -600,6 +600,8 @@ check_other_value(void)
 static void
 check_attachments(void)
 {
+   VK_FROM_HANDLE(hk_image, comp_img, images[COMPRESSED]);
+   p_atomic_set(&comp_img->cclear_passes, 0);
    const unsigned list[] = {COMPRESSED, OTHER, STORAGE};
    VkCommandBuffer fills[3] = {clear_cb(OTHER, 3), clear_cb(STORAGE, 3),
                                clear_cb(ATTACHMENT, 3)};

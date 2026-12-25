@@ -491,14 +491,16 @@ test_non_qualifying_render_passes_rejected(void)
    hk_zclear_begin_rendering(&cb, &flags);
    assert(cb.zclear.pending.use == HK_ZCLEAR_USE_NONE);
 
-   /* Stencil attachment present */
+   /* Stencil attachment with non-stencil format does not arm stencil, while
+    * depth still qualifies. */
    init_cmd(&cb, &f.dev, true);
    record_fast_clear(&cb, &f.img, 0, 1, 0xffff);
    VkRenderingInfo with_stencil =
       make_depth_rendering_info(&z_att, &f.views[0], 4096, 4096);
    with_stencil.pStencilAttachment = &z_att;
    hk_zclear_begin_rendering(&cb, &with_stencil);
-   assert(cb.zclear.pending.use == HK_ZCLEAR_USE_NONE);
+   assert(cb.zclear.pending.use == HK_ZCLEAR_USE_LOCAL);
+   assert(cb.zclear.pending_stencil.use == HK_ZCLEAR_USE_NONE);
 
    /* StoreOp != STORE */
    init_cmd(&cb, &f.dev, true);
@@ -510,6 +512,154 @@ test_non_qualifying_render_passes_rejected(void)
    assert(cb.zclear.pending.use == HK_ZCLEAR_USE_NONE);
 }
 
+static void
+test_combined_depth_stencil_and_color_pass(void)
+{
+   struct test_fixture f;
+   init_fixture(&f);
+
+   /* Combined 1920x1080 Z32_FLOAT_S8X24_UINT image (2 compressed planes). */
+   struct hk_image ds = {0};
+   ds.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   ds.vk.image_type = VK_IMAGE_TYPE_2D;
+   ds.vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   ds.vk.extent = (VkExtent3D){1920, 1080, 1};
+   ds.vk.mip_levels = 1;
+   ds.vk.array_layers = 1;
+   ds.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   ds.plane_count = 2;
+   ds.planes[0].mem = &f.mem;
+   ds.planes[0].addr = f.mem_va.addr;
+   ds.planes[0].layout = (struct ail_layout){
+      .width_px = 1920,
+      .height_px = 1080,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .format = PIPE_FORMAT_Z32_FLOAT,
+      .compressed = true,
+      .layer_stride_B = UINT64_C(0x1000000),
+      .metadata_offset_B = UINT64_C(0x1000000),
+      .size_B = UINT64_C(0x1040000),
+   };
+   ds.planes[1].mem = &f.mem;
+   ds.planes[1].addr = f.mem_va.addr + UINT64_C(0x2000000);
+   ds.planes[1].layout = (struct ail_layout){
+      .width_px = 1920,
+      .height_px = 1080,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .format = PIPE_FORMAT_S8_UINT,
+      .compressed = true,
+      .layer_stride_B = UINT64_C(0x400000),
+      .metadata_offset_B = UINT64_C(0x400000),
+      .size_B = UINT64_C(0x420000),
+   };
+
+   struct hk_image_view ds_view = {0};
+   ds_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+   ds_view.vk.image = &ds.vk;
+   ds_view.vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   ds_view.vk.level_count = 1;
+   ds_view.vk.layer_count = 1;
+
+   /* Color attachment in a disjoint range. */
+   struct hk_image rt = {0};
+   rt.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   rt.vk.image_type = VK_IMAGE_TYPE_2D;
+   rt.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   rt.vk.extent = (VkExtent3D){1920, 1080, 1};
+   rt.vk.mip_levels = 1;
+   rt.vk.array_layers = 1;
+   rt.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   rt.plane_count = 1;
+   rt.planes[0].mem = &f.mem;
+   rt.planes[0].addr = f.mem_va.addr + UINT64_C(0x4000000);
+   rt.planes[0].layout = (struct ail_layout){
+      .width_px = 1920,
+      .height_px = 1080,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .compressed = true,
+      .size_B = UINT64_C(0x1000000),
+   };
+   struct hk_image_view rt_view = {0};
+   rt_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+   rt_view.vk.image = &rt.vk;
+   rt_view.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   rt_view.vk.level_count = 1;
+   rt_view.vk.layer_count = 1;
+
+   struct hk_cmd_buffer cb_clear, cb_write, cb_render;
+   init_cmd(&cb_clear, &f.dev, true);
+   hk_zclear_internal_begin(&cb_clear);
+   hk_zclear_set(&cb_clear, &ds, 0, 0, 1, 0x3f800000u);
+   hk_zclear_set(&cb_clear, &ds, 1, 0, 1, 0x5au);
+   hk_zclear_internal_end(&cb_clear);
+   assert(cb_clear.zclear.layer_count == 2);
+
+   init_cmd(&cb_render, &f.dev, true);
+   VkRenderingAttachmentInfo color_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&rt_view),
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingAttachmentInfo ds_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&ds_view),
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {1920, 1080}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &color_att,
+      .pDepthAttachment = &ds_att,
+      .pStencilAttachment = &ds_att,
+   };
+   hk_zclear_begin_rendering(&cb_render, &info);
+   assert(cb_render.zclear.pending.use == HK_ZCLEAR_USE_ENTRY);
+   assert(cb_render.zclear.pending_stencil.use == HK_ZCLEAR_USE_ENTRY);
+
+   struct hk_cs cs = {0};
+   cs.cmd = &cb_render;
+   cs.type = HK_CS_VDM;
+   cs.g17p_pass_begins = true;
+   cs.g17p_pass_ends = true;
+   cs.cr.depth.buffer = ds.planes[0].addr;
+   cs.cr.depth.meta = ds.planes[0].addr + ds.planes[0].layout.metadata_offset_B;
+   cs.cr.stencil.buffer = ds.planes[1].addr;
+   cs.cr.stencil.meta = ds.planes[1].addr + ds.planes[1].layout.metadata_offset_B;
+   cs.zclear = cb_render.zclear.pending;
+   cs.sclear = cb_render.zclear.pending_stencil;
+   cb_render.zclear.has_passes = true;
+   list_addtail(&cs.node, &cb_render.control_streams);
+
+   struct vk_command_buffer *submit_both[] = {&cb_clear.vk, &cb_render.vk};
+   hk_zclear_resolve(&f.dev, submit_both, 2);
+   assert(hk_zclear_stream_starts(&cs));
+   assert(cs.zclear.value == 0x3f800000u);
+   assert(hk_sclear_stream_starts(&cs));
+   assert(cs.sclear.value == 0x5au);
+
+   /* Writing stencil plane alone invalidates stencil while keeping depth. */
+   init_cmd(&cb_write, &f.dev, true);
+   hk_zclear_write_layers(&cb_write, &ds, 1, 0, 1);
+   struct vk_command_buffer *submit_s_dirty[] = {&cb_clear.vk, &cb_write.vk,
+                                                 &cb_render.vk};
+   hk_zclear_resolve(&f.dev, submit_s_dirty, 3);
+   assert(hk_zclear_stream_starts(&cs));
+   assert(!hk_sclear_stream_starts(&cs));
+}
+
 int
 main(void)
 {
@@ -519,6 +669,7 @@ main(void)
    test_pre_gfx_and_stream_starts_guards();
    test_set_guards_events_duplicates_and_sparse();
    test_non_qualifying_render_passes_rejected();
+   test_combined_depth_stencil_and_color_pass();
    printf("test-hk-zclear: PASS\n");
    return 0;
 }

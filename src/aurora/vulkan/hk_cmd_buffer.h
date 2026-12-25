@@ -3117,7 +3117,7 @@ struct hk_compute_pair_dispatch;
  */
 struct hk_device_memory;
 
-#define HK_ZCLEAR_LAYERS 8
+#define HK_ZCLEAR_LAYERS 16
 #define HK_ZCLEAR_RANGES 24
 
 struct hk_zclear_range {
@@ -3177,6 +3177,7 @@ struct hk_zclear_state {
    struct hk_zclear_layer layers[HK_ZCLEAR_LAYERS];
    /* For the first stream of the pass being begun. */
    struct hk_zclear_pass pending;
+   struct hk_zclear_pass pending_stencil;
 };
 
 enum hk_zclear_stat {
@@ -4203,9 +4204,10 @@ struct hk_cs {
    struct agx_tilebuffer_layout tib;
    struct drm_asahi_render_program tile_resources;
    struct drm_asahi_g18_render_resources g18_render_resources;
-   /* This stream begins a pass that loads a depth layer which may hold one
-    * value (struct hk_zclear_pass). Render streams only. */
+   /* This stream begins a pass that loads a depth/stencil layer which may hold
+    * one value (struct hk_zclear_pass). Render streams only. */
    struct hk_zclear_pass zclear;
+   struct hk_zclear_pass sclear;
    /* This stream begins a pass whose colour attachments may start from the
     * value their image was filled with, or NULL. Render streams only. */
    struct hk_cclear_pass *cclear;
@@ -7585,9 +7587,11 @@ hk_zclear_write_all(struct hk_cmd_buffer *cmd, enum hk_zclear_stat why)
    if (!z->enabled)
       return;
    /* Unknown pre-graphics work runs ahead of the open render pass: do not
-    * let that pass skip its depth load. */
-   if (why == HK_ZCLEAR_STAT_ALL_PRE_GFX && cmd->current_cs.gfx)
+    * let that pass skip its depth/stencil load. */
+   if (why == HK_ZCLEAR_STAT_ALL_PRE_GFX && cmd->current_cs.gfx) {
       cmd->current_cs.gfx->zclear.use = HK_ZCLEAR_USE_NONE;
+      cmd->current_cs.gfx->sclear.use = HK_ZCLEAR_USE_NONE;
+   }
    if (z->wrote_unknown && !z->layer_count)
       return;
    hk_zclear_stat_inc(why);
@@ -7638,6 +7642,20 @@ hk_zclear_stream_starts(const struct hk_cs *cs)
           cs->cr.depth.meta != 0 &&
           (cs->zclear.layer.meta.lo == 0 ||
            cs->cr.depth.meta == cs->zclear.layer.meta.lo);
+}
+
+/* Whether this render stream starts its stencil tiles from the value its
+ * layer holds, for the submission hk_zclear_resolve() last ran for. */
+static inline bool
+hk_sclear_stream_starts(const struct hk_cs *cs)
+{
+   return cs->sclear.use && cs->sclear.start_from_value &&
+          cs->g17p_pass_begins && !cs->m5_continued_pass &&
+          !cs->m5_shader_writes_memory &&
+          cs->cr.stencil.buffer == cs->sclear.layer.data.lo &&
+          cs->cr.stencil.meta != 0 &&
+          (cs->sclear.layer.meta.lo == 0 ||
+           cs->cr.stencil.meta == cs->sclear.layer.meta.lo);
 }
 
 /* Transfer entry points bracket their recording so the streams they create

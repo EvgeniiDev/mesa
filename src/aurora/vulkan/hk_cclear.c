@@ -28,19 +28,35 @@ hk_cclear_texel_value(enum pipe_format format, const VkClearColorValue *clear,
        first < 0 || desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
       return false;
 
-   /* The tile takes integers as they are. It converts normalized values, and
-    * may round another way than the fill does. */
+   /* The tile takes integers as they are. Normalized values are accepted only
+    * for 8/16-bit UNORM formats when every stored channel is exact 0.0 or 1.0,
+    * where fill and tile conversion produce identical all-zero / all-one bits
+    * without rounding differences. */
    const bool integer = util_format_is_pure_integer(format);
    const struct util_format_channel_description *chan = &desc->channel[first];
+   const bool unorm = !integer && chan->normalized &&
+                      chan->type == UTIL_FORMAT_TYPE_UNSIGNED &&
+                      (chan->size == 8 || chan->size == 16);
    if (chan->size > 32 ||
-       (!integer && (chan->type != UTIL_FORMAT_TYPE_FLOAT || chan->size < 16)))
+       (!integer && !unorm &&
+        (chan->type != UTIL_FORMAT_TYPE_FLOAT || chan->size < 16)))
       return false;
+
+   if (unorm) {
+      for (unsigned i = 0; i < 4; ++i) {
+         if (desc->swizzle[i] > PIPE_SWIZZLE_W)
+            continue;
+         const float v = clear->float32[i];
+         if (v != 0.0f && v != 1.0f)
+            return false;
+      }
+   }
 
    uint32_t packed[4] = {0};
    util_format_pack_rgba(format, packed, clear, 1);
    util_format_unpack_rgba(format, texel, packed, 1);
 
-   if (!integer) {
+   if (!integer && !unorm) {
       /* Shaders may flush denormals, of the format or of a 32-bit float, and
        * change the bits of a NaN. */
       const float smallest = chan->size == 16 ? 0x1p-14f : FLT_MIN;
@@ -53,7 +69,10 @@ hk_cclear_texel_value(enum pipe_format format, const VkClearColorValue *clear,
    return true;
 }
 
-/* A plain two-dimensional image of one uncompressed level and layer. */
+/* A plain two-dimensional image of one level and layer. For a single layer,
+ * plane->addr + layout->size_B covers both texels and any compression metadata
+ * as one contiguous range. Storage-decompressed images stay excluded while
+ * compressed so their compression-dirty tracking is untouched. */
 static bool
 hk_cclear_describe(const struct hk_image *image, struct hk_cclear_layer *out)
 {
@@ -67,7 +86,9 @@ hk_cclear_describe(const struct hk_image *image, struct hk_cclear_layer *out)
        (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                   VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                                   VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) ||
-       !plane->addr || !plane->mem || plane->va || layout->compressed ||
+       !plane->addr || !plane->mem || plane->va ||
+       (layout->compressed && image->g17p_storage_decomp) ||
+       layout->depth_px != 1 ||
        layout->sparse_residency || !layout->size_B)
       return false;
 

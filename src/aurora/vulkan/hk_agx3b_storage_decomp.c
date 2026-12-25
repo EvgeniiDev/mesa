@@ -4053,6 +4053,7 @@ build_intra_cb_slice(struct hk_cmd_buffer *slice, struct hk_cs *cs_buf,
 
    for (unsigned j = 0; j < n_cs; ++j) {
       cs_buf[j].zclear.start_from_value = false;
+      cs_buf[j].sclear.start_from_value = false;
       cs_buf[j].cclear = NULL;
    }
 

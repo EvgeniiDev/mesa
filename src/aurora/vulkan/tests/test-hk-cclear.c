@@ -320,10 +320,35 @@ test_texel_values(void)
       assert(!memcmp(&again, &t, sizeof(t)));
    }
 
+   /* 8/16-bit UNORM formats are accepted when every stored channel is exact
+    * 0.0 or 1.0, and rejected for any fractional or out-of-range value. */
+   const enum pipe_format unorms[] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R16G16B16A16_UNORM,
+      PIPE_FORMAT_R16_UNORM,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(unorms); ++i) {
+      const VkClearColorValue exact01 = {.float32 = {-0.0f, 1.0f, 0.0f, 1.0f}};
+      assert(texel(unorms[i], exact01, &t));
+      assert(t.float32[0] == 0.0f && !signbit(t.float32[0]));
+      assert(t.float32[3] == 1.0f);
+      assert(!texel(unorms[i],
+                    (VkClearColorValue){.float32 = {0.5f, 0.0f, 0.0f, 1.0f}},
+                    &t));
+      assert(!texel(unorms[i],
+                    (VkClearColorValue){.float32 = {NAN, 0.0f, 0.0f, 1.0f}},
+                    &t));
+   }
+   /* Unstored channels on narrow UNORM formats do not block exact 0/1 clears. */
+   assert(texel(PIPE_FORMAT_R16_UNORM,
+                (VkClearColorValue){.float32 = {1.0f, 0.5f, 0.25f, 0.75f}}, &t));
+   assert(t.float32[0] == 1.0f && t.float32[1] == 0.0f &&
+          t.float32[2] == 0.0f && t.float32[3] == 1.0f);
+
    /* The tile may round these another way than the fill. */
    const enum pipe_format refused[] = {
-      PIPE_FORMAT_R8G8B8A8_UNORM,    PIPE_FORMAT_R8G8B8A8_SRGB,
-      PIPE_FORMAT_R16G16_SNORM,      PIPE_FORMAT_R16_UNORM,
+      PIPE_FORMAT_R8G8B8A8_SRGB,
+      PIPE_FORMAT_R16G16_SNORM,
       PIPE_FORMAT_R11G11B10_FLOAT,   PIPE_FORMAT_R9G9B9E5_FLOAT,
       PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_FORMAT_R10G10B10A2_UINT,
       PIPE_FORMAT_R8G8B8A8_USCALED,  PIPE_FORMAT_R64_UINT,
@@ -444,7 +469,8 @@ test_images_with_one_value(void)
       assert(!starts(1));                                                      \
    } while (0)
 
-   TRY(img[0].planes[0].layout.compressed = true);
+   TRY(img[0].planes[0].layout.compressed = true;
+       img[0].g17p_storage_decomp = true);
    TRY(img[0].planes[0].mem = NULL);
    TRY(img[0].planes[0].layout.sparse_residency = true);
    TRY(img[0].vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
@@ -453,11 +479,24 @@ test_images_with_one_value(void)
    TRY(img[0].vk.samples = VK_SAMPLE_COUNT_4_BIT);
    TRY(img[0].vk.image_type = VK_IMAGE_TYPE_3D);
    TRY(img[0].vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT);
-   TRY(img[0].planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM);
+   TRY(img[0].planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_SRGB);
    /* A command buffer that may be pending more than once at a time. */
    TRY(cb[0].cmd.zclear.enabled = false);
    TRY(cb[0].cmd.state.conditional.active = true);
 #undef TRY
+
+   /* Compressed single-layer color images (including exact 0/1 UNORM) work. */
+   reset();
+   img[0].planes[0].layout.compressed = true;
+   img[0].planes[0].layout.format = PIPE_FORMAT_R16G16B16A16_UNORM;
+   img[0].vk.format = VK_FORMAT_R16G16B16A16_UNORM;
+   view[0].vk.format = VK_FORMAT_R16G16B16A16_UNORM;
+   const VkClearColorValue unorm_clear = {.float32 = {0.0f, 0.0f, 0.0f, 1.0f}};
+   fill(0, 0, unorm_clear);
+   assert(cb[0].cmd.cclear.layer_count == 1);
+   assert(pass(1, 0) == 1);
+   submit(2);
+   assert(starts(1) == 1);
 
    /* A clear through a view of another format leaves other texels. */
    reset();

@@ -11797,6 +11797,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    /* Nor do the tiles start from the value a filled layer holds. */
    if (render->depth_att.undef_load)
       cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+   if (render->stencil_att.undef_load)
+      cmd->zclear.pending_stencil.use = HK_ZCLEAR_USE_NONE;
    render->active_depth = render->depth_att.iview != NULL;
    render->active_stencil = render->stencil_att.iview != NULL;
 
@@ -12463,8 +12465,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       cs->intra_pack_valid = false;
    }
    cs->stale_atts = hk_render_cleared_atts(render);
-   if (unlikely(cmd->zclear.pending.use)) {
+   if (unlikely(cmd->zclear.pending.use || cmd->zclear.pending_stencil.use)) {
       cs->zclear = cmd->zclear.pending;
+      cs->sclear = cmd->zclear.pending_stencil;
       cmd->zclear.has_passes = true;
    }
    if (unlikely(cmd->cclear.pending_count) && !incomplete_render_area)
@@ -13020,6 +13023,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       }
       cmd->cclear.pending_count = 0;
       cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+      cmd->zclear.pending_stencil.use = HK_ZCLEAR_USE_NONE;
       cmd->undef_contents.count = 0;
       return;
    }
@@ -13037,6 +13041,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       hk_zclear_begin_rendering(cmd, pRenderingInfo);
       hk_arm_carried_z_store(cmd, &carried_z);
       cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+      cmd->zclear.pending_stencil.use = HK_ZCLEAR_USE_NONE;
       cmd->undef_contents.count = 0;
       return;
    }
@@ -13079,6 +13084,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    hk_arm_carried_z_store(cmd, &carried_z);
    cmd->cclear.pending_count = 0;
    cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+   cmd->zclear.pending_stencil.use = HK_ZCLEAR_USE_NONE;
    cmd->undef_contents.count = 0;
 }
 
@@ -15543,8 +15549,10 @@ hk_draw_without_restart_ex(struct hk_cmd_buffer *cmd, struct agx_draw draw,
          .verts_per_patch = dyn->ts.patch_control_points,
       };
 
+      hk_zclear_internal_begin(cmd);
       libagx_unroll_restart_patches_struct(cmd, agx_1d(1024 * draw_count),
                                            AGX_BARRIER_ALL | AGX_PREGFX, ia);
+      hk_zclear_internal_end(cmd);
    } else {
       struct libagx_unroll_restart_args ia = {
          .heap = hk_heap(cmd),
@@ -15560,9 +15568,11 @@ hk_draw_without_restart_ex(struct hk_cmd_buffer *cmd, struct agx_draw draw,
             VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
       };
 
+      hk_zclear_internal_begin(cmd);
       libagx_unroll_restart_struct(cmd, agx_1d(1024 * draw_count),
                                    AGX_BARRIER_ALL | AGX_PREGFX, ia,
                                    poly_compact_prim(prim));
+      hk_zclear_internal_end(cmd);
    }
 
    return agx_draw_indexed_indirect(out_draw, hk_heap_base(cmd),
@@ -32612,7 +32622,9 @@ hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_pre_gfx_overlap_scope overlap_scope;
    const enum agx_barrier barrier = hk_pre_gfx_overlap_begin(
       cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
+   hk_zclear_internal_begin(cmd);
    libagx_g17p_patch_mesh_skip(cmd, agx_1d(count), barrier, jobs, count);
+   hk_zclear_internal_end(cmd);
    hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 }
 
@@ -32623,7 +32635,9 @@ hk_queue_g17p_mesh_skip(struct hk_cmd_buffer *cmd,
    struct hk_cs *pre;
    for (;;) {
       cmd->state.g17p_mesh_skip_recording = true;
+      hk_zclear_internal_begin(cmd);
       pre = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      hk_zclear_internal_end(cmd);
       cmd->state.g17p_mesh_skip_recording = false;
       if (!pre)
          return;
@@ -39186,6 +39200,8 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
       (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
    const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
    cmd->state.indirect_vdm_recording = true;
+   /* Writes driver-owned VDM, Ioto, draw-ID, and coalesced scratch buffers. */
+   hk_zclear_internal_begin(cmd);
    for (uint32_t s = 0; s < num_slices; ++s) {
       /* Slices write disjoint VDM/Ioto/draw-ID/coalesced spans; overlap
        * earlier slices and carry the caller's barrier policy on the last. */
@@ -39213,6 +39229,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
          pre_gfx->uses_indirect_ioto_block = true;
       }
    }
+   hk_zclear_internal_end(cmd);
    cmd->state.indirect_vdm_recording = saved_indirect_vdm;
    if (overlap && cmd->current_cs.pre_gfx)
       cmd->current_cs.pre_gfx->pending_indirect_vdm_flush = true;
@@ -39330,10 +39347,12 @@ hk_batch_conditional_indirect(struct hk_cmd_buffer *cmd, uint64_t *base,
    if (!patched.gpu)
       return false;
 
+   hk_zclear_internal_begin(cmd);
    libagx_conditional_render_multi(
       cmd, agx_1d(draw_count), AGX_BARRIER_ALL | AGX_PREGFX, patched.gpu,
       *base, pred_addr, *stride / 4u, indexed ? 1u : 0u,
       cmd->state.conditional.inverted ? 1u : 0u);
+   hk_zclear_internal_end(cmd);
    if (vk_command_buffer_has_error(&cmd->vk))
       return false;
 
