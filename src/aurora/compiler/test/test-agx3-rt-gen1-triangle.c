@@ -270,12 +270,58 @@ step(struct machine *m, const struct agx3_rt_gen1_native_op *op)
          return false;
       }
       return write_select(m, op, pass ? if_true : if_false);
+   case AGX3_MN_ldimm:
+      write_reg(m, field(op, 2), field(op, 10), field(op, 14));
+      return true;
+   case AGX3_MN_icmp:
+      if (!read_bits(m, op, 1, &x) || !read_bits(m, op, 16, &y))
+         return false;
+      switch (field(op, 42)) {
+      case 1:
+         pass = x < y;
+         break;
+      case 2:
+         pass = x > y;
+         break;
+      case 4:
+         pass = x == y;
+         break;
+      default:
+         return false;
+      }
+      if (field(op, 30))
+         pass = !pass;
+      m->predicate = pass;
+      return true;
+   case AGX3_MN_simdiballot:
+      /* Single-lane ballot: lane 0's predicate goes to bit 0. */
+      if (!read_bits(m, op, 15, &x) || !read_bits(m, op, 30, &y))
+         return false;
+      switch (field(op, 54)) {
+      case 1:
+         pass = x < y;
+         break;
+      case 2:
+         pass = x > y;
+         break;
+      case 4:
+         pass = x == y;
+         break;
+      default:
+         return false;
+      }
+      if (field(op, 55))
+         pass = !pass;
+      write_reg(m, field(op, 2), field(op, 10), pass ? 1u : 0u);
+      return true;
    case AGX3_MN_cndst:
    case AGX3_MN_cndend:
+   case AGX3_MN_imadd:
    case AGX3_MN_lddev:
    case AGX3_MN_ldscs:
-      /* One lane: the branch after a cndst does its work. The loads among
-       * these ops fill registers that later ones use. */
+      /* One lane: the branch after a cndst does its work. The loads and SCS
+       * query address imadd among these ops fill registers that later ones use
+       * or that this test preloads directly. */
       return true;
    default:
       return false;
@@ -283,7 +329,8 @@ step(struct machine *m, const struct agx3_rt_gen1_native_op *op)
 }
 
 /* The lane works by itself from the first reciprocal, after the loads, up to
- * the first integer compare, which starts the split by opacity. */
+ * the opacity integer compare on REG_OPAQUE, which starts the split by
+ * opacity. */
 static bool
 find_lane_part(unsigned *first, unsigned *end)
 {
@@ -291,7 +338,9 @@ find_lane_part(unsigned *first, unsigned *end)
    while (*first < ARRAY_SIZE(OPS) && OPS[*first].name != AGX3_MN_f32rcp)
       ++*first;
    *end = *first;
-   while (*end < ARRAY_SIZE(OPS) && OPS[*end].name != AGX3_MN_icmp)
+   while (*end < ARRAY_SIZE(OPS) &&
+          !(OPS[*end].name == AGX3_MN_icmp &&
+            field(&OPS[*end], 2) == REG_OPAQUE))
       ++*end;
    return *end < ARRAY_SIZE(OPS);
 }
@@ -423,6 +472,8 @@ struct counts {
    unsigned hit, miss, near, tie;
    unsigned lost, extra, wrong_distance, wrong_nearest, wrong_opacity;
    unsigned tie_missed;
+   unsigned early_out_miss, early_out_culled;
+   unsigned tri_a_skipped, tri_b_skipped;
 };
 
 static bool
@@ -460,11 +511,27 @@ run(const uint32_t *constants, struct counts *counts)
       write_reg(&m, REG_LEAF, 2, s.leaf);
 
       unsigned branches = 0;
+      bool early_out_miss = false;
+      bool early_out_culled = false;
       for (unsigned i = first; i < end; ++i) {
          if (OPS[i].name == AGX3_MN_bn) {
-            m.exact |= m.predicate << branches++;
-            if (!m.predicate)
+            if (branches < 2)
+               m.exact |= m.predicate << branches;
+            const unsigned b = branches++;
+            if (!m.predicate) {
+               if (OPS[i].target >= end) {
+                  if (b == 2)
+                     early_out_miss = true;
+                  else
+                     early_out_culled = true;
+                  break;
+               }
+               if (b == 3)
+                  counts->tri_a_skipped++;
+               else if (b == 4)
+                  counts->tri_b_skipped++;
                i = OPS[i].target - 1;
+            }
             continue;
          }
          if (!step(&m, &OPS[i])) {
@@ -472,9 +539,20 @@ run(const uint32_t *constants, struct counts *counts)
             return false;
          }
       }
-      if (branches != 2) {
-         fprintf(stderr, "%u branches, not one per triangle\n", branches);
+      if (early_out_miss) {
+         if (branches != 3) {
+            fprintf(stderr, "%u branches before stage-1 early-out\n", branches);
+            return false;
+         }
+         counts->early_out_miss++;
+         write_reg(&m, reg_distance[0], 2, fui(INFINITY));
+         write_reg(&m, reg_distance[1], 2, fui(INFINITY));
+         write_reg(&m, REG_NEAREST, 2, fui(INFINITY));
+      } else if (branches != 6) {
+         fprintf(stderr, "%u branches, expected 6\n", branches);
          return false;
+      } else if (early_out_culled) {
+         counts->early_out_culled++;
       }
 
       const uint32_t force =
@@ -484,7 +562,8 @@ run(const uint32_t *constants, struct counts *counts)
       const bool culled =
          s.control & (CONTROL_SKIP_TRIANGLES |
                       (opaque ? CONTROL_CULL_OPAQUE : CONTROL_CULL_NO_OPAQUE));
-      counts->wrong_opacity += (m.half[REG_OPAQUE] != 0) != opaque;
+      if (!early_out_miss)
+         counts->wrong_opacity += (m.half[REG_OPAQUE] != 0) != opaque;
 
       double nearest = INFINITY, nearest_error = 0;
       bool decided = true;
@@ -562,10 +641,13 @@ main(void)
       return 1;
    }
    printf("%u triangles: %u hit, %u missed, %u too near to tell, %u hit on an "
-          "edge\n",
-          2 * NUM_RAYS, c.hit, c.miss, c.near, c.tie);
+          "edge (early-out: %u miss, %u culled; skipped: %u tri A, %u tri B)\n",
+          2 * NUM_RAYS, c.hit, c.miss, c.near, c.tie, c.early_out_miss,
+          c.early_out_culled, c.tri_a_skipped, c.tri_b_skipped);
    if (!good(&c) || c.hit < NUM_RAYS / 10 || c.miss < NUM_RAYS / 10 ||
-       c.tie < NUM_RAYS / 100) {
+       c.tie < NUM_RAYS / 100 || c.early_out_miss < NUM_RAYS / 50 ||
+       c.early_out_culled < NUM_RAYS / 50 || c.tri_a_skipped < NUM_RAYS / 50 ||
+       c.tri_b_skipped < NUM_RAYS / 50) {
       fprintf(stderr,
               "%u hits lost, %u misses hit, %u wrong distances, %u wrong "
               "nearest distances, %u wrong opacities, %u hits on an edge "
