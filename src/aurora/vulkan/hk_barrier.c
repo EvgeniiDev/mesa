@@ -11,8 +11,10 @@ hk_barrier_attachment_may_write(VkImageLayout layout, VkImageAspectFlags aspect,
                                 VkResolveModeFlagBits resolve_mode)
 {
    /* A clear changes contents even if subsequent draws are read-only. Keep
-    * unknown/non-load operations and resolves conservative as well. */
-   if (load_op != VK_ATTACHMENT_LOAD_OP_LOAD ||
+    * unknown/dont-care operations and resolves conservative as well. LOAD_OP_NONE
+    * preserves contents without writing, matching LOAD for read-only D/S. */
+   if ((load_op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+        load_op != VK_ATTACHMENT_LOAD_OP_NONE) ||
        resolve_mode != VK_RESOLVE_MODE_NONE)
       return true;
 
@@ -52,10 +54,13 @@ static const VkPipelineStageFlags2 framebuffer_stages =
    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+   VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+   VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT;
 
 static const VkPipelineStageFlags2 vertex_stages =
    VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+   VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
    VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
@@ -97,14 +102,22 @@ static const VkAccessFlags2 image_access =
    VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT |
    VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
-   VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+   VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT |
+   VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+   VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT;
 
 /* Deliberately a whitelist. New access types must not silently become no-ops. */
 static const VkAccessFlags2 read_access =
-   VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+   VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+   VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+   VK_ACCESS_2_INDEX_READ_BIT |
    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
    VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+   VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+   VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+   VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+   VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT |
    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
    VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |
    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
@@ -262,6 +275,7 @@ hk_barrier_classify_ex(const VkDependencyInfo *info,
    }
 
    const VkDependencyFlags known_flags = VK_DEPENDENCY_BY_REGION_BIT |
+                                         VK_DEPENDENCY_DEVICE_GROUP_BIT |
                                          VK_DEPENDENCY_VIEW_LOCAL_BIT |
                                          VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT;
    uint32_t reasons = (info->pNext || (info->dependencyFlags & ~known_flags))
@@ -511,12 +525,19 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST) != 0;
    const bool allow_att_write_images =
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES) != 0;
+   const bool allow_memory_read =
+      (flags & HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ) != 0;
+   const bool allow_xfer_write =
+      (flags & HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE) != 0;
+   const bool allow_image_layout =
+      (flags & HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT) != 0;
 
    if (!dep || dep->pNext != NULL ||
        (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
       return false;
 
-   if (!allow_noop_image_barriers && dep->imageMemoryBarrierCount != 0)
+   if (!allow_noop_image_barriers && !allow_image_layout &&
+       dep->imageMemoryBarrierCount != 0)
       return false;
 
    if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0 &&
@@ -591,15 +612,19 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
     * index, and AS_READ/WRITE accesses emitted by D3D12->Vulkan layers stay
     * deferred until an actual image/sampler/texel-buffer, indirect, transfer,
     * ray-traversal, or stream-end consumer runs.
-    * MEMORY_READ_BIT and DESCRIPTOR_BUFFER_READ_BIT_EXT remain rejected
-    * unconditionally so descriptor-buffer or catch-all read visibility flushes
-    * immediately. */
+    * When HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ is set, MEMORY_READ_BIT is
+    * also deferred and the caller tracks pending_memory_read_flush so
+    * descriptor-buffer and ray-tracing SBT launches materialize the flush.
+    * Explicit DESCRIPTOR_BUFFER_READ_BIT_EXT, COMMAND_PREPROCESS_READ_BIT_EXT,
+    * SHADER_BINDING_TABLE_READ_BIT_KHR, and HOST accesses remain rejected
+    * unconditionally. */
    const VkAccessFlags2 allowed_access =
       VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
       VK_ACCESS_2_SHADER_READ_BIT |
       VK_ACCESS_2_SHADER_WRITE_BIT |
       (allow_all_commands ? VK_ACCESS_2_MEMORY_WRITE_BIT : 0) |
+      (allow_memory_read ? VK_ACCESS_2_MEMORY_READ_BIT : 0) |
       VK_ACCESS_2_UNIFORM_READ_BIT |
       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
@@ -615,8 +640,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
       VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 
-   const VkAccessFlags2 non_compute_mem_write_reject =
-      VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+   const VkPipelineStageFlags2 xfer_only_src_stages =
+      xfer_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
 
    bool has_compute_src = false;
    bool has_compute_dst = false;
@@ -633,7 +658,14 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       const bool entry_dst = (b->dstStageMask & compute_dst_stage) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
-      if (!entry_src && (b->srcAccessMask & non_compute_mem_write_reject))
+      const bool xfer_only_mem_write =
+         allow_xfer_write && (b->srcStageMask & xfer_stages) != 0 &&
+         (b->srcStageMask & ~xfer_only_src_stages) == 0;
+      if (!entry_src &&
+          ((!allow_xfer_write &&
+            (b->srcAccessMask & VK_ACCESS_2_TRANSFER_WRITE_BIT)) ||
+           ((b->srcAccessMask & VK_ACCESS_2_MEMORY_WRITE_BIT) &&
+            !xfer_only_mem_write)))
          return false;
       has_compute_src |= entry_src;
       has_compute_dst |= entry_dst;
@@ -654,7 +686,14 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       const bool entry_dst = (b->dstStageMask & compute_dst_stage) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
-      if (!entry_src && (b->srcAccessMask & non_compute_mem_write_reject))
+      const bool xfer_only_mem_write =
+         allow_xfer_write && (b->srcStageMask & xfer_stages) != 0 &&
+         (b->srcStageMask & ~xfer_only_src_stages) == 0;
+      if (!entry_src &&
+          ((!allow_xfer_write &&
+            (b->srcAccessMask & VK_ACCESS_2_TRANSFER_WRITE_BIT)) ||
+           ((b->srcAccessMask & VK_ACCESS_2_MEMORY_WRITE_BIT) &&
+            !xfer_only_mem_write)))
          return false;
       has_compute_src |= entry_src;
       has_compute_dst |= entry_dst;
@@ -669,7 +708,7 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
    const VkAccessFlags2 image_non_compute_write_access =
-      VK_ACCESS_2_TRANSFER_WRITE_BIT |
+      (allow_xfer_write ? 0 : VK_ACCESS_2_TRANSFER_WRITE_BIT) |
       (allow_att_write_images ? 0 : image_att_write_access);
    const VkAccessFlags2 image_write_access =
       image_non_compute_write_access |
@@ -684,9 +723,11 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
-          b->oldLayout != b->newLayout ||
+          (!allow_image_layout && b->oldLayout != b->newLayout) ||
           b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
           b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          b->newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
           (b->srcStageMask & ~allowed_src_stages) != 0 ||
           (b->dstStageMask & ~allowed_dst_stages) != 0 ||
           (b->srcAccessMask & ~allowed_access) != 0 ||
@@ -694,7 +735,19 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
          return false;
       if (b->srcAccessMask & image_non_compute_write_access)
          return false;
-      if ((b->srcAccessMask & image_write_access) &&
+      if ((b->srcAccessMask &
+           (image_att_write_access | VK_ACCESS_2_TRANSFER_WRITE_BIT)) &&
+          b->oldLayout != b->newLayout)
+         return false;
+      const bool img_xfer_only_mem_write =
+         allow_xfer_write && (b->srcStageMask & xfer_stages) != 0 &&
+         (b->srcStageMask & ~xfer_only_src_stages) == 0 &&
+         b->oldLayout == b->newLayout;
+      const VkAccessFlags2 img_write_check =
+         img_xfer_only_mem_write
+            ? (image_write_access & ~VK_ACCESS_2_MEMORY_WRITE_BIT)
+            : image_write_access;
+      if ((b->srcAccessMask & img_write_check) &&
           !(b->srcStageMask & compute_src_stage))
          return false;
       has_compute_src |= (b->srcStageMask & compute_src_stage) != 0;
@@ -806,7 +859,9 @@ barrier_entry_is_deferrable_xfer_visibility(VkPipelineStageFlags2 src_stage,
 bool
 hk_dependency_is_deferrable_xfer_visibility(const VkDependencyInfo *dep)
 {
-   if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0)
+   const VkDependencyFlags ignored_flags =
+      VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT;
+   if (!dep || dep->pNext != NULL || (dep->dependencyFlags & ~ignored_flags) != 0)
       return false;
 
    if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0 &&
@@ -869,6 +924,8 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
       (flags & HK_COHERENT_XFER_ALLOW_ATT_WRITE) != 0;
    const bool allow_xfer_stage_src =
       (flags & HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC) != 0;
+   const bool allow_memory_read =
+      (flags & HK_COHERENT_XFER_ALLOW_MEMORY_READ) != 0;
    const VkPipelineStageFlags2 disallowed_stages =
       VK_PIPELINE_STAGE_2_HOST_BIT |
       VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
@@ -904,7 +961,8 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
       VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT |
       VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
       VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
-      VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT;
+      VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT |
+      VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR;
    const VkPipelineStageFlags2 xfer_src_stages =
       xfer_stages | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
    const VkAccessFlags2 xfer_src_access =
@@ -916,10 +974,15 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
        (dst_access & disallowed_dst_access))
       return false;
 
-   /* MEMORY_READ includes descriptor and indirect reads when their stages
-    * are in scope. Only a transfer-only destination limits it to reads
-    * covered by the coherent global-store path. */
-   if ((dst_access & VK_ACCESS_2_MEMORY_READ_BIT) && (dst_stage & ~xfer_stages))
+   /* MEMORY_READ includes descriptor, SBT, and indirect reads when their
+    * stages are in scope. Without allow_memory_read, only a transfer-only
+    * destination limits it to reads covered by the coherent global-store path;
+    * with allow_memory_read, the caller arms pending_memory_read_flush so
+    * descriptor-buffer and ray-tracing SBT launches (and pending_xfer_visibility_flush
+    * for indirect, image, and stream-end consumers) materialize the flush. */
+   if (!allow_memory_read &&
+       (dst_access & VK_ACCESS_2_MEMORY_READ_BIT) &&
+       (dst_stage & ~xfer_stages))
       return false;
 
    if ((src_stage & xfer_src_stages) &&

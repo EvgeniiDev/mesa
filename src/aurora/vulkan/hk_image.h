@@ -9,6 +9,7 @@
 
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_bg_eot_key.h"
+#include "aurora/lib/agx_depth_bias.h"
 #include "vulkan/vulkan_core.h"
 
 #include "hk_private.h"
@@ -189,6 +190,11 @@ struct hk_image {
 
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;
+
+   /* Atomic: the value of the last fill that later passes may start from, and
+    * how many more of them prepare for it (hk_cclear.h). */
+   uint32_t cclear_passes;
+   uint32_t cclear_value[4];
 
    /* Live non-disjoint image VA interval tracking on va_bind_mem->image_va_binds
     * for exact ALIAS_BIT att_bloom (hk_sync.c). Tree linkage and va_bind_mem are
@@ -431,10 +437,10 @@ hk_depth_bias_factor(VkFormat format, bool exact,
    if (representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
       return 1.0f;
    } else if (hk_depth_stencil_plane_format(format, 0) == VK_FORMAT_D16_UNORM) {
-      return exact ? (1 << 16) : (1 << 15);
+      return agx_depth_bias_int_factor(16, exact);
    } else if (representation ==
               VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT) {
-      return exact ? (1ull << 24) : (1ull << 23);
+      return agx_depth_bias_int_factor(24, exact);
    } else {
       return 1.0f;
    }
@@ -511,6 +517,11 @@ void hk_ax03_record_decode(struct hk_cmd_buffer *cmd, struct hk_image *image);
 void hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     enum pipe_format view_format, const uint32_t *clear_value,
                     const VkImageSubresourceRange *range, bool whole_3d);
+void hk_clear_image_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                       enum pipe_format view_format,
+                       const uint32_t *clear_value,
+                       const VkImageSubresourceRange *range, bool whole_3d,
+                       bool layout_hidden);
 void hk_clear_image_with_render(struct hk_cmd_buffer *cmd,
                                 struct hk_image *image,
                                 const VkClearValue *value,

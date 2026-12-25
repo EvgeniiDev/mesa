@@ -69,10 +69,11 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
          return "sample count";
       /* B continues what A left in the tiles: it must load it (a resuming
        * instance always continues A's tiles regardless of loadOp), and either
-       * keep A's store op or discard a stored colour attachment (STORE ->
-       * DONT_CARE) when B is not suspending. A must not have resolved; B may
-       * terminate the merged pass with a colour resolve across a
-       * framebuffer-local dependency. */
+       * keep A's store op, discard a stored attachment (STORE -> DONT_CARE
+       * without resolve) when B is not suspending, or keep A's depth/stencil
+       * store across a read-only continuation (STORE -> NONE without resolve).
+       * A must not have resolved; B may terminate the merged pass with a
+       * colour resolve across a framebuffer-local dependency. */
       if (!b_res && y->load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
          return "load op";
       const bool is_color = i < a->color_count;
@@ -80,6 +81,19 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
          is_color && !b_susp &&
          x->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
          y->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      /* A non-suspending depth/stencil continuation without resolve may either
+       * discard A's store at the end of the merged pass (STORE -> DONT_CARE) or
+       * keep A's store across a read-only continuation (STORE -> NONE). */
+      const bool zs_store_drop =
+         !is_color && !b_susp &&
+         x->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+         y->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
+         y->resolve_mode == VK_RESOLVE_MODE_NONE;
+      const bool zs_store_keep =
+         !is_color && !b_susp &&
+         x->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+         y->store_op == VK_ATTACHMENT_STORE_OP_NONE &&
+         y->resolve_mode == VK_RESOLVE_MODE_NONE;
       if (is_color && x->g17p_storage_decomp && !x->g17p_uncompressed_eot &&
           (a_susp || b_res || b_susp))
          return "g17p storage suspend/resume";
@@ -93,7 +107,8 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
       if (is_color && x->g17p_storage_decomp &&
           x->g17p_uncompressed_eot != y->g17p_uncompressed_eot)
          return "g17p storage eot mismatch";
-      if (y->store_op != x->store_op && !store_drop)
+      if (y->store_op != x->store_op && !store_drop && !zs_store_drop &&
+          !zs_store_keep)
          return "store op";
       if (x->resolve_mode != VK_RESOLVE_MODE_NONE)
          return "resolve";
@@ -225,14 +240,45 @@ background_object_unused(const struct hk_cs *cs)
            (cs->render_pack_zls_elided_load & VK_IMAGE_ASPECT_STENCIL_BIT));
 }
 
+static void
+hk_render_pack_zs_store_masks(const struct hk_render_pack_pass *pass,
+                              uint8_t *keep_mask, uint8_t *drop_mask)
+{
+   uint8_t keep = 0, drop = 0;
+   if (pass && !(pass->flags & VK_RENDERING_SUSPENDING_BIT)) {
+      const struct hk_render_pack_att *yd = &pass->att[HK_RENDER_PACK_DEPTH];
+      const struct hk_render_pack_att *ys = &pass->att[HK_RENDER_PACK_STENCIL];
+      if (yd->iview && yd->resolve_mode == VK_RESOLVE_MODE_NONE) {
+         if (yd->store_op == VK_ATTACHMENT_STORE_OP_NONE)
+            keep |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         else if (yd->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
+            drop |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
+      if (ys->iview && ys->resolve_mode == VK_RESOLVE_MODE_NONE) {
+         if (ys->store_op == VK_ATTACHMENT_STORE_OP_NONE)
+            keep |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         else if (ys->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
+            drop |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+   }
+   if (keep_mask)
+      *keep_mask = keep;
+   if (drop_mask)
+      *drop_mask = drop;
+}
+
 /* Whether `b`'s ZLS control is compatible with continuing `a`'s: `a` may clear
  * depth/stencil (z_load/s_load == 0) while `b` loads what `a` left in the
  * tiles, either stream may have elided an untouched depth/stencil plane whose
- * full descriptor was saved before hk_g17p_zls_elide(), and either stream may
- * have dropped a dead z_store/s_store that hk_render_pack_add() unions back.
- * Every other ZLS bit (formats, tiling, compression, resolve) must match. */
+ * full descriptor was saved before hk_g17p_zls_elide(), either stream may have
+ * dropped a dead z_store/s_store that hk_render_pack_add() unions back, and a
+ * non-suspending continuation without resolve in `zs_store_diff_mask` may
+ * either keep `a`'s store (STORE -> NONE) or discard it at the end of the
+ * merged pass (STORE -> DONT_CARE). Every other ZLS bit (formats, tiling,
+ * compression, resolve) must match. */
 static bool
-zls_control_compatible(const struct hk_cs *a, const struct hk_cs *b)
+zls_control_compatible(const struct hk_cs *a, const struct hk_cs *b,
+                       uint8_t zs_store_diff_mask)
 {
    const struct agx_zls_control_packed ctrl_a = effective_zls_control(a);
    const struct agx_zls_control_packed ctrl_b = effective_zls_control(b);
@@ -276,6 +322,23 @@ zls_control_compatible(const struct hk_cs *a, const struct hk_cs *b)
       za.s_load_compress = zb.s_load_compress;
    }
 
+   if ((zs_store_diff_mask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+       (za.z_store ||
+        (a->render_pack_zls_elided_store & VK_IMAGE_ASPECT_DEPTH_BIT)) &&
+       !zb.z_store) {
+      zb.z_store = true;
+      zb.z_store_tiling = za.z_store_tiling;
+      zb.z_store_compress = za.z_store_compress;
+   }
+   if ((zs_store_diff_mask & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+       (za.s_store ||
+        (a->render_pack_zls_elided_store & VK_IMAGE_ASPECT_STENCIL_BIT)) &&
+       !zb.s_store) {
+      zb.s_store = true;
+      zb.s_store_tiling = za.s_store_tiling;
+      zb.s_store_compress = za.s_store_compress;
+   }
+
    const uint8_t elided =
       a->render_pack_zls_elided_store | b->render_pack_zls_elided_store;
    if (elided & VK_IMAGE_ASPECT_DEPTH_BIT)
@@ -313,7 +376,7 @@ full_eot_partial(const struct hk_cs *cs)
  * `eot.main` resources and `process_empty_tiles` may differ from `a`'s. */
 static const char *
 registers_differ(const struct hk_cs *cs_a, const struct hk_cs *cs_b,
-                 bool eot_changes)
+                 bool eot_changes, uint8_t zs_store_diff_mask)
 {
    const struct hk_render_registers *a = &cs_a->cr;
    const struct hk_render_registers *b = &cs_b->cr;
@@ -327,7 +390,7 @@ registers_differ(const struct hk_cs *cs_a, const struct hk_cs *cs_b,
         a->isp_bgobjvals != b->isp_bgobjvals) &&
        !background_object_unused(cs_b))
       return "background object";
-   if (!zls_control_compatible(cs_a, cs_b) ||
+   if (!zls_control_compatible(cs_a, cs_b, zs_store_diff_mask) ||
        memcmp(&a->zls_control_partial, &b->zls_control_partial,
               sizeof(a->zls_control_partial)))
       return "depth/stencil control";
@@ -402,7 +465,8 @@ attachment_set_merge(struct hk_drm_attachment_set *dst,
 
 static const char *
 render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b,
-                          bool eot_changes, bool resolving)
+                          bool eot_changes, bool resolving,
+                          uint8_t zs_store_diff_mask)
 {
    if (!a || !b)
       return "null";
@@ -410,7 +474,7 @@ render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b,
       return "tilebuffer";
    if (resolving && (!a->cr.whole_attachments || !b->cr.whole_attachments))
       return "partial render area resolve";
-   const char *why = registers_differ(a, b, eot_changes);
+   const char *why = registers_differ(a, b, eot_changes, zs_store_diff_mask);
    if (why)
       return why;
    /* The tile programs: when both streams elided the same untouched colour
@@ -456,7 +520,7 @@ render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b,
 const char *
 hk_render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b)
 {
-   return render_pack_streams_match(a, b, false, false);
+   return render_pack_streams_match(a, b, false, false, 0);
 }
 
 /* Whether `cmd` pushed one of the attachments of `pass` as a descriptor. */
@@ -473,6 +537,71 @@ pushes_attachment(const struct hk_cmd_buffer *cmd,
       }
    }
    return false;
+}
+
+bool
+hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image)
+{
+   if (!image)
+      return false;
+   const struct hk_device_memory *mem = image->planes[0].mem;
+   if (!mem)
+      return (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
+   return p_atomic_read(&mem->has_buffer_binding) != 0 ||
+          mem->alias_import || mem->alias_fd ||
+          mem->vk.export_handle_types != 0;
+}
+
+static bool
+hk_render_pack_g17p_storage_buf_alias(const struct hk_cmd_buffer *cmd,
+                                      const struct hk_render_pack_pass *pass)
+{
+   if (pass) {
+      const unsigned color_count =
+         MIN2(pass->color_count, HK_RENDER_PACK_COLORS);
+      const bool suspending =
+         (pass->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
+      for (unsigned i = 0; i < color_count; ++i) {
+         const struct hk_render_pack_att *att = &pass->att[i];
+         if (!att->iview || !att->image || !att->g17p_storage_decomp ||
+             att->g17p_uncompressed_eot)
+            continue;
+         if (att->store_op != VK_ATTACHMENT_STORE_OP_STORE && !suspending)
+            continue;
+         const struct hk_image *img =
+            container_of(att->image, struct hk_image, vk);
+         if (hk_g17p_storage_image_may_alias_buffer(img))
+            return true;
+      }
+   }
+   if (cmd) {
+      if (cmd->g17p_storage.dirty.size) {
+         util_dynarray_foreach(&cmd->g17p_storage.dirty,
+                               struct hk_g17p_storage_dirty_entry, e) {
+            if (e->image && hk_g17p_storage_image_may_alias_buffer(e->image))
+               return true;
+         }
+      }
+      if (cmd->g17p_storage.dormant_dirty.size) {
+         util_dynarray_foreach(&cmd->g17p_storage.dormant_dirty,
+                               struct hk_g17p_storage_dirty_entry, e) {
+            if (e->image && hk_g17p_storage_image_may_alias_buffer(e->image))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+bool
+hk_render_pack_pre_is_g17p_storage_safe(const struct hk_cs *pre)
+{
+   return pre && pre->type == HK_CS_CDM && pre->stats.calls == 0 &&
+          pre->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM) &&
+          (pre->sync.robust_index_pre_gfx || pre->sync.indirect_vdm_pre_gfx) &&
+          !pre->g17p_storage_no_merge && !pre->sync.brl_transition &&
+          !pre->as_build && !pre->calls_stream && !pre->gen1_native_rq &&
+          !pre->gen1_native_fragment_rq && !pre->gen1_native_vertex_rq;
 }
 
 /* The barriers `o` follow the work of the run. */
@@ -507,6 +636,10 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
       .pushed_attachment =
          pushes_attachment(cmd, &cmd->render_pack.tail_pass),
       .has_g17p_storage_dirty = cmd->render_pack.tail_has_g17p_storage_dirty,
+      .has_g17p_storage_buf_alias =
+         cmd->render_pack.tail_has_g17p_storage_dirty &&
+         hk_render_pack_g17p_storage_buf_alias(cmd,
+                                               &cmd->render_pack.tail_pass),
       .written_atts = cmd->render_pack.tail_written_atts,
       .after = HK_SYNC_GFX,
    };
@@ -622,6 +755,10 @@ run_eval_next(const struct hk_render_pack_run_state *run,
    next.unsafe |= bs->render_pack_unsafe;
    next.pushed_attachment |= pushes_attachment(b, &eb->head_pass);
    next.has_g17p_storage_dirty |= eb->tail_has_g17p_storage_dirty;
+   if (!next.has_g17p_storage_buf_alias && eb->tail_has_g17p_storage_dirty) {
+      next.has_g17p_storage_buf_alias =
+         hk_render_pack_g17p_storage_buf_alias(b, &eb->tail_pass);
+   }
    next.written_atts |= eb->tail_written_atts;
    next.tail_applied = false;
    return next;
@@ -656,8 +793,14 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
    if (g17p_dirty) {
       if (b->g17p_storage.uses_storage_shader)
          return "g17p storage shader";
-      if (eb->head_has_pregfx)
-         return "g17p storage pre-graphics";
+      if (eb->head_has_pregfx) {
+         const bool g17p_buf_alias =
+            run->has_g17p_storage_buf_alias ||
+            (ea->tail_has_g17p_storage_dirty &&
+             hk_render_pack_g17p_storage_buf_alias(a, &ea->tail_pass));
+         if (!eb->head_pregfx_g17p_storage_safe || g17p_buf_alias)
+            return "g17p storage pre-graphics";
+      }
    }
 
    const struct hk_render_pack_run_state next = run_eval_next(run, a, b, bs);
@@ -710,7 +853,12 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
          eot_changes = true;
    }
 
-   return render_pack_streams_match(first, bs, eot_changes, resolving);
+   uint8_t zs_store_keep_mask = 0, zs_store_drop_mask = 0;
+   hk_render_pack_zs_store_masks(&eb->head_pass, &zs_store_keep_mask,
+                                 &zs_store_drop_mask);
+
+   return render_pack_streams_match(first, bs, eot_changes, resolving,
+                                    zs_store_keep_mask | zs_store_drop_mask);
 }
 
 bool
@@ -770,7 +918,10 @@ hk_render_pack_pre_cs_refusal(
       return NULL;
    if (!state || !run_vdm_tail_req || (run_post > 0 && !run_post_tail_req))
       return "null";
-   if (state->has_g17p_storage_dirty)
+   const bool pure_buf_pregfx =
+      hk_render_pack_pre_is_g17p_storage_safe(bs_pre);
+   if (state->has_g17p_storage_dirty &&
+       (!pure_buf_pregfx || state->has_g17p_storage_buf_alias))
       return "g17p storage pre-graphics";
 
    /* Every hoisted pre_cs runs before the packed render stream while every
@@ -803,15 +954,30 @@ hk_render_pack_pre_cs_refusal(
       /* Driver pre-graphics compute (e.g. robust-index or indirect draw prep)
        * reads application buffers before VDM runs. It may hoist past earlier
        * attachment-only renders (even when their heap shares HK_SYNC_GFX_MEM),
-       * but not past an earlier render that wrote memory, or when a barrier
-       * ordered an earlier render before pre-rasterization work. */
-      if (state->writes_memory)
+       * and pure buffer-only draw-prep streams (robust_index_pre_gfx /
+       * indirect_vdm_pre_gfx, which read only INDEX_INPUT / DRAW_INDIRECT
+       * buffers and write only private driver scratch) may also hoist past an
+       * earlier unordered memory-writing render when no recorded dependency
+       * orders that render before the pre-graphics stream. Callers evaluate
+       * hk_render_pack_boundary() first, which refuses any ordered tail/head
+       * barrier whenever writes_memory is set. */
+      if (state->writes_memory && (!pure_buf_pregfx || state->ordered))
          return "pre-graphics after memory write";
-      const uint16_t non_att_vdm = run_vdm_kinds & ~HK_SYNC_GFX;
-      if ((bs_pre->sync.dep[HK_SYNC_VDM].prior & non_att_vdm) ||
-          (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & non_att_vdm))
+      const uint16_t vdm_dep_mask =
+         state->writes_memory ? run_vdm_kinds
+                              : (run_vdm_kinds & ~HK_SYNC_GFX);
+      if ((bs_pre->sync.dep[HK_SYNC_VDM].prior & vdm_dep_mask) ||
+          (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & vdm_dep_mask))
          return "pre-graphics depends on render";
-      u_foreach_bit(k, bs_pre->sync.kind) {
+      /* Pure robust-index / indirect-VDM prep reads only DRAW_INDIRECT and
+       * INDEX_INPUT (HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_GFX_VTX_VB),
+       * never vertex shader SSBOs (VTX_MEM) or UBOs (VTX_UBO). */
+      const uint16_t pre_tail_kinds =
+         pure_buf_pregfx
+            ? (hk_sync_stream_carry(&bs_pre->sync, bs_pre->sync.kind) &
+               ~(HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_UBO))
+            : bs_pre->sync.kind;
+      u_foreach_bit(k, pre_tail_kinds) {
          if (run_vdm_tail_req[k] & run_vdm_kinds)
             return "pre-graphics ordered after render";
       }
@@ -1824,6 +1990,10 @@ hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       return;
 
    packet->sync.host_flush_kinds |= source->sync.host_flush_kinds;
+   if (source->qcopy_xfer_mem_barrier_gen)
+      packet->qcopy_xfer_mem_barrier_gen++;
+   if (source->qcopy_xfer_exec_barrier_gen)
+      packet->qcopy_xfer_exec_barrier_gen++;
    render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds);
 }
 
@@ -1857,6 +2027,10 @@ hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    }
 
    render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds);
+   if (source->qcopy_xfer_mem_barrier_gen)
+      packet->qcopy_xfer_mem_barrier_gen++;
+   if (source->qcopy_xfer_exec_barrier_gen)
+      packet->qcopy_xfer_exec_barrier_gen++;
    *preceding_kinds |= HK_SYNC_STAMP;
 }
 
@@ -1975,6 +2149,10 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       list_inithead(&cs->node);
       cs->cmd = packet;
       hk_sync_reset(packet);
+      packet->qcopy_record_gen = 0;
+      packet->qcopy_xfer_mem_barrier_gen = 0;
+      packet->qcopy_xfer_exec_barrier_gen = 0;
+      packet->qcopy_had_untracked_host_xfer = false;
       list_inithead(&packet->control_streams);
       return;
    }
@@ -2141,6 +2319,14 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->g17p_mesh_output = false;
    cs->render_pack_unsafe = false;
    cs->render_pack_members = 0;
+   cs->uses_bda = false;
+   cs->writes_bda = false;
+   cs->bda_mem_barrier_gen = 0;
+   cs->bda_exec_barrier_gen = 0;
+   packet->qcopy_record_gen = 0;
+   packet->qcopy_xfer_mem_barrier_gen = 0;
+   packet->qcopy_xfer_exec_barrier_gen = 0;
+   packet->qcopy_had_untracked_host_xfer = false;
    memset(cs->anatomy_fs, 0, sizeof(cs->anatomy_fs));
    memset(cs->anatomy_vs, 0, sizeof(cs->anatomy_vs));
    cs->anatomy_fs_other = cs->anatomy_vs_other = 0;
@@ -2258,6 +2444,32 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 
    cs->render_pack_members++;
    cs->stats.calls += item->stats.calls;
+   if (source->qcopy_had_untracked_host_xfer) {
+      if (!packet->qcopy_had_untracked_host_xfer ||
+          source->qcopy_record_gen < packet->qcopy_record_gen)
+         packet->qcopy_record_gen = source->qcopy_record_gen;
+      packet->qcopy_had_untracked_host_xfer = true;
+   }
+   if (item->uses_bda) {
+      cs->uses_bda = true;
+      if (packet->qcopy_xfer_mem_barrier_gen || item->bda_mem_barrier_gen) {
+         cs->bda_mem_barrier_gen = MAX2(
+            cs->bda_mem_barrier_gen,
+            MAX2(packet->qcopy_xfer_mem_barrier_gen, 1u));
+      }
+   }
+   if (item->writes_bda) {
+      cs->writes_bda = true;
+      if (packet->qcopy_xfer_exec_barrier_gen || item->bda_exec_barrier_gen) {
+         cs->bda_exec_barrier_gen = MAX2(
+            cs->bda_exec_barrier_gen,
+            MAX2(packet->qcopy_xfer_exec_barrier_gen, 1u));
+      }
+   }
+   if (source->qcopy_xfer_mem_barrier_gen)
+      packet->qcopy_xfer_mem_barrier_gen++;
+   if (source->qcopy_xfer_exec_barrier_gen)
+      packet->qcopy_xfer_exec_barrier_gen++;
    cs->stats.cmds += item->stats.cmds;
    cs->stats.flushes += item->stats.flushes;
    cs->stats.merged += item->stats.merged + !first;
@@ -2309,6 +2521,34 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          item->render_pack_elided != cs->render_pack_elided
             ? item->render_pack_full_eot_main
             : item->cr.eot.main;
+      uint8_t zs_drop = 0;
+      hk_render_pack_zs_store_masks(&source->render_pack.head_pass, NULL,
+                                    &zs_drop);
+      zs_drop &= ~cs->render_pack_zls_elided_aspects;
+      if (zs_drop &&
+          (item->render_pack_zls_elided_aspects ||
+           memcmp(&cs->cr.zls_control, &item->cr.zls_control,
+                  sizeof(cs->cr.zls_control)) != 0)) {
+         const struct agx_zls_control_packed ctrl_b =
+            effective_zls_control(item);
+         agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, za);
+         agx_unpack(NULL, &ctrl_b, ZLS_CONTROL, zb);
+         bool changed = false;
+         if ((zs_drop & VK_IMAGE_ASPECT_DEPTH_BIT) && za.z_store != zb.z_store) {
+            za.z_store = zb.z_store;
+            changed = true;
+         }
+         if ((zs_drop & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+             za.s_store != zb.s_store) {
+            za.s_store = zb.s_store;
+            changed = true;
+         }
+         if (changed) {
+            agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+               cfg = za;
+            }
+         }
+      }
       cs->g17p_pass_ends = item->g17p_pass_ends;
       cs->fragment_attachments = merged_attachments;
    }
@@ -2623,6 +2863,10 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    slice->vk.base.device = source->vk.base.device;
    slice->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
    slice->usage_flags = 0;
+   slice->qcopy_record_gen = source->qcopy_record_gen;
+   slice->qcopy_xfer_mem_barrier_gen = source->qcopy_xfer_mem_barrier_gen;
+   slice->qcopy_xfer_exec_barrier_gen = source->qcopy_xfer_exec_barrier_gen;
+   slice->qcopy_had_untracked_host_xfer = source->qcopy_had_untracked_host_xfer;
    memset(&slice->sync, 0, sizeof(slice->sync));
    slice->sync.epoch = source->sync.epoch;
    slice->sync.has_alias_image_render = source->sync.has_alias_image_render;
@@ -3135,6 +3379,7 @@ hk_render_pack_pre_cs_coalesce_eligible(const struct hk_device *dev,
        cs->query_access_untracked || cs->query_access_ranges.size ||
        cs->imm_writes.size || cs->imm_write_query_untracked ||
        cs->imm_write_query_ranges.size || cs->pending_indirect.size ||
+       (agx_chip_indirect_geometry_flush(dev->dev.chip) && cs->has_indirect_groups) ||
        cs->query_reset_pending || cs->timestamp.start.handle ||
        cs->timestamp.end.handle || cs->g17p_timestamp_query ||
        cs->g18_dispatch_sealed || cs->cdm_barrier_split ||
@@ -3391,6 +3636,7 @@ hk_render_pack_pre_cs_coalesce(
          merged.memory_flush_end =
             (visible_completion && hk_cdm_memory_scope_form(dev))
                ? merged.strong_flush_end : NULL;
+         merged.ends_with_memory_flush = merged.memory_flush_end != NULL;
          merged.visible_completion = visible_completion;
          merged.overlap_precomp_end = NULL;
          merged.app_dispatch_end = NULL;
@@ -3717,7 +3963,8 @@ vdm_stream_base_eligible(const struct hk_cmd_buffer *cmd,
       return false;
    if (cs->calls_stream || cs->gen1_native_rq || cs->gen1_native_fragment_rq ||
        cs->gen1_native_vertex_rq || cs->alias_sites || cs->sparse_sites ||
-       cs->as_build || cs->zclear.use || cs->fused_copy != NULL)
+       cs->as_build || cs->zclear.use || cs->cclear != NULL ||
+       cs->fused_copy != NULL)
       return false;
 
    if (!vdm_pass_atts_still_unaliased(&cs->intra_pack.first_pass) ||
@@ -3883,10 +4130,11 @@ vdm_tile_resources_compatible(const struct hk_cs *a, const struct hk_cs *c)
 static bool
 vdm_can_link(const struct hk_cmd_buffer *cmd, const struct hk_cs *a,
              const struct hk_cs *c, bool *drop_zs_case_out,
-             bool *eot_changes_out)
+             bool *eot_changes_out, uint8_t *zs_store_drop_mask_out)
 {
    *drop_zs_case_out = false;
    *eot_changes_out = false;
+   *zs_store_drop_mask_out = 0;
 
    if (a->reorder_fence_epoch != c->reorder_fence_epoch)
       return false;
@@ -4026,7 +4274,10 @@ vdm_can_link(const struct hk_cmd_buffer *cmd, const struct hk_cs *a,
       if (!attachment_set_merge(&merged, &c->fragment_attachments, false))
          return false;
    } else {
-      /* Case 1: identical depth/stencil attachment presence, views, ops. */
+      /* Case 1: matching depth/stencil attachment presence and views, allowing
+       * STORE -> NONE (keep A's store) and STORE -> DONT_CARE (adopt C's final
+       * store op without resolve). */
+      uint8_t zs_store_keep_mask = 0, zs_store_drop_mask = 0;
       for (unsigned i = HK_RENDER_PACK_DEPTH; i <= HK_RENDER_PACK_STENCIL; ++i) {
          const struct hk_render_pack_att *x = &pa->att[i];
          const struct hk_render_pack_att *y = &pc->att[i];
@@ -4036,10 +4287,24 @@ vdm_can_link(const struct hk_cmd_buffer *cmd, const struct hk_cs *a,
             continue;
          if (x->iview != y->iview || x->samples != y->samples ||
              y->load_op != VK_ATTACHMENT_LOAD_OP_LOAD ||
-             y->store_op != x->store_op ||
              x->resolve_mode != VK_RESOLVE_MODE_NONE ||
              y->resolve_mode != VK_RESOLVE_MODE_NONE || x->flags != y->flags)
             return false;
+         const bool zs_store_drop =
+            x->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+            y->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         const bool zs_store_keep =
+            x->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+            y->store_op == VK_ATTACHMENT_STORE_OP_NONE;
+         if (y->store_op != x->store_op && !zs_store_drop && !zs_store_keep)
+            return false;
+         const uint8_t aspect = i == HK_RENDER_PACK_DEPTH
+                                   ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                   : VK_IMAGE_ASPECT_STENCIL_BIT;
+         if (y->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
+            zs_store_drop_mask |= aspect;
+         else if (y->store_op == VK_ATTACHMENT_STORE_OP_NONE)
+            zs_store_keep_mask |= aspect;
          if (x->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
              y->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
              ((x->flags | y->flags) &
@@ -4050,7 +4315,8 @@ vdm_can_link(const struct hk_cmd_buffer *cmd, const struct hk_cs *a,
 
       if (memcmp(&a->tib, &c->tib, sizeof(a->tib)))
          return false;
-      if (registers_differ(a, c, eot_changes) != NULL)
+      if (registers_differ(a, c, eot_changes,
+                           zs_store_keep_mask | zs_store_drop_mask) != NULL)
          return false;
       if (a->render_pack_elided != c->render_pack_elided &&
           ((a->render_pack_elided && !a->render_pack_has_full_programs) ||
@@ -4064,6 +4330,7 @@ vdm_can_link(const struct hk_cmd_buffer *cmd, const struct hk_cs *a,
       struct hk_drm_attachment_set merged = a->fragment_attachments;
       if (!attachment_set_merge(&merged, &c->fragment_attachments, false))
          return false;
+      *zs_store_drop_mask_out = zs_store_drop_mask;
    }
 
    *drop_zs_case_out = drop_zs_case;
@@ -4137,7 +4404,9 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
                        unsigned k, struct hk_cs *c)
 {
    bool drop_zs_case = false, eot_changes = false;
-   if (!vdm_can_link(cmd, a, c, &drop_zs_case, &eot_changes))
+   uint8_t zs_store_drop_mask = 0;
+   if (!vdm_can_link(cmd, a, c, &drop_zs_case, &eot_changes,
+                     &zs_store_drop_mask))
       return false;
 
    uint8_t *a_term = NULL, *a_end = NULL;
@@ -4399,10 +4668,21 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
       agx_unpack(NULL, &c->cr.zls_control, ZLS_CONTROL, zb);
       za.z_store |= zb.z_store;
       za.s_store |= zb.s_store;
+      const uint8_t zs_drop =
+         zs_store_drop_mask & ~a->render_pack_zls_elided_aspects;
+      if (zs_drop) {
+         const struct agx_zls_control_packed ctrl_c = effective_zls_control(c);
+         agx_unpack(NULL, &ctrl_c, ZLS_CONTROL, zc_eff);
+         if (zs_drop & VK_IMAGE_ASPECT_DEPTH_BIT)
+            za.z_store = zc_eff.z_store;
+         if (zs_drop & VK_IMAGE_ASPECT_STENCIL_BIT)
+            za.s_store = zc_eff.s_store;
+      }
       agx_pack(&a->cr.zls_control, ZLS_CONTROL, cfg) {
          cfg = za;
       }
       a->render_pack_zls_elided_store &= c->render_pack_zls_elided_store;
+      a->render_pack_zls_elided_store &= ~zs_drop;
       if (za.z_store)
          a->render_pack_zls_elided_store &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
       if (za.s_store)
