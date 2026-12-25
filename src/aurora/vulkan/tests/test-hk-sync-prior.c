@@ -1732,9 +1732,14 @@ test_compute_clear_fill_streams(void)
       T("fill waits whole on the earlier render (fragment-only loads)",
         one->sync.dep[HK_SYNC_VDM].cut == write);
       later = render_pass(cmd, image, 1, false);
-      T("complete write waits whole on the fill (fragment-only loads)",
+      T("whole-tile complete write waits on the fill in fragment alone "
+        "(fragment-only loads)",
         later->sync.dep[HK_SYNC_CDM].cut == one &&
-        later->sync.dep_ta[HK_SYNC_CDM].cut == one);
+        later->sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+      struct hk_cs *two_fill = compute_clear_pass(cmd, image, 0, true);
+      T("later fill waits whole on the earlier fill (fragment-only loads)",
+        two_fill->sync.dep[HK_SYNC_CDM].cut == one &&
+        two_fill->sync.dep[HK_SYNC_VDM].cut == later);
 
       a = new_cmd(); b = new_cmd();
       hk_cmd_buffer_device(a)->load_hazard_frag = true;
@@ -2096,11 +2101,39 @@ load_pass(struct hk_cmd_buffer *cmd, const void *image, bool load,
    return cs;
 }
 
-/* A pass that only loads whole tiles an earlier render stored waits for that
- * render in its fragment half alone when the kernel orders fragment work
- * after the previous render's (hk_sync_queue::load_hazard_frag), in the
- * command buffer, across command buffers and across submissions. Partly
- * covered tiles and compute producers keep both halves. */
+/* The empty-render optimizer on a custom render area (e.g. partial tile). */
+static struct hk_cs *
+compute_clear_pass_area(struct hk_cmd_buffer *cmd, const void *image,
+                        VkRect2D area)
+{
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint(cmd, image, 0, 0, 1, 64, 64, area, false, false);
+   hk_sync_pass_footprints_done(cmd);
+   struct hk_cs *render = test_alloc(sizeof(*render));
+   render->type = HK_CS_VDM;
+   hk_sync_stream_created(cmd, render, &cmd->current_cs.gfx, false);
+   list_addtail(&render->node, &cmd->control_streams);
+   struct hk_cs *clear = test_alloc(sizeof(*clear));
+   clear->type = HK_CS_CDM;
+   clear->stats.cmds = 1;
+   cmd->sync.kind_override = HK_SYNC_GFX;
+   hk_sync_stream_created(cmd, clear, &cmd->current_cs.cs, true);
+   list_addtail(&clear->node, &cmd->control_streams);
+   cmd->sync.kind_override = 0;
+   hk_sync_pass_fill(cmd, image, 0, 0, 1);
+   hk_sync_replace_render(cmd, render, &render->node);
+   hk_sync_forget_stream(cmd, render);
+   list_del(&render->node);
+   hk_sync_end_rendering(cmd, false);
+   return clear;
+}
+
+/* A pass that shares only whole tiles with an earlier render or compute fill
+ * waits for it in its fragment half alone when the kernel orders fragment work
+ * (including OOM partial renders) behind its fragment priors
+ * (hk_sync_queue::load_hazard_frag), in the command buffer, across command
+ * buffers and across submissions. Partly covered tiles and compute consumers
+ * keep both halves. */
 static void
 test_load_hazard_frag(void)
 {
@@ -2121,14 +2154,31 @@ test_load_hazard_frag(void)
         c->sync.dep[HK_SYNC_VDM].cut == b &&
            c->sync.dep_ta[HK_SYNC_VDM].cut == b);
 
-      /* A clear the empty-render optimizer runs on compute. */
+      /* A whole-tile clear/FS2CS pass executed on compute: whole-tile render
+       * consumers wait on the fragment half alone, while partly covered passes
+       * and compute fill consumers keep full ordering. */
       struct hk_cmd_buffer *k = new_cmd();
       hk_cmd_buffer_device(k)->load_hazard_frag = frag;
-      struct hk_cs *clear = compute_clear_pass(k, image, 0, true);
+      struct hk_cs *clear = compute_clear_pass_area(k, image, full);
       struct hk_cs *after = load_pass(k, image, true, full);
-      T(N("a compute producer keeps both halves"),
+      T(N("a whole-tile render waits on a compute clear in fragment alone"),
         after->sync.dep[HK_SYNC_CDM].cut == clear &&
-           after->sync.dep_ta[HK_SYNC_CDM].cut == clear);
+           after->sync.dep_ta[HK_SYNC_CDM].cut == (frag ? NULL : clear));
+      struct hk_cs *after_w = load_pass(k, image, false, full);
+      T(N("a whole-tile complete write waits on a compute clear in fragment alone"),
+        after_w->sync.dep[HK_SYNC_CDM].cut == clear &&
+           after_w->sync.dep_ta[HK_SYNC_CDM].cut == (frag ? NULL : clear));
+      struct hk_cs *after_part = load_pass(k, image, true, part);
+      T(N("a partly covered render after a compute clear keeps both halves"),
+        after_part->sync.dep[HK_SYNC_CDM].cut == clear &&
+           after_part->sync.dep_ta[HK_SYNC_CDM].cut == clear);
+      struct hk_cs *clear_part = compute_clear_pass_area(k, image, part);
+      T(N("a compute clear consumer waits whole on the earlier compute clear"),
+        clear_part->sync.dep[HK_SYNC_CDM].cut == clear);
+      struct hk_cs *after_part_clear = load_pass(k, image, true, full);
+      T(N("a partly covered compute clear keeps both halves"),
+        after_part_clear->sync.dep[HK_SYNC_CDM].cut == clear_part &&
+           after_part_clear->sync.dep_ta[HK_SYNC_CDM].cut == clear_part);
 
       for (unsigned exact = 0; exact < 2; ++exact) {
          /* Across command buffers of one submission. */
@@ -2146,6 +2196,27 @@ test_load_hazard_frag(void)
          T(N("and its tiling unless only whole tiles are loaded"),
            yb->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
               (frag ? DRM_ASAHI_BARRIER_NONE : xa->sync.resolved.index));
+
+         /* Compute clear then whole-tile render across command buffers. */
+         struct hk_queue *qc = new_queue(exact);
+         qc->sync.precise_tile_evictions = true;
+         qc->sync.load_hazard_frag = frag;
+         struct hk_cmd_buffer *cx = new_cmd(), *cy = new_cmd(), *cz = new_cmd();
+         struct hk_cs *c_clr = compute_clear_pass_area(cx, image, full);
+         struct hk_cs *c_rnd = load_pass(cy, image, true, full);
+         struct hk_cs *c_part = load_pass(cz, image, true, part);
+         struct hk_cmd_buffer *tri[] = {cx, cy, cz};
+         T(N("compute clear then renders across command buffers resolve"),
+           hk_sync_resolve_submit(qc, tri, 3, false, false, 0, NULL));
+         T(N("cross-CB whole-tile render waits on compute clear in fragment alone"),
+           c_rnd->sync.resolved.barrier[HK_SYNC_CDM] == c_clr->sync.resolved.index &&
+              c_rnd->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+                 (frag ? DRM_ASAHI_BARRIER_NONE : c_clr->sync.resolved.index) &&
+              c_rnd->sync.resolved.ta_split == (frag != 0));
+         T(N("cross-CB partial render keeps both halves on compute clear"),
+           c_part->sync.resolved.barrier[HK_SYNC_CDM] == c_clr->sync.resolved.index &&
+              c_part->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+                 c_clr->sync.resolved.index);
 
          /* Across submissions, the earlier one possibly still running. */
          struct hk_queue *h = new_queue(exact);
@@ -2170,6 +2241,42 @@ test_load_hazard_frag(void)
             T(N("tiling too unless only whole tiles are loaded"),
               lb->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
                  (frag ? DRM_ASAHI_BARRIER_NONE : 0));
+         }
+
+         /* Compute clear across submissions, earlier submission still running. */
+         struct hk_queue *hc = new_queue(exact);
+         hc->sync.precise_tile_evictions = true;
+         hc->sync.load_hazard_frag = frag;
+         struct hk_cmd_buffer *cf = new_cmd(), *cl = new_cmd(), *cp = new_cmd();
+         compute_clear_pass_area(cf, image, full);
+         hc->drm.timeline_value = 1;
+         T(N("earlier compute clear submission"), submit(hc, cf));
+         struct hk_cs *cl_rnd = load_pass(cl, image, true, full);
+         const uint64_t cstart = hc->sync.submitted[HK_SYNC_CDM];
+         hc->drm.timeline_value = 2;
+         T(N("later render after compute clear submission"), submit(hc, cl));
+         if (exact) {
+            T(N("cross-submit whole render waits on running compute clear in fragment alone"),
+              cl_rnd->sync.resolved.prior[HK_SYNC_CDM] == cstart &&
+                 cl_rnd->sync.resolved.prior_ta[HK_SYNC_CDM] == (frag ? 0 : cstart) &&
+                 cl_rnd->sync.resolved.ta_split == (frag != 0));
+         } else {
+            T(N("cross-submit whole render waits on earlier compute ioctls in fragment alone"),
+              cl_rnd->sync.resolved.barrier[HK_SYNC_CDM] == 0 &&
+                 cl_rnd->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+                    (frag ? DRM_ASAHI_BARRIER_NONE : 0));
+         }
+         struct hk_cs *cp_rnd = load_pass(cp, image, true, part);
+         hc->drm.timeline_value = 3;
+         T(N("later partial render after compute clear submission"), submit(hc, cp));
+         if (exact) {
+            T(N("cross-submit partial render keeps both halves on running compute clear"),
+              cp_rnd->sync.resolved.prior[HK_SYNC_CDM] == cstart &&
+                 cp_rnd->sync.resolved.prior_ta[HK_SYNC_CDM] == cstart);
+         } else {
+            T(N("cross-submit partial render keeps both halves on earlier compute ioctls"),
+              cp_rnd->sync.resolved.barrier[HK_SYNC_CDM] == 0 &&
+                 cp_rnd->sync.resolved.barrier_ta[HK_SYNC_CDM] == 0);
          }
       }
 #undef N
@@ -3260,13 +3367,34 @@ test_evicted_footprint_subqueues(void)
    q->load_hazard_frag = true;
    q->evicted_vdm = 0;
    q->evicted_cdm = 25;
-   T("dropped compute footprint orders both halves on compute only",
+   T("dropped whole compute footprint: fragment-only",
+     hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
+        eng == cdm && fo == cdm);
+   T("dropped compute footprint: partly covered probe keeps both halves",
+     hk_sync_test_recent_conflict_parity(q, &partly, 20, &eng, &fo) &&
+        eng == cdm && fo == 0);
+   q->evicted_cdm_partial = 22;
+   T("dropped partial compute footprint keeps both halves",
      hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
         eng == cdm && fo == 0);
+   T("retired partial compute drop leaves later whole drop fragment-only",
+     hk_sync_test_recent_conflict_parity(q, &whole, 22, &eng, &fo) &&
+        eng == cdm && fo == cdm);
+   q->evicted_cdm_partial = 0;
+   q->load_hazard_frag = false;
+   T("without the kernel guarantee a dropped compute footprint keeps both halves",
+     hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
+        eng == cdm && fo == 0);
+   q->load_hazard_frag = true;
    q->evicted_vdm = 25;
-   T("dropped footprints on both subqueues",
+   T("dropped whole footprints on both subqueues",
+     hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
+        eng == (vdm | cdm) && fo == (vdm | cdm));
+   q->evicted_cdm_partial = 22;
+   T("dropped whole render and partial compute footprints",
      hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
         eng == (vdm | cdm) && fo == vdm);
+   q->evicted_cdm_partial = 0;
    q->evicted_vdm = q->evicted_cdm = 0;
    T("evicted without a subqueue fails closed",
      hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
@@ -16345,7 +16473,8 @@ test_pass_footprints_reverse_scan(void)
       T("reverse scan picks latest VDM and CDM overlapping passes",
         cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r3 &&
         cmd->sync.pass_tile_wait[HK_SYNC_CDM] == c2 &&
-        cmd->sync.pass_tile_wait_frag == NULL);
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_VDM] == NULL &&
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_CDM] == NULL);
       hk_sync_end_rendering(cmd, false);
    }
 
@@ -16379,7 +16508,7 @@ test_pass_footprints_reverse_scan(void)
       hk_sync_pass_footprints_done(cmd);
       T("whole-tile later pass sets frag without hiding earlier partial VDM wait",
         cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r1 &&
-        cmd->sync.pass_tile_wait_frag == r2);
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_VDM] == r2);
       struct hk_cs *r3 = add(cmd, false);
       hk_sync_end_rendering(cmd, false);
 
@@ -16391,7 +16520,7 @@ test_pass_footprints_reverse_scan(void)
       hk_sync_pass_footprints_done(cmd);
       T("second whole-tile pass advances frag while preserving partial wait[VDM]",
         cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r1 &&
-        cmd->sync.pass_tile_wait_frag == r3);
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_VDM] == r3);
       hk_sync_end_rendering(cmd, false);
 
       /* r4: partial on img_a supersedes earlier whole-tile frag waits. */
@@ -16408,7 +16537,33 @@ test_pass_footprints_reverse_scan(void)
       hk_sync_pass_footprints_done(cmd);
       T("later partial pass supersedes earlier whole-tile frag wait",
         cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r4 &&
-        cmd->sync.pass_tile_wait_frag == NULL);
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_VDM] == NULL);
+      hk_sync_end_rendering(cmd, false);
+
+      /* CDM parity: whole-tile compute fill sets pass_tile_wait_frag[CDM]
+       * without hiding an earlier partial CDM wait, and a later partial CDM
+       * supersedes pass_tile_wait_frag[CDM]. */
+      struct hk_cs *c1 = compute_clear_pass_area(cmd, &img_c, area_partial);
+      struct hk_cs *c2 = compute_clear_pass_area(cmd, &img_c, area_full);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_c, 0, 0, 1, 64, 64, area_full,
+                             false, true);
+      hk_sync_pass_footprints_done(cmd);
+      T("whole-tile CDM fill sets frag[CDM] without hiding earlier partial CDM wait",
+        cmd->sync.pass_tile_wait[HK_SYNC_CDM] == c1 &&
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_CDM] == c2);
+      hk_sync_end_rendering(cmd, false);
+
+      struct hk_cs *c3 = compute_clear_pass_area(cmd, &img_c, area_partial);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_c, 0, 0, 1, 64, 64, area_full,
+                             false, true);
+      hk_sync_pass_footprints_done(cmd);
+      T("later partial CDM supersedes earlier whole-tile frag[CDM] wait",
+        cmd->sync.pass_tile_wait[HK_SYNC_CDM] == c3 &&
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_CDM] == NULL);
       hk_sync_end_rendering(cmd, false);
 
       /* Same-stream mixed whole+partial records in both orders yield
@@ -16442,7 +16597,7 @@ test_pass_footprints_reverse_scan(void)
          hk_sync_pass_footprints_done(c_mix);
          T("same-stream mixed whole+partial yields full wait and NULL frag",
            c_mix->sync.pass_tile_wait[HK_SYNC_VDM] == r_mix &&
-           c_mix->sync.pass_tile_wait_frag == NULL);
+           c_mix->sync.pass_tile_wait_frag[HK_SYNC_VDM] == NULL);
          hk_sync_end_rendering(c_mix, false);
       }
    }
@@ -16468,7 +16623,8 @@ test_pass_footprints_reverse_scan(void)
       hk_sync_pass_footprints_done(cmd);
       T("non-preserving passes reject tile hazard",
         cmd->sync.pass_tile_wait[HK_SYNC_VDM] == NULL &&
-        cmd->sync.pass_tile_wait_frag == NULL);
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_VDM] == NULL &&
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_CDM] == NULL);
       hk_sync_end_rendering(cmd, false);
 
       /* Preserving pass on disjoint mip (img_a mip 1) and disjoint image
@@ -16614,7 +16770,7 @@ test_pass_footprints_reverse_scan(void)
       T("non-monotonic reverse scan still selects higher-seq r2 over trailing r1",
         cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r2 &&
         cmd->sync.pass_att_wait == r2 &&
-        cmd->sync.pass_tile_wait_frag == NULL);
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_VDM] == NULL);
       hk_sync_end_rendering(cmd, false);
 
       hk_sync_reset(cmd);
@@ -17600,7 +17756,8 @@ test_split_plane_tile_hazard(void)
       hk_sync_pass_footprints_done(cmd);
       T("split D32S8 stencil load does not tile-wait on depth-only write",
         cmd->sync.pass_tile_wait[HK_SYNC_VDM] == NULL &&
-        cmd->sync.pass_tile_wait_frag == NULL);
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_VDM] == NULL &&
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_CDM] == NULL);
       hk_sync_end_rendering(cmd, false);
 
       /* r3 clears depth plane 0 and loads stencil plane 1 -> still no wait. */
@@ -17612,7 +17769,8 @@ test_split_plane_tile_hazard(void)
       hk_sync_pass_footprints_done(cmd);
       T("depth clear + stencil load does not tile-wait on depth-only write",
         cmd->sync.pass_tile_wait[HK_SYNC_VDM] == NULL &&
-        cmd->sync.pass_tile_wait_frag == NULL);
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_VDM] == NULL &&
+        cmd->sync.pass_tile_wait_frag[HK_SYNC_CDM] == NULL);
       hk_sync_end_rendering(cmd, false);
 
       /* Same-plane depth load MUST wait on r1. */

@@ -1224,10 +1224,10 @@ struct hk_sync_state {
    uint8_t pass_fp_count;
    bool pass_fp_exact;
    struct hk_cs *pass_tile_wait[HK_SYNC_NUM_SQ];
-   /* The latest earlier render that only the fragment half waits for: it
-    * shares only whole tiles with the instance, which loads them
+   /* The latest earlier render or compute fill per subqueue that only the
+    * fragment half waits for: it shares only whole tiles with the instance
     * (hk_sync_queue::load_hazard_frag). */
-   struct hk_cs *pass_tile_wait_frag;
+   struct hk_cs *pass_tile_wait_frag[HK_SYNC_NUM_SQ];
    /* Latest earlier VDM render whose attachment overlaps this pass instance
     * across a deferred COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT
     * memory barrier. */
@@ -1434,11 +1434,11 @@ struct hk_sync_queue {
    uint64_t ta_cdm_cover;
    uint64_t ta_cdm_cover_at;
    uint64_t recent_max, evicted;
-   /* The latest points of dropped render-subqueue footprints, of dropped
-    * partial-tile ones among them, and of dropped compute-subqueue ones
+   /* The latest points of dropped render-subqueue and compute-subqueue
+    * footprints, and of dropped partial-tile ones among each
     * (recent_conflict()). evicted is the largest of evicted_vdm and
     * evicted_cdm. */
-   uint64_t evicted_vdm, evicted_vdm_partial, evicted_cdm;
+   uint64_t evicted_vdm, evicted_vdm_partial, evicted_cdm, evicted_cdm_partial;
    uint64_t recent_last_point;
    uint64_t last_preserve, evicted_preserve;
    uint64_t recent_vdm_att_evicted;
