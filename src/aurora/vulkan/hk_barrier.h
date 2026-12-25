@@ -235,6 +235,14 @@ enum hk_cdm_ssbo_barrier_flags {
     * COMMAND_PREPROCESS_READ, SHADER_BINDING_TABLE_READ, and HOST accesses
     * remain unconditionally rejected. */
    HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ = 1u << 4,
+   /* Admit batched non-discard, non-present, non-TRANSFER_SRC_OPTIMAL image
+    * layout transitions (e.g. COLOR_ATTACHMENT_OPTIMAL ->
+    * SHADER_READ_ONLY_OPTIMAL) when no graphics/FS2CS work is in the open CDM
+    * stream and no metadata init or decompress runs (!init && !fs2cs_stream &&
+    * !gfx_open). UNDEFINED, PREINITIALIZED, ZERO_INITIALIZED_EXT,
+    * PRESENT_SRC_KHR, and transitions into TRANSFER_SRC_OPTIMAL remain
+    * rejected. */
+   HK_CDM_SSBO_BARRIER_ALLOW_NOOP_LAYOUT_TRANSITIONS = 1u << 5,
 };
 
 bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
@@ -249,9 +257,11 @@ bool hk_dependency_is_deferrable_xfer_visibility(const VkDependencyInfo *dep);
 
 enum hk_coherent_xfer_barrier_flags {
    /* Admit batched COLOR_ATTACHMENT_WRITE_BIT and
-    * DEPTH_STENCIL_ATTACHMENT_WRITE_BIT in srcAccessMask when the open CDM
-    * stream holds no graphics/FS2CS work (!fs2cs_stream && !gfx_open). Prior
-    * VDM attachment writes are ordered by hk_sync_pipeline_barrier_info(). */
+    * DEPTH_STENCIL_ATTACHMENT_WRITE_BIT in srcAccessMask, along with batched
+    * attachment/TRANSFER_SRC_OPTIMAL oldLayout image transitions, when the
+    * open CDM stream holds no graphics/FS2CS work (!fs2cs_stream && !gfx_open).
+    * Prior VDM attachment writes are ordered by
+    * hk_sync_pipeline_barrier_info(). */
    HK_COHERENT_XFER_ALLOW_ATT_WRITE = 1u << 0,
    /* Treat any barrier entry whose srcStageMask includes a transfer stage (or
     * ALL_COMMANDS) with non-zero allowed srcAccessMask (e.g. batched

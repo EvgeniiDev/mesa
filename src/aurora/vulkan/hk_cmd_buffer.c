@@ -3700,7 +3700,8 @@ static bool
 barrier_scopes_read_only(VkPipelineStageFlags2 src_stage,
                          VkAccessFlags2 src_access,
                          VkPipelineStageFlags2 dst_stage,
-                         VkAccessFlags2 dst_access, bool gfx_work)
+                         VkAccessFlags2 dst_access, bool gfx_work,
+                         bool allow_fetch_dst)
 {
    /* What compute and transfer commands read. */
    const VkAccessFlags2 cdm_reads =
@@ -3708,11 +3709,20 @@ barrier_scopes_read_only(VkPipelineStageFlags2 src_stage,
       VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
       VK_ACCESS_2_TRANSFER_READ_BIT |
       VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-   /* Indirect arguments, descriptor buffers and MEMORY_READ are not here:
-    * they need more than the flags of an earlier deferred flush tell
-    * (hk_cs::pending_indirect_arg_flush). */
+   /* Indirect arguments, descriptor buffers, shader binding tables, and
+    * MEMORY_READ need more than the flags of an earlier deferred flush tell
+    * (hk_cs::pending_indirect_arg_flush / pending_memory_read_flush), so they
+    * are only admitted in dst_allowed when no deferred flush is pending in the
+    * open stream (allow_fetch_dst). */
+   const VkAccessFlags2 fetch_dst =
+      allow_fetch_dst
+         ? (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+            VK_ACCESS_2_MEMORY_READ_BIT |
+            VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+            VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR)
+         : 0;
    const VkAccessFlags2 dst_allowed =
-      cdm_reads | VK_ACCESS_2_INDEX_READ_BIT |
+      cdm_reads | fetch_dst | VK_ACCESS_2_INDEX_READ_BIT |
       VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
       VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
@@ -3721,7 +3731,8 @@ barrier_scopes_read_only(VkPipelineStageFlags2 src_stage,
       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
       VK_ACCESS_2_TRANSFER_WRITE_BIT |
-      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+      VK_ACCESS_2_MEMORY_WRITE_BIT;
 
    /* A dependency to the host records no flush in the stream, and one from
     * the host may extend it. */
@@ -3774,7 +3785,8 @@ barrier_scopes_read_only(VkPipelineStageFlags2 src_stage,
  * queue family are left out. */
 static bool
 hk_dependency_reads_only(const struct hk_cmd_buffer *cmd,
-                         const VkDependencyInfo *info, bool gfx_work)
+                         const VkDependencyInfo *info, bool gfx_work,
+                         bool allow_fetch_dst)
 {
    if (info->pNext != NULL ||
        (info->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
@@ -3785,7 +3797,7 @@ hk_dependency_reads_only(const struct hk_cmd_buffer *cmd,
       if (b->pNext != NULL ||
           !barrier_scopes_read_only(b->srcStageMask, b->srcAccessMask,
                                     b->dstStageMask, b->dstAccessMask,
-                                    gfx_work))
+                                    gfx_work, allow_fetch_dst))
          return false;
    }
 
@@ -3797,7 +3809,7 @@ hk_dependency_reads_only(const struct hk_cmd_buffer *cmd,
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
           !barrier_scopes_read_only(b->srcStageMask, b->srcAccessMask,
                                     b->dstStageMask, b->dstAccessMask,
-                                    gfx_work))
+                                    gfx_work, allow_fetch_dst))
          return false;
    }
 
@@ -3814,7 +3826,7 @@ hk_dependency_reads_only(const struct hk_cmd_buffer *cmd,
           brl_barrier_needs_metadata_init(cmd, b, &acquire) ||
           !barrier_scopes_read_only(b->srcStageMask, b->srcAccessMask,
                                     b->dstStageMask, b->dstAccessMask,
-                                    gfx_work))
+                                    gfx_work, allow_fetch_dst))
          return false;
    }
 
@@ -4705,14 +4717,31 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    /* Nor does a dependency that only reads in its first scope have anything
     * to flush for. Work that is queued or deferred may write what the queue
     * itself knows of, and with memory-scoped ordering records a dependency may
-    * rely on the record alone: leave those to the branches below. */
+    * rely on the record alone: leave those to the branches below. When an
+    * earlier buffer-only coherent transfer barrier deferred its flush via
+    * pending_xfer_visibility_flush, read-only dependencies still keep that
+    * deferred flush intact (while keeping ro_allow_fetch_dst false). */
+   const bool xfer_read_only_ok =
+      cs && (!cs->has_unflushed_xfer_write ||
+             (!alias_scope && cs->pending_xfer_visibility_flush &&
+              cs->pending_xfer_requires_global_store &&
+              !cs->pending_xfer_chain &&
+              !cs->has_unflushed_xfer_image_write &&
+              !cs->has_unflushed_tiled_upload));
+   const bool ro_allow_fetch_dst =
+      cs && !cs->pending_ssbo_image_flush && !cs->pending_att_flush &&
+      !cs->pending_indirect_arg_flush && !cs->pending_memory_read_flush &&
+      !cs->pending_xfer_visibility_flush && !cs->pending_robust_index_flush &&
+      !cs->pending_indirect_vdm_flush && !cs->pending_dgc_prep_flush &&
+      cs->pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_NONE;
    const bool reads_only =
-      cs && !exec_only && !init && !chains_fetch && !cs->unflushed_avail &&
-      !cs->has_unflushed_xfer_write && !cs->pending_xfer_visibility_flush &&
+      xfer_read_only_ok && !exec_only && !init && !chains_fetch &&
+      !cs->unflushed_avail &&
       !cs->imm_writes.size && !cmd->copy_pending.batch.count &&
       !cmd->tiled_upload_pending.count && !cmd->state.as_build_recording &&
       !agx_cdm_ordering_memory_scope(&dev->dev) &&
-      hk_dependency_reads_only(cmd, pDependencyInfo, gfx_open || fs2cs_stream);
+      hk_dependency_reads_only(cmd, pDependencyInfo, gfx_open || fs2cs_stream,
+                               ro_allow_fetch_dst);
    const bool no_cache_flush = !HK_PERF(dev, FULLCDMBARRIER) &&
                                agx_chip_is_agx3_single_die(dev->dev.chip) &&
                                (exec_only || reads_only);
@@ -4751,30 +4780,37 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool xfer_blocks_weak =
       (cs && cs->has_unflushed_xfer_write &&
        !(cs->pending_xfer_requires_global_store &&
-         !cmd->state.cs.cdm_stream_has_images &&
+         (!cmd->state.cs.cdm_stream_has_images ||
+          (!cs->has_unflushed_xfer_image_write &&
+           !cs->has_unflushed_tiled_upload)) &&
          !(src_kinds & HK_SYNC_XFER))) ||
       xfer_forgets_to_gfx;
    const uint32_t ssbo_barrier_flags =
       HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
       (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0) |
       (!init && !fs2cs_stream ? HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES : 0) |
+      (!init && !fs2cs_stream && !gfx_open
+          ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_LAYOUT_TRANSITIONS
+          : 0) |
       (!cmd->state.cs.cdm_stream_has_images
           ? HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ
           : 0) |
       (agx_chip_cdm_indirect_arg_weak(dev->dev.chip)
           ? HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST
           : 0);
+   const bool no_live_linear_img_alias =
+      (dev->host_alias.dynamic
+          ? p_atomic_read(&dev->live_linear_image_buffer_aliases) == 0
+          : p_atomic_read(&dev->had_linear_shader_image) == 0) &&
+      (dev->host_alias.dynamic ||
+       !(dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
+         dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
+         dev->vk.enabled_extensions.EXT_descriptor_buffer));
    bool buffer_only_with_images = false;
    if (cmd->state.cs.cdm_stream_has_images &&
        pDependencyInfo->memoryBarrierCount == 0 &&
        pDependencyInfo->bufferMemoryBarrierCount > 0 &&
-       (dev->host_alias.dynamic
-           ? p_atomic_read(&dev->live_linear_image_buffer_aliases) == 0
-           : p_atomic_read(&dev->had_linear_shader_image) == 0) &&
-       (dev->host_alias.dynamic ||
-        !(dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
-          dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
-          dev->vk.enabled_extensions.EXT_descriptor_buffer))) {
+       no_live_linear_img_alias) {
       /* cdm_stream_has_images covers all PBE writes: optimal image writes, but
        * also storage texel buffer writes.
        *
@@ -4819,6 +4855,33 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          }
       }
       buffer_only_with_images = images_have_no_mem_work;
+   }
+   bool xfer_only_with_images = false;
+   if (cmd->state.cs.cdm_stream_has_images && cs &&
+       cs->has_unflushed_xfer_write && !cs->has_unflushed_xfer_image_write &&
+       !cs->has_unflushed_tiled_upload && !(src_kinds & HK_SYNC_COMPUTE) &&
+       !alias_scope && no_live_linear_img_alias) {
+      /* All unflushed transfers in this open CDM stream wrote buffers via
+       * coherent global stores, and this dependency does not cover prior
+       * compute-shader image writes (no HK_SYNC_COMPUTE in src_kinds). Any
+       * image barrier without a discard/init transition cannot publish those
+       * compute image writes or alias a VkBuffer while no linear alias is
+       * live. Keep cdm_stream_has_images set so any later compute-source
+       * barrier or stream close flushes the earlier image writes, and arm
+       * linear_img_deferred_ro_tex so late linear-image/buffer alias creation
+       * patches this weak barrier site to strong. */
+      bool images_no_discard = true;
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
+         const VkImageMemoryBarrier2 *b =
+            &pDependencyInfo->pImageMemoryBarriers[i];
+         if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+             b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+             b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
+            images_no_discard = false;
+            break;
+         }
+      }
+      xfer_only_with_images = images_no_discard;
    }
    const bool pure_ssbo_weak =
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
@@ -4932,7 +4995,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                cs->current == cs->strong_flush_end) &&
               !(pDependencyInfo->imageMemoryBarrierCount == 0 &&
                 !fs2cs_stream &&
-                !cmd->state.cs.cdm_stream_has_images &&
+                (!cmd->state.cs.cdm_stream_has_images || xfer_only_with_images) &&
                 agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
                 hk_dependency_is_coherent_xfer_barrier_ex(
                    pDependencyInfo,
@@ -4961,7 +5024,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && cs->has_unflushed_xfer_write &&
               !fs2cs_stream &&
-              !cmd->state.cs.cdm_stream_has_images &&
+              (!cmd->state.cs.cdm_stream_has_images || xfer_only_with_images) &&
               agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
               (!alias_scope || one_address_xfer) &&
               !HK_PERF(dev, FULLCDMBARRIER) &&
@@ -4976,26 +5039,29 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                  !alias_scope
                     ? (HK_COHERENT_XFER_ALLOW_ATT_WRITE |
                        HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
-                       (!cs->has_unflushed_tiled_upload
+                       (!cs->has_unflushed_tiled_upload &&
+                        !cmd->state.cs.cdm_stream_has_images
                            ? HK_COHERENT_XFER_ALLOW_MEMORY_READ
                            : 0))
                     : 0)) {
       /* All prior writes in this CDM stream are coherent global-store
-       * transfers (!cdm_stream_has_images) with no VA aliasing. Keep the weak
-       * 0x60000160 ordering barrier in place (disallowing overlap) so later
-       * coherent global-store transfers and pure-SSBO compute consumers see
-       * ordered, coherent memory while arming pending_xfer_requires_global_store
-       * so PBE, image, texel, RT, indirect-arg, or stream-end consumers
+       * transfers (!cdm_stream_has_images) or earlier compute image writes are
+       * outside this dependency's first scope (xfer_only_with_images), with no
+       * VA aliasing. Keep the weak 0x60000160 ordering barrier in place
+       * (disallowing overlap) so later coherent global-store transfers and
+       * pure-SSBO / optimal-image compute consumers see ordered, coherent
+       * memory while arming pending_xfer_requires_global_store so PBE, texel,
+       * linear-image, RT, non-weak indirect-arg, or stream-end consumers
        * materialize the strong cache flush. When MEMORY_READ_BIT covers a
        * compute-capable destination scope after buffer transfers (not tiled
-       * image uploads), arm pending_memory_read_flush so descriptor-buffer and
-       * ray-tracing SBT launches materialize the flush too; non-transfer
-       * MEMORY_READ barriers after tiled image uploads flush immediately,
-       * matching hk_tiled_upload_pending_barrier_keeps(). Where memory may
-       * have a second address, only transfers that use no other address stay
-       * deferred (pending_xfer_one_address): everything else, and the end of
-       * the stream, takes the memory-scoped flush. The record is then no patch
-       * site, which would turn it into that flush at submission. */
+       * image uploads or image-writing streams), arm pending_memory_read_flush
+       * so descriptor-buffer and ray-tracing SBT launches materialize the flush
+       * too; non-transfer MEMORY_READ barriers after tiled image uploads flush
+       * immediately, matching hk_tiled_upload_pending_barrier_keeps(). Where
+       * memory may have a second address, only transfers that use no other
+       * address stay deferred (pending_xfer_one_address): everything else, and
+       * the end of the stream, takes the memory-scoped flush. The record is
+       * then no patch site, which would turn it into that flush at submission. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
@@ -5004,6 +5070,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs->pending_xfer_one_address |= alias_scope;
          if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
             cs->pending_memory_read_flush = true;
+         if (xfer_only_with_images && dev->host_alias.dynamic)
+            cmd->linear_img_deferred_ro_tex = true;
          coherent_xfer_deferred = true;
       }
       if (!alias_scope)

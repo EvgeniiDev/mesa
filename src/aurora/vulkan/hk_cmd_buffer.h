@@ -6936,6 +6936,10 @@ bool hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
                                        const struct hk_cs *cs,
                                        uint64_t sparse_map_addr,
                                        enum agx_cdm_mode mode);
+bool hk_agx3_indirect_xfer_can_skip(const struct hk_device *dev,
+                                    const struct hk_cs *cs,
+                                    enum agx_cdm_mode mode,
+                                    uint64_t sparse_map_addr);
 
 /* Whether an indirect compute launch of this mode may join
  * hk_cs::pending_indirect. An acceleration-structure build orders every launch

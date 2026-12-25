@@ -3015,12 +3015,13 @@ hk_agx3_shader_is_pure_ssbo_for_xfer(struct hk_cmd_buffer *cmd,
                                      const struct hk_linked_shader *linked)
 {
    if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-       s->info.reads_texel_buffers || s->b.info.uses_ray_traversal ||
-       s->info.writes_images)
+       s->info.reads_texel_buffers || s->b.info.uses_ray_traversal)
       return false;
-   if (!cs || cs->has_unflushed_xfer_image_write) {
+   if (!cs || cs->has_unflushed_xfer_image_write ||
+       cs->has_unflushed_tiled_upload) {
       const bool accesses_any_image =
-         s->info.reads_images || s->b.info.texture_state_count != 0 ||
+         s->info.writes_images || s->info.reads_images ||
+         s->b.info.texture_state_count != 0 ||
          s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
          s->b.info.uses_txf || (linked && linked->b.uses_txf);
       return !accesses_any_image;
@@ -3088,14 +3089,16 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->pending_memory_read_flush && !cmd->in_meta &&
       (cmd->state.cs.descriptors.buffer_active != 0 ||
        cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0);
+   const bool buffer_only_xfer =
+      !cs->has_unflushed_xfer_image_write && !cs->has_unflushed_tiled_upload;
    const bool pure_ssbo_xfer_can_skip =
       cs->pending_xfer_requires_global_store && !cs->pending_xfer_chain &&
       !flush_memory_read &&
       !cmd->state.xfer_upload_recording && !cmd->in_meta &&
-      !needs_flush && !writes_images &&
+      !needs_flush && (!writes_images || buffer_only_xfer) &&
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) &&
-      !cmd->state.cs.cdm_stream_has_images;
+      (!cmd->state.cs.cdm_stream_has_images || buffer_only_xfer);
    const bool xfer_can_skip =
       (one_address || !cs->pending_xfer_one_address) &&
       ((cmd->state.xfer_upload_recording &&
@@ -3190,6 +3193,25 @@ hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
            (cs->pending_indirect_arg_flush ||
             agx_chip_indirect_geometry_flush(dev->dev.chip))) ||
           !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip);
+}
+
+/* Whether a non-sparse INDIRECT_GLOBAL launch can skip a deferred transfer
+ * visibility flush because all unflushed transfers in this CDM stream are
+ * coherent global-store buffer writes and CDM indirect argument fetch on this
+ * chip is coherent under weak 0x60000160 ordering (excluding chips requiring
+ * wide-visibility indirect geometry flushes). */
+bool
+hk_agx3_indirect_xfer_can_skip(const struct hk_device *dev,
+                               const struct hk_cs *cs,
+                               enum agx_cdm_mode mode,
+                               uint64_t sparse_map_addr)
+{
+   return mode == AGX_CDM_MODE_INDIRECT_GLOBAL && sparse_map_addr == 0 &&
+          agx_chip_cdm_indirect_arg_weak(dev->dev.chip) &&
+          !agx_chip_indirect_geometry_flush(dev->dev.chip) && cs &&
+          cs->pending_xfer_requires_global_store && !cs->pending_xfer_chain &&
+          !cs->has_unflushed_xfer_image_write &&
+          !cs->has_unflushed_tiled_upload;
 }
 
 /* On G15 (agx_chip_indirect_geometry_flush()), CDM's direct fetch of Mode-1
@@ -4113,7 +4135,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!cmd->m5_rt_capture) {
       const bool indirect_needs_flush =
          agx_is_indirect(grid) &&
-         (cs->pending_xfer_visibility_flush ||
+         ((cs->pending_xfer_visibility_flush &&
+           !hk_agx3_indirect_xfer_can_skip(dev, cs, grid.mode, 0)) ||
           (cs->pending_indirect_arg_flush &&
            !agx_chip_cdm_indirect_arg_weak(dev->dev.chip)));
       const bool xfer_needs_flush =
@@ -5694,7 +5717,9 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       const bool indirect_needs_flush =
          indirect &&
-         (cs->pending_xfer_visibility_flush ||
+         ((cs->pending_xfer_visibility_flush &&
+           !hk_agx3_indirect_xfer_can_skip(dev, cs, grid.mode,
+                                           sparse_map_addr)) ||
           hk_g17p_indirect_needs_ssbo_flush(dev, cs, sparse_map_addr,
                                             grid.mode));
       const bool xfer_needs_flush =

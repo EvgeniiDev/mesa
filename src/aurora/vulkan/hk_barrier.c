@@ -499,6 +499,31 @@ hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep)
    return true;
 }
 
+static bool
+layout_is_noop_transition_layout(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_GENERAL:
+   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
 bool
 hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
                                         uint32_t flags)
@@ -513,6 +538,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES) != 0;
    const bool allow_memory_read =
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ) != 0;
+   const bool allow_noop_layout_transitions =
+      (flags & HK_CDM_SSBO_BARRIER_ALLOW_NOOP_LAYOUT_TRANSITIONS) != 0;
 
    if (!dep || dep->pNext != NULL ||
        (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
@@ -686,13 +713,19 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
 
    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      const bool layout_ok =
+         b->oldLayout == b->newLayout
+            ? (b->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+               b->oldLayout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)
+            : (allow_noop_layout_transitions &&
+               layout_is_noop_transition_layout(b->oldLayout) &&
+               layout_is_noop_transition_layout(b->newLayout) &&
+               b->newLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
       if (b->pNext != NULL ||
           b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
-          b->oldLayout != b->newLayout ||
-          b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
-          b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          !layout_ok ||
           (b->srcStageMask & ~allowed_src_stages) != 0 ||
           (b->dstStageMask & ~allowed_dst_stages) != 0 ||
           (b->srcAccessMask & ~allowed_access) != 0 ||
@@ -943,11 +976,42 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
    return true;
 }
 
+static bool
+coherent_xfer_old_layout_allowed(VkImageLayout layout, bool allow_att_write)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_UNDEFINED:
+   case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+   case VK_IMAGE_LAYOUT_GENERAL:
+   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+      return true;
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+      return allow_att_write;
+   default:
+      return false;
+   }
+}
+
 bool
 hk_dependency_is_coherent_xfer_barrier_ex(const VkDependencyInfo *dep,
                                           uint32_t flags)
 {
-   if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0)
+   const bool allow_att_write =
+      (flags & HK_COHERENT_XFER_ALLOW_ATT_WRITE) != 0;
+
+   if (!dep || dep->pNext != NULL ||
+       (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
       return false;
 
    if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0 &&
@@ -988,18 +1052,17 @@ hk_dependency_is_coherent_xfer_barrier_ex(const VkDependencyInfo *dep,
           b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
           b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          b->oldLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
+          b->newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
           b->newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
           !barrier_entry_is_coherent_xfer(b->srcStageMask, b->srcAccessMask,
                                           b->dstStageMask, b->dstAccessMask,
                                           flags, &has_xfer_src))
          return false;
       if (b->oldLayout != b->newLayout &&
-          b->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
-          b->oldLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
-          b->oldLayout != VK_IMAGE_LAYOUT_GENERAL &&
-          b->oldLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-          b->oldLayout != VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL)
+          !coherent_xfer_old_layout_allowed(b->oldLayout, allow_att_write))
          return false;
       if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
           b->newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
