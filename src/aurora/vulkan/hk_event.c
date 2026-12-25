@@ -903,18 +903,21 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
     * a subsequent reset orders after that retirement publication. */
    if (event->ts_handle)
       scope |= HK_SYNC_STAMP;
-   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
-   hk_sync_src_dep(cmd, scope, cmd->current_cs.cs, dep);
 
    cmd->sync.kind_override = HK_SYNC_ALL;
-   struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
+   struct hk_cs *cs = hk_sync_get_cs_for_scope(cmd, scope);
    if (cs && unlikely(cs->pending_indirect.size))
       hk_flush_pending_indirect(cmd, cs);
    if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
+      struct hk_cs *before = cs;
       hk_dispatch_imm_writes(cmd, cs);
       cs = cmd->current_cs.cs;
-      if (!cs && !vk_command_buffer_has_error(&cmd->vk))
-         cs = hk_sync_get_cs_after(cmd, dep);
+      if (cs && cs->g18_dispatch_sealed) {
+         cmd->current_cs.cs = NULL;
+         cs = NULL;
+      }
+      if ((!cs || cs != before) && !vk_command_buffer_has_error(&cmd->vk))
+         cs = hk_sync_get_cs_for_scope(cmd, scope);
    }
    if (cs && !vk_command_buffer_has_error(&cmd->vk)) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -1005,6 +1008,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    cmd->state.uses_events = true;
    perf_debug(cmd, "Set event");
    hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
+   hk_cdm_flush_deferred_gfx_vis(cmd, cmd->current_cs.cs);
 
    assert(pDependencyInfo->sType == VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
    hk_cmd_note_alias_fd_dep(cmd, pDependencyInfo);
@@ -1125,6 +1129,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    hk_sync_fold_barrier_skip(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
+   hk_cdm_flush_deferred_gfx_vis(cmd, cmd->current_cs.cs);
    if (cmd->current_cs.gfx)
       hk_sync_restore_usc_inval(cmd, cmd->current_cs.gfx);
 
@@ -1226,6 +1231,23 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       if (cmd->current_cs.cs) {
          cmd->current_cs.cs->app_dispatch_end = NULL;
          cmd->current_cs.cs->overlap_precomp_end = NULL;
+         if (cmd->current_cs.cs->stats.cmds > 0 &&
+             agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+             agx_dev_native_indirect_groups(&dev->dev) &&
+             cmd->current_cs.cs->current !=
+                cmd->current_cs.cs->memory_flush_end &&
+             hk_dependency_covers_indirect_read(&pDependencyInfos[i])) {
+            cmd->current_cs.cs->pending_indirect_geom_flush = true;
+            uint32_t *word =
+               (uint32_t *)((uint8_t *)cmd->current_cs.cs->current -
+                            AGX3_CDM_BARRIER_SIZE);
+            if (cmd->current_cs.cs->current ==
+                   cmd->current_cs.cs->strong_flush_end &&
+                !((uintptr_t)word & (sizeof(*word) - 1)))
+               cmd->current_cs.cs->pending_indirect_geom_word = word;
+            else
+               cmd->current_cs.cs->pending_indirect_geom_word = NULL;
+         }
       }
       /* On AGX2 this boundary is an ordering dependency
        * like a pipeline barrier. Carry it to the next CDM launch (or to the

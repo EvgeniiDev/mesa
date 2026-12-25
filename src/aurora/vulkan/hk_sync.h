@@ -562,6 +562,8 @@ struct hk_sync_footprint {
     * layouts (COLOR_ATTACHMENT_OPTIMAL, etc.) cannot legally be sampled
     * without a transition, which att_transition_bloom records. */
    bool shader_read_layout;
+   /* True for depth/stencil attachment footprints (untouched by FS2CS). */
+   bool is_zs;
    /* Identity of the written image; compared, never dereferenced. */
    const void *image;
    uint32_t level;
@@ -794,6 +796,8 @@ struct hk_sync_vdm_att {
    uint64_t read_img_bloom;
    /* The render's written_atts are complete (atts_exact, no memory writes). */
    bool atts_exact;
+   /* The render was of kind HK_SYNC_GFX_MEM when it was submitted. */
+   bool writes_memory;
    struct hk_sync_att_list written_atts;
 };
 
@@ -950,6 +954,9 @@ struct hk_sync_stream {
     * ordered earlier render in this command buffer already invalidated USC
     * with no intervening memory writes or compute streams. */
    bool usc_inval_elided;
+   /* The earlier render stream whose render-start USC invalidate this stream's
+    * elision relied on (NULL unless usc_inval_elided is true). */
+   struct hk_cs *usc_inval_anchor;
    /* Latest intra-CB CDM cut, GFX_MEM VDM cut, prior wait masks, and submit
     * carry-kind masks provably ordered before this VDM stream's fragment (3D)
     * completion, and before its tiling (TA) start (where bit 3 USC invalidate
@@ -1096,6 +1103,10 @@ struct hk_sync_state {
     * stream bookkeeping. A reader that cached a decision about the tracked
     * state compares it to know whether anything happened since. */
    uint32_t epoch;
+
+   /* Incremented by every hk_sync_write_timestamp(). Unlike stamp_copy_count
+    * it does not go back when a batch of copies launches. */
+   uint32_t timestamp_writes;
 
    /* A meta helper selected an exact stream; do not replace it. */
    bool pin_cs;
@@ -1398,6 +1409,10 @@ struct hk_sync_queue {
    uint32_t retired_next, retired_count;
 
    uint64_t submitted[HK_SYNC_NUM_SQ];
+   /* Exact priors: highest CDM ordinal on this queue already covered by a
+    * memory-scoped deferred host flush (used to elide redundant host flushes
+    * when host_qcopy strips the sole CDM stream of a render-only submit). */
+   uint64_t host_flushed_cdm;
    /* Exact priors: every command of the submission being resolved waits
     * through these ordinals (same-queue semaphore waits, hk_gpu_waits.h).
     * Set by the submitter around hk_sync_resolve_submit_ex() and
@@ -1665,6 +1680,15 @@ bool hk_sync_dependency_has_cdm_fetch(const VkDependencyInfo *info);
 bool hk_sync_dependency_chains_cdm_fetch(const struct hk_cs *cs,
                                          const VkDependencyInfo *info);
 
+/* Whether any barrier (memory, buffer, or image) of the dependency continues a
+ * deferred compute -> graphics-only chain (hk_cs::pending_gfx_visibility_flush
+ * + hk_cs::pending_gfx_chain) back to compute, transfer, or host work. When
+ * non-NULL, *chains_host is set if any chaining barrier reaches host. Ask
+ * before hk_sync_note_gfx_chain() for the same dependency. */
+bool hk_sync_dependency_chains_cdm(const struct hk_cs *cs,
+                                   const VkDependencyInfo *info,
+                                   bool *chains_host);
+
 /* Record the graphics stages that the dependency makes wait for writes which
  * cs, an open compute stream or NULL, has yet to flush. */
 void hk_sync_note_gfx_chain(struct hk_cs *cs, const VkDependencyInfo *info);
@@ -1757,8 +1781,8 @@ void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * through descriptors the driver cannot enumerate and writes no memory: like
  * hk_sync_vertex_images(), except that the vertex half skips earlier renders
  * whose written attachments cs binds in attachment-only layouts
- * (struct hk_sync_att_list). Falls back to hk_sync_vertex_images() when that
- * proof is unavailable. */
+ * (struct hk_sync_att_list) and pre_gfx (which never runs hardware VS draws)
+ * is not upgraded with HK_SYNC_GFX_IMG even when that proof is unavailable. */
 void hk_sync_vertex_images_readonly(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
 void hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
@@ -1822,9 +1846,22 @@ void hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                    struct hk_cs *from);
+void hk_sync_replace_tail_vdms(struct hk_cmd_buffer *cmd,
+                               struct hk_cs *const *old_vdms,
+                               unsigned old_count,
+                               struct hk_cs *const *new_vdms,
+                               unsigned new_count);
+void hk_sync_replace_vdm_run(struct hk_cmd_buffer *cmd,
+                             struct hk_cs *const *old_vdms, unsigned old_count,
+                             struct hk_cs *const *new_vdms, unsigned new_count,
+                             const struct hk_sync_state *saved_sync,
+                             size_t saved_pass_records_size);
 void hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
                               struct hk_cs *const *hoisted, unsigned count,
                               struct hk_cs *c);
+void hk_sync_hoist_cdm_before_vdm(struct hk_cmd_buffer *cmd,
+                                  struct hk_cs *vdm_cs,
+                                  struct hk_cs *cdm_cs);
 
 /* M5: merging compute stream from into the adjacent stream into would make
  * the work into already holds wait for a render it does not wait for. */
@@ -1835,6 +1872,14 @@ bool hk_sync_merge_delays(struct hk_cmd_buffer *cmd, const struct hk_cs *into,
  * positioned after dep. The returned stream carries dep. */
 struct hk_cs *hk_sync_get_cs_after(struct hk_cmd_buffer *cmd,
                                    const struct hk_sync_dep dep[HK_SYNC_NUM_SQ]);
+
+/* Obtain the general compute stream positioned after every earlier stream in
+ * scope. Unlike passing hk_sync_src_dep(..., current_cs.cs) directly to
+ * hk_sync_get_cs_after(), if acquiring the stream ends or rotates the open
+ * stream (or flushes a pending carrier), the returned stream also waits on
+ * that newly closed stream when it falls within scope. */
+struct hk_cs *hk_sync_get_cs_for_scope(struct hk_cmd_buffer *cmd,
+                                       uint16_t scope);
 
 /* End the general compute stream if it carries an end timestamp, so a query
  * command that follows cannot run before the stamp is taken. */
@@ -1921,6 +1966,14 @@ void hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
                             uint32_t level_width, uint32_t level_height,
                             VkRect2D area, bool preserve_layers,
                             bool preserve_load);
+void hk_sync_pass_footprint_va_spans_ex(
+   struct hk_cmd_buffer *cmd, const void *image, uint32_t level,
+   uint32_t layer0, uint32_t layer1, uint32_t level_width,
+   uint32_t level_height, VkRect2D area, bool preserve_layers,
+   bool preserve_load, bool va_exact, bool war_eligible,
+   bool shader_read_layout, bool is_zs, uint64_t va_start, uint64_t va_end,
+   uint64_t sub_va_start, uint64_t sub_va_end, uint64_t meta_va_start,
+   uint64_t meta_va_end);
 void hk_sync_pass_footprint_va_spans(struct hk_cmd_buffer *cmd,
                                      const void *image, uint32_t level,
                                      uint32_t layer0, uint32_t layer1,
@@ -1969,6 +2022,11 @@ void hk_sync_pass_transition(struct hk_cmd_buffer *cmd,
  * hk_sync_replace_render(). */
 void hk_sync_pass_fill(struct hk_cmd_buffer *cmd, const void *image,
                        uint32_t level, uint32_t layer0, uint32_t layer1);
+
+/* Drop untouched depth/stencil footprints from the open pass instance before
+ * FS2CS commits its compute stream, so later passes do not see the CDM stream
+ * as a depth/stencil producer. */
+void hk_sync_pass_prune_zs_footprints(struct hk_cmd_buffer *cmd);
 
 /* hk_device::load_hazard_frag, false without a device (unit fixtures). */
 bool hk_sync_load_hazard_frag(const struct hk_device *dev);
