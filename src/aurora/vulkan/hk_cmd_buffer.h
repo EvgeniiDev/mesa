@@ -41,6 +41,7 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_barrier.h"
 #include "hk_conditional_render_core.h"
+#include "hk_cclear.h"
 #include "hk_early_reject.h"
 #include "hk_fs2cs.h"
 #include "hk_fs_pixel_copy.h"
@@ -314,6 +315,11 @@ struct hk_root_descriptor_table {
           * hardware can take all of them as they are, which is the case for
           * all inside of a framebuffer (agx_nir_lower_viewport_remap()). */
          uint64_t viewport_remap;
+
+         /* A struct agx_viewport_cut for each viewport. Only valid for draws
+          * with a fragment prolog or epilog that reads it, see
+          * hk_flush_viewport_cuts(). */
+         uint64_t viewport_cut;
 
          /* Secondary poly_vertex_params pointer for chained conservative
           * rasterization (GS rast_sw or compute mesh -> conservative GS). */
@@ -1681,6 +1687,15 @@ struct hk_rendering_state {
    struct hk_cs *carry_pending_z_cs;
    uint32_t carry_pending_z_next_seq;
 
+   /* Non-attachment-visible kept clear-only VDMs carried across this disjoint
+    * render pass while validating at hk_CmdEndRendering2KHR() that no shader
+    * in this pass read them via descriptors. */
+   struct hk_cs *carry_non_att_clear_cs;
+   uint32_t carry_non_att_clear_next_seq;
+   uint64_t carry_non_att_clear_alias_gen;
+   bool carry_non_att_clear_active;
+   bool carry_non_att_clear_continued;
+
    struct hk_render_copy_1to1 copy_1to1;
 
    /* Keep color_att last so hk_CmdBeginRendering() can zero only the prefix
@@ -2451,6 +2466,9 @@ struct hk_graphics_state {
     */
    struct agx_pixel_inset viewport_inset;
 
+   /* What the table at root.draw.viewport_cut has, if there is one. */
+   struct agx_viewport_cut viewport_cuts[HK_MAX_VIEWPORTS];
+
    /* Provoking vertex 0, 1, or 2. Usually 0 or 2 for FIRST/LAST. 1 can only be
     * set for tri fans.
     */
@@ -2678,6 +2696,9 @@ struct hk_graphics_state {
       uint8_t app_color_written;
       uint16_t bg_clear_fill_rt;
       bool reads_tib;
+      /* hk_viewport_cuts() of the draw. The key does not have it if the
+       * program cannot take it. */
+      uint8_t viewport_cuts;
       /* hk_cmd_zero_flat_inputs() of the draw that `key` was built for. */
       uint64_t zero_flat;
    } fast_link_fs;
@@ -2988,6 +3009,12 @@ struct hk_compute_state {
     * samplers (including bindless), so Vulkan 1.0 SHADER_READ/WRITE barriers
     * keep the default word. */
    bool cdm_stream_has_images;
+   /* True alongside cdm_stream_has_images when every image-writing dispatch in
+    * the open AGX3 CDM stream since the last strong flush is known to write
+    * only non-texel-buffer images (reads_texel_buffers == false, non-meta).
+    * Zero-initialized to false so manual test setups and unknown/meta/texel
+    * image writers fail closed. */
+   bool cdm_stream_optimal_images_only;
    /* True if any acceleration-structure build/update dispatch ran in the open
     * CDM stream since the last strong visibility flush, so a subsequent
     * ray-traversal dispatch must materialize the deferred visibility flush for
@@ -3376,9 +3403,27 @@ struct hk_cs {
     * storage-texel/image, indirect, ray-traversal, or meta consumer in the
     * same stream (or stream close) still emits a full/strong flush. */
    bool pending_ssbo_image_flush;
+   /* AGX3 CDM: set alongside pending_ssbo_image_flush when an open stream
+    * carrying optimal-only PBE image writes deferred a compute barrier across
+    * subsequent pure-SSBO dispatches. Unlike pending_ssbo_image_flush alone
+    * (which optimal read-only textures skip because they cannot alias SSBOs),
+    * ANY image-reading or image-writing launch materializes this flush. */
+   bool pending_image_write_flush;
+   /* AGX3 CDM: sticky deferred visibility obligation from a compute ->
+    * strictly graphics-only barrier (dst_kinds has no compute, transfer, or
+    * indirect/predicated compute stages). Kept out of the open stream while
+    * non-chaining compute work runs, and materialized on stream close, events,
+    * render-pass entry, fs2cs join, or a barrier that chains from
+    * pending_gfx_chain back to CDM/indirect/host. */
+   bool pending_gfx_visibility_flush;
+   /* AGX3 CDM: set alongside pending_gfx_visibility_flush when alias_scope was
+    * true at the deferred barrier, so the eventual flush keeps memory scope
+    * even if live aliases drop before stream close. */
+   bool pending_gfx_visibility_alias;
    /* AGX3 CDM: the earliest graphics stage that waits for compute or transfer
     * work of this stream whose flush is deferred (pending_ssbo_image_flush,
-    * pending_xfer_visibility_flush), through one barrier or a chain of them.
+    * pending_xfer_visibility_flush, pending_gfx_visibility_flush), through one
+    * barrier or a chain of them.
     * Only a later barrier that starts at this stage or behind it continues a
     * dependency on writes that are not flushed yet. Reset on any strong CDM
     * flush. */
@@ -3512,6 +3557,14 @@ struct hk_cs {
     * Cleared on a wide-visibility flush or at stream close (stream merges
     * into an indirect-groups successor upgrade via has_indirect_groups). */
    bool pending_indirect_geom_flush;
+   /* G15 CDM: when pending_indirect_geom_flush was armed while cs->current ==
+    * cs->strong_flush_end in the active uncleaned chunk, points to that
+    * recorded strong flush word (0x60001560) so a later Mode-1 GROUPS_MODE
+    * launch with no intervening pending work can upgrade it in place to
+    * wide-visibility 0x600215fe instead of emitting a second flush. Cleared on
+    * chunk switch (hk_ensure_cs_has_space()), wide flush, stream close, or
+    * merge. */
+   uint32_t *pending_indirect_geom_word;
    /* AGX3 CDM: this stream emits a direct-CDM indirect launch (Mode-1
     * GROUPS_MODE or Mode-2 INDIRECT_LOCAL). On G15, merging a predecessor CDM
     * stream ahead of it must separate them with wide-visibility 0x600215fe. */
@@ -3586,6 +3639,13 @@ struct hk_cs {
    /* Bloom of color attachments written by FS2CS dispatches in this CDM stream
     * since the last strong visibility flush (cleared on strong flush). */
    uint64_t fs2cs_dirty_att_bloom;
+   /* True after a strong visibility flush drained all prior FS2CS /
+    * graphics-kind writes in this CDM stream; cleared whenever new
+    * HK_SYNC_GFX work is appended to the stream. Keeps cs->sync.kind's
+    * HK_SYNC_GFX bit intact for cross-stream queue sync while letting
+    * subsequent pure-compute barriers and stream close stop treating the
+    * stream as holding unflushed FS2CS writes. */
+   bool fs2cs_flushed;
    /* What those dispatches read since then. */
    struct hk_fs2cs_reads fs2cs_reads;
 
@@ -3739,12 +3799,15 @@ struct hk_cs {
    /* M5: a barrier between continued instances moved a resident attachment
     * (or an aliasing image) to a layout that descriptors may name. */
    bool m5_att_descriptor_reachable;
+#define HK_PASS_MERGE_BUF_READS_MAX 64u
+#define HK_M5_ORDERED_ATT_IMGS_MAX (HK_MAX_RTS + 2 + 16)
+
    /* Attachment plane-VA bloom (or UINT64_MAX if any resident/added attachment
     * is aliasable or unhashed) checked against non-UAB graphics descriptor sets
     * during an ordered continuation when !m5_layout_proof. */
    uint64_t m5_ordered_att_bloom;
    uint64_t m5_ordered_alias_gen;
-   const struct vk_image *m5_ordered_att_imgs[HK_MAX_RTS + 2];
+   const struct vk_image *m5_ordered_att_imgs[HK_M5_ORDERED_ATT_IMGS_MAX];
    uint8_t m5_ordered_att_img_count;
    /* Plane-VA bloom of VkImageView descriptors read by graphics shaders in
     * this render pass (excludes VkBufferView texel buffers; tracks per-aspect
@@ -4152,6 +4215,9 @@ struct hk_cs {
    /* This stream begins a pass that loads a depth layer which may hold one
     * value (struct hk_zclear_pass). Render streams only. */
    struct hk_zclear_pass zclear;
+   /* This stream begins a pass whose colour attachments may start from the
+    * value their image was filled with, or NULL. Render streams only. */
+   struct hk_cclear_pass *cclear;
 
    /* Per-render-stream memo of hoisted AGX3 vertex preamble outputs already
     * computed by a PREGFX dispatch for a given (vertex shader, root VA). */
@@ -4229,6 +4295,23 @@ struct hk_cs {
     * after its work: a later one can continue a chain across a pass. */
    struct hk_pass_merge_order m5_order;
 
+   /* Exact GPU byte subranges read by graphics draws in this VDM stream, used
+    * to prove whether a subsequent buffer copy/update may be hoisted ahead of
+    * this stream without creating a WAR hazard. Guarded by
+    * pass_merge_buf_read_count / pass_merge_buf_reads_unsafe; payload array
+    * sits in Section 3 below. */
+   uint32_t pass_merge_buf_tracked_cmds;
+   uint8_t pass_merge_buf_read_count;
+   bool pass_merge_buf_reads_unsafe;
+   bool pass_merge_buf_memo_valid;
+   bool pass_merge_buf_memo_indexed;
+   uint64_t pass_merge_buf_memo_desc_gen;
+   uint64_t pass_merge_buf_memo_vb_gen;
+   uint64_t pass_merge_buf_memo_ib_addr;
+   uint64_t pass_merge_buf_memo_ib_range;
+   const struct hk_api_shader *pass_merge_buf_memo_vs;
+   const struct hk_api_shader *pass_merge_buf_memo_fs;
+
    /* ---- Section 3: guarded tail payloads, never bulk-zeroed on create ---- */
    /* Fields of the M5 HAL300 graphics core this stream last emitted, and the
     * records they packed to. Guarded by m5_ppp_emitted_valid above. */
@@ -4275,6 +4358,12 @@ struct hk_cs {
     * state may change before queue submission, so the synthetic fragment
     * attachment command must travel with the control stream it describes. */
    struct hk_drm_attachment_set fragment_attachments;
+
+   /* Exact GPU byte subranges [lo, hi) read by graphics draws in this VDM
+    * stream; guarded by pass_merge_buf_read_count above. */
+   struct {
+      uint64_t lo, hi;
+   } pass_merge_buf_reads[HK_PASS_MERGE_BUF_READS_MAX];
 
    /* Writable destinations known while recording meta compute dispatches. */
    struct hk_drm_attachment_set compute_attachments;
@@ -4597,6 +4686,8 @@ struct hk_g17p_pending_indirect {
    /* The shader writes images. No flush recorded before the batch is emitted
     * covers those writes. */
    bool writes_images;
+   /* The shader may write storage texel buffers (or is meta/unknown). */
+   bool writes_texel_buffers;
    /* Likewise for a launch of an acceleration-structure build. The build may
     * be over when the batch is emitted, so the launch has to remember it. */
    bool as_build;
@@ -5065,12 +5156,22 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
+      a->pending_image_write_flush = false;
+      a->pending_gfx_visibility_flush = false;
+      a->pending_gfx_visibility_alias = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->pending_memory_read_flush = false;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
+      a->pending_indirect_geom_word = NULL;
+      if (a->current == a->strong_flush_end)
+         a->fs2cs_flushed = true;
+      else if (b->sync.kind & HK_SYNC_GFX)
+         a->fs2cs_flushed =
+            ((a->sync.kind & HK_SYNC_GFX) ? a->fs2cs_flushed : true) &&
+            b->fs2cs_flushed;
       a->has_unflushed_xfer_write = false;
       a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
@@ -5104,12 +5205,22 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
+      a->pending_image_write_flush = false;
+      a->pending_gfx_visibility_flush = false;
+      a->pending_gfx_visibility_alias = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->pending_memory_read_flush = false;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
+      a->pending_indirect_geom_word = NULL;
+      if (a->current == a->strong_flush_end)
+         a->fs2cs_flushed = true;
+      else if (b->sync.kind & HK_SYNC_GFX)
+         a->fs2cs_flushed =
+            ((a->sync.kind & HK_SYNC_GFX) ? a->fs2cs_flushed : true) &&
+            b->fs2cs_flushed;
       a->has_unflushed_xfer_write = false;
       a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
@@ -5589,6 +5700,9 @@ struct hk_ioto_arena {
 };
 
 #define HK_MAX_DEFERRED_CLEARS 16
+static_assert(HK_M5_ORDERED_ATT_IMGS_MAX >=
+              HK_MAX_RTS + 2 + HK_MAX_DEFERRED_CLEARS,
+              "HK_M5_ORDERED_ATT_IMGS_MAX must fit RTs + Z/S + deferred clears");
 
 /* Buffer copy regions dispatched together (hk_cmd_meta.c). The regions
  * live in hk_cmd_buffer::copy_regions and are uploaded as one table when the
@@ -5640,6 +5754,7 @@ struct hk_copy_pending {
    struct hk_copy_batch batch;
    bool device_address;
    bool crossed_barrier;
+   bool hoist_unsafe;
    struct hk_qcopy_dst_write qcopy_dst_writes[HK_COPY_PENDING_QCOPY_WRITES_MAX];
    uint8_t qcopy_dst_count;
    bool qcopy_dst_untracked;
@@ -5730,6 +5845,7 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_COVER_COPIES    = BITFIELD_BIT(11),
    HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT = BITFIELD_BIT(12),
    HK_CMD_SUBMIT_HAS_RT_REPLAY       = BITFIELD_BIT(13),
+   HK_CMD_SUBMIT_HAS_CCLEAR          = BITFIELD_BIT(14),
 };
 
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
@@ -5739,7 +5855,7 @@ enum hk_cmd_submit_flag {
     HK_CMD_SUBMIT_HAS_LEAD_TS |                                                \
     HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
     HK_CMD_SUBMIT_HAS_COVER_COPIES | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT |       \
-    HK_CMD_SUBMIT_HAS_RT_REPLAY)
+    HK_CMD_SUBMIT_HAS_RT_REPLAY | HK_CMD_SUBMIT_HAS_CCLEAR)
 /* Consecutive tiled CopyBufferToImage regions dispatched together
  * (hk_cmd_meta.c). The 64-byte GPU descriptor entries live in
  * hk_cmd_buffer::tiled_upload_regions and are uploaded as one table when the
@@ -6206,6 +6322,7 @@ struct hk_cmd_buffer {
       VkSubpassContents subpass_contents;
 
       uint8_t deferred_clear_count;
+      uint8_t evicted_carry_clear_count;
       bool deferred_clear_flushing;
       /* Flushing deferred clears at vkEndCommandBuffer(), where no subsequent
        * commands can interleave writes before the emitted fast clear. */
@@ -6369,6 +6486,12 @@ struct hk_cmd_buffer {
           * TRANSFER_DST_OPTIMAL) when deferred and no subsequent barrier in
           * this command buffer exposed it to a storage-capable layout. */
          bool layout_hidden;
+         /* True once this kept clear-only VDM has been carried across at least
+          * one non-deferred render pass (drawing, FS2CS, or non-deferred empty
+          * pass): leave its VDM in place on AGX3B rather than unkeeping it into
+          * a post-pass CDM fill that would add a barrier on the intervening
+          * pass. */
+         bool carried_across_draw;
          /* Finalized clear-only VDM stream kept alive when an empty clear
           * pass, or on M5 vkCmdClear*Image() of a compressed image, is
           * deferred on native AGX3 / M5. Dropped if every cleared
@@ -6379,6 +6502,10 @@ struct hk_cmd_buffer {
          struct hk_cs *vdm_cs;
          struct hk_sync_dep gfx_dep[HK_SYNC_NUM_SQ];
       } deferred_clear[HK_MAX_DEFERRED_CLEARS];
+      /* Carried kept-VDM clears evicted during an active render pass (e.g.
+       * descriptor read/UAB/mem-write, mid-pass split, or pass-merge commit),
+       * drained through in-place VDM coalescing once the pass exits sync.in_pass. */
+      struct hk_deferred_clear evicted_carry_clears[HK_MAX_DEFERRED_CLEARS];
 
       /* AGX3: the last ended single-stream multisample render pass stored one
        * active colour attachment without resolving it. An immediately following
@@ -6466,7 +6593,7 @@ struct hk_cmd_buffer {
       uint64_t saved_m5_ordered_att_bloom;
       uint64_t saved_m5_ordered_alias_gen;
       uint8_t saved_m5_ordered_att_img_count;
-      const struct vk_image *saved_m5_ordered_att_imgs[HK_MAX_RTS + 2];
+      const struct vk_image *saved_m5_ordered_att_imgs[HK_M5_ORDERED_ATT_IMGS_MAX];
       bool saved_m5_ordered_needs_att_split;
       bool saved_g17p_bind_tail_valid;
       uint32_t saved_ts_start;
@@ -6618,6 +6745,8 @@ struct hk_cmd_buffer {
 
    /* Depth layers that hold one value (struct hk_zclear_state). */
    struct hk_zclear_state zclear;
+   /* Colour images that hold one value (hk_cclear.h). */
+   struct hk_cclear_state cclear;
 
    /* What layout transitions discarded since the last recorded work. */
    struct hk_undef_contents undef_contents;
@@ -6995,8 +7124,26 @@ void hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
  * until something that can depend on it follows (hk_cs::pending_att_flush),
  * and the flush it left out. */
 void hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_cdm_flush_deferred_gfx_vis(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 bool hk_cdm_defer_att_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               const VkDependencyInfo *dep);
+
+/* Record PBE image writes on the open compute stream without promoting a
+ * stream that already contains texel-buffer/meta image writes back to
+ * optimal-only. */
+static inline void
+hk_cdm_note_image_write(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                        bool writes_texel_buffers)
+{
+   if (cs != cmd->current_cs.cs)
+      return;
+   if (!cmd->state.cs.cdm_stream_has_images) {
+      cmd->state.cs.cdm_stream_has_images = true;
+      cmd->state.cs.cdm_stream_optimal_images_only = !writes_texel_buffers;
+   } else if (writes_texel_buffers) {
+      cmd->state.cs.cdm_stream_optimal_images_only = false;
+   }
+}
 
 /* Before emitting an AGX3 compute dispatch: if a prior pure-SSBO barrier
  * deferred its visibility flush and this dispatch consumes images/texels/
@@ -7008,12 +7155,17 @@ bool hk_cdm_defer_att_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 bool hk_agx3_shader_needs_ssbo_flush_for_cdm(
    struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    const struct hk_linked_shader *linked);
+bool hk_agx3_shader_accesses_images_for_cdm(
+   const struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+   const struct hk_linked_shader *linked);
 bool hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                           const struct hk_shader *s);
 bool hk_agx3_shader_is_pure_ssbo_for_xfer(struct hk_cmd_buffer *cmd,
                                           const struct hk_cs *cs,
                                           const struct hk_shader *s,
                                           const struct hk_linked_shader *linked);
+bool hk_agx3_shader_writes_texel_buffers_for_cdm(
+   const struct hk_cmd_buffer *cmd, const struct hk_shader *s);
 void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs, bool needs_flush,
                                      bool writes_images);
@@ -7021,6 +7173,10 @@ void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
 /* As hk_agx3_prepare_cdm_dispatch_ex(), for a launch that may be a transfer
  * hk_cmd_xfer_one_address() describes. Such a launch ends with
  * hk_cdm_count_launch(). */
+void hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                   bool needs_flush, bool writes_images,
+                                   bool writes_texel_buffers,
+                                   bool one_address);
 void hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 bool needs_flush, bool writes_images,
                                 bool one_address);
@@ -7051,6 +7207,13 @@ bool hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
                                        const struct hk_cs *cs,
                                        uint64_t sparse_map_addr,
                                        enum agx_cdm_mode mode);
+void hk_g17p_ensure_indirect_groups_flush(struct hk_cmd_buffer *cmd,
+                                          struct hk_cs *cs,
+                                          bool force_if_cmds);
+bool hk_fs2cs_needs_ssbo_flush(struct hk_cmd_buffer *cmd,
+                               const struct hk_cs *cs,
+                               const struct hk_shader *s,
+                               const struct hk_linked_shader *linked);
 
 /* Whether an indirect compute launch of this mode may join
  * hk_cs::pending_indirect. An acceleration-structure build orders every launch
@@ -8193,9 +8356,27 @@ void hk_flush_deferred_clears_before_render(struct hk_cmd_buffer *cmd);
  * WAW-ordered to non-attachment stages, have no kept VDM stream, or overflow
  * the deferred-clear array; disjoint kept-VDM clears stay deferred across
  * vkCmdBeginRendering so back-to-back ClearRTV passes accumulate and absorb
- * into the following multi-RT pass (or batch into one CDM stream at EndCB). */
+ * into the following multi-RT pass (or batch into one CDM stream at EndCB).
+ * When `carried_non_att_out` is non-NULL, non-aliasing kept-VDM entries marked
+ * `non_att_visible` may also stay deferred across a disjoint primary render
+ * pass, with the caller arming end-of-pass read-bloom validation. */
+bool hk_flush_deferred_clears_for_render_ex(struct hk_cmd_buffer *cmd,
+                                            const VkRenderingInfo *info,
+                                            bool *carried_non_att_out);
 bool hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
                                          const VkRenderingInfo *info);
+bool hk_deferred_clears_overlap_rendering(const struct hk_cmd_buffer *cmd,
+                                          const VkRenderingInfo *info);
+bool hk_deferred_clears_overlap_image(const struct hk_cmd_buffer *cmd,
+                                      const struct hk_image *image);
+bool hk_deferred_clears_can_carry_non_att(struct hk_cmd_buffer *cmd);
+void hk_finish_carried_non_att_deferred_clears(struct hk_cmd_buffer *cmd,
+                                               struct hk_cs *cs,
+                                               bool had_aux_cdm,
+                                               bool need_resolve,
+                                               bool empty_carry_pass);
+void hk_coalesce_evicted_deferred_clears(struct hk_cmd_buffer *cmd,
+                                         const char *why);
 void hk_flush_lazy_deferred_clears(struct hk_cmd_buffer *cmd,
                                    const struct hk_deferred_clear *lazy_fills,
                                    unsigned lazy_fill_count,
@@ -8310,6 +8491,75 @@ hk_deferred_clears_owned_by_vdm_unexposed(const struct hk_cmd_buffer *cmd,
          return false;
    }
    return true;
+}
+
+/* Whether every pending deferred clear in `cmd` is already embodied by a
+ * finalized kept clear-only graphics VDM stream (and at least one entry is
+ * pending). */
+static inline bool
+hk_deferred_clears_all_kept_vdms(const struct hk_cmd_buffer *cmd)
+{
+   if (!cmd || !cmd->state.deferred_clear_count)
+      return false;
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      if (!cmd->state.deferred_clear[i].vdm_cs ||
+          !cmd->state.deferred_clear[i].from_gfx)
+         return false;
+   }
+   return true;
+}
+
+static inline void
+hk_queue_evicted_deferred_clear(struct hk_cmd_buffer *cmd,
+                                const struct hk_deferred_clear *e)
+{
+   if (e->vdm_cs &&
+       cmd->state.evicted_carry_clear_count < HK_MAX_DEFERRED_CLEARS)
+      cmd->state.evicted_carry_clears[cmd->state.evicted_carry_clear_count++] =
+         *e;
+}
+
+/* Commit all carried non-attachment-visible deferred clears (and any sibling
+ * entries sharing their kept VDM stream) in place in control_streams by
+ * evicting them from deferred_clear[] without dropping their VDM streams, and
+ * queue them for post-pass in-place VDM coalescing. */
+static inline void
+hk_commit_carried_non_att_deferred_clears(struct hk_cmd_buffer *cmd)
+{
+   const unsigned count = cmd->state.deferred_clear_count;
+   if (!count)
+      return;
+
+   bool evict[HK_MAX_DEFERRED_CLEARS] = {false};
+   bool any = false;
+   for (unsigned i = 0; i < count; ++i) {
+      if (cmd->state.deferred_clear[i].non_att_visible) {
+         evict[i] = true;
+         any = true;
+      }
+   }
+   if (!any)
+      return;
+
+   for (unsigned i = 0; i < count; ++i) {
+      if (!evict[i] || !cmd->state.deferred_clear[i].vdm_cs)
+         continue;
+      struct hk_cs *vdm = cmd->state.deferred_clear[i].vdm_cs;
+      for (unsigned j = 0; j < count; ++j) {
+         if (cmd->state.deferred_clear[j].vdm_cs == vdm)
+            evict[j] = true;
+      }
+   }
+
+   unsigned kept = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      if (evict[i]) {
+         hk_queue_evicted_deferred_clear(cmd, &cmd->state.deferred_clear[i]);
+         continue;
+      }
+      cmd->state.deferred_clear[kept++] = cmd->state.deferred_clear[i];
+   }
+   cmd->state.deferred_clear_count = kept;
 }
 
 void hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
@@ -8509,6 +8759,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       if (cmd->zclear.shader_depth && ptr == &cmd->current_cs.cs) {
          hk_zclear_write_shader(cmd);
       } else {
+         /* This runs ahead of the open pass and may write its attachments. */
+         if (ptr == &cmd->current_cs.pre_gfx && cmd->current_cs.gfx)
+            cmd->current_cs.gfx->cclear = NULL;
          hk_zclear_write_all(cmd, ptr == &cmd->current_cs.pre_gfx
                                      ? HK_ZCLEAR_STAT_ALL_PRE_GFX
                                   : ptr == &cmd->current_cs.post_gfx
@@ -8532,6 +8785,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (unlikely(cmd->state.pending_msaa_resolve.cs))
       cmd->state.pending_msaa_resolve.cs = NULL;
    if (unlikely(cmd->state.pending_dual_store.cs) &&
+       !cmd->state.deferred_clear_hold &&
        (compute || !cmd->state.pending_dual_store.copy_pass_active ||
         ptr != &cmd->current_cs.gfx)) {
       cmd->state.pending_dual_store.cs = NULL;
@@ -8565,7 +8819,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          if (hk_cmd_pre_gfx_overlap_class(cmd) != HK_PRE_GFX_OVERLAP_VDM)
             (*ptr)->overlap_precomp_end = NULL;
          if ((*ptr)->sync.robust_index_pre_gfx) {
-            if (cmd->state.indirect_vdm_recording) {
+            if (cmd->state.indirect_vdm_recording ||
+                cmd->state.vdm_truncate_recording ||
+                cmd->state.dgc_patch_recording) {
                (*ptr)->sync.robust_index_pre_gfx = false;
                (*ptr)->sync.indirect_vdm_pre_gfx = true;
             } else {
@@ -8576,6 +8832,8 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    }
    if (compute && ptr == &cmd->current_cs.pre_gfx && *ptr &&
        !cmd->state.indirect_vdm_recording &&
+       !cmd->state.vdm_truncate_recording &&
+       !cmd->state.dgc_patch_recording &&
        !cmd->state.robust_index_recording &&
        unlikely((*ptr)->sync.indirect_vdm_pre_gfx ||
                 (*ptr)->sync.robust_index_pre_gfx)) {
@@ -9756,11 +10014,17 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
    const uint16_t saved_kind = cmd->sync.kind_override;
    const bool saved_oq_single = cmd->sync.oq_single_render_post_gfx;
    const bool saved_heap_rec = cmd->sync.heap_reset_recording;
+   const bool saved_hold = cmd->state.deferred_clear_hold;
    cmd->sync.kind_override = HK_SYNC_STAMP;
    cmd->sync.oq_single_render_post_gfx = true;
    cmd->sync.heap_reset_recording = false;
+   /* This stream writes only query memory, so a deferred clear can wait. A
+    * fill flushed from here would be recorded as HK_SYNC_STAMP, which no
+    * pipeline barrier or render pass waits for. */
+   cmd->state.deferred_clear_hold = true;
    struct hk_cs *cs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+   cmd->state.deferred_clear_hold = saved_hold;
    cmd->sync.heap_reset_recording = saved_heap_rec;
    cmd->sync.oq_single_render_post_gfx = saved_oq_single;
    cmd->sync.kind_override = saved_kind;
@@ -9969,6 +10233,13 @@ hk_fs2cs_release_end(struct hk_cmd_buffer *cmd)
       hk_fs2cs_release_end_slow(cmd, NULL, false);
 }
 
+static inline void
+hk_fs2cs_before_state_change(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->state.fs2cs.pending && !cmd->state.fs2cs.end_held))
+      hk_fs2cs_before_state_change_slow(cmd);
+}
+
 /* Whether an open CDM control stream may coalesce a following FS2CS render
  * pass (either an existing FS2CS batch or a plain compute stream). Excludes
  * transfers, queries, end/vertex timestamps, AS builds, ray queries, immediate
@@ -9997,6 +10268,13 @@ hk_fs2cs_cs_coalesceable(const struct hk_cs *cs)
           !cs->has_host_flush && !cs->sync.heap_slot &&
           !cs->timestamp.end.handle && !cs->timestamp.vtx_end.handle &&
           !cs->timestamp.end.event;
+}
+
+static inline bool
+hk_cs_has_unflushed_fs2cs(const struct hk_device *dev, const struct hk_cs *cs)
+{
+   return cs && hk_fs2cs_supported_chip(dev->dev.chip) &&
+          (cs->sync.kind & HK_SYNC_GFX) && !cs->fs2cs_flushed;
 }
 
 static inline void
@@ -10091,6 +10369,12 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
          cmd->state.gfx.render.lazy_clear_pass_cs = NULL;
          cmd->state.gfx.render.carried_z_store.cs = NULL;
          cmd->state.gfx.render.carry_pending_z_cs = NULL;
+         if (cmd->state.gfx.render.carry_non_att_clear_active) {
+            hk_commit_carried_non_att_deferred_clears(cmd);
+            cmd->state.gfx.render.carry_non_att_clear_active = false;
+            cmd->state.gfx.render.carry_non_att_clear_continued = false;
+            cmd->state.gfx.render.carry_non_att_clear_cs = NULL;
+         }
       }
    }
 
@@ -10215,7 +10499,8 @@ hk_m5_descriptor_set_may_read_atts(const struct hk_descriptor_set *set,
    if ((vb & att_bloom) == 0)
       return false;
    const uint8_t sn = __atomic_load_n(&set->gfx_att_img_count, __ATOMIC_ACQUIRE);
-   if (sn > ARRAY_SIZE(set->gfx_att_imgs) || att_img_count > HK_MAX_RTS + 2)
+   if (sn > ARRAY_SIZE(set->gfx_att_imgs) ||
+       att_img_count > HK_M5_ORDERED_ATT_IMGS_MAX)
       return true;
    for (uint8_t i = 0; i < sn; ++i) {
       const struct vk_image *img = set->gfx_att_imgs[i];
@@ -11248,14 +11533,20 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    cs->anatomy_strong_tails++;
    cs->strong_flush_end = cs->current;
    cs->weak_barrier_end = NULL;
+   cs->pending_ssbo_barrier_end = NULL;
+   cs->pending_ssbo_image_flush = false;
+   cs->pending_indirect_arg_flush = false;
+   cs->pending_memory_read_flush = false;
    cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
    if (cmd->vk.base.device &&
        agx_chip_indirect_geometry_flush(hk_cmd_buffer_device(cmd)->dev.chip)) {
       cs->memory_flush_end = cs->current;
       cs->pending_indirect_geom_flush = false;
+      cs->pending_indirect_geom_word = NULL;
    }
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
+      cmd->state.cs.cdm_stream_optimal_images_only = false;
       cmd->state.cs.cdm_stream_has_as_build = false;
    }
 }
@@ -11346,7 +11637,7 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size);
    if (uses_images && cs == cmd->current_cs.cs &&
        cs->current != cs->strong_flush_end)
-      cmd->state.cs.cdm_stream_has_images = true;
+      hk_cdm_note_image_write(cmd, cs, true);
 }
 
 void hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,

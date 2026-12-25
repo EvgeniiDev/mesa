@@ -2,16 +2,19 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * General 1-draw depthless fullscreen render-pass-to-compute lowering (FS2CS).
+ * General 1-draw fullscreen render-pass-to-compute lowering (FS2CS) for
+ * depthless passes and passes whose bound depth/stencil attachments are
+ * untouched.
  *
  * On M5, dependent render passes must serialize TA after the previous render's
- * 3D work. Single-draw depthless render passes (bloom, blur, downsample,
- * upsample, tone-map, post-process, composite) pay ~17-50 us of TA/3D kick and
- * handoff overhead per pass. Lowering eligible 1-draw passes into native CDM
- * compute dispatches that evaluate the vertex shader, perform exact homogeneous
- * rasterization with 2x2 quad derivatives, run the fragment shader, and store
- * through hardware PBE eliminates the TA/3D handoff and lets consecutive passes
- * coalesce into one CDM stream separated by hardware cache-flush barriers.
+ * 3D work. Single-draw fullscreen render passes with no depth/stencil access
+ * (bloom, blur, downsample, upsample, tone-map, post-process, composite) pay
+ * ~17-50 us of TA/3D kick and handoff overhead per pass. Lowering eligible
+ * 1-draw passes into native CDM compute dispatches that evaluate the vertex
+ * shader, perform exact homogeneous rasterization with 2x2 quad derivatives,
+ * run the fragment shader, and store through hardware PBE eliminates the TA/3D
+ * handoff and lets consecutive passes coalesce into one CDM stream separated
+ * by hardware cache-flush barriers.
  */
 
 #pragma once
@@ -25,6 +28,7 @@
 #include "agx_nir.h"
 #include "agx_nir_lower_vbo.h"
 #include "agx_viewport.h"
+#include "hk_early_reject.h"
 #include "hk_fs2cs_key_core.h"
 #include "hk_native_descriptor_pack.h"
 #include "nir.h"
@@ -38,6 +42,7 @@
 struct hk_cmd_buffer;
 struct hk_cs;
 struct hk_device;
+struct hk_fs2cs_multidraw;
 struct hk_image_view;
 struct hk_shader;
 struct hk_root_descriptor_table;
@@ -96,6 +101,10 @@ hk_fs2cs_max_pixels(enum agx_chip chip)
 }
 
 #define HK_FS2CS_MAX_RTS 4
+#define HK_FS2CS_MAX_TRIS 8u
+#define HK_FS2CS_MAX_DRAWS 4u
+#define HK_FS2CS_MULTIDRAW_MAX_PIXELS (256u * 256u)
+#define HK_FS2CS_NUM_VERTS_MULTI_TRI 0u
 
 enum hk_fs2cs_rt_base_type {
    HK_FS2CS_RT_FLOAT = 0,
@@ -147,6 +156,8 @@ struct hk_fs2cs_params {
    uint32_t first_instance;
    uint32_t flags;
    uint32_t load_clear_mask;
+   uint32_t num_tris;
+   uint32_t prims_per_inst;
    uint32_t _pad_p;
 
    uint64_t index_buffer_addr;
@@ -219,7 +230,7 @@ struct hk_fs2cs_key {
    uint64_t fs_id;
    uint32_t attribs_read;
    struct agx_velem_key attribs[AGX_MAX_ATTRIBS];
-   uint8_t num_verts;           /* 3, 4, or 6 */
+   uint8_t num_verts;           /* 3, 4, 6, or HK_FS2CS_NUM_VERTS_MULTI_TRI (0) */
    uint8_t topology;            /* enum hk_fs2cs_topology */
    uint8_t indexed : 1;         /* 0 or 1 */
    uint8_t needs_dst_read : 1;  /* 0 or 1 -> 16x16 tile-aligned WG + barrier */
@@ -328,13 +339,17 @@ struct hk_fs2cs_cache {
    struct hk_fs2cs_stats stats;
 };
 
-/* Deferred 1st draw state embedded in struct hk_cmd_buffer. */
+/* Deferred draw state embedded in struct hk_cmd_buffer. */
 struct hk_fs2cs_pending {
    bool pending;
    /* The draw came from a secondary command buffer and outlived its
     * vkCmdExecuteCommands(). The graphics state is what the secondary left
     * bound, and is invalidated as soon as the draw is recorded. */
    bool holds_secondary_state;
+   /* Currently replaying secondary command buffers inside
+    * vkCmdExecuteCommands(). Multi-draw deferral is disabled during secondary
+    * replay so multiple draws or secondaries flush in exact order. */
+   bool in_secondary_exec;
    /* The application ended the pass, but the driver did not yet: whether the
     * draw should run as a dispatch depends on what follows the pass
     * (hk_fs2cs_hold_end()). */
@@ -352,6 +367,7 @@ struct hk_fs2cs_pending {
    uint32_t held_rp_barriers;
    bool indexed;
    uint32_t count;
+   uint32_t instance_count;
    uint32_t first;
    int32_t vertex_offset;
    uint32_t first_instance;
@@ -359,6 +375,14 @@ struct hk_fs2cs_pending {
    struct vk_dynamic_graphics_state saved_dyn;
    struct vk_vertex_input_state saved_vi;
    bool has_saved_vi;
+   /* Small 1-RT passes (<= HK_FS2CS_MULTIDRAW_MAX_PIXELS, no push descriptors
+    * or descriptor buffers) may defer up to HK_FS2CS_MAX_DRAWS draws across
+    * graphics pipeline/shader/descriptor/VB/IB binds by snapshotting each
+    * draw's state lazily into @multidraw on the first state mutation. */
+   uint8_t draw_count;
+   bool multidraw_eligible;
+   bool last_draw_captured;
+   struct hk_fs2cs_multidraw *multidraw;
 };
 
 /* Chips supported by HK_FS2CS: AGX2 (M1/M2), AGX3B (Gen9), and HAL300 (M5/G18G). */
@@ -468,6 +492,81 @@ bool hk_fs2cs_attachment_layout_ok(VkImageLayout layout,
                                    bool att_feedback_loop,
                                    VkImageAspectFlags feedback_loops);
 
+/* Check whether a bound depth or stencil attachment's layout, image usage,
+ * per-attachment VkAttachmentFeedbackLoopInfoEXT, and active pipeline/dynamic
+ * feedback-loop mask permit FS2CS without deferring a feedback-loop pass. */
+static inline bool
+hk_fs2cs_ds_layout_ok(VkImageLayout layout, VkImageUsageFlags image_usage,
+                      bool att_feedback_loop,
+                      VkImageAspectFlags feedback_loops,
+                      VkImageAspectFlags aspect)
+{
+   if (layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
+       att_feedback_loop)
+      return false;
+   if (layout == VK_IMAGE_LAYOUT_GENERAL && (feedback_loops & aspect) &&
+       (image_usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
+      return false;
+   return true;
+}
+
+/* Whether a bound depth or stencil attachment's load/store/resolve ops leave
+ * memory unchanged when no draw reads, tests, or writes that aspect. */
+static inline bool
+hk_fs2cs_ds_attachment_untouched_ok(VkAttachmentLoadOp load_op,
+                                    VkAttachmentStoreOp store_op,
+                                    VkResolveModeFlagBits resolve_mode)
+{
+   return resolve_mode == VK_RESOLVE_MODE_NONE &&
+          (load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+           load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
+           load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
+          (store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+           store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+           store_op == VK_ATTACHMENT_STORE_OP_NONE);
+}
+
+/* Whether the draw's dynamic depth/stencil state neither discards fragments
+ * nor reads/writes any active depth or stencil attachment. Assumes polygon
+ * fill topology (enforced by FS2CS draw-shape checks) and no FS depth/stencil
+ * export or input-attachment read (enforced by hk_fs2cs_fs_eligible()). */
+static inline bool
+hk_fs2cs_ds_state_untouched(bool has_depth, bool has_stencil,
+                            const struct vk_dynamic_graphics_state *dyn)
+{
+   if (!has_depth && !has_stencil)
+      return true;
+
+   /* Borealis VDM rejects non-identity depth bounds with
+    * VK_ERROR_FEATURE_NOT_PRESENT regardless of face culling. */
+   if (has_depth && hk_depth_bounds_test_active(&dyn->ds))
+      return false;
+
+   const bool front_active = !(dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT);
+   const bool back_active = !(dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT);
+   if (!front_active && !back_active)
+      return true;
+
+   if (has_depth && dyn->ds.depth.test_enable &&
+       (dyn->ds.depth.write_enable ||
+        dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS))
+      return false;
+
+   if (has_stencil && dyn->ds.stencil.test_enable) {
+      /* Depth never fails and always passes when we reach here. */
+      if (front_active &&
+          (dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
+           hk_stencil_face_may_write(&dyn->ds.stencil.front, false, true)))
+         return false;
+      if (back_active &&
+          (dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS ||
+           hk_stencil_face_may_write(&dyn->ds.stencil.back, false, true)))
+         return false;
+   }
+
+   return true;
+}
+
 /* Whether the fragment shader writes the output mapped to an attachment's
  * fs_loc (either directly via loc_written or via gl_FragColor broadcast_rt0). */
 static inline bool
@@ -486,6 +585,7 @@ bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t first, int32_t vertex_offset,
                              uint32_t first_instance);
 void hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
+void hk_fs2cs_before_state_change_slow(struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd);
 
 /* The end of a pass with a deferred draw waits for the next command that does
@@ -514,6 +614,10 @@ void hk_fs2cs_note_reads(const struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 void hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed,
                           uint32_t count, uint32_t first, int32_t vertex_offset,
                           uint32_t first_instance);
+void hk_fs2cs_replay_draw_instanced(struct hk_cmd_buffer *cmd, bool indexed,
+                                    uint32_t count, uint32_t instance_count,
+                                    uint32_t first, int32_t vertex_offset,
+                                    uint32_t first_instance);
 void hk_fs2cs_refresh_vbo_root(struct hk_cmd_buffer *cmd,
                                const struct hk_shader *vs,
                                const struct vk_dynamic_graphics_state *dyn);

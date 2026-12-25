@@ -5553,7 +5553,9 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                     offset && !immediate_offset &&
                     !staged_component_offset &&
                     !register_offset && !staged_packed_offset) ||
-                   I->mask != (gather ? 15u : 1u) ||
+                   (gather ? I->mask != 15
+                           : (I->mask != 1 &&
+                              enc != AGX_ISA_ENCODING_AGX3B)) ||
                    ((cube || (array && !offset && !vertex_stage)) &&
                     !implicit_lod && !shadow_level_zero &&
                     !(array && !cube && min_lod) &&
@@ -11451,30 +11453,35 @@ static const agx_instr *
 agx3_g17g_deferred_colour_wait(agx_context *ctx)
 {
    const agx_instr *write = NULL;
-   unsigned phase = 0;
+   unsigned fltnorms = 0;
+   bool stored = false;
    if (list_length(&ctx->blocks) != 1)
       return NULL;
 
    agx_foreach_instr_global(ctx, I) {
       if (I->op == AGX_OPCODE_STOP)
          continue;
-      if (phase == 0 && I->op == AGX_OPCODE_WAIT_PIX && I->writeout == 12) {
+      if (stored)
+         return NULL;
+      if (!write && I->op == AGX_OPCODE_WAIT_PIX && I->writeout == 12 &&
+          (fltnorms == 0 || fltnorms == 2)) {
          write = I;
-      } else if ((phase == 1 || phase == 2) &&
-                 I->op == AGX_OPCODE_FLTNORM_AGX3 && I->nr_srcs == 2 &&
+      } else if (fltnorms < 2 && I->op == AGX_OPCODE_FLTNORM_AGX3 &&
+                 I->nr_srcs == 2 &&
                  I->src[0].type == AGX_INDEX_IMMEDIATE &&
                  I->src[1].type == AGX_INDEX_IMMEDIATE) {
          /* The encoder still validates both immediate operands. */
-      } else if (phase == 3 && I->op == AGX_OPCODE_ST_TILE &&
+         fltnorms++;
+      } else if (write && fltnorms == 2 && I->op == AGX_OPCODE_ST_TILE &&
                  I->format == AGX_FORMAT_U8NORM && I->mask == 15 &&
                  !I->pixel_offset && !I->explicit_coords) {
          /* One terminal store to the captured RGBA8 tile partition. */
+         stored = true;
       } else {
          return NULL;
       }
-      phase++;
    }
-   return phase == 4 ? write : NULL;
+   return stored ? write : NULL;
 }
 
 /* G17P colour-tile partition protocol. Partitions are identified by their

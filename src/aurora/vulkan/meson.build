@@ -20,6 +20,8 @@ hk_files = files(
   'hk_cmd_buffer.c',
   'hk_undef_contents.c',
   'hk_undef_contents.h',
+  'hk_cclear.c',
+  'hk_cclear.h',
   'hk_zclear.c',
   'hk_cmd_upload.c',
   'hk_cmd_buffer.h',
@@ -1501,6 +1503,18 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_fs2cs_ds_device_test = executable('hk_fs2cs_ds_device_test',
+    [files('tests/test-hk-fs2cs-ds-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_viewport_edge_device_test = executable('hk_viewport_edge_device_test',
     [files('tests/test-hk-viewport-edge-device.c'), libagx[1],
       libagx_shaders[0]],
@@ -1661,9 +1675,27 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args, '-Wl,--wrap=hk_dispatch_precomp'])
+  hk_linear_array_view_device_test = executable(
+    'hk_linear_array_view_device_test',
+    files('tests/test-hk-linear-array-view-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_marker_batch_device_test = executable('hk_marker_batch_device_test',
     [files('tests/test-hk-marker-batch-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  hk_cclear_device_test = executable('hk_cclear_device_test',
+    [files('tests/test-hk-cclear-device.c'), libagx[1],
       libagx_shaders[0]],
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
@@ -2009,6 +2041,12 @@ if with_tests
     link_args : [hk_test_ld_args]), suite : ['asahi'])
   test('hk_nested_nir', executable('hk_nested_nir_test',
     files('tests/test-hk-nested-nir.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'])
+  test('hk_cclear', executable('hk_cclear_test',
+    files('tests/test-hk-cclear.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -2585,9 +2623,11 @@ if with_tests and ld_args_gc_sections.length() > 0
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
       suite : ['asahi', 'lavapipe'], timeout : 120)
     test('hk_soft_bvh', executable('hk_soft_bvh_test',
-      files('tests/test-hk-soft-bvh.c'), hk_bvh_spv, vk_bvh_spv,
+      files('tests/test-hk-soft-bvh.c', 'hk_nir_lower_ray_queries.c',
+            'hk_nir_ray_tracing.c'), hk_bvh_spv, vk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
-      dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
+      dependencies : [idep_nir, idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader,
+                      dep_m]),
       suite : ['asahi', 'lavapipe'], timeout : 120)
     # The fused leaf shader needs eight lanes, which llvmpipe has on Arm if told.
     test('hk_instance_bounds', executable('hk_instance_bounds_test',
@@ -3069,6 +3109,15 @@ if with_tests
     'aurora-texel-raw',
     files('tests/aurora_texel_raw.c'),
     include_directories : [inc_include, inc_src],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'brl-vulkan-linear-array-store',
+    files('tests/brl_vulkan_linear_array_store.c'),
+    include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
