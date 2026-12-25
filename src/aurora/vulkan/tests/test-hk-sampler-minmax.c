@@ -1574,6 +1574,285 @@ check_uniform_deriv_and_divergent_border(enum agx_chip chip)
    }
 }
 
+static void
+check_cache_hoist_and_dim_elision(enum agx_chip chip)
+{
+   static const nir_shader_compiler_options opts = {0};
+
+   /* 1. Constant-offset sampler shared across sibling if/else hoists its
+    *    set_base + sc_pair reduction check to the structural LCA (depth 0). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "minmax_sibling_if_hoist");
+      nir_def *cond = nir_ine_imm(&b, nir_load_subgroup_invocation(&b), 0);
+      nir_def *tex_h =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *s1 = nir_bindless_sampler_agx(
+         &b, nir_imm_int(&b, 64), nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+      nir_tex_instr *t1 = nir_tex_instr_create(b.shader, 4);
+      t1->op = nir_texop_txl;
+      t1->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      t1->dest_type = nir_type_float32;
+      t1->coord_components = 2;
+      t1->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f, 0.75f));
+      t1->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      t1->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s1);
+      t1->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      nir_def_init(&t1->instr, &t1->def, 4, 32);
+      nir_builder_instr_insert(&b, &t1->instr);
+
+      nir_push_else(&b, nif);
+      nir_def *s2 = nir_bindless_sampler_agx(
+         &b, nir_imm_int(&b, 64), nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+      nir_tex_instr *t2 = nir_tex_instr_create(b.shader, 4);
+      t2->op = nir_texop_txl;
+      t2->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      t2->dest_type = nir_type_float32;
+      t2->coord_components = 2;
+      t2->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.75f, 0.25f));
+      t2->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      t2->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s2);
+      t2->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 1.0f));
+      nir_def_init(&t2->instr, &t2->def, 4, 32);
+      nir_builder_instr_insert(&b, &t2->instr);
+      nir_pop_if(&b, nif);
+
+      nir_store_output(&b, nir_if_phi(&b, &t1->def, &t2->def),
+                       nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      assert(hk_nir_lower_sampler_minmax(b.shader, chip, false));
+      nir_validate_shader(b.shader, "after minmax sibling if hoist");
+
+      unsigned top_sc = 0, top_base = 0, branch_sc = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_global_constant)
+                  continue;
+               const unsigned depth = instr_if_depth(instr);
+               if (depth == 0 && intr->def.num_components == 1 &&
+                   intr->def.bit_size == 32)
+                  top_sc++;
+               else if (depth == 0 && intr->def.num_components == 1 &&
+                        intr->def.bit_size == 64)
+                  top_base++;
+               else if (depth == 1 && intr->def.num_components == 1 &&
+                        intr->def.bit_size == 32)
+                  branch_sc++;
+            }
+         }
+      }
+      /* Single hoisted set_base + sc_pair at depth 0, zero left at depth 1. */
+      assert(top_sc == 1u && top_base == 1u && branch_sc == 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: dynamic-offset sampler in sibling if/else MUST NOT hoist out
+    *    of its guarding branches. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "minmax_dyn_no_hoist");
+      nir_def *inv = nir_load_subgroup_invocation(&b);
+      nir_def *cond = nir_ine_imm(&b, inv, 0);
+      nir_def *dyn_off = nir_imul_imm(&b, inv, 64);
+      nir_def *tex_h =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *s1 = nir_bindless_sampler_agx(
+         &b, dyn_off, nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+      nir_tex_instr *t1 = nir_tex_instr_create(b.shader, 4);
+      t1->op = nir_texop_txl;
+      t1->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      t1->dest_type = nir_type_float32;
+      t1->coord_components = 2;
+      t1->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f, 0.75f));
+      t1->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      t1->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s1);
+      t1->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      nir_def_init(&t1->instr, &t1->def, 4, 32);
+      nir_builder_instr_insert(&b, &t1->instr);
+
+      nir_push_else(&b, nif);
+      nir_def *s2 = nir_bindless_sampler_agx(
+         &b, dyn_off, nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+      nir_tex_instr *t2 = nir_tex_instr_create(b.shader, 4);
+      t2->op = nir_texop_txl;
+      t2->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      t2->dest_type = nir_type_float32;
+      t2->coord_components = 2;
+      t2->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.75f, 0.25f));
+      t2->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      t2->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s2);
+      t2->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 1.0f));
+      nir_def_init(&t2->instr, &t2->def, 4, 32);
+      nir_builder_instr_insert(&b, &t2->instr);
+      nir_pop_if(&b, nif);
+
+      nir_store_output(&b, nir_if_phi(&b, &t1->def, &t2->def),
+                       nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      assert(hk_nir_lower_sampler_minmax(b.shader, chip, false));
+      nir_validate_shader(b.shader, "after minmax dyn no hoist");
+
+      unsigned top_sc = 0, branch_sc = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_global_constant ||
+                   intr->def.num_components != 1 || intr->def.bit_size != 32)
+                  continue;
+               const unsigned depth = instr_if_depth(instr);
+               if (depth == 0)
+                  top_sc++;
+               else if (depth == 1)
+                  branch_sc++;
+            }
+         }
+      }
+      assert(top_sc == 0u && branch_sc == 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Dimension-aware dead work elision:
+    *    - RECT emits 0 query_levels and 0 2x32 hw_word loads.
+    *    - 3D txl and 2D_ARRAY txl omit w1 (0 2x32 hw_word loads).
+    *    - 2D non-array txl keeps 2x32 hw_word load (for pixel_coords), and
+    *      distinct constant offsets do not alias. */
+   static const struct {
+      enum glsl_sampler_dim dim;
+      bool is_array;
+      unsigned coord_comps;
+      unsigned expect_ql;
+      unsigned expect_vec2;
+   } dim_cases[] = {
+      {GLSL_SAMPLER_DIM_RECT, false, 2, 0, 0},
+      {GLSL_SAMPLER_DIM_3D, false, 3, 1, 0},
+      {GLSL_SAMPLER_DIM_2D, true, 3, 1, 0},
+      {GLSL_SAMPLER_DIM_2D, false, 2, 1, 1},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(dim_cases); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "minmax_dim_elision");
+      nir_def *tex_h =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *samp_h = nir_bindless_sampler_agx(
+         &b, nir_imm_int(&b, 64), nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+      nir_def *coord = dim_cases[i].coord_comps == 3
+                          ? nir_imm_vec3(&b, 0.25f, 0.5f, 0.75f)
+                          : nir_imm_vec2(&b, 0.25f, 0.5f);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = dim_cases[i].dim;
+      tex->is_array = dim_cases[i].is_array;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = dim_cases[i].coord_comps;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+      tex->src[3] =
+         nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.5f));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      assert(hk_nir_lower_sampler_minmax(b.shader, chip, false));
+      nir_validate_shader(b.shader, "after minmax dim elision");
+
+      unsigned ql = 0, vec2_loads = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_tex &&
+                   nir_instr_as_tex(instr)->op == nir_texop_query_levels) {
+                  ql++;
+               } else if (instr->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+                      intr->def.num_components == 2 &&
+                      intr->def.bit_size == 32)
+                     vec2_loads++;
+               }
+            }
+         }
+      }
+      assert(ql == dim_cases[i].expect_ql);
+      assert(vec2_loads == dim_cases[i].expect_vec2);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Negative: distinct constant offsets in the same block must not share
+    *    their sc_pair load. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "minmax_distinct_offsets");
+      nir_def *tex_h =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+      for (unsigned off = 0; off < 128; off += 64) {
+         nir_def *samp_h = nir_bindless_sampler_agx(
+            &b, nir_imm_int(&b, off), nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                           nir_imm_vec2(&b, 0.25f, 0.5f));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+         tex->src[3] =
+            nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         acc = nir_fadd(&b, acc, &tex->def);
+      }
+      nir_store_output(&b, acc, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      assert(hk_nir_lower_sampler_minmax(b.shader, chip, false));
+      nir_validate_shader(b.shader, "after minmax distinct offsets");
+
+      unsigned top_sc = 0, vec2_loads = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_global_constant)
+                  continue;
+               if (instr_if_depth(instr) == 0 &&
+                   intr->def.num_components == 1 && intr->def.bit_size == 32)
+                  top_sc++;
+               else if (intr->def.num_components == 2 &&
+                        intr->def.bit_size == 32)
+                  vec2_loads++;
+            }
+         }
+      }
+      assert(top_sc == 2u && vec2_loads == 2u);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -1620,6 +1899,7 @@ main(void)
       check_cost(gen4_chips[i]);
       check_occupancy(gen4_chips[i]);
       check_uniform_deriv_and_divergent_border(gen4_chips[i]);
+      check_cache_hoist_and_dim_elision(gen4_chips[i]);
    }
 
    for (unsigned i = 0; i < ARRAY_SIZE(gen5_chips); ++i) {
