@@ -16245,9 +16245,39 @@ hk_deferred_clear_vdm_must_stay(const struct hk_cmd_buffer *cmd,
    return false;
 }
 
-/* Unless a render pass follows, turn the kept clear-only VDM renders back
- * into deferred fills: a clear-only command buffer, or a clear that compute,
- * a transfer or a barrier flushes, is cheaper as a compute fill than as a
+/* On kernels advertising ORDERED_PARTIAL_RENDERS (hk_sync_load_hazard_frag()),
+ * keeping a graphics clear-only VDM at vkEndCommandBuffer() avoids lowering
+ * uncompressed clears into a cross-CB compute fill (which forces a following
+ * render pass that loads the attachment to serialize both TA and 3D behind
+ * the CDM job). Keeping the VDM lets the next command buffer's render pass
+ * wait on the clear in its fragment half only (TA || 3D), and lets
+ * hk_coalesce_deferred_clear_vdms() fold uncompressed and compressed clears
+ * into one VDM stream. Drop back to a compute fill if any entry on this VDM
+ * came from vkCmdClear*Image() or became visible to non-attachment stages. */
+static bool
+hk_deferred_clear_vdm_keep_at_end(const struct hk_cmd_buffer *cmd,
+                                  const struct hk_cs *vdm_cs)
+{
+   if (!cmd->state.deferred_clear_flushing_at_end ||
+       !hk_sync_load_hazard_frag(hk_cmd_buffer_device(cmd)))
+      return false;
+
+   bool any = false;
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+      if (e->vdm_cs != vdm_cs)
+         continue;
+      if (!e->from_gfx || e->non_att_visible)
+         return false;
+      any = true;
+   }
+   return any;
+}
+
+/* Unless a render pass follows (or vkEndCommandBuffer() keeps an eligible
+ * attachment-only clear render on ORDERED_PARTIAL_RENDERS kernels), turn the
+ * kept clear-only VDM renders back into deferred fills: a clear that compute,
+ * a transfer, or a barrier flushes is cheaper as a compute fill than as a
  * render of its own. Every entry of a dropped render is filled. A render that
  * no fill can stand in for stays where it was recorded. */
 static void
@@ -16257,7 +16287,8 @@ hk_unkeep_deferred_clear_vdms(struct hk_cmd_buffer *cmd)
    unsigned vdm_count = 0;
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
       struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
-      if (!e->vdm_cs || hk_deferred_clear_vdm_must_stay(cmd, e->vdm_cs))
+      if (!e->vdm_cs || hk_deferred_clear_vdm_must_stay(cmd, e->vdm_cs) ||
+          hk_deferred_clear_vdm_keep_at_end(cmd, e->vdm_cs))
          continue;
       bool seen = false;
       for (unsigned k = 0; k < vdm_count; ++k)
@@ -16902,8 +16933,55 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    cmd->state.deferred_clear_flushing = true;
+   /* At vkEndCommandBuffer(), an independent earlier compute stream may still
+    * be open ahead of trailing kept clear-only render passes. Close it before
+    * coalescing and hk_cclear tracking so tail clear VDMs can coalesce and
+    * hk_EndCommandBuffer()'s later hk_cmd_buffer_end_compute() cannot append
+    * work after hk_cclear_fills_end(). */
+   if (cmd->state.deferred_clear_flushing_at_end && cmd->current_cs.cs &&
+       !cmd->sync.pin_cs && !list_is_empty(&cmd->control_streams)) {
+      const struct hk_cs *tail =
+         list_last_entry(&cmd->control_streams, struct hk_cs, node);
+      for (unsigned i = 0; i < count; ++i) {
+         if (entries[i].vdm_cs == tail) {
+            hk_cmd_buffer_end_compute(cmd);
+            break;
+         }
+      }
+   }
+
    const bool coalesced =
       hk_coalesce_deferred_clear_vdms(cmd, why, entries, count);
+
+   /* Kept clear-only VDMs in the contiguous tail of control_streams at
+    * vkEndCommandBuffer() ran after every non-clear stream in this command
+    * buffer and can feed cross-CB hk_cclear load-op elision. Any kept clear
+    * VDM followed by later work cannot, since that work may overwrite the
+    * image via storage or BDA. */
+   struct hk_cs *tail_vdms[HK_MAX_DEFERRED_CLEARS];
+   unsigned tail_vdm_count = 0;
+   if (cmd->state.deferred_clear_flushing_at_end && !cmd->current_cs.cs &&
+       !list_is_empty(&cmd->control_streams)) {
+      struct hk_cs *kept_vdms[HK_MAX_DEFERRED_CLEARS];
+      unsigned kept_vdm_count = 0;
+      for (unsigned i = 0; i < count; ++i) {
+         struct hk_cs *v = entries[i].vdm_cs;
+         if (!v || v->type != HK_CS_VDM || v->stats.cmds != 0 ||
+             hk_clear_vdm_in_set(v, kept_vdms, kept_vdm_count))
+            continue;
+         kept_vdms[kept_vdm_count++] = v;
+      }
+      if (kept_vdm_count) {
+         list_for_each_entry_rev(struct hk_cs, it, &cmd->control_streams,
+                                 node) {
+            if (!hk_clear_vdm_in_set(it, kept_vdms, kept_vdm_count))
+               break;
+            tail_vdms[tail_vdm_count++] = it;
+            if (tail_vdm_count == kept_vdm_count)
+               break;
+         }
+      }
+   }
    bool any_xfer = false, any_gfx = false;
    unsigned gfx_batch[HK_MAX_DEFERRED_CLEARS];
    unsigned gfx_batch_count = 0;
@@ -16913,8 +16991,17 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
    for (unsigned i = 0; i < count; ++i) {
       const struct hk_deferred_clear *e = &entries[i];
       if (e->vdm_cs) {
-         hk_cclear_note_fill(cmd, e->image, PIPE_FORMAT_NONE, NULL);
-         if (!coalesced)
+         if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+             hk_clear_vdm_in_set(e->vdm_cs, tail_vdms, tail_vdm_count)) {
+            const enum pipe_format clear_fmt =
+               e->format != VK_FORMAT_UNDEFINED
+                  ? hk_format_to_pipe_format(e->format)
+                  : PIPE_FORMAT_NONE;
+            hk_cclear_note_fill(cmd, e->image, clear_fmt, &e->value.color);
+         } else {
+            hk_cclear_note_fill(cmd, e->image, PIPE_FORMAT_NONE, NULL);
+         }
+         if (!coalesced && !cmd->state.deferred_clear_flushing_at_end)
             hk_queue_evicted_deferred_clear(cmd, e);
          /* The empty clear-only render stream is already in control_streams
           * at its recorded VDM position with its dependencies and footprints

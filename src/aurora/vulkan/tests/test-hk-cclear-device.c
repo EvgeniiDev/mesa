@@ -221,6 +221,28 @@ clear(VkCommandBuffer cb, unsigned image, uint32_t value)
                             1, &range);
 }
 
+static void
+clear_rp(VkCommandBuffer cb, unsigned image, uint32_t value)
+{
+   const VkRenderingAttachmentInfo att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = views[image],
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue.color.uint32 = {value, 0, 0, 1},
+   };
+   const VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea.extent = {SIZE, SIZE},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &att,
+   };
+   PROC(CmdBeginRendering)(cb, &info);
+   PROC(CmdEndRendering)(cb);
+}
+
 /* A command buffer that ends with the clear. */
 static VkCommandBuffer
 clear_cb(unsigned image, uint32_t value)
@@ -631,6 +653,91 @@ check_attachments(void)
    RELEASE(fills[0], fills[1], fills[2], b, c);
 }
 
+/* Kept clear-only render passes at the end of a command buffer (under
+ * ORDERED_PARTIAL_RENDERS / load_hazard_frag) still feed cross-CB hk_cclear
+ * load-op elision when they sit at the tail of control_streams, including
+ * after coalescing compressed and uncompressed clears into one VDM, and must
+ * NOT arm hk_cclear when later work follows them in the same command buffer. */
+static void
+check_kept_vdm_end_of_cb(void)
+{
+   const bool saved_load_hazard_frag = dev->load_hazard_frag;
+   dev->load_hazard_frag = true;
+
+   const unsigned imgs[] = {STORAGE, ATTACHMENT};
+   for (unsigned i = 0; i < ARRAY_SIZE(imgs); ++i) {
+      const unsigned image = imgs[i];
+      char name[128];
+      snprintf(name, sizeof(name), "kept clear VDM at end of CB, %s",
+               image_name[image]);
+      context = name;
+
+      VkCommandBuffer a = begin();
+      clear_rp(a, image, 11);
+      end(a);
+      VkCommandBuffer b = begin();
+      struct hk_cs *cs = pass(b, image);
+      end(b);
+
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         report(renders(a) == 1 && launches(a) == 0,
+                "the clear stays a single VDM render");
+      }
+      SUBMIT(a, b);
+      expect(cs, 1, 11);
+      SUBMIT(b);
+      expect(cs, 0, 0);
+      SUBMIT(a, b);
+      expect(cs, 1, 11);
+      SUBMIT(a);
+      SUBMIT(b);
+      expect(cs, 0, 0);
+      RELEASE(a, b);
+   }
+
+   context = "coalesced compressed + uncompressed clear VDM at end of CB";
+   {
+      VkCommandBuffer a = begin();
+      clear_rp(a, COMPRESSED, 0);
+      clear_rp(a, STORAGE, 13);
+      end(a);
+      VkCommandBuffer b = begin();
+      struct hk_cs *cs = pass(b, STORAGE);
+      end(b);
+
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         report(renders(a) == 1 && launches(a) == 0,
+                "compressed and uncompressed clears coalesce into one VDM");
+      }
+      SUBMIT(a, b);
+      expect(cs, 1, 13);
+      SUBMIT(b);
+      expect(cs, 0, 0);
+      RELEASE(a, b);
+   }
+
+   context = "non-tail kept clear VDM followed by disjoint draw pass";
+   {
+      VkCommandBuffer a = begin();
+      clear_rp(a, STORAGE, 13);
+      pass(a, OTHER);
+      end(a);
+      VkCommandBuffer b = begin();
+      struct hk_cs *cs = pass(b, STORAGE);
+      end(b);
+
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         report(renders(a) == 2 && launches(a) == 0,
+                "clear VDM stays ahead of disjoint draw pass");
+      }
+      SUBMIT(a, b);
+      expect(cs, 0, 0);
+      RELEASE(a, b);
+   }
+
+   dev->load_hazard_frag = saved_load_hazard_frag;
+}
+
 int
 main(void)
 {
@@ -760,6 +867,7 @@ main(void)
    }
    check_other_value();
    check_attachments();
+   check_kept_vdm_end_of_cb();
 
    context = "teardown";
    PROC(DestroyPipeline)(device, pipeline, NULL);
