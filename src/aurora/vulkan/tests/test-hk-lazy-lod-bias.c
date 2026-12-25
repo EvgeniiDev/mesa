@@ -2499,6 +2499,257 @@ test_gen4_immutable_sampler(enum agx_chip chip)
    destroy_fake_device(instance, pdev, dev);
 }
 
+static void
+test_post_desc_canonical_cache_and_hoist(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+   const struct hk_sampled_image_descriptor_layout native =
+      hk_sampled_image_descriptor_layout(9);
+
+   /* 1. Primary sample + custom-border clamp-to-0 probe in both static set and
+    *    indexed array share ONE descriptor load in both Gen4 and AGX3 g17p,
+    *    while preserving check_unbiased_clamp0() for hk_is_border_emulation_if(). */
+   for (unsigned in_array = 0; in_array < 2; ++in_array) {
+      for (unsigned is_g17p = 0; is_g17p < 2; ++is_g17p) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &opts, "post_desc_primary_clamp0_share");
+         nir_def *set0 = nir_load_descriptor_set_agx(&b, 0);
+         nir_def *desc_off;
+         nir_def *indices_addr;
+         if (in_array) {
+            nir_def *elem = nir_imul_imm(
+               &b, nir_load_subgroup_invocation(&b), native.stride);
+            desc_off = nir_iadd_imm(&b, elem, native.sampler);
+            indices_addr = nir_iadd(
+               &b, set0,
+               nir_u2u64(&b, nir_iadd_imm(&b, elem, native.sampler_index)));
+         } else {
+            desc_off = nir_imm_int(&b, native.sampler);
+            indices_addr = nir_iadd_imm(&b, set0, native.sampler_index);
+         }
+
+         nir_def *indices =
+            nir_load_global_constant(&b, 2, 16, indices_addr, .align_mul = 4);
+         nir_def *samp_h = nir_bindless_sampler_agx(
+            &b, desc_off, nir_channel(&b, indices, 0), .desc_set = 0);
+         nir_def *tex_h =
+            nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+
+         nir_tex_instr *primary = nir_tex_instr_create(b.shader, 4);
+         primary->op = nir_texop_txl;
+         primary->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         primary->coord_components = 2;
+         primary->dest_type = nir_type_float32;
+         primary->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                               nir_imm_vec2(&b, 0.25f, 0.5f));
+         primary->src[1] =
+            nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+         primary->src[2] =
+            nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+         primary->src[3] =
+            nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 1.0f));
+         nir_def_init(&primary->instr, &primary->def, 4, 32);
+         nir_builder_instr_insert(&b, &primary->instr);
+
+         nir_def *has_border =
+            nir_ige_imm(&b, nir_i2i32(&b, nir_channel(&b, indices, 1)), 0);
+         nir_if *nif = nir_push_if(&b, has_border);
+         nir_def *clamp0_h = nir_iand_imm(&b, nir_channel(&b, indices, 1),
+                                          HK_BORDER_INDEX_MASK);
+         nir_tex_instr *probe = nir_tex_instr_create(b.shader, 4);
+         probe->op = nir_texop_txl;
+         probe->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         probe->coord_components = 2;
+         probe->dest_type = nir_type_float32;
+         probe->backend_flags = AGX_TEXTURE_FLAG_CLAMP_TO_0;
+         probe->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                             nir_imm_vec2(&b, 0.25f, 0.5f));
+         probe->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+         probe->src[2] =
+            nir_tex_src_for_ssa(nir_tex_src_sampler_handle, clamp0_h);
+         probe->src[3] =
+            nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 1.0f));
+         nir_def_init(&probe->instr, &probe->def, 4, 32);
+         nir_builder_instr_insert(&b, &probe->instr);
+         nir_pop_if(&b, nif);
+
+         nir_def *res = nir_if_phi(&b, &probe->def, &primary->def);
+         nir_store_output(&b, res, nir_imm_int(&b, 0),
+                          .io_semantics.location = FRAG_RESULT_DATA0);
+
+         if (is_g17p) {
+            CHECK(hk_nir_lower_g17p_sampler_bias_post_desc(b.shader, 9, false));
+            nir_validate_shader(b.shader, "after g17p primary+clamp0 share");
+            check_unbiased_clamp0(probe, nir_get_scalar(indices, 1));
+         } else {
+            CHECK(hk_nir_lower_lod_bias_post_desc(b.shader, 9));
+            nir_validate_shader(b.shader, "after gen4 primary+clamp0 share");
+         }
+
+         /* 1 pre-existing indices load + 1 shared bias/unbiased load = 2. */
+         CHECK(count_global_const_loads(b.shader) == 2);
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 2. Sibling if/else LCA hoisting for constant-offset samplers (both Gen4
+    *    and AGX3 g17p, including CLAMP_TO_1_ALT hoisting). */
+   for (unsigned is_g17p = 0; is_g17p < 2; ++is_g17p) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "post_desc_sibling_if_hoist");
+      nir_def *cond = nir_ine_imm(&b, nir_load_subgroup_invocation(&b), 0);
+      nir_def *tex_h =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *s1 = nir_bindless_sampler_agx(
+         &b, nir_imm_int(&b, 64), nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+      nir_tex_instr *t1 = nir_tex_instr_create(b.shader, 4);
+      t1->op = nir_texop_txl;
+      t1->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      t1->coord_components = 2;
+      t1->dest_type = nir_type_float32;
+      t1->backend_flags = is_g17p ? HK_TEXTURE_FLAG_CLAMP_TO_1_ALT : 0;
+      t1->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f, 0.5f));
+      t1->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      t1->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s1);
+      t1->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.5f));
+      nir_def_init(&t1->instr, &t1->def, 4, 32);
+      nir_builder_instr_insert(&b, &t1->instr);
+
+      nir_push_else(&b, nif);
+      nir_def *s2 = nir_bindless_sampler_agx(
+         &b, nir_imm_int(&b, 64), nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+      nir_tex_instr *t2 = nir_tex_instr_create(b.shader, 4);
+      t2->op = nir_texop_txl;
+      t2->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      t2->coord_components = 2;
+      t2->dest_type = nir_type_float32;
+      t2->backend_flags = is_g17p ? HK_TEXTURE_FLAG_CLAMP_TO_1_ALT : 0;
+      t2->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.75f, 0.5f));
+      t2->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      t2->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s2);
+      t2->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 1.5f));
+      nir_def_init(&t2->instr, &t2->def, 4, 32);
+      nir_builder_instr_insert(&b, &t2->instr);
+      nir_pop_if(&b, nif);
+
+      nir_def *phi = nir_if_phi(&b, &t1->def, &t2->def);
+      nir_store_output(&b, phi, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      if (is_g17p) {
+         CHECK(hk_nir_lower_g17p_sampler_bias_post_desc(b.shader, 9, false));
+         nir_validate_shader(b.shader, "after g17p sibling if hoist");
+         /* 1 hoisted 2x32 load + 1 hoisted 1x32 alt load. */
+         CHECK(count_global_const_loads(b.shader) == 2);
+      } else {
+         CHECK(hk_nir_lower_lod_bias_post_desc(b.shader, 9));
+         nir_validate_shader(b.shader, "after gen4 sibling if hoist");
+         /* 1 hoisted 1x16 load. */
+         CHECK(count_global_const_loads(b.shader) == 1);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative safety: dynamic-offset sampler handles MUST NOT hoist out of
+    *    a guarding if, and distinct constant offsets MUST NOT alias. */
+   for (unsigned is_g17p = 0; is_g17p < 2; ++is_g17p) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "post_desc_dyn_no_hoist");
+      nir_def *inv = nir_load_subgroup_invocation(&b);
+      nir_def *cond = nir_ine_imm(&b, inv, 0);
+      nir_def *dyn_off = nir_imul_imm(&b, inv, 64);
+      nir_def *tex_h =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *sd1 = nir_bindless_sampler_agx(
+         &b, dyn_off, nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+      nir_tex_instr *td1 = nir_tex_instr_create(b.shader, 4);
+      td1->op = nir_texop_txl;
+      td1->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      td1->coord_components = 2;
+      td1->dest_type = nir_type_float32;
+      td1->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f, 0.5f));
+      td1->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      td1->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sd1);
+      td1->src[3] =
+         nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.5f));
+      nir_def_init(&td1->instr, &td1->def, 4, 32);
+      nir_builder_instr_insert(&b, &td1->instr);
+
+      nir_push_else(&b, nif);
+      nir_def *sd2 = nir_bindless_sampler_agx(
+         &b, dyn_off, nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+      nir_tex_instr *td2 = nir_tex_instr_create(b.shader, 4);
+      td2->op = nir_texop_txl;
+      td2->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      td2->coord_components = 2;
+      td2->dest_type = nir_type_float32;
+      td2->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.75f, 0.5f));
+      td2->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      td2->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sd2);
+      td2->src[3] =
+         nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 1.5f));
+      nir_def_init(&td2->instr, &td2->def, 4, 32);
+      nir_builder_instr_insert(&b, &td2->instr);
+      nir_pop_if(&b, nif);
+
+      nir_def *phi = nir_if_phi(&b, &td1->def, &td2->def);
+
+      /* Two distinct constant offsets in the same block must not alias. */
+      nir_def *sc0 = nir_bindless_sampler_agx(
+         &b, nir_imm_int(&b, 0), nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+      nir_def *sc1 = nir_bindless_sampler_agx(
+         &b, nir_imm_int(&b, 64), nir_imm_intN_t(&b, 2, 16), .desc_set = 0);
+      nir_tex_instr *tc0 = nir_tex_instr_create(b.shader, 4);
+      tc0->op = nir_texop_txl;
+      tc0->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tc0->coord_components = 2;
+      tc0->dest_type = nir_type_float32;
+      tc0->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f, 0.5f));
+      tc0->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      tc0->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sc0);
+      tc0->src[3] =
+         nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.5f));
+      nir_def_init(&tc0->instr, &tc0->def, 4, 32);
+      nir_builder_instr_insert(&b, &tc0->instr);
+
+      nir_tex_instr *tc1 = nir_tex_instr_create(b.shader, 4);
+      tc1->op = nir_texop_txl;
+      tc1->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tc1->coord_components = 2;
+      tc1->dest_type = nir_type_float32;
+      tc1->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.75f, 0.5f));
+      tc1->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      tc1->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sc1);
+      tc1->src[3] =
+         nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 1.5f));
+      nir_def_init(&tc1->instr, &tc1->def, 4, 32);
+      nir_builder_instr_insert(&b, &tc1->instr);
+
+      nir_store_output(&b, nir_fadd(&b, phi, nir_fadd(&b, &tc0->def, &tc1->def)),
+                       nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      if (is_g17p)
+         CHECK(hk_nir_lower_g17p_sampler_bias_post_desc(b.shader, 9, false));
+      else
+         CHECK(hk_nir_lower_lod_bias_post_desc(b.shader, 9));
+      nir_validate_shader(b.shader, "after dyn no hoist");
+      /* 2 separate dynamic loads (not hoisted) + 2 distinct constant loads. */
+      CHECK(count_global_const_loads(b.shader) == 4);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -2514,6 +2765,7 @@ main(void)
    test_post_desc_multi_sample_cache(9, false);
    test_post_desc_multi_sample_cache(10, false);
    test_post_desc_multi_sample_cache(10, true);
+   test_post_desc_canonical_cache_and_hoist();
    test_gen4_fold_known_bias_nir();
 
    /* Verify post-desc AGX3 hw-bias bcsel emits a single vectorized 2x32 global
