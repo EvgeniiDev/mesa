@@ -3521,6 +3521,44 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
       }
    }
 
+   /* Defer colour tile reads (WAIT_PIX(0x8/0xC) -> LD_TILE) and everything
+    * reachable from them until independent work in the block has issued.
+    *
+    * WAIT_PIX(0x8) acquires the per-pixel colour read interlock, stalling the
+    * warp behind any older overlapping fragment at the same pixel until that
+    * fragment completes ST_TILE. Because LD_TILE has no shading SSA inputs and
+    * WAIT_PIX has only non-data ordering edges from prior samples, with
+    * order_edges_free the list scheduler otherwise makes WAIT_PIX(0x8) and
+    * LD_TILE ready immediately after the last texture sample, pulling texture
+    * scoreboard waits and post-sample shading inside the pixel lock.
+    *
+    * Depth/stencil waits (writeout == 1), pure-store MRT blocks without
+    * LD_TILE, and pin_tile_loads are unaffected. */
+   bool *tile_read_tail = NULL;
+   if (!pin_tile_loads) {
+      bool *after_read_wait = NULL;
+      bool has_guarded_tile_read = false;
+      for (unsigned i = 0; i < n; ++i) {
+         const agx_instr *I = nodes[i]->instr;
+         if (I->op == AGX_OPCODE_WAIT_PIX && (I->writeout & 0x8)) {
+            if (!after_read_wait) {
+               after_read_wait = rzalloc_array(memctx, bool, n);
+               if (!after_read_wait)
+                  return false;
+            }
+            after_read_wait[i] = true;
+         }
+         if (after_read_wait && after_read_wait[i]) {
+            if (I->op == AGX_OPCODE_LD_TILE)
+               has_guarded_tile_read = true;
+            util_dynarray_foreach(&dependents[i], unsigned, d)
+               after_read_wait[*d] = true;
+         }
+      }
+      if (has_guarded_tile_read)
+         tile_read_tail = after_read_wait;
+   }
+
    /* Dependents always follow their dependencies in the original order, so
     * a reverse sweep computes the critical-path height. */
    for (unsigned i = n; i-- > 0;) {
@@ -3928,9 +3966,13 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
          }
          const bool fits =
             fwd_cap <= 0 || grow <= 0 || live + grow <= eff_fwd_cap;
+         const bool tail_i = tile_read_tail && tile_read_tail[i];
+         const bool tail_b = best >= 0 && tile_read_tail && tile_read_tail[best];
          bool better;
          if (best < 0)
             better = true;
+         else if (tail_i != tail_b)
+            better = !tail_i;
          else if (fits != best_fits)
             better = fits;
          else if (!fits && grow != best_grow)
@@ -5333,7 +5375,7 @@ agx_ilp_schedule(agx_context *ctx)
       !ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE;
    /* Geometry-side stages use the sample schedule for copies and loop
     * samples, while other blocks retain their usual schedule below. */
-   const bool geometry_copy = (m5 || dynamic) && !ctx->is_preamble &&
+   const bool geometry_copy = (is_agx3 || dynamic) && !ctx->is_preamble &&
       ctx->stage != MESA_SHADER_COMPUTE &&
       ctx->stage != MESA_SHADER_FRAGMENT;
    /* Geometry copy blocks and compute copy loops use the sample schedule. */
@@ -5344,7 +5386,7 @@ agx_ilp_schedule(agx_context *ctx)
    }
    bool any_copy = false;
    if (!pf_subpeak_only &&
-       (geometry_copy || m5_compute ||
+       (geometry_copy || m5_compute || agx3b_compute ||
         (dynamic && ctx->stage == MESA_SHADER_COMPUTE))) {
       agx_foreach_block(ctx, block) {
          if (block->index < nr_blocks &&
@@ -5513,9 +5555,13 @@ agx_ilp_schedule(agx_context *ctx)
          }
          load_cap = agx_ilp_m5_device_load_cap(program_peak);
       } else if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <=
-                 (agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES)) {
+                 (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+                     ? AGX3B_NUM_REGS
+                     : AGX_ILP_M5_MAX_HALVES)) {
          const int max_halves =
-            agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES;
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+               ? AGX3B_NUM_REGS
+               : AGX_ILP_M5_MAX_HALVES;
          occupancy_cap = MIN2((int)agx_occupancy_for_register_count(
             program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN).max_registers,
             max_halves) -
@@ -6120,7 +6166,7 @@ agx_ilp_schedule(agx_context *ctx)
                bool scheduled = false;
                if (dynamic && !agx3b_coop_load_loop &&
                    !agx3_loop_zero_growth &&
-                   ((m5_compute && !ctx->key->dev.emit_agx3d &&
+                   (((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d &&
                      load_budget < budget) ||
                     (agx3_pf_compute && pf_subpeak_only)) &&
                    !ctx->ra_budget_cut && !in_loop[block->index] &&

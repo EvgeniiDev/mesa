@@ -743,7 +743,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
        dyn->rs.conservative_mode !=
           VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT ||
        dyn->vp.viewport_count != 1 || dyn->vp.scissor_count != 1 ||
-       dyn->cb.logic_op_enable ||
+       dyn->cb.logic_op_enable || hk_discard_rect_count(dyn) ||
        dyn->ms.alpha_to_coverage_enable || dyn->ms.alpha_to_one_enable ||
        dyn->ms.rasterization_samples != VK_SAMPLE_COUNT_1_BIT ||
        dyn->ms.sample_locations_enable ||
@@ -1356,6 +1356,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             }
             use_block_store = true;
             key.block_fmt = (uint8_t)bfmt;
+            key.no_compute_cprog = agx_chip_native_g15(dev->dev.chip) ? 1 : 0;
          }
       } else if (!supports_compressed_pbe &&
                  ail_is_level_logically_compressed(layout,
@@ -1727,17 +1728,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    root_copy.draw.geometry_params = params_gpu;
    root_copy.draw.vs_constant_data_addr = vs_const;
    root_copy.draw.fs_constant_data_addr = fs_const;
-   root_copy.printf_buffer_address = dev->dev.printf_buffer_address;
-   root_copy.sampler_heap_address =
-      dev->samplers.table.bo && dev->samplers.table.bo->va
-         ? dev->samplers.table.bo->va->addr
-         : 0;
-   root_copy.physical_sparse_map =
-      dev->physical_sparse_map ? dev->physical_sparse_map->va->addr : 0;
-   root_copy.physical_sparse_base = dev->dev.main_heap_base;
-   root_copy.physical_sparse_size = dev->dev.main_heap_size;
-   root_copy.shared_atomic64_locks =
-      dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
+   hk_root_set_device_constants(&root_copy, dev);
    memcpy(root_alloc.cpu, &root_copy, root_size);
 
    /* Determine whether we can coalesce into the open FS2CS CDM stream or must
