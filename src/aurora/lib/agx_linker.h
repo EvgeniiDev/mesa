@@ -178,7 +178,28 @@ struct agx_velem_key {
    uint8_t binding : 5;
 
    bool has_offset : 1;
-   uint8_t _pad0 : 7;
+
+   /* The stride is not known when linking. The base has it
+    * (AGX_ABI_VBO_BASE_STRIDE_SHIFT), counted in elements of the format the
+    * attribute is fetched with, or in bytes if it is unaligned.
+    */
+   bool stride_in_base : 1;
+
+   /* Coalesced loads must verify runtime buffer bounds (hi_base / max_idx)
+    * and fall back to per-attribute loads when effective robustness is at
+    * least AGX_ROBUSTNESS_GL (including when !soft_fault promotes
+    * AGX_ROBUSTNESS_DISABLED to AGX_ROBUSTNESS_GL in lower_vbo()) and the
+    * caller has not statically proven equal agx_calculate_vbo_clamp() counts
+    * across the binding. Has no effect below AGX_ROBUSTNESS_GL.
+    */
+   bool coalesce_runtime_bounds : 1;
+
+   /* Coalesced loads must verify runtime 4-byte alignment of the anchor base
+    * address and fall back to per-attribute loads when unaligned.
+    */
+   bool coalesce_runtime_align : 1;
+
+   uint8_t _pad0 : 4;
    uint8_t _pad1;
 };
 static_assert(sizeof(struct agx_velem_key) == 12, "packed");

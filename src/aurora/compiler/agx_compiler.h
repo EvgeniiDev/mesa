@@ -640,6 +640,7 @@ typedef struct {
    uint8_t agx3_tex_coord_component : 2;
    bool agx3_tex_coord_start : 1;
    bool agx3_tex_coords_staged : 1;
+   bool agx3_inline_stage : 1;
    bool agx3_cube_scalar_coords  : 1;
 
    /* M5 texel fetch or 2D sample with independent scalar coordinates:
@@ -702,6 +703,19 @@ static inline bool
 agx_is_reg_layer_array_publication(const agx_instr *I)
 {
    return agx_is_array_publication(I) && I->nr_srcs == 4;
+}
+
+/* Whether an AGX3B 2D sample, plain or of layer 0, takes its level or bias
+ * from the finished word at bank + 6 (AGX_TEXTURE_FLAG_LEVEL_WORD), or a
+ * publication's third source is that word. The publication has the shape of a
+ * 2D array's in both cases. */
+static inline bool
+agx3b_has_level_word(const agx_instr *I)
+{
+   return (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+           I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3) &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY) &&
+          I->memory_is_packed;
 }
 
 static inline uint32_t
@@ -829,6 +843,8 @@ bool agx_vs_preserves_loads(const struct agx_vs_schedule *base,
 unsigned agx3c_vertex_remat_target(const struct agx_shader_info *info);
 bool agx3c_vertex_remat_better(const struct agx_shader_info *base,
                                const struct agx_shader_info *trial);
+bool agx_ray_trial_better(const struct agx_shader_info *base,
+                          const struct agx_shader_info *trial);
 
 /* How the AGX3 packer lets a loop's breaks leave it (agx3_slot_core.h). */
 enum agx3_break_joins {
@@ -1756,6 +1772,7 @@ const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
                                           bool allow_interleaved,
                                           bool *reuse_grad_out);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
+bool agx3_fuse_inline_staging(agx_context *ctx);
 bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
@@ -1961,6 +1978,10 @@ bool agx_remat_high_pressure_chains(agx_context *ctx);
 unsigned agx_spill_saving_wait_slack(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 bool agx_m5_sampled_sched_better(const struct agx_shader_info *base,
+                                 const struct agx_shader_info *cand);
+bool agx_frag_sink_retry_better(const struct agx_shader_info *base,
+                                const struct agx_shader_info *cand);
+bool agx_same_spills_but_shorter(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand);
 bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
