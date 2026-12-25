@@ -515,13 +515,19 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
        info->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
       return false;
 
-   /* Exclude VK_IMAGE_CREATE_ALIAS_BIT on Gen9: an aliased storage-RT image
-    * can be overwritten via an uncompressed storage PBE after a no-init
-    * VkMemoryBarrier2 without an UNDEFINED transition, leaving stale aliased
-    * compression metadata behind. Descriptor-buffer capture/replay does not
-    * alter non-sparse image layout. */
+   /* VK_IMAGE_CREATE_ALIAS_BIT (set by D3D12 translation layers on placed
+    * resources) is admitted under the colour policy's contract: identical
+    * creation parameters derive the same compressed layout and metadata.
+    * Live VA-overlap tracking (hk_agx3b_storage_decomp.c) promotes any
+    * overlapping alias handles out of dormant/layout-hidden/uncompressed-EOT
+    * modes and invalidates overlapping intra-CB clean ranges so an
+    * uncompressed storage PBE write after a no-init VkMemoryBarrier2 always
+    * decompresses prior compressed writes on an overlapping alias first, while
+    * disjoint placed resources stay compressed with zero extra flushes.
+    * Descriptor-buffer capture/replay does not alter non-sparse image layout. */
    const VkImageCreateFlags allowed_flags =
-      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
       VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
       VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    const VkImageUsageFlags required_usage =

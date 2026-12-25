@@ -3080,6 +3080,13 @@ hk_sync_poison_mem_image_va_binds_locked(struct hk_device_memory *mem)
             __atomic_store_n(&other->has_va_alias, 1, __ATOMIC_RELAXED);
             bumped = true;
          }
+         if (!__atomic_load_n(&other->has_buffer_va_alias, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&other->has_buffer_va_alias, 1, __ATOMIC_RELEASE);
+         }
+         if (other->g17p_storage_decomp) {
+            __atomic_store_n(&other->g17p_storage_uncomp_mips, 0u,
+                             __ATOMIC_RELEASE);
+         }
       }
    }
    return bumped;
@@ -3111,6 +3118,11 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
       }
       image->va_bind_tracked = false;
       __atomic_store_n(&image->has_va_alias, 1, __ATOMIC_RELEASE);
+      __atomic_store_n(&image->has_buffer_va_alias, 1, __ATOMIC_RELEASE);
+      if (image->g17p_storage_decomp) {
+         __atomic_store_n(&image->g17p_storage_uncomp_mips, 0u,
+                          __ATOMIC_RELEASE);
+      }
    } else {
       if (image->va_bind_mem) {
          uinterval_tree_remove(&image->va_bind_mem->image_va_binds,
@@ -3119,6 +3131,7 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
       }
       const struct uinterval units = hk_va_bind_units(lo, hi);
       bool overlaps = mem->image_va_binds_all_aliased;
+      bool buf_overlaps = mem->image_va_binds_all_aliased;
       if (!overlaps) {
          uinterval_tree_foreach(struct hk_image, other, units,
                                 &mem->image_va_binds, va_bind_node) {
@@ -3130,14 +3143,14 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                }
             }
          }
-         if (!overlaps) {
-            uinterval_tree_foreach(struct hk_buffer, buf, units,
-                                   &mem->buffer_va_binds, va_bind_node) {
-               if (buf->va_bind_lo < hi && lo < buf->va_bind_hi) {
-                  overlaps = true;
+         uinterval_tree_foreach(struct hk_buffer, buf, units,
+                                &mem->buffer_va_binds, va_bind_node) {
+            if (buf->va_bind_lo < hi && lo < buf->va_bind_hi) {
+               buf_overlaps = true;
+               if (!overlaps)
                   bumped = true;
-                  break;
-               }
+               overlaps = true;
+               break;
             }
          }
       }
@@ -3147,6 +3160,12 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
       image->va_bind_tracked = true;
       __atomic_store_n(&image->has_va_alias, overlaps ? 1 : 0,
                        __ATOMIC_RELEASE);
+      __atomic_store_n(&image->has_buffer_va_alias, buf_overlaps ? 1 : 0,
+                       __ATOMIC_RELEASE);
+      if (buf_overlaps && image->g17p_storage_decomp) {
+         __atomic_store_n(&image->g17p_storage_uncomp_mips, 0u,
+                          __ATOMIC_RELEASE);
+      }
       image->va_bind_node.interval = units;
       uinterval_tree_insert(&mem->image_va_binds, &image->va_bind_node);
       p_atomic_set(&mem->has_image_va_binds, true);
@@ -3198,6 +3217,13 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
             if (!__atomic_load_n(&img->has_va_alias, __ATOMIC_RELAXED)) {
                __atomic_store_n(&img->has_va_alias, 1, __ATOMIC_RELAXED);
                bumped = true;
+            }
+            if (!__atomic_load_n(&img->has_buffer_va_alias, __ATOMIC_RELAXED)) {
+               __atomic_store_n(&img->has_buffer_va_alias, 1, __ATOMIC_RELEASE);
+            }
+            if (img->g17p_storage_decomp) {
+               __atomic_store_n(&img->g17p_storage_uncomp_mips, 0u,
+                                __ATOMIC_RELEASE);
             }
          }
       }

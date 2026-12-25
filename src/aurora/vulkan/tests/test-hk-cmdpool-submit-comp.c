@@ -1283,17 +1283,40 @@ test_compression_admission(void)
                   VK_IMAGE_USAGE_SAMPLED_BIT,
       };
       assert(image_compresses(AGX_CHIP_G17S, &info));
-      /* Native HAL200 (G15/G16/G17P) compresses non-aliased COLOR_ATTACHMENT |
-       * STORAGE via lazy decompression, while ALIAS_BIT and storage-only images
-       * stay plain. */
-      assert(!image_compresses(AGX_CHIP_G17P, &info));
+      /* Native HAL200 (G15/G16/G17P) compresses COLOR_ATTACHMENT | STORAGE
+       * (including ALIAS_BIT placed resources) via lazy decompression, while
+       * non-Gen9 (G14G) and storage-only images stay plain. */
+      assert(image_compresses(AGX_CHIP_G17P, &info));
+      assert(!image_compresses(AGX_CHIP_G14G, &info));
       VkImageCreateInfo non_alias = info;
       non_alias.flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
       assert(image_compresses(AGX_CHIP_G17P, &non_alias));
-      VkImageCreateInfo storage_only = non_alias;
+      VkImageCreateInfo storage_only = info;
       storage_only.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
       assert(!image_compresses(AGX_CHIP_G17P, &storage_only));
    }
+
+   /* Raw-atomic storage-only R32_UINT stays plain across Gen9 and M5, and
+    * M5 excludes R32_UINT even with COLOR_ATTACHMENT | STORAGE. */
+   VkImageCreateInfo r32_atomic = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_ALIAS_BIT,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R32_UINT,
+      .extent = { 1280, 720, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_STORAGE_BIT |
+               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   assert(!image_compresses(AGX_CHIP_G17S, &r32_atomic));
+   assert(!image_compresses(AGX_CHIP_G14G, &r32_atomic));
+   r32_atomic.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   assert(!image_compresses(AGX_CHIP_G17P, &r32_atomic));
+   assert(!image_compresses(AGX_CHIP_G17S, &r32_atomic));
 
    /* M5 mutable R8 (RT+storage) and RGBA32F (storage) without format list. */
    VkImageCreateInfo m5_r8_rt_uav = {
