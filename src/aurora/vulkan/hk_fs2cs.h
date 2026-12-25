@@ -62,11 +62,12 @@ enum hk_fs2cs_topology {
 #define HK_FS2CS_MAX_PIXELS_AGX3D_STANDALONE 32768u
 #define HK_FS2CS_MAX_PIXELS_AGX3D_COALESCED  262144u
 /* AGX3B (G15/G16, HAL200) compressed 32x32 block-store writes through IMGWBLK
- * directly, keeping the breakeven above 1280x720 so 1440p half-res bloom ends
- * (1280x720) fold into the same compute stream instead of splitting into four
- * VDM renders plus a compute batch. Uncompressed / multi-RT / AGX2 passes keep
- * the 1024x640 cap. */
-#define HK_FS2CS_MAX_PIXELS_AGX3B_BLOCK_STORE (1280u * 720u)
+ * directly. When coalescing into an already-open compute stream, admitting up
+ * to 1280x720 (921,600 px) folds trailing 720p tonemap and 1440p half-res
+ * upsample passes into the open compute batch instead of splitting off a new
+ * VDM render pass and inter-pass bubble. Standalone passes keep the 1024x640
+ * cap so heavy standalone 720p passes stay on hardware 3D. */
+#define HK_FS2CS_MAX_PIXELS_AGX3B_BLOCK_STORE_COALESCED (1280u * 720u)
 #define HK_FS2CS_MAX_PIXELS (1024u * 640u)
 
 static inline uint64_t
@@ -78,8 +79,8 @@ hk_fs2cs_max_pixels_for_stream(enum agx_chip chip, bool coalescing,
                         : HK_FS2CS_MAX_PIXELS_AGX3D_STANDALONE;
    if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL300)
       return HK_FS2CS_MAX_PIXELS_HAL300;
-   if (block_store && agx_chip_native_agx3(chip))
-      return HK_FS2CS_MAX_PIXELS_AGX3B_BLOCK_STORE;
+   if (coalescing && block_store && agx_chip_native_agx3(chip))
+      return HK_FS2CS_MAX_PIXELS_AGX3B_BLOCK_STORE_COALESCED;
    return HK_FS2CS_MAX_PIXELS;
 }
 
