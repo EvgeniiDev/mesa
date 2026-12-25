@@ -1035,6 +1035,24 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHARED))
       create_flags |= AGX_BO_SHAREABLE;
 
+#ifdef _WIN32
+   /* Pure GPU-only default render targets and depth/stencil buffers are never
+    * directly CPU-mapped (agx_transfer_map/texture_subdata already stage
+    * through a CPU-visible staging BO when AGX_BO_NO_CPU_MAP is set). Marking
+    * them NO_CPU_MAP tells KMD they are not CPU-coherent sources, preventing
+    * any SyncExplicit shadow sweep from overwriting live GPU-rendered shadow
+    * slabs with stale/zeroed VidMm source pages. */
+   if (dev->primary_write_contract &&
+       templ->target != PIPE_BUFFER &&
+       nresource->base.b.usage == PIPE_USAGE_DEFAULT &&
+       !(nresource->base.b.flags & PIPE_RESOURCE_FLAG_MAP_COHERENT) &&
+       !(create_flags & (AGX_BO_WRITEBACK | AGX_BO_SHAREABLE)) &&
+       (bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) &&
+       !(bind & PIPE_BIND_LINEAR)) {
+      create_flags |= AGX_BO_NO_CPU_MAP;
+   }
+#endif
+
    {
       AGX_PERF_KIND_SCOPE(AGX_PERF_KIND_RESOURCE);
       nresource->bo =
@@ -1117,11 +1135,108 @@ agx_batch_track_image(struct agx_batch *batch, mesa_shader_stage stage,
  * transfer
  */
 
+#ifdef _WIN32
+static void
+agx_mark_linear_box_cpu_written(struct agx_bo *bo,
+                                const struct agx_resource *rsrc,
+                                unsigned level, const struct pipe_box *box)
+{
+   if (!bo || !bo->va || !bo->size || !rsrc || !box ||
+       box->width <= 0 || box->height <= 0 || box->depth <= 0)
+      return;
+
+   uint64_t off = 0, len = 0;
+   if (rsrc->base.b.target == PIPE_BUFFER) {
+      off = (uint64_t)MAX2(box->x, 0);
+      len = (uint64_t)box->width;
+   } else {
+      off = ail_get_linear_pixel_B(&rsrc->layout, level, box->x, box->y, box->z);
+      uint64_t stride = ail_get_linear_stride_B(&rsrc->layout, level);
+      uint64_t layer_stride = rsrc->layout.layer_stride_B;
+      uint64_t row_bytes =
+         util_format_get_stride(rsrc->layout.format, box->width);
+      uint64_t bh = util_format_get_blockheight(rsrc->layout.format);
+      uint64_t rows = DIV_ROUND_UP((uint64_t)box->height, MAX2(bh, 1u));
+      uint64_t slice_bytes =
+         rows > 0 ? ((rows - 1u) * stride + row_bytes) : row_bytes;
+      len = (box->depth > 1 && layer_stride > 0)
+               ? ((uint64_t)(box->depth - 1) * layer_stride + slice_bytes)
+               : slice_bytes;
+   }
+   if (off >= bo->size)
+      return;
+   if (len > bo->size - off)
+      len = bo->size - off;
+   if (len > 0)
+      agx_bo_mark_cpu_written(bo, off, len);
+}
+
+static void
+agx_mark_level_cpu_written(struct agx_resource *rsrc, unsigned level,
+                           unsigned z_start, unsigned z_count)
+{
+   if (!rsrc || !rsrc->bo || !rsrc->bo->va || !rsrc->bo->size ||
+       level >= rsrc->layout.levels || z_count == 0)
+      return;
+
+   const struct ail_layout *layout = &rsrc->layout;
+   if (rsrc->base.b.target == PIPE_TEXTURE_3D) {
+      uint64_t off = layout->level_offsets_B[level];
+      uint64_t end = (level + 1u < layout->levels &&
+                      layout->level_offsets_B[level + 1u] > off)
+                        ? layout->level_offsets_B[level + 1u]
+                        : rsrc->bo->size;
+      if (end > rsrc->bo->size)
+         end = rsrc->bo->size;
+      if (end > off)
+         agx_bo_mark_cpu_written(rsrc->bo, off, end - off);
+      return;
+   }
+
+   uint64_t level_off = layout->level_offsets_B[level];
+   uint64_t level_end =
+      (level + 1u < layout->levels &&
+       layout->level_offsets_B[level + 1u] > level_off)
+         ? layout->level_offsets_B[level + 1u]
+         : (layout->layer_stride_B > level_off ? layout->layer_stride_B
+                                               : rsrc->bo->size);
+   uint64_t level_size = level_end > level_off ? (level_end - level_off) : 0u;
+   for (unsigned z = 0; z < z_count; ++z) {
+      uint64_t off = ail_get_layer_level_B(layout, z_start + z, level);
+      if (off >= rsrc->bo->size)
+         break;
+      uint64_t len = level_size ? MIN2(level_size, rsrc->bo->size - off)
+                                : (rsrc->bo->size - off);
+      if (len > 0)
+         agx_bo_mark_cpu_written(rsrc->bo, off, len);
+   }
+}
+#endif
+
 static void
 agx_transfer_flush_region(struct pipe_context *pipe,
                           struct pipe_transfer *transfer,
                           const struct pipe_box *box)
 {
+#ifdef _WIN32
+   if (!transfer || !box || !(transfer->usage & PIPE_MAP_WRITE))
+      return;
+   struct agx_transfer *trans = agx_transfer(transfer);
+   struct agx_resource *rsrc = agx_resource(transfer->resource);
+   struct agx_bo *bo = trans->write_bo ? trans->write_bo
+                                       : (rsrc ? rsrc->bo : NULL);
+   if (!bo)
+      return;
+   struct pipe_box abs_box = *box;
+   abs_box.x += transfer->box.x;
+   abs_box.y += transfer->box.y;
+   abs_box.z += transfer->box.z;
+   agx_mark_linear_box_cpu_written(bo, rsrc, transfer->level, &abs_box);
+#else
+   (void)pipe;
+   (void)transfer;
+   (void)box;
+#endif
 }
 
 static bool
@@ -1233,8 +1348,9 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
    if (agx_resource_is_shared(rsrc))
       return false;
 
-   /* Do not shadow resources that are too large */
-   if (size > MAX_SHADOW_BYTES && needs_copy)
+   /* Do not shadow resources that are too large or non-CPU-mappable when a
+    * CPU copy is needed. */
+   if (needs_copy && (size > MAX_SHADOW_BYTES || (old->flags & AGX_BO_NO_CPU_MAP)))
       return false;
 
    /* Do not shadow resources too much */
@@ -1268,6 +1384,9 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
       agx_resource_debug(rsrc, "Shadowed: ");
 
       memcpy(agx_bo_map(new_), agx_bo_map(old), size);
+#ifdef _WIN32
+      agx_bo_mark_cpu_written(new_, 0, size);
+#endif
    }
 
    /* Swap the pointers, dropping a reference */
@@ -2049,7 +2168,16 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
          ail_get_linear_pixel_B(&rsrc->layout, level, box->x, box->y, box->z);
 
       uint8_t *base = (uint8_t *)agx_bo_map(rsrc->bo);
-      return base ? (base + offset) : NULL;
+      if (!base)
+         return NULL;
+#ifdef _WIN32
+      if (usage & PIPE_MAP_WRITE) {
+         agx_bo_reference(rsrc->bo);
+         transfer->write_bo = rsrc->bo;
+         p_atomic_inc(&rsrc->bo->cpu_write_maps);
+      }
+#endif
+      return base + offset;
    }
 }
 
@@ -2090,6 +2218,9 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
       ail_tile(map, (uint8_t *)data + layer_stride * z, &rsrc->layout, level,
                stride, box->x, box->y, box->width, box->height);
    }
+#ifdef _WIN32
+   agx_mark_level_cpu_written(rsrc, level, box->z, box->depth);
+#endif
 
    agx_resource_set_valid(rsrc, level);
 }
@@ -2106,10 +2237,21 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
 
    if (trans->staging.rsrc && prsrc->target == PIPE_BUFFER) {
       /* A staged buffer write, see agx_stage_buffer_write */
+#ifdef _WIN32
+      struct agx_resource *stg = agx_resource(trans->staging.rsrc);
+      if (stg && stg->bo)
+         agx_bo_mark_cpu_written(stg->bo, (uint64_t)trans->staging.box.x,
+                                 (uint64_t)transfer->box.width);
+#endif
       agx_copy_buffer_range(pctx, prsrc, transfer->box.x, trans->staging.rsrc,
                             trans->staging.box.x, transfer->box.width);
    } else if (trans->staging.rsrc && (usage & PIPE_MAP_WRITE)) {
       assert(prsrc->target != PIPE_BUFFER);
+#ifdef _WIN32
+      struct agx_resource *stg = agx_resource(trans->staging.rsrc);
+      if (stg && stg->bo)
+         agx_bo_mark_cpu_written(stg->bo, 0, stg->bo->size);
+#endif
       agx_blit_from_staging(pctx, trans);
 #ifdef _WIN32
       agx_batch_note_staging_upload(agx_context(pctx),
@@ -2128,7 +2270,23 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
                   transfer->box.x, transfer->box.y, transfer->box.width,
                   transfer->box.height);
       }
+#ifdef _WIN32
+      agx_mark_level_cpu_written(rsrc, transfer->level, transfer->box.z,
+                                 transfer->box.depth);
+#endif
    }
+
+#ifdef _WIN32
+   if (trans->write_bo) {
+      if ((usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_FLUSH_EXPLICIT)) {
+         agx_mark_linear_box_cpu_written(trans->write_bo, rsrc,
+                                         transfer->level, &transfer->box);
+      }
+      p_atomic_dec(&trans->write_bo->cpu_write_maps);
+      agx_bo_unreference(agx_device(pctx->screen), trans->write_bo);
+      trans->write_bo = NULL;
+   }
+#endif
 
    if (prsrc->target == PIPE_BUFFER && (usage & PIPE_MAP_WRITE) &&
        (usage & (TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_THREAD_SAFE))) {
@@ -4712,6 +4870,9 @@ agx_screen_init_common(struct agx_screen *agx_screen)
          return NULL;
 
       agx_pack_txf_sampler((struct agx_sampler_packed *)agx_bo_map(bo));
+#ifdef _WIN32
+      agx_bo_mark_cpu_written(bo, 0, bo->size);
+#endif
 
       agx_pack(&agx_screen->dev.txf_sampler, USC_SAMPLER, cfg) {
          cfg.start = 0;

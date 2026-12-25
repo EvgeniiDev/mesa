@@ -279,6 +279,7 @@ struct agx_d3dkmt_winsys {
       uint64_t bo_end;
       uint64_t gen;
       bool explicit_sync;
+      bool is_writeback;
    } explicit_dirty[AGX_D3DKMT_EXPLICIT_DIRTY_MAX];
    uint32_t explicit_dirty_count;
    uint64_t explicit_dirty_gen;

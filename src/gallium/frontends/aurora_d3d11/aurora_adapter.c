@@ -18,6 +18,9 @@ _Static_assert(offsetof(D3DDDI_DEVICECALLBACKS, pfnDeallocate2Cb) == 46 * sizeof
                "D3DDDI_DEVICECALLBACKS layout must match agxw_ddi_devicecallbacks");
 _Static_assert(sizeof(struct aurora_gpu_bridge_v4) == (sizeof(void *) == 8 ? 64 : 36),
                "aurora_gpu_bridge_v4 size must match AuroraGpuBridge v4");
+_Static_assert(offsetof(D3D11DDI_CORELAYER_DEVICECALLBACKS, pfnPerformAmortizedProcessingCb) ==
+               offsetof(D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS, pfnPerformAmortizedProcessingCb),
+               "pfnPerformAmortizedProcessingCb offset must match across D3D11 and WDDM 2.0");
 
 /* =========================================================================
  * Driver-Key Admission Gate & Diagnostics Log
@@ -396,6 +399,27 @@ aurora_flush_and_wait(struct aurora_device *dev)
       dev->screen->fence_finish(dev->screen, NULL, fence, OS_TIMEOUT_INFINITE);
       dev->screen->fence_reference(dev->screen, &fence, NULL);
    }
+}
+
+/* Signal d3d11.dll's immediate-context amortized processing hook so the
+ * runtime drains deferred object destructions (e.g., unbound UAVs/views and
+ * their backing textures) on WDDM 2.0+ / D3D11 (where pfnPresentCb /
+ * pfnSubmitCommandCb no longer trigger amortized processing automatically).
+ * MUST ONLY be invoked from immediate-context DDI calls with NO locks held. */
+void
+aurora_perform_amortized_processing(struct aurora_device *dev)
+{
+   if (!dev || !dev->hRTCoreLayer.handle)
+      return;
+   dev->amortized_ops = 0u;
+   PFND3D11DDI_PERFORM_AMORTIZED_PROCESSING_CB cb =
+      dev->wddm20_um_callbacks
+         ? dev->wddm20_um_callbacks->pfnPerformAmortizedProcessingCb
+         : (dev->um_callbacks
+               ? dev->um_callbacks->pfnPerformAmortizedProcessingCb
+               : NULL);
+   if (cb)
+      cb(dev->hRTCoreLayer);
 }
 
 /* =========================================================================

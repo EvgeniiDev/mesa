@@ -2195,6 +2195,7 @@ aurora_DrawInstanced(D3D10DDI_HDEVICE hDevice, UINT VertexCountPerInstance,
                                               InstanceCount, StartVertexLocation,
                                               StartInstanceLocation)) {
       aurora_unlock(dev);
+      aurora_maybe_amortized_processing(dev);
       return;
    }
    aurora_sync_draw_state(dev);
@@ -2214,6 +2215,7 @@ aurora_DrawInstanced(D3D10DDI_HDEVICE hDevice, UINT VertexCountPerInstance,
    dev->has_unflushed_work = true;
    aurora_oq_on_draw_locked(dev);
    aurora_unlock(dev);
+   aurora_maybe_amortized_processing(dev);
 }
 
 void APIENTRY
@@ -2271,6 +2273,7 @@ aurora_DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance
    dev->has_unflushed_work = true;
    aurora_oq_on_draw_locked(dev);
    aurora_unlock(dev);
+   aurora_maybe_amortized_processing(dev);
 }
 
 void APIENTRY
@@ -2307,6 +2310,7 @@ aurora_DrawAuto(D3D10DDI_HDEVICE hDevice)
    dev->has_unflushed_work = true;
    aurora_oq_on_draw_locked(dev);
    aurora_unlock(dev);
+   aurora_maybe_amortized_processing(dev);
 }
 
 void APIENTRY
@@ -2339,6 +2343,7 @@ aurora_DrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,
    dev->has_unflushed_work = true;
    aurora_oq_on_draw_locked(dev);
    aurora_unlock(dev);
+   aurora_maybe_amortized_processing(dev);
 }
 
 void APIENTRY
@@ -2398,6 +2403,7 @@ aurora_DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
    dev->has_unflushed_work = true;
    aurora_oq_on_draw_locked(dev);
    aurora_unlock(dev);
+   aurora_maybe_amortized_processing(dev);
 }
 
 void APIENTRY
@@ -2425,6 +2431,7 @@ aurora_Dispatch(D3D10DDI_HDEVICE hDevice, UINT ThreadGroupCountX,
       dev->pctx->memory_barrier(dev->pctx, PIPE_BARRIER_ALL);
    dev->has_unflushed_work = true;
    aurora_unlock(dev);
+   aurora_maybe_amortized_processing(dev);
 }
 
 void APIENTRY
@@ -2454,4 +2461,5 @@ aurora_DispatchIndirect(D3D10DDI_HDEVICE hDevice,
       dev->pctx->memory_barrier(dev->pctx, PIPE_BARRIER_ALL);
    dev->has_unflushed_work = true;
    aurora_unlock(dev);
+   aurora_maybe_amortized_processing(dev);
 }

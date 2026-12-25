@@ -4439,6 +4439,7 @@ aurora_Flush(D3D10DDI_HDEVICE hDevice)
    aurora_lock(dev);
    aurora_flush_locked(dev, NULL);
    aurora_unlock(dev);
+   aurora_perform_amortized_processing(dev);
 }
 
 BOOL APIENTRY
@@ -4457,10 +4458,12 @@ aurora_Flush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
        dev->pending_event_head == NULL) {
       agx_context_flush_deferred(dev->pctx);
       aurora_unlock(dev);
+      aurora_perform_amortized_processing(dev);
       return TRUE;
    }
    aurora_flush_locked(dev, NULL);
    aurora_unlock(dev);
+   aurora_perform_amortized_processing(dev);
    return TRUE;
 }
 

@@ -173,7 +173,7 @@ typedef struct {
     * so unrelated BOs are never bridged. NULL for non-D3DKMT backends. */
    void (*mark_va_cpu_written)(struct agx_device *dev, uint64_t gpu_va,
                                uint64_t size, uint64_t bo_va, uint64_t bo_end,
-                               bool is_explicit_sync);
+                               bool is_explicit_sync, bool is_writeback);
    /* Normalize caller BO flags before BO-cache lookup and allocation so cache
     * bucket/equality checks match the flags stored on newly created BOs. */
    enum agx_bo_flags (*bo_normalize_flags)(struct agx_device *dev,
@@ -448,7 +448,7 @@ agx_device_mark_va_cpu_written_bounded(struct agx_device *dev, uint64_t gpu_va,
       dev->ops.mark_va_cpu_written(dev, gpu_va, size,
                                    valid_bo ? bo_va : gpu_va,
                                    valid_bo ? bo_end : (gpu_va + size),
-                                   is_explicit_sync);
+                                   is_explicit_sync, is_explicit_sync);
    }
 }
 
@@ -471,7 +471,8 @@ agx_bo_mark_cpu_written(struct agx_bo *bo, uint64_t offset, uint64_t size)
          size < bo->size - offset ? size : bo->size - offset;
       bo->dev->ops.mark_va_cpu_written(
          bo->dev, bo->va->addr + offset, clamped, bo->va->addr,
-         bo->va->addr + bo->size, (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0);
+         bo->va->addr + bo->size, (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0,
+         (bo->flags & AGX_BO_WRITEBACK) != 0);
    }
 }
 

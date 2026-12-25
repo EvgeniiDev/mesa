@@ -946,6 +946,7 @@ agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
 {
    bo->label = label;
    p_atomic_set(&bo->refcnt, 1);
+   p_atomic_set(&bo->cpu_write_maps, 0);
    __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
 
    if (count_live && dev->live_bo_size_counter) {
@@ -1125,12 +1126,9 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
          return NULL;
       }
       memset(map, 0, bo->size);
-      if (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC)
-         (void)agx_bo_sync_for_device(bo, 0, bo->size);
-      else if (bo->flags & AGX_BO_NO_AMBIENT_CPU_READ) {
-         (void)agx_bo_sync_for_device(bo, 0, bo->size);
+      (void)agx_bo_sync_for_device(bo, 0, bo->size);
+      if (!(bo->flags & AGX_BO_EXPLICIT_CPU_SYNC))
          agx_bo_mark_cpu_written(bo, 0, bo->size);
-      }
    }
 
    if (unlikely(agx_perfstats_on) && !reused) {
