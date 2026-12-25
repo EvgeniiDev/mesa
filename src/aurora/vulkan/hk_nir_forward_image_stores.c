@@ -12,6 +12,7 @@
 #include "nir_builder.h"
 #include "nir_format_convert.h"
 #include "util/format/u_format.h"
+#include "util/u_dynarray.h"
 
 /*
  * G17P image reads do not observe writes issued earlier in the same shader
@@ -21,7 +22,10 @@
  * image format) while leaving the store itself intact.
  */
 
-#define MAX_TRACKED_IMAGES 8
+#define MAX_TRACKED_IMAGES 32
+
+#define ACCESS_MAY_ALIAS (1u << 0)
+#define STORE_HAD_PRIOR  (1u << 1)
 
 struct tracked_image {
    nir_variable *image;
@@ -209,12 +213,15 @@ image_access_variable(nir_intrinsic_instr *intr, nir_def **index)
 }
 
 static struct tracked_image *
-track_image(struct forward_state *state, nir_variable *image)
+track_image(struct forward_state *state, nir_variable *image, bool create)
 {
    for (unsigned i = 0; i < state->count; ++i) {
       if (state->images[i].image == image)
          return &state->images[i];
    }
+
+   if (!create)
+      return NULL;
 
    if (state->count == MAX_TRACKED_IMAGES) {
       state->overflow = true;
@@ -226,7 +233,8 @@ track_image(struct forward_state *state, nir_variable *image)
 }
 
 static void
-gather_access(struct forward_state *state, nir_intrinsic_instr *intr)
+gather_access(struct forward_state *state, nir_intrinsic_instr *intr,
+              bool create)
 {
    nir_def *index;
    nir_variable *image = image_access_variable(intr, &index);
@@ -236,7 +244,7 @@ gather_access(struct forward_state *state, nir_intrinsic_instr *intr)
       return;
    }
 
-   struct tracked_image *t = track_image(state, image);
+   struct tracked_image *t = track_image(state, image, create);
    if (!t)
       return;
 
@@ -376,7 +384,8 @@ in_bounds(nir_builder *b, const struct tracked_image *t,
 
 static void
 record_store(nir_builder *b, const struct tracked_image *t,
-             nir_intrinsic_instr *intr, nir_def *index, bool robust_images)
+             nir_intrinsic_instr *intr, nir_def *index, bool robust_images,
+             bool had_prior)
 {
    b->cursor = nir_after_instr(&intr->instr);
 
@@ -394,11 +403,29 @@ record_store(nir_builder *b, const struct tracked_image *t,
     * previous record in place. In fragment shaders, helper and demoted
     * invocations also drop image stores while subsequent image loads still
     * read memory (e.g. for quad derivatives). */
+   const bool unconditional =
+      !robust_images && b->shader->info.stage != MESA_SHADER_FRAGMENT;
    nir_def *write = robust_images ? in_bounds(b, t, intr, coord)
                                   : nir_imm_true(b);
    if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
       nir_def *active = nir_inot(b, nir_is_helper_invocation(b, 1));
       write = robust_images ? nir_iand(b, write, active) : active;
+   }
+
+   /* When this store unconditionally overwrites the record, or when no prior
+    * barrier-free store can reach this point (so t->valid is guaranteed false),
+    * write the fields directly without loading or blending the old record. */
+   if (unconditional || !had_prior) {
+      nir_store_var(b, t->valid, write, 0x1);
+      nir_store_var(b, t->coord, coord, BITFIELD_MASK(coordinate_count(t)));
+      nir_store_var(b, t->value, value, 0xf);
+      if (t->indexed)
+         nir_store_var(b, t->index, index, 0x1);
+      if (t->dim == GLSL_SAMPLER_DIM_MS)
+         nir_store_var(b, t->sample, intr->src[2].ssa, 0x1);
+      if (t->has_lod)
+         nir_store_var(b, t->lod, intr->src[4].ssa, 0x1);
+      return;
    }
 
    nir_store_var(b, t->valid, nir_ior(b, write, nir_load_var(b, t->valid)),
@@ -480,11 +507,268 @@ tracked_image_index(const struct forward_state *state,
    return -1;
 }
 
+struct candidate_access {
+   nir_intrinsic_instr *intr;
+   nir_def *index;
+};
+
+/* An SSA def defined outside every loop executes at most once per invocation,
+ * so it holds a single runtime value across any store/load pair that uses it
+ * (even when the accesses themselves live inside a loop). */
+static bool
+def_is_loop_invariant(const nir_def *def)
+{
+   if (nir_def_is_undef(def))
+      return false;
+
+   nir_block *block = nir_def_block(def);
+   if (!block)
+      return false;
+
+   for (const nir_cf_node *node = block->cf_node.parent; node;
+        node = node->parent) {
+      if (node->type == nir_cf_node_loop)
+         return false;
+   }
+   return true;
+}
+
+static void
+decompose_offset_32(nir_scalar s, nir_scalar *base_out, uint32_t *offset_out)
+{
+   uint32_t off = 0;
+
+   s = nir_scalar_chase_movs(s);
+   for (unsigned depth = 0; depth < 4 && nir_scalar_is_alu(s); ++depth) {
+      if (s.def->bit_size != 32)
+         break;
+
+      const nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_iadd) {
+         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(b)) {
+            off += (uint32_t)nir_scalar_as_uint(b);
+            s = a;
+            continue;
+         }
+         if (nir_scalar_is_const(a)) {
+            off += (uint32_t)nir_scalar_as_uint(a);
+            s = b;
+            continue;
+         }
+      } else if (op == nir_op_isub) {
+         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(b)) {
+            off -= (uint32_t)nir_scalar_as_uint(b);
+            s = a;
+            continue;
+         }
+      } else if (op == nir_op_ior) {
+         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+         nir_scalar other, c_s;
+         if (nir_scalar_is_const(b)) {
+            other = a;
+            c_s = b;
+         } else if (nir_scalar_is_const(a)) {
+            other = b;
+            c_s = a;
+         } else {
+            break;
+         }
+
+         if (nir_scalar_is_alu(other) &&
+             nir_scalar_alu_op(other) == nir_op_ishl &&
+             other.def->bit_size == 32) {
+            nir_scalar sh = nir_scalar_chase_alu_src(other, 1);
+            if (nir_scalar_is_const(sh)) {
+               uint64_t shift = nir_scalar_as_uint(sh);
+               uint32_t c = (uint32_t)nir_scalar_as_uint(c_s);
+               if (shift > 0 && shift < 32 &&
+                   (c & ~((1u << shift) - 1u)) == 0) {
+                  off += c;
+                  s = other;
+                  continue;
+               }
+            }
+         }
+      }
+      break;
+   }
+
+   *base_out = s;
+   *offset_out = off;
+}
+
+static bool
+scalars_same_loop_invariant(nir_scalar a, nir_scalar b)
+{
+   if (nir_scalar_equal(a, b))
+      return def_is_loop_invariant(a.def);
+
+   if (a.def->bit_size == 32 && b.def->bit_size == 32 &&
+       nir_scalar_is_alu(a) && nir_scalar_is_alu(b) &&
+       nir_scalar_alu_op(a) == nir_op_ishl &&
+       nir_scalar_alu_op(b) == nir_op_ishl) {
+      nir_scalar sh_a = nir_scalar_chase_alu_src(a, 1);
+      nir_scalar sh_b = nir_scalar_chase_alu_src(b, 1);
+      if (nir_scalar_is_const(sh_a) && nir_scalar_is_const(sh_b) &&
+          (nir_scalar_as_uint(sh_a) & 31u) ==
+             (nir_scalar_as_uint(sh_b) & 31u)) {
+         nir_scalar x_a = nir_scalar_chase_alu_src(a, 0);
+         nir_scalar x_b = nir_scalar_chase_alu_src(b, 0);
+         if (nir_scalar_equal(x_a, x_b) && def_is_loop_invariant(x_a.def))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+scalars_provably_unequal(nir_def *a_def, unsigned a_comp, nir_def *b_def,
+                         unsigned b_comp)
+{
+   nir_scalar base_a, base_b;
+   uint32_t off_a, off_b;
+   decompose_offset_32(nir_get_scalar(a_def, a_comp), &base_a, &off_a);
+   decompose_offset_32(nir_get_scalar(b_def, b_comp), &base_b, &off_b);
+
+   if (nir_scalar_is_const(base_a) && nir_scalar_is_const(base_b)) {
+      uint32_t va = (uint32_t)nir_scalar_as_uint(base_a) + off_a;
+      uint32_t vb = (uint32_t)nir_scalar_as_uint(base_b) + off_b;
+      return va != vb;
+   }
+
+   if (off_a != off_b && scalars_same_loop_invariant(base_a, base_b))
+      return true;
+
+   return false;
+}
+
+static bool
+accesses_provably_disjoint(const struct tracked_image *t,
+                           const struct candidate_access *store,
+                           const struct candidate_access *load)
+{
+   nir_def *s_coord = store->intr->src[1].ssa;
+   nir_def *l_coord = load->intr->src[1].ssa;
+   const unsigned n = coordinate_count(t);
+   for (unsigned c = 0; c < n; ++c) {
+      if (scalars_provably_unequal(s_coord, c, l_coord, c))
+         return true;
+   }
+
+   if (t->indexed &&
+       scalars_provably_unequal(store->index, 0, load->index, 0))
+      return true;
+
+   if (t->dim == GLSL_SAMPLER_DIM_MS &&
+       scalars_provably_unequal(store->intr->src[2].ssa, 0,
+                                load->intr->src[2].ssa, 0))
+      return true;
+
+   if (t->has_lod &&
+       scalars_provably_unequal(store->intr->src[4].ssa, 0,
+                                load->intr->src[3].ssa, 0))
+      return true;
+
+   return false;
+}
+
+/* Mark only stores and loads that could actually match some opposite-direction
+ * access on the same image. A store provably disjoint from every load of its
+ * image cannot overwrite any texel read by those loads (and skipping it also
+ * avoids evicting a live forwarded record), while a load provably disjoint from
+ * every store can never match. */
+static void
+prune_disjoint_accesses(nir_function_impl *impl,
+                        const struct forward_state *state,
+                        uint32_t *candidate_mask)
+{
+   const uint32_t initial_mask = *candidate_mask;
+   struct util_dynarray img_stores[MAX_TRACKED_IMAGES];
+   struct util_dynarray img_loads[MAX_TRACKED_IMAGES];
+
+   for (unsigned i = 0; i < state->count; ++i) {
+      if (!(initial_mask & BITFIELD_BIT(i)))
+         continue;
+      util_dynarray_init(&img_stores[i], NULL);
+      util_dynarray_init(&img_loads[i], NULL);
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_image_deref_store &&
+             intr->intrinsic != nir_intrinsic_image_deref_load)
+            continue;
+
+         nir_def *index;
+         int idx = tracked_image_index(state, intr, &index);
+         if (idx < 0 || !(initial_mask & BITFIELD_BIT(idx)))
+            continue;
+
+         instr->pass_flags = 0;
+         struct candidate_access acc = {
+            .intr = intr,
+            .index = index,
+         };
+         if (intr->intrinsic == nir_intrinsic_image_deref_store)
+            util_dynarray_append(&img_stores[idx], acc);
+         else
+            util_dynarray_append(&img_loads[idx], acc);
+      }
+   }
+
+   for (unsigned i = 0; i < state->count; ++i) {
+      if (!(initial_mask & BITFIELD_BIT(i)))
+         continue;
+
+      const unsigned n_stores =
+         util_dynarray_num_elements(&img_stores[i], struct candidate_access);
+      const unsigned n_loads =
+         util_dynarray_num_elements(&img_loads[i], struct candidate_access);
+      bool any_alias = false;
+
+      if ((uint64_t)n_stores * n_loads > 1024) {
+         util_dynarray_foreach(&img_stores[i], struct candidate_access, s)
+            s->intr->instr.pass_flags |= ACCESS_MAY_ALIAS;
+         util_dynarray_foreach(&img_loads[i], struct candidate_access, l)
+            l->intr->instr.pass_flags |= ACCESS_MAY_ALIAS;
+         any_alias = n_stores > 0 && n_loads > 0;
+      } else {
+         util_dynarray_foreach(&img_stores[i], struct candidate_access, s) {
+            util_dynarray_foreach(&img_loads[i], struct candidate_access, l) {
+               if (!accesses_provably_disjoint(&state->images[i], s, l)) {
+                  s->intr->instr.pass_flags |= ACCESS_MAY_ALIAS;
+                  l->intr->instr.pass_flags |= ACCESS_MAY_ALIAS;
+                  any_alias = true;
+               }
+            }
+         }
+      }
+
+      if (!any_alias)
+         *candidate_mask &= ~BITFIELD_BIT(i);
+
+      util_dynarray_fini(&img_stores[i]);
+      util_dynarray_fini(&img_loads[i]);
+   }
+}
+
 static bool
 forward_impl(nir_function_impl *impl, bool robust_images)
 {
    struct forward_state state = {0};
 
+   /* Pass 1: register only images that are written or mutated so arbitrary
+    * numbers of read-only storage images never consume tracking slots. */
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_call)
@@ -494,13 +778,12 @@ forward_impl(nir_function_impl *impl, bool robust_images)
 
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          switch (intr->intrinsic) {
-         case nir_intrinsic_image_deref_load:
          case nir_intrinsic_image_deref_store:
          case nir_intrinsic_image_deref_atomic:
          case nir_intrinsic_image_deref_atomic_swap:
          case nir_intrinsic_image_deref_store_block_agx:
          case nir_intrinsic_image_deref_texel_address:
-            gather_access(&state, intr);
+            gather_access(&state, intr, true);
             break;
          case nir_intrinsic_image_store:
          case nir_intrinsic_image_atomic:
@@ -523,6 +806,22 @@ forward_impl(nir_function_impl *impl, bool robust_images)
          default:
             break;
          }
+      }
+   }
+
+   if (state.overflow || state.count == 0)
+      return false;
+
+   /* Pass 2: match loads against already-tracked mutated images (still failing
+    * closed on unnameable image deref loads). */
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_image_deref_load)
+            gather_access(&state, intr, false);
       }
    }
 
@@ -557,6 +856,14 @@ forward_impl(nir_function_impl *impl, bool robust_images)
    if (!candidate_mask)
       return false;
 
+   prune_disjoint_accesses(impl, &state, &candidate_mask);
+   if (!candidate_mask)
+      return false;
+
+   const bool unconditional_store =
+      !robust_images &&
+      impl->function->shader->info.stage != MESA_SHADER_FRAGMENT;
+
    nir_metadata_require(impl, nir_metadata_block_index);
    const unsigned nblocks = impl->num_blocks;
 
@@ -578,7 +885,7 @@ forward_impl(nir_function_impl *impl, bool robust_images)
       load_live_in = store_out + nblocks;
       load_live_out = load_live_in + nblocks;
 
-      /* Forward CFG reachability: bit i in store_out[B] means an
+      /* Forward CFG reachability: bit i in store_out[B] means an aliasing
        * image_deref_store to candidate image i can reach the end of block B
        * without crossing a nir_var_image barrier. Because blocks are visited
        * in program order and each block's transfer function is monotonic on a
@@ -598,7 +905,8 @@ forward_impl(nir_function_impl *impl, bool robust_images)
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
                if (is_image_barrier(intr)) {
                   mask = 0;
-               } else if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+               } else if (intr->intrinsic == nir_intrinsic_image_deref_store &&
+                          (instr->pass_flags & ACCESS_MAY_ALIAS)) {
                   int idx = tracked_image_index(&state, intr, NULL);
                   if (idx >= 0 && (candidate_mask & BITFIELD_BIT(idx)))
                      mask |= BITFIELD_BIT(idx);
@@ -612,10 +920,11 @@ forward_impl(nir_function_impl *impl, bool robust_images)
          }
       }
 
-      /* Forward an image only if at least one image_deref_store to it can
-       * reach an image_deref_load of the same image without crossing a
-       * nir_var_image barrier (eliminating forwarding boilerplate on pure
-       * read-modify-write kernels and mutually exclusive store/load paths). */
+      /* Forward an image only if at least one aliasing image_deref_store to it
+       * can reach an aliasing image_deref_load of the same image without
+       * crossing a nir_var_image barrier (eliminating forwarding boilerplate on
+       * pure read-modify-write kernels and mutually exclusive store/load
+       * paths). */
       nir_foreach_block(block, impl) {
          uint32_t mask = 0;
          nir_foreach_pred(pred, block)
@@ -628,11 +937,13 @@ forward_impl(nir_function_impl *impl, bool robust_images)
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (is_image_barrier(intr)) {
                mask = 0;
-            } else if (intr->intrinsic == nir_intrinsic_image_deref_load) {
+            } else if (intr->intrinsic == nir_intrinsic_image_deref_load &&
+                       (instr->pass_flags & ACCESS_MAY_ALIAS)) {
                int idx = tracked_image_index(&state, intr, NULL);
                if (idx >= 0 && (mask & BITFIELD_BIT(idx)))
                   reached_mask |= BITFIELD_BIT(idx);
-            } else if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+            } else if (intr->intrinsic == nir_intrinsic_image_deref_store &&
+                       (instr->pass_flags & ACCESS_MAY_ALIAS)) {
                int idx = tracked_image_index(&state, intr, NULL);
                if (idx >= 0 && (candidate_mask & BITFIELD_BIT(idx)))
                   mask |= BITFIELD_BIT(idx);
@@ -647,9 +958,10 @@ forward_impl(nir_function_impl *impl, bool robust_images)
 
       /* Backward CFG liveness restricted to reached_mask: bit i in
        * load_live_out[B] means a barrier-free CFG path exists from the end of
-       * block B to an image_deref_load of image i. Stores do not kill liveness
-       * because a later robust out-of-bounds or helper-invocation store leaves
-       * the earlier recorded value intact. */
+       * block B to an aliasing image_deref_load of image i without first being
+       * unconditionally overwritten. When robust_images or fragment helper
+       * masking is active, stores do not kill liveness because a dropped store
+       * leaves the earlier recorded value intact. */
       for (bool changed = true; changed;) {
          changed = false;
          nir_foreach_block_reverse(block, impl) {
@@ -668,10 +980,17 @@ forward_impl(nir_function_impl *impl, bool robust_images)
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
                if (is_image_barrier(intr)) {
                   live = 0;
-               } else if (intr->intrinsic == nir_intrinsic_image_deref_load) {
+               } else if (intr->intrinsic == nir_intrinsic_image_deref_load &&
+                          (instr->pass_flags & ACCESS_MAY_ALIAS)) {
                   int idx = tracked_image_index(&state, intr, NULL);
                   if (idx >= 0 && (reached_mask & BITFIELD_BIT(idx)))
                      live |= BITFIELD_BIT(idx);
+               } else if (unconditional_store &&
+                          intr->intrinsic == nir_intrinsic_image_deref_store &&
+                          (instr->pass_flags & ACCESS_MAY_ALIAS)) {
+                  int idx = tracked_image_index(&state, intr, NULL);
+                  if (idx >= 0 && (reached_mask & BITFIELD_BIT(idx)))
+                     live &= ~BITFIELD_BIT(idx);
                }
             }
 
@@ -718,8 +1037,9 @@ forward_impl(nir_function_impl *impl, bool robust_images)
    }
 
    nir_foreach_block(block, impl) {
-      /* Forward within block: emit image-barrier invalidations and forward
-       * only loads that a barrier-free store can reach. */
+      /* Forward within block: emit image-barrier invalidations, note whether
+       * each aliasing store may have a prior recorded store, and forward only
+       * aliasing loads that a barrier-free store can reach. */
       uint32_t active = reached_mask;
       if (store_out) {
          active = 0;
@@ -752,8 +1072,9 @@ forward_impl(nir_function_impl *impl, bool robust_images)
             continue;
          }
 
-         if (intr->intrinsic != nir_intrinsic_image_deref_load &&
-             intr->intrinsic != nir_intrinsic_image_deref_store)
+         if ((intr->intrinsic != nir_intrinsic_image_deref_load &&
+              intr->intrinsic != nir_intrinsic_image_deref_store) ||
+             !(instr->pass_flags & ACCESS_MAY_ALIAS))
             continue;
 
          nir_def *index;
@@ -762,14 +1083,17 @@ forward_impl(nir_function_impl *impl, bool robust_images)
             continue;
 
          if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+            if (active & BITFIELD_BIT(idx))
+               instr->pass_flags |= STORE_HAD_PRIOR;
             active |= BITFIELD_BIT(idx);
          } else if (active & BITFIELD_BIT(idx)) {
             forward_load(&b, &state.images[idx], intr, index);
          }
       }
 
-      /* Backward within block: record only stores that can reach a subsequent
-       * load without crossing a nir_var_image barrier. */
+      /* Backward within block: record only aliasing stores that can reach a
+       * subsequent aliasing load without crossing a barrier or an
+       * unconditional overwrite. */
       uint32_t live = store_out ? load_live_out[block->index] : reached_mask;
       nir_foreach_instr_reverse_safe(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -782,8 +1106,9 @@ forward_impl(nir_function_impl *impl, bool robust_images)
             continue;
          }
 
-         if (intr->intrinsic != nir_intrinsic_image_deref_load &&
-             intr->intrinsic != nir_intrinsic_image_deref_store)
+         if ((intr->intrinsic != nir_intrinsic_image_deref_load &&
+              intr->intrinsic != nir_intrinsic_image_deref_store) ||
+             !(instr->pass_flags & ACCESS_MAY_ALIAS))
             continue;
 
          nir_def *index;
@@ -794,7 +1119,10 @@ forward_impl(nir_function_impl *impl, bool robust_images)
          if (intr->intrinsic == nir_intrinsic_image_deref_load) {
             live |= BITFIELD_BIT(idx);
          } else if (live & BITFIELD_BIT(idx)) {
-            record_store(&b, &state.images[idx], intr, index, robust_images);
+            record_store(&b, &state.images[idx], intr, index, robust_images,
+                         (instr->pass_flags & STORE_HAD_PRIOR) != 0);
+            if (unconditional_store)
+               live &= ~BITFIELD_BIT(idx);
          }
       }
    }

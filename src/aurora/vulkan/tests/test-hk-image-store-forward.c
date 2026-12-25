@@ -1524,6 +1524,394 @@ check_cfg_reachability(void)
    return ok;
 }
 
+static unsigned
+count_def_uses(nir_def *def)
+{
+   unsigned n = 0;
+   nir_foreach_use(src, def) {
+      (void)src;
+      n++;
+   }
+   return n;
+}
+
+/* Scalability, first-store / unconditional-store fast paths, and disjoint
+ * constant / loop-invariant offset pruning (with negative safety controls). */
+static bool
+check_precision_and_scalability(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   const struct glsl_type *type =
+      glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_INT);
+   bool ok = true;
+
+   /* 1. More than 8 mutated images (32 mutated + 4 extra read-only images)
+    *    must still forward without overflowing MAX_TRACKED_IMAGES, while a
+    *    33rd mutated image fails closed. */
+   for (unsigned rw_count = 32; rw_count <= 33; ++rw_count) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "scalability-32-images");
+      nir_def *coord = nir_imm_ivec4(&b, 1, 2, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *ro_acc = nir_imm_ivec4(&b, 0, 0, 0, 0);
+
+      /* 4 read-only images before all mutated images must not consume slots. */
+      for (unsigned i = 0; i < 4; ++i) {
+         char name[16];
+         snprintf(name, sizeof(name), "ro%u", i);
+         nir_variable *ro = nir_variable_create(b.shader, nir_var_image, type, name);
+         ro->data.binding = i;
+         nir_def *dro = &nir_build_deref_var(&b, ro)->def;
+         nir_def *v = nir_image_deref_load(&b, 4, 32, dro, coord, zero, zero,
+                                           .image_dim = GLSL_SAMPLER_DIM_2D,
+                                           .format = PIPE_FORMAT_R32_SINT,
+                                           .dest_type = nir_type_int32);
+         ro_acc = nir_iadd(&b, ro_acc, v);
+      }
+
+      nir_intrinsic_instr *out_last = NULL;
+      for (unsigned i = 0; i < rw_count; ++i) {
+         char name[16];
+         snprintf(name, sizeof(name), "rw%u", i);
+         nir_variable *img =
+            nir_variable_create(b.shader, nir_var_image, type, name);
+         img->data.binding = 4 + i;
+         nir_def *d = &nir_build_deref_var(&b, img)->def;
+         nir_image_deref_store(&b, d, coord, zero,
+                               nir_imm_ivec4(&b, 700 + (int)i, 0, 0, 0), zero,
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32_SINT,
+                               .src_type = nir_type_int32);
+         if (i + 1 == rw_count) {
+            nir_def *v = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                              .image_dim = GLSL_SAMPLER_DIM_2D,
+                                              .format = PIPE_FORMAT_R32_SINT,
+                                              .dest_type = nir_type_int32);
+            out_last = nir_store_ssbo(&b, v, zero, zero,
+                                      .align_mul = 4, .write_mask = 0xf);
+         }
+      }
+      nir_store_ssbo(&b, ro_acc, zero, nir_imm_int(&b, 16),
+                     .align_mul = 4, .write_mask = 0xf);
+      nir_validate_shader(b.shader, "before scalability-32-images");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, false);
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after scalability-32-images");
+
+      bool expect = (rw_count <= 32);
+      bool forwarded =
+         nir_src_is_const(out_last->src[0]) &&
+         nir_src_comp_as_int(out_last->src[0], 0) == 700 + (int)(rw_count - 1);
+      bool case_ok = (progress == expect) && (forwarded == expect);
+      printf("%s scalability_images(rw=%u) progress=%u forwarded=%u\n",
+             case_ok ? "PASS" : "FAIL", rw_count, progress, forwarded);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. First-store fast path under robust_images=true emits zero record_store
+    *    bcsels (only the single forward_load bcsel), while a second store on
+    *    the same path preserves the first store if the second store is OOB. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "first-store-no-bcsel");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
+                                nir_channel(&b, gid, 1), zero, zero);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_imm_ivec4(&b, 123, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *v = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                        .image_dim = GLSL_SAMPLER_DIM_2D,
+                                        .format = PIPE_FORMAT_R32_SINT,
+                                        .dest_type = nir_type_int32);
+      nir_store_ssbo(&b, v, zero, zero, .align_mul = 4, .write_mask = 0xf);
+      nir_validate_shader(b.shader, "before first-store-no-bcsel");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      nir_validate_shader(b.shader, "after first-store-no-bcsel");
+      unsigned sizes, bcsels;
+      count_forward_ops(b.shader, NULL, &sizes, &bcsels);
+      bool case_ok = progress && sizes == 1 && bcsels == 1;
+      printf("%s first_store_no_bcsel progress=%u sizes=%u bcsels=%u\n",
+             case_ok ? "PASS" : "FAIL", progress, sizes, bcsels);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* Negative safety: second store with robust=true still preserves first
+    * store's value when the second store is out of bounds. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "second-store-robust-preserves");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 1, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_imm_ivec4(&b, 111, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_imm_ivec4(&b, 222, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *v = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                        .image_dim = GLSL_SAMPLER_DIM_2D,
+                                        .format = PIPE_FORMAT_R32_SINT,
+                                        .dest_type = nir_type_int32);
+      nir_intrinsic_instr *out =
+         nir_store_ssbo(&b, v, zero, zero, .align_mul = 4, .write_mask = 0xf);
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      nir_validate_shader(b.shader, "after second-store-robust-preserves");
+      unsigned sizes, bcsels;
+      count_forward_ops(b.shader, NULL, &sizes, &bcsels);
+
+      /* First store sees 4x4 (in-bounds), second sees 1x1 (OOB). */
+      unsigned idx = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_builder fix = nir_builder_create(impl);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_image_deref_size) {
+                  fix.cursor = nir_after_instr(instr);
+                  nir_def *sz = idx == 0 ? nir_imm_ivec2(&fix, 4, 4)
+                                         : nir_imm_ivec2(&fix, 1, 1);
+                  nir_def_rewrite_uses(&intr->def, sz);
+                  nir_instr_remove(instr);
+                  idx++;
+               }
+            }
+         }
+      }
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after second-store-robust-preserves fold");
+
+      bool forwarded_111 = nir_src_is_const(out->src[0]) &&
+                           nir_src_comp_as_int(out->src[0], 0) == 111;
+      bool case_ok = progress && sizes == 2 && bcsels >= 3 && forwarded_111;
+      printf("%s second_store_robust_preserves progress=%u sizes=%u bcsels=%u "
+             "fwd111=%u\n",
+             case_ok ? "PASS" : "FAIL", progress, sizes, bcsels, forwarded_111);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Back-to-back stores in non-robust compute kill the dead first store,
+    *    while fragment shaders keep both because the second store may run in a
+    *    demoted/helper invocation. */
+   for (unsigned is_frag = 0; is_frag < 2; ++is_frag) {
+      nir_builder b = nir_builder_init_simple_shader(
+         is_frag ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE, &options,
+         "uncond-store-kill");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 1, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *v1 = nir_imm_ivec4(&b, 111, 0, 0, 0);
+      nir_def *v2 = nir_imm_ivec4(&b, 222, 0, 0, 0);
+      nir_image_deref_store(&b, d, coord, zero, v1, zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_image_deref_store(&b, d, coord, zero, v2, zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_intrinsic_instr *out =
+         nir_store_ssbo(&b, val, zero, zero, .align_mul = 4, .write_mask = 0xf);
+
+      bool progress = hk_nir_forward_image_stores(b.shader, false);
+      nir_validate_shader(b.shader, "after uncond-store-kill");
+      unsigned v1_uses = count_def_uses(v1);
+      unsigned v2_uses = count_def_uses(v2);
+
+      bool case_ok = progress && v2_uses >= 2 &&
+                     (is_frag ? (v1_uses >= 2) : (v1_uses == 1));
+      if (!is_frag) {
+         fold_shader(b.shader);
+         case_ok &= nir_src_is_const(out->src[0]) &&
+                    nir_src_comp_as_int(out->src[0], 0) == 222;
+      }
+      printf("%s uncond_store_kill(frag=%u) progress=%u v1_uses=%u v2_uses=%u\n",
+             case_ok ? "PASS" : "FAIL", is_frag, progress, v1_uses, v2_uses);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Disjoint constant & loop-invariant constant-offset accesses are pruned
+    *    (zero forwarding overhead), while matching offsets still forward. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "disjoint-prune");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *gx = nir_channel(&b, gid, 0);
+      nir_def *gy = nir_channel(&b, gid, 1);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_def *sc, *lc;
+      bool expect_progress;
+      if (mode == 0) {
+         /* Distinct constant coords */
+         sc = nir_imm_ivec4(&b, 0, 2, 0, 0);
+         lc = nir_imm_ivec4(&b, 1, 2, 0, 0);
+         expect_progress = false;
+      } else if (mode == 1) {
+         /* Loop-invariant gid.x vs gid.x + 1 */
+         sc = nir_vec4(&b, gx, gy, zero, zero);
+         lc = nir_vec4(&b, nir_iadd_imm(&b, gx, 1), gy, zero, zero);
+         expect_progress = false;
+      } else if (mode == 2) {
+         /* Shifted-OR: (gid.x << 1) vs ((gid.x << 1) | 1) with un-CSE'd shifts */
+         nir_def *s_x = nir_ishl_imm(&b, gx, 1);
+         nir_def *l_x = nir_ior_imm(&b, nir_ishl_imm(&b, gx, 1), 1);
+         sc = nir_vec4(&b, s_x, gy, zero, zero);
+         lc = nir_vec4(&b, l_x, gy, zero, zero);
+         expect_progress = false;
+      } else {
+         /* Matching loop-invariant offset: gid.x + 1 vs gid.x + 1 -> MUST forward */
+         sc = nir_vec4(&b, nir_iadd_imm(&b, gx, 1), gy, zero, zero);
+         lc = nir_vec4(&b, nir_iadd_imm(&b, gx, 1), gy, zero, zero);
+         expect_progress = true;
+      }
+
+      nir_image_deref_store(&b, d, sc, zero,
+                            nir_imm_ivec4(&b, 456, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, lc, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_store_ssbo(&b, val, zero, zero, .align_mul = 4, .write_mask = 0xf);
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      nir_validate_shader(b.shader, "after disjoint-prune");
+      unsigned sizes, bcsels;
+      count_forward_ops(b.shader, NULL, &sizes, &bcsels);
+      bool case_ok = (progress == expect_progress) &&
+                     (expect_progress ? (sizes == 1 && bcsels == 1)
+                                      : (sizes == 0 && bcsels == 0));
+      printf("%s disjoint_prune(mode=%u) progress=%u sizes=%u bcsels=%u\n",
+             case_ok ? "PASS" : "FAIL", mode, progress, sizes, bcsels);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Selective store pruning: disjoint S1 after S0 does not evict S0 or
+    *    emit an extra image_deref_size. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "selective-store-prune");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *gx = nir_channel(&b, gid, 0);
+      nir_def *gy = nir_channel(&b, gid, 1);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *c0 = nir_vec4(&b, gx, gy, zero, zero);
+      nir_def *c1 = nir_vec4(&b, nir_iadd_imm(&b, gx, 1), gy, zero, zero);
+
+      nir_image_deref_store(&b, d, c0, zero,
+                            nir_imm_ivec4(&b, 111, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_image_deref_store(&b, d, c1, zero,
+                            nir_imm_ivec4(&b, 222, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, c0, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_intrinsic_instr *out =
+         nir_store_ssbo(&b, val, zero, zero, .align_mul = 4, .write_mask = 0xf);
+
+      bool progress = hk_nir_forward_image_stores(b.shader, false);
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after selective-store-prune");
+
+      bool forwarded_111 = nir_src_is_const(out->src[0]) &&
+                           nir_src_comp_as_int(out->src[0], 0) == 111;
+      bool case_ok = progress && forwarded_111;
+      printf("%s selective_store_prune progress=%u fwd111=%u\n",
+             case_ok ? "PASS" : "FAIL", progress, forwarded_111);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 6. Negative safety: loop-carried induction variable i vs (i - 1) MUST
+    *    NOT be pruned as disjoint because iteration k stores i=k and iteration
+    *    k+1 loads (k+1)-1 = k. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "loop-carried-not-disjoint");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *hdr = nir_loop_first_block(loop);
+      nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+
+      nir_def *idx = &phi->def;
+      nir_def *lc = nir_vec4(&b, nir_iadd_imm(&b, idx, -1), zero, zero, zero);
+      nir_def *sc = nir_vec4(&b, idx, zero, zero, zero);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, lc, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_image_deref_store(&b, d, sc, zero, nir_iadd_imm(&b, val, 1), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *next = nir_iadd_imm(&b, idx, 1);
+      nir_break_if(&b, nir_ige_imm(&b, next, 8));
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      nir_pop_loop(&b, loop);
+
+      nir_phi_instr_add_src(phi, pre, zero);
+      nir_phi_instr_add_src(phi, latch, next);
+      nir_instr_insert(nir_before_block(hdr), &phi->instr);
+      nir_validate_shader(b.shader, "before loop-carried-not-disjoint");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      nir_validate_shader(b.shader, "after loop-carried-not-disjoint");
+      unsigned sizes, bcsels;
+      count_forward_ops(b.shader, NULL, &sizes, &bcsels);
+      bool case_ok = progress && sizes == 1 && bcsels >= 1;
+      printf("%s loop_carried_not_disjoint progress=%u sizes=%u bcsels=%u\n",
+             case_ok ? "PASS" : "FAIL", progress, sizes, bcsels);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1553,6 +1941,8 @@ main(int argc, char **argv)
          failed += !check_fragment_helper_invocation();
       else if (!strcmp(argv[1], "--check-cfg-reachability"))
          failed += !check_cfg_reachability();
+      else if (!strcmp(argv[1], "--check-precision-scalability"))
+         failed += !check_precision_and_scalability();
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          failed = 1;
@@ -1584,6 +1974,7 @@ main(int argc, char **argv)
    failed += !check_same_binding_alias_and_var_access();
    failed += !check_fragment_helper_invocation();
    failed += !check_cfg_reachability();
+   failed += !check_precision_and_scalability();
    glsl_type_singleton_decref();
    printf("image-store forwarding: %u failures\n", failed);
    return failed != 0;
