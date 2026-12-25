@@ -173,7 +173,7 @@ struct hk_image {
    uint32_t g17p_storage_view_created;
    /* Atomic 0/1: set on compressed write or dormant UNDEFINED transition;
     * paired via SEQ_CST Dekker store-load with g17p_storage_view_created and
-    * g17p_storage_has_va_alias. */
+    * g17p_storage_has_storage_va_alias. */
    uint32_t g17p_storage_ever_compressed;
    /* Atomic, recent tile load/store sweeps of render passes and decompresses,
     * including those that writing uncompressed avoided. While there are few
@@ -186,8 +186,13 @@ struct hk_image {
     * layers is guaranteed tile_uncompressed and not re-compressed since. */
    uint32_t g17p_storage_uncomp_mips;
    /* Atomic 0/1: another live image overlapped this image's BO range.
-    * Monotonic latch; paired with storage_view_gen and ever_compressed. */
+    * Monotonic latch; enables VA-overlap clean/uncomp_mips invalidation. */
    uint32_t g17p_storage_has_va_alias;
+   /* Atomic 0/1: another live image with VK_IMAGE_USAGE_STORAGE_BIT overlapped
+    * this image's BO range. Monotonic latch; paired via SEQ_CST Dekker
+    * store-load with storage_view_gen and ever_compressed, promotes dormant
+    * images, and disables layout-hidden elision. */
+   uint32_t g17p_storage_has_storage_va_alias;
 
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;

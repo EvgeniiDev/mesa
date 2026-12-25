@@ -82,6 +82,8 @@ struct hk_g17p_storage_mem_bind {
    struct hk_image *image;
    uint64_t lo;
    uint64_t hi;
+   uint64_t va_lo;
+   uint64_t va_hi;
 };
 
 struct hk_g17p_storage_stats {

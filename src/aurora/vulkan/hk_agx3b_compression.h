@@ -518,13 +518,15 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
    /* VK_IMAGE_CREATE_ALIAS_BIT (set by D3D12 translation layers on placed
     * resources) is admitted under the colour policy's contract: identical
     * creation parameters derive the same compressed layout and metadata.
-    * Live VA-overlap tracking (hk_agx3b_storage_decomp.c) promotes any
-    * overlapping alias handles out of dormant/layout-hidden/uncompressed-EOT
-    * modes and invalidates overlapping intra-CB clean ranges so an
-    * uncompressed storage PBE write after a no-init VkMemoryBarrier2 always
-    * decompresses prior compressed writes on an overlapping alias first, while
-    * disjoint placed resources stay compressed with zero extra flushes.
-    * Descriptor-buffer capture/replay does not alter non-sparse image layout. */
+    * Live VA-overlap tracking (hk_agx3b_storage_decomp.c) promotes handles
+    * overlapping another STORAGE_BIT image out of dormant/layout-hidden modes,
+    * invalidates overlapping clean ranges and g17p_storage_uncomp_mips across
+    * aliases on compressed writes or VA evictions, and allows adaptive
+    * demotion to uncompressed EOT with submit-time cross-alias flush/reset
+    * guards so UAV-hot placed storage RTs never thrash full-screen decompress
+    * passes while disjoint placed resources stay compressed with zero extra
+    * flushes. Descriptor-buffer capture/replay does not alter non-sparse image
+    * layout. */
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
       VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
