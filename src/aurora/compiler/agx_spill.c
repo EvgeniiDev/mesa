@@ -293,6 +293,10 @@ struct spill_ctx {
    /* Optional allow-list for loop-header W_entry after pruning values that are
     * evicted before every backedge. */
    const BITSET_WORD *hdr_keep;
+
+   /* Optional bitset recorded during a loop-header promotion dry run whenever
+    * a live value is evicted or reloaded inside the loop body. */
+   BITSET_WORD *dry_evicted;
 };
 
 static inline struct spill_block *
@@ -526,7 +530,7 @@ can_remat_load(const agx_context *ctx, const agx_instr *L)
        L->dest[0].memory ||
        L->mask != BITFIELD_MASK(agx_channels(L->dest[0])) ||
        (!agx_isa_is_agx3(ctx->key->dev.encoding) &&
-        (agx_channels(L->dest[0]) != 1 || L->memory_byte_offset != 0)))
+        (L->memory_byte_offset != 0 || L->memory_index_is_bytes)))
       return false;
 
    /* One memory element per register component */
@@ -763,9 +767,36 @@ can_repeat_split(const agx_context *ctx, const agx_instr *I)
 
 /* Byte offset of a load of `comp` onwards, if it is still encodable */
 static bool
-remat_load_offset(const agx_instr *L, unsigned comp, int16_t *offset)
+remat_load_offset(const agx_context *ctx, const agx_instr *L, unsigned comp,
+                  int16_t *offset)
 {
    if (L->op != AGX_OPCODE_DEVICE_LOAD) {
+      *offset = 0;
+      return true;
+   }
+
+   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding)) {
+      if (L->memory_byte_offset != 0 || L->memory_index_is_bytes)
+         return false;
+
+      if (comp > 0) {
+         if (L->src[1].type != AGX_INDEX_IMMEDIATE || L->src[1].neg ||
+             L->shift > 4)
+            return false;
+
+         if (L->src[1].abs) {
+            const uint64_t idx =
+               ((uint64_t)L->src[1].value << L->shift) + comp;
+            if (idx >= 0x10000u)
+               return false;
+         } else {
+            const int64_t idx =
+               ((int64_t)(int16_t)L->src[1].value << L->shift) + (int64_t)comp;
+            if (idx < INT16_MIN || idx > INT16_MAX)
+               return false;
+         }
+      }
+
       *offset = 0;
       return true;
    }
@@ -865,7 +896,7 @@ is_uniform_descriptor_ubo_dag_rec(const struct spill_ctx *ctx, unsigned node,
       int16_t off;
       if (*n_loads >= max_loads || !I->memory_can_reorder ||
           I->memory_is_packed || ctx->shader->uniforms_written ||
-          !remat_load_offset(I, ctx->repeat_comp[node], &off))
+          !remat_load_offset(ctx->shader, I, ctx->repeat_comp[node], &off))
          return false;
       /* Check whether this load dereferences a 64-bit pointer collected from
        * uniform descriptor loads (Vulkan/DXIL constant-buffer descriptor +
@@ -948,7 +979,7 @@ collect_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
       const unsigned eff_max_loads = in_loop ? MIN2(max_loads, 1u) : max_loads;
       if (*n_loads >= eff_max_loads || !I->memory_can_reorder || I->coherent ||
           I->memory_is_packed || ctx->shader->uniforms_written ||
-          !remat_load_offset(I, ctx->repeat_comp[node], &off))
+          !remat_load_offset(ctx->shader, I, ctx->repeat_comp[node], &off))
          return false;
       (*n_loads)++;
    }
@@ -1191,7 +1222,7 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
    int16_t offset;
 
    *plan = (struct repeat_plan){0};
-   if (!L || !remat_load_offset(L, ctx->repeat_comp[node], &offset))
+   if (!L || !remat_load_offset(ctx->shader, L, ctx->repeat_comp[node], &offset))
       return false;
 
    /* Prefer a purely rematerializable ALU tree first so reloads that need no
@@ -1347,13 +1378,29 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
 
       if (emitted->op == AGX_OPCODE_DEVICE_LOAD) {
          int16_t toff;
-         ASSERTED bool tok = remat_load_offset(T, ctx->repeat_comp[tn], &toff);
+         ASSERTED bool tok =
+            remat_load_offset(ctx->shader, T, ctx->repeat_comp[tn], &toff);
          assert(tok);
          emitted->mask = BITFIELD_MASK(agx_channels(vals[t]));
-         emitted->memory_byte_offset = toff;
+         if (ctx->shader->key &&
+             agx_isa_is_agx3(ctx->shader->key->dev.encoding)) {
+            emitted->memory_byte_offset = toff;
 
-         /* Fragment loads at immediate indices may need reordering after RA */
-         ctx->shader->spilled_by_load = true;
+            /* Fragment loads at immediate indices may need reordering after RA */
+            ctx->shader->spilled_by_load = true;
+         } else {
+            emitted->memory_byte_offset = 0;
+            if (ctx->repeat_comp[tn] > 0) {
+               const uint32_t idx = T->src[1].abs
+                  ? (uint32_t)(((uint64_t)T->src[1].value << T->shift) +
+                               ctx->repeat_comp[tn])
+                  : (uint16_t)(int16_t)(((int64_t)(int16_t)T->src[1].value
+                                         << T->shift) +
+                                        (int64_t)ctx->repeat_comp[tn]);
+               emitted->src[1].value = idx;
+               emitted->shift = 0;
+            }
+         }
       }
    }
 }
@@ -1618,7 +1665,7 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
           (in_loop && node_dist < AGX_SPILL_LOOP_EXIT_PENALTY) ||
           !I->memory_can_reorder || I->memory_is_packed ||
           ctx->shader->uniforms_written ||
-          !remat_load_offset(I, ctx->repeat_comp[node], &offset))
+          !remat_load_offset(ctx->shader, I, ctx->repeat_comp[node], &offset))
          return false;
    }
 
@@ -1814,7 +1861,7 @@ is_source_free_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
       int16_t off;
       if (*n_loads >= max_loads || !I->memory_can_reorder ||
           I->memory_is_packed || ctx->shader->uniforms_written ||
-          !remat_load_offset(I, ctx->repeat_comp[node], &off))
+          !remat_load_offset(ctx->shader, I, ctx->repeat_comp[node], &off))
          return false;
       (*n_loads)++;
    }
@@ -1863,7 +1910,7 @@ is_strict_source_free_uniform_load(const struct spill_ctx *ctx, unsigned v)
    int16_t off;
    if (!L->memory_can_reorder || L->coherent || L->memory_is_packed ||
        ctx->shader->uniforms_written ||
-       !remat_load_offset(L, ctx->repeat_comp[v], &off))
+       !remat_load_offset(ctx->shader, L, ctx->repeat_comp[v], &off))
       return false;
 
    agx_foreach_src(L, s) {
@@ -1925,7 +1972,7 @@ is_source_free_repeat_load(struct spill_ctx *ctx, unsigned v, dist_t dist)
 
    if (L->op == AGX_OPCODE_DEVICE_LOAD) {
       int16_t off;
-      if (!remat_load_offset(L, ctx->repeat_comp[v], &off))
+      if (!remat_load_offset(ctx->shader, L, ctx->repeat_comp[v], &off))
          return 0;
       bool has_ssa = false;
       agx_foreach_ssa_src(L, s) {
@@ -2166,6 +2213,10 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
             }
             insert_S(ctx, v);
          }
+
+         if (ctx->dry_evicted && candidates[i].dist < DIST_INFINITY &&
+             v < ctx->n)
+            BITSET_SET(ctx->dry_evicted, v);
 
          remove_W(ctx, v);
 
@@ -2939,6 +2990,9 @@ min_algorithm(struct spill_ctx *ctx)
          assert(BITSET_TEST(ctx->S, node) && "must have been spilled");
          assert(nR < ARRAY_SIZE(R) && "maximum source count");
          R[nR++] = node;
+
+         if (ctx->dry_evicted && node < ctx->n)
+            BITSET_SET(ctx->dry_evicted, node);
 
          /* The inserted reload will add the value to the register file. */
          insert_W(ctx, node);
@@ -4279,8 +4333,7 @@ constant_phi_prove(const agx_context *ctx, agx_instr **defs, const int *parents,
 bool
 agx_fold_agx3_spill_constant_phis(agx_context *ctx)
 {
-   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
-       ctx->is_preamble || !ctx->alloc)
+   if (!ctx->key || ctx->is_preamble || !ctx->alloc)
       return false;
 
    void *memctx = ralloc_context(NULL);
@@ -5584,12 +5637,11 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    const bool spill_stage = ctx->stage == MESA_SHADER_FRAGMENT ||
                             ctx->stage == MESA_SHADER_COMPUTE ||
                             ctx->stage == MESA_SHADER_VERTEX;
-   const bool is_agx3_stage =
-      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) && spill_stage;
-   if (!remat_only && !ctx->is_preamble && ctx->any_cf && is_agx3_stage)
+   const bool opt_spill_stage = ctx->key && spill_stage;
+   if (!remat_only && !ctx->is_preamble && ctx->any_cf && opt_spill_stage)
       repeat_shared_ffmas(ctx);
 
-   if (!ctx->is_preamble && is_agx3_stage) {
+   if (!ctx->is_preamble && opt_spill_stage) {
       agx_foreach_block(ctx, block) {
          agx_foreach_instr_in_block_safe(block, I)
             split_padded_load(block, I);
@@ -5758,7 +5810,19 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *be_surv =
       (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *be_all_surv =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *be_pred_w =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *hdr_phis =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *hdr_orig_keep =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *hdr_orig_surv =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *hdr_cand_promote =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *hdr_dry_evicted =
       (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
 
    /* On AGX3, prefer evicting source-free repeatable device_loads ahead of
@@ -5768,9 +5832,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
     * excessive).
     */
    const bool allow_remat_only_repeat =
-      remat_only && ctx->key &&
-      agx_isa_is_agx3(ctx->key->dev.encoding) &&
-      ctx->occupancy_remat_cap != 0;
+      remat_only && ctx->key && ctx->occupancy_remat_cap != 0;
    BITSET_WORD *remat_pinned =
       allow_remat_only_repeat ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *remat_src_covers =
@@ -5863,7 +5925,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
     * (keep occupancy remat pure ALU/immediate/uniform only) except on AGX3B
     * where existing tests rely on repeatable-load eviction under remat_only. */
    const bool allow_repeat_load_evict =
-      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+      ctx->key &&
       (!remat_only ||
        (allow_remat_only_repeat &&
         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)) &&
@@ -5998,18 +6060,37 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                min_algorithm(&dctx);
             }
 
+            const unsigned nwords = BITSET_WORDS(n);
             memset(hdr_keep, 0, BITSET_BYTES(n));
             memset(be_surv, 0, BITSET_BYTES(n));
+            memset(be_all_surv, 0, BITSET_BYTES(n));
             memset(hdr_phis, 0, BITSET_BYTES(n));
+            memset(hdr_orig_surv, 0, BITSET_BYTES(n));
             agx_foreach_phi_in_block(block, phi) {
                if (phi->dest[0].value < n)
                   BITSET_SET(hdr_phis, phi->dest[0].value);
             }
+            bool first_be = true;
             agx_foreach_predecessor(block, P) {
                if ((*P)->index >= block->index) {
                   struct spill_block *psp = &blocks[(*P)->index];
-                  for (unsigned wi = 0; wi < psp->nW_exit; ++wi)
-                     BITSET_SET(be_surv, psp->W_exit[wi]);
+                  if (first_be) {
+                     for (unsigned wi = 0; wi < psp->nW_exit; ++wi) {
+                        unsigned v = psp->W_exit[wi];
+                        BITSET_SET(be_surv, v);
+                        BITSET_SET(be_all_surv, v);
+                     }
+                     first_be = false;
+                  } else {
+                     memset(be_pred_w, 0, BITSET_BYTES(n));
+                     for (unsigned wi = 0; wi < psp->nW_exit; ++wi) {
+                        unsigned v = psp->W_exit[wi];
+                        BITSET_SET(be_surv, v);
+                        BITSET_SET(be_pred_w, v);
+                     }
+                     for (unsigned w = 0; w < nwords; ++w)
+                        be_all_surv[w] &= be_pred_w[w];
+                  }
                }
             }
 
@@ -6019,8 +6100,33 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                if (BITSET_TEST(be_surv, v) || BITSET_TEST(hdr_phis, v) ||
                    remat[v]) {
                   BITSET_SET(hdr_keep, v);
+                  if (BITSET_TEST(be_surv, v))
+                     BITSET_SET(hdr_orig_surv, v);
                } else {
                   use_hdr_keep = true;
+               }
+            }
+
+            /* When pruning doomed W_entry values frees header slots, check
+             * whether any loop-live-in value excluded from W_entry(header)
+             * nevertheless survived in W_exit of every backedge (meaning it
+             * was reloaded every iteration and dropped at the backedge). Run a
+             * verified second dry run admitting those candidates and promote a
+             * candidate only if it stays resident across every backedge with
+             * zero in-loop eviction/reload and zero regression on already-
+             * surviving header values.
+             */
+            bool has_promote_cand = false;
+            if (use_hdr_keep && n > 0) {
+               memset(hdr_cand_promote, 0, BITSET_BYTES(n));
+               unsigned v;
+               BITSET_FOREACH_SET(v, be_all_surv, n) {
+                  if (!BITSET_TEST(hdr_keep, v) && !remat[v] &&
+                      (!used_in_loop || BITSET_TEST(used_in_loop, v)) &&
+                      u_sparse_bitset_test(&block->live_in, v)) {
+                     BITSET_SET(hdr_cand_promote, v);
+                     has_promote_cand = true;
+                  }
                }
             }
 
@@ -6036,6 +6142,120 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                sb2->nW_exit = 0;
                sb2->nS_entry = 0;
                sb2->nS_exit = 0;
+            }
+
+            if (has_promote_cand) {
+               memcpy(hdr_orig_keep, hdr_keep, BITSET_BYTES(n));
+               for (unsigned w = 0; w < nwords; ++w)
+                  hdr_keep[w] = hdr_orig_keep[w] | hdr_cand_promote[w];
+               memset(hdr_dry_evicted, 0, BITSET_BYTES(n));
+
+               agx_foreach_block_from(ctx, block, b2) {
+                  if (b2->index > last)
+                     break;
+                  blocks[b2->index].nW_entry = 0;
+                  blocks[b2->index].nW_exit = 0;
+                  blocks[b2->index].nS_entry = 0;
+                  blocks[b2->index].nS_exit = 0;
+                  struct spill_ctx dctx = {
+                     .memctx = memctx,
+                     .shader = ctx,
+                     .n = n,
+                     .channels = channels,
+                     .size = sizes,
+                     .remat = remat,
+                     .repeat = repeat,
+                     .repeat_comp = repeat_comp,
+                     .last_use_blk = last_use_blk,
+                     .def_blk = def_blk,
+                     .remat_pinned = remat_pinned,
+                     .remat_src_covers = remat_src_covers,
+                     .used_in_loop = used_in_loop,
+                     .local_nu = local_nu,
+                     .freq = freq,
+                     .sfreq = sfreq,
+                     .candidates = candidates,
+                     .block = b2,
+                     .blocks = blocks,
+                     .k = k,
+                     .W = W,
+                     .S = S,
+                     .W_list = W_list,
+                     .W_pos = W_pos,
+                     .S_list = S_list,
+                     .spill_base = n,
+                     .remat_only = remat_only,
+                     .allow_repeat_load_evict = allow_repeat_load_evict,
+                     .allow_remat_only_repeat = allow_remat_only_repeat,
+                     .dry_run = true,
+                     .hdr_keep = (b2 == block) ? hdr_keep : NULL,
+                     .dry_evicted = hdr_dry_evicted,
+                  };
+                  compute_w_entry(&dctx);
+                  compute_s_entry(&dctx);
+                  dctx.next_uses = next_uses;
+                  min_algorithm(&dctx);
+               }
+
+               memset(be_surv, 0, BITSET_BYTES(n));
+               memset(be_all_surv, 0, BITSET_BYTES(n));
+               first_be = true;
+               agx_foreach_predecessor(block, P) {
+                  if ((*P)->index >= block->index) {
+                     struct spill_block *psp = &blocks[(*P)->index];
+                     if (first_be) {
+                        for (unsigned wi = 0; wi < psp->nW_exit; ++wi) {
+                           unsigned v = psp->W_exit[wi];
+                           BITSET_SET(be_surv, v);
+                           BITSET_SET(be_all_surv, v);
+                        }
+                        first_be = false;
+                     } else {
+                        memset(be_pred_w, 0, BITSET_BYTES(n));
+                        for (unsigned wi = 0; wi < psp->nW_exit; ++wi) {
+                           unsigned v = psp->W_exit[wi];
+                           BITSET_SET(be_surv, v);
+                           BITSET_SET(be_pred_w, v);
+                        }
+                        for (unsigned w = 0; w < nwords; ++w)
+                           be_all_surv[w] &= be_pred_w[w];
+                     }
+                  }
+               }
+
+               bool regressed = false;
+               for (unsigned w = 0; w < nwords; ++w) {
+                  if (hdr_orig_surv[w] & ~be_surv[w]) {
+                     regressed = true;
+                     break;
+                  }
+               }
+
+               memcpy(hdr_keep, hdr_orig_keep, BITSET_BYTES(n));
+               if (!regressed) {
+                  for (unsigned wi = 0; wi < hsb->nW_entry; ++wi) {
+                     unsigned v = hsb->W_entry[wi];
+                     if (BITSET_TEST(hdr_cand_promote, v) &&
+                         BITSET_TEST(be_all_surv, v) &&
+                         !BITSET_TEST(hdr_dry_evicted, v)) {
+                        BITSET_SET(hdr_keep, v);
+                     }
+                  }
+               }
+
+               agx_foreach_block_from(ctx, block, b2) {
+                  if (b2->index > last)
+                     break;
+                  struct spill_block *sb2 = &blocks[b2->index];
+                  ralloc_free(sb2->S_entry);
+                  ralloc_free(sb2->S_exit);
+                  sb2->S_entry = NULL;
+                  sb2->S_exit = NULL;
+                  sb2->nW_entry = 0;
+                  sb2->nW_exit = 0;
+                  sb2->nS_entry = 0;
+                  sb2->nS_exit = 0;
+               }
             }
          }
       }

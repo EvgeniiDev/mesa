@@ -57,9 +57,10 @@ static VkDevice device;
 static PFN_vkGetDeviceProcAddr gdpa;
 #define PROC(name) ((PFN_vk##name)gdpa(device, "vk" #name))
 
-#define SIZE         256
+#define SIZE         512
 #define COLOR_FORMAT VK_FORMAT_R8G8B8A8_UNORM
-/* The draws of the first pass. A single one could run as a dispatch instead. */
+/* The draws of the first pass. Larger than HK_FS2CS_MULTIDRAW_MAX_PIXELS and
+ * more than one draw so the pass stays a render instead of running as FS2CS. */
 #define FIRST_DRAWS 2
 
 /* What a draw of the second pass does with the attachment that it adds. */
@@ -351,7 +352,7 @@ draw(VkCommandBuffer cb, const struct test *t, VkPipeline pipeline, enum use use
    PROC(CmdSetDepthCompareOp)(cb, VK_COMPARE_OP_GREATER_OR_EQUAL);
    PROC(CmdSetStencilTestEnable)(cb, stencil);
    PROC(CmdSetStencilOp)(cb, faces, VK_STENCIL_OP_KEEP,
-                         use == WRITES ? VK_STENCIL_OP_REPLACE
+                         use == WRITES ? VK_STENCIL_OP_INCREMENT_AND_CLAMP
                                        : VK_STENCIL_OP_KEEP,
                          VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL);
    PROC(CmdSetStencilCompareMask)(cb, faces, 0xff);

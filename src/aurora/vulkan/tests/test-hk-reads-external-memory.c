@@ -183,6 +183,8 @@ fixture_init(struct fixture *f, enum agx_chip chip)
                          NULL));
    mtx_init(&dev->reopt.pause_mtx, mtx_plain);
    cnd_init(&dev->reopt.pause_cnd);
+   dev->reopt.max_jobs = HK_REOPT_MAX_PENDING_JOBS;
+   dev->reopt.max_bytes = hk_reopt_max_pending_bytes(0);
    dev->reopt.initialized = true;
    dev->reopt.enabled = true;
 }
@@ -1000,6 +1002,7 @@ check_chip(enum agx_chip chip)
 
          util_queue_finish(&f.dev->reopt.queue);
          util_queue_finish(&f.dev->reopt.recover_queue);
+         disk_cache_wait_for_idle(f.pdev->vk.disk_cache);
 
          struct hk_api_shader *twin =
             __atomic_load_n(&fs->tier1_twin, __ATOMIC_ACQUIRE);

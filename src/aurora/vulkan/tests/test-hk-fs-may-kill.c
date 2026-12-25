@@ -329,8 +329,10 @@ check_vs_prolog_mask(struct hk_device *dev)
       }
    }
 
-   /* Non-robust Vulkan vertex inputs populate binding/offset metadata for raw
-    * VBO coalescing only when the binding base is guaranteed 4-byte aligned. */
+   /* Vulkan vertex inputs populate binding/offset metadata for raw VBO
+    * coalescing and arm runtime bounds/alignment guards whenever robustness,
+    * missing soft faults, legacyVertexAttributes, or narrow-only bindings
+    * prevent proving those invariants statically. */
    {
       struct vk_vertex_input_state vi3 = {
          .bindings_valid = 1,
@@ -344,6 +346,11 @@ check_vs_prolog_mask(struct hk_device *dev)
       struct hk_shader vs3 = vs;
       vs3.info.vs.use_prolog = true;
       vs3.info.vs.attribs_read = 0x7;
+      BITSET_ZERO(vs3.info.vs.attrib_components_read);
+      BITSET_SET_RANGE(vs3.info.vs.attrib_components_read, 0, 11);
+
+      const uint64_t orig_features = dev->dev.params.features;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
 
       struct hk_fast_link_key_vs key;
       hk_vs_link_key_build(
@@ -354,32 +361,82 @@ check_vs_prolog_mask(struct hk_device *dev)
          CHECK(key.prolog.attribs[slot].has_binding);
          CHECK(key.prolog.attribs[slot].binding == 0);
          CHECK(key.prolog.attribs[slot].has_offset);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_align);
       }
       CHECK(key.prolog.attribs[0].offset == 0);
       CHECK(key.prolog.attribs[1].offset == 12);
       CHECK(key.prolog.attribs[2].offset == 16);
 
-      /* Robust vertex inputs must disable coalescing. */
+      /* Without soft faults, non-robust inputs still arm runtime bounds. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_SOFT_FAULTS;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
+         false, &vi3, s20, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      for (unsigned slot = 0; slot < 3; ++slot) {
+         CHECK(key.prolog.attribs[slot].has_offset);
+         CHECK(key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_align);
+      }
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
+
+      /* Robust vertex inputs keep has_offset and arm runtime bounds. */
       dev->vk.enabled_features.robustBufferAccess = true;
       hk_vs_link_key_build(
          dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
          false, &vi3, s20, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       dev->vk.enabled_features.robustBufferAccess = false;
-      for (unsigned slot = 0; slot < 3; ++slot)
-         CHECK(!key.prolog.attribs[slot].has_offset);
+      for (unsigned slot = 0; slot < 3; ++slot) {
+         CHECK(key.prolog.attribs[slot].has_offset);
+         CHECK(key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_align);
+      }
+      {
+         struct agx_shader_part part = {0};
+         compile_vs_prolog(dev, &key.prolog, &part);
+         CHECK(part.info.binary_size > 0);
+         free(part.binary);
+      }
 
-      /* legacyVertexAttributes must disable coalescing even on 32-bit bindings. */
+      /* legacyVertexAttributes keeps has_offset and arms runtime alignment. */
       dev->vk.enabled_features.legacyVertexAttributes = true;
       hk_vs_link_key_build(
          dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
          false, &vi3, s20, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       dev->vk.enabled_features.legacyVertexAttributes = false;
-      for (unsigned slot = 0; slot < 3; ++slot)
-         CHECK(!key.prolog.attribs[slot].has_offset);
+      for (unsigned slot = 0; slot < 3; ++slot) {
+         CHECK(key.prolog.attribs[slot].has_offset);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(key.prolog.attribs[slot].coalesce_runtime_align);
+      }
+      {
+         struct agx_shader_part part = {0};
+         compile_vs_prolog(dev, &key.prolog, &part);
+         CHECK(part.info.binary_size > 0);
+         free(part.binary);
+      }
 
-      /* 16-bit-only binding cannot assume 4-byte base alignment under Vulkan spec. */
+      /* Generated vertex buffers clear coalescing metadata and runtime flags. */
+      dev->vk.enabled_features.robustBufferAccess = true;
+      dev->vk.enabled_features.legacyVertexAttributes = true;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
+         false, &vi3, s20, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      dev->vk.enabled_features.robustBufferAccess = false;
+      dev->vk.enabled_features.legacyVertexAttributes = false;
+      hk_vs_link_key_generated_vb(&vs3, &vi3, BITFIELD_BIT(0), true, &key);
+      for (unsigned slot = 0; slot < 3; ++slot) {
+         CHECK(key.prolog.attribs[slot].stride_in_base);
+         CHECK(!key.prolog.attribs[slot].has_offset);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_align);
+      }
+
+      /* 16-bit-only binding keeps has_offset and arms runtime alignment. */
       struct vk_vertex_input_state vi16 = {
          .bindings_valid = 1,
          .attributes_valid = 0x3,
@@ -389,12 +446,25 @@ check_vs_prolog_mask(struct hk_device *dev)
       };
       const uint16_t s8[MESA_VK_MAX_VERTEX_BINDINGS] = {8};
       vs3.info.vs.attribs_read = 0x3;
+      BITSET_ZERO(vs3.info.vs.attrib_components_read);
+      BITSET_SET_RANGE(vs3.info.vs.attrib_components_read, 0, 7);
       hk_vs_link_key_build(
          dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
          false, &vi16, s8, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
-      CHECK(!key.prolog.attribs[0].has_offset);
-      CHECK(!key.prolog.attribs[1].has_offset);
+      for (unsigned slot = 0; slot < 2; ++slot) {
+         CHECK(key.prolog.attribs[slot].has_offset);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(key.prolog.attribs[slot].coalesce_runtime_align);
+      }
+      {
+         struct agx_shader_part part = {0};
+         compile_vs_prolog(dev, &key.prolog, &part);
+         CHECK(part.info.binary_size > 0);
+         free(part.binary);
+      }
+
+      dev->dev.params.features = orig_features;
    }
 
    /* A prolog remapping a triangle strip with adjacency orders odd triangles
@@ -977,11 +1047,95 @@ check_rg16_depth_load(struct hk_cmd_buffer *cmd, struct agx_draw strip)
    CHECK(pass.cr.eot.main.usc == UINT64_C(0x100003000));
    agx_unpack(NULL, &pass.cr.zls_control, ZLS_CONTROL, zls);
    CHECK(zls.z_load && zls.z_store && zls.z_format == AGX_ZLS_FORMAT_32F);
+   CHECK(!pass.cover_draw.depth);
+
+   /* With whole attachments and depth write enabled, a buffered cover draw
+    * records depth coverage alongside color coverage (and keeps the recorded
+    * z_load intact until submit-time evaluation). */
+   render->active_depth = true;
+   render->cr.whole_attachments = true;
+   dyn->ds.depth.write_enable = true;
+   struct hk_cs both = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+   render->zls_first_cs = &both;
+   both.cr.zls_control = pass.cr.zls_control;
+   both.cr.bg.main.usc = pass.cr.bg.main.usc;
+   hk_g17p_note_stream_draw(cmd, &both, strip);
+   CHECK(!render->depth_covered);
+   CHECK(both.cover_draw.mask == 1 && both.cover_draw.depth);
+   hk_g17p_finish_color(cmd, &both);
+   CHECK(both.cover_draw.bg.usc && both.cover_draw.depth);
+   CHECK(hk_cover_cs_pending(&both));
+   CHECK(hk_cover_cs_applies(&both, true, &miss));
+   CHECK(!hk_cover_cs_applies(&both, false, &miss));
+   both.m5_continued_pass = true;
+   CHECK(!hk_cover_cs_applies(&both, true, &miss));
+   both.m5_continued_pass = false;
+   agx_unpack(NULL, &both.cr.zls_control, ZLS_CONTROL, both_zls);
+   CHECK(both_zls.z_load && both_zls.z_store);
+
+   /* Depth-only buffered cover draw (no color outputs, with or without FS):
+    * records cover_draw.depth even though cover_draw.mask == 0 and leaves
+    * depth intact through hk_g17p_finish_color(). */
+   render->color_att_count = 0;
+   render->active_color_mask = 0;
+   render->color_written = 0;
+   struct hk_api_shader *saved_fs = cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT];
+   for (unsigned no_fs = 0; no_fs < 2; ++no_fs) {
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = no_fs ? NULL : saved_fs;
+      struct hk_cs zonly = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      render->zls_first_cs = &zonly;
+      zonly.cr.zls_control = pass.cr.zls_control;
+      dev->cover_notes = true;
+      hk_g17p_note_stream_draw(cmd, &zonly, strip);
+      hk_g17p_finish_color(cmd, &zonly);
+      dev->cover_notes = false;
+      CHECK(!zonly.cover_draw.mask && !zonly.cover_draw.bg.usc);
+      CHECK(zonly.cover_draw.depth && !zonly.anatomy_cover_miss);
+      CHECK(hk_cover_cs_pending(&zonly));
+      CHECK(hk_cover_cs_applies(&zonly, true, &miss));
+      CHECK(!hk_cover_cs_applies(&zonly, false, &miss));
+      zonly.cover_draw.required = HK_VS_COVER_WINDING_CCW;
+      CHECK(!hk_cover_cs_applies(&zonly, true, &miss) &&
+            !strcmp(miss, "winding"));
+      zonly.cover_draw.required = 0;
+      CHECK(hk_cover_background(&zonly, true, &miss) == &zonly.cr.bg.main);
+   }
+   cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = saved_fs;
+
+   /* Negative depth-cover cases must never set cover_draw.depth. */
+   for (unsigned neg = 0; neg < 6; ++neg) {
+      struct hk_rendering_state prev = *render;
+      struct vk_dynamic_graphics_state prev_dyn = *dyn;
+      if (neg == 0)
+         dyn->ds.depth.write_enable = false;
+      else if (neg == 1)
+         dyn->ds.depth.test_enable = false;
+      else if (neg == 2)
+         dyn->ds.depth.compare_op = VK_COMPARE_OP_LESS;
+      else if (neg == 3) {
+         dyn->ds.depth.bounds_test.enable = true;
+         dyn->ds.depth.bounds_test.min = 0.25f;
+         dyn->ds.depth.bounds_test.max = 1.0f;
+      } else if (neg == 4)
+         render->cr.whole_attachments = false;
+      else
+         render->depth_att.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
+      struct hk_cs neg_cs = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      render->zls_first_cs = &neg_cs;
+      hk_g17p_note_stream_draw(cmd, &neg_cs, strip);
+      CHECK(!neg_cs.cover_draw.depth);
+      *render = prev;
+      *dyn = prev_dyn;
+   }
+
+   render->color_att_count = 1;
+   render->active_color_mask = 1;
    struct hk_cs reject = {.type = HK_CS_VDM};
    render->zls_first_cs = &reject;
    dyn->ds.depth.compare_op = VK_COMPARE_OP_LESS;
    hk_g17p_note_stream_draw(cmd, &reject, strip);
-   CHECK(!reject.cover_draw.mask);
+   CHECK(!reject.cover_draw.mask && !reject.cover_draw.depth);
    *render = saved;
    *dyn = saved_dyn;
 }
@@ -2364,6 +2518,147 @@ check_identity_depth_bounds(struct hk_device *dev)
 }
 
 static void
+check_stencil_depth_store_elision(struct hk_device *dev)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_cs *cs = calloc(1, sizeof(*cs));
+   CHECK(cmd && cs);
+   cmd->vk.base.device = &dev->vk;
+   struct hk_rendering_state *r = &cmd->state.gfx.render;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const VkImageAspectFlags z = VK_IMAGE_ASPECT_DEPTH_BIT;
+   const VkImageAspectFlags s = VK_IMAGE_ASPECT_STENCIL_BIT;
+   r->active_depth = r->active_stencil = true;
+   r->depth_att.vk_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   r->stencil_att.vk_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   r->g17p_zls_elide_mask = z | s;
+   r->g17p_zls_elide_store_mask = z | s;
+
+   /* 1. rasterizer_discard_enable skips all depth/stencil reads and writes. */
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   dyn->rs.rasterizer_discard_enable = true;
+   dyn->ds.depth.test_enable = true;
+   dyn->ds.depth.write_enable = true;
+   dyn->ds.depth.compare_op = VK_COMPARE_OP_LESS;
+   dyn->ds.stencil.test_enable = true;
+   dyn->ds.stencil.front = (struct vk_stencil_test_face_state){
+      .op = {.fail = VK_STENCIL_OP_REPLACE, .pass = VK_STENCIL_OP_REPLACE,
+             .depth_fail = VK_STENCIL_OP_REPLACE, .compare = VK_COMPARE_OP_EQUAL},
+      .compare_mask = 0xff, .write_mask = 0xff, .reference = 1,
+   };
+   dyn->ds.stencil.back = dyn->ds.stencil.front;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == 0 && r->g17p_zls_written == 0);
+   dyn->rs.rasterizer_discard_enable = false;
+
+   /* 2. Face culling applies to polygons, never to points, lines, or GS/TES/MS. */
+   dyn->ds.depth.write_enable = false;
+   dyn->ds.stencil.front = (struct vk_stencil_test_face_state){
+      .op = {.fail = VK_STENCIL_OP_KEEP, .pass = VK_STENCIL_OP_KEEP,
+             .depth_fail = VK_STENCIL_OP_KEEP, .compare = VK_COMPARE_OP_EQUAL},
+      .compare_mask = 0xff, .write_mask = 0xff, .reference = 1,
+   };
+   dyn->ds.stencil.back = (struct vk_stencil_test_face_state){
+      .op = {.fail = VK_STENCIL_OP_REPLACE, .pass = VK_STENCIL_OP_REPLACE,
+             .depth_fail = VK_STENCIL_OP_REPLACE, .compare = VK_COMPARE_OP_EQUAL},
+      .compare_mask = 0xff, .write_mask = 0xff, .reference = 2,
+   };
+   dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == (z | s) && r->g17p_zls_written == 0);
+
+   /* Same cull_mode on POINT_LIST or LINE_LIST must keep back face active. */
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_written == s);
+
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_written == s);
+
+   /* Bound geometry shader disables polygon culling inference. */
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   struct hk_api_shader dummy_gs = {0};
+   cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] = &dummy_gs;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_written == s);
+   cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] = NULL;
+
+   /* FRONT_AND_BACK culling on triangles skips all Z/S touches and writes;
+    * on LINE_LIST it still touches and writes. */
+   dyn->rs.cull_mode = VK_CULL_MODE_FRONT_AND_BACK;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == 0 && r->g17p_zls_written == 0);
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == (z | s) && r->g17p_zls_written == s);
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   dyn->rs.cull_mode = VK_CULL_MODE_NONE;
+
+   /* 3. COMPARE_OP_EQUAL with REPLACE on pass/depth_fail and full compare_mask
+    *    reads stencil (keeps s_load) but does not write stencil (elides s_store). */
+   dyn->ds.stencil.front = (struct vk_stencil_test_face_state){
+      .op = {.fail = VK_STENCIL_OP_KEEP, .pass = VK_STENCIL_OP_REPLACE,
+             .depth_fail = VK_STENCIL_OP_REPLACE, .compare = VK_COMPARE_OP_EQUAL},
+      .compare_mask = 0xff, .write_mask = 0xff, .reference = 0x3,
+   };
+   dyn->ds.stencil.back = dyn->ds.stencil.front;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == (z | s) && r->g17p_zls_written == 0);
+
+   list_inithead(&cmd->control_streams);
+   list_addtail(&cs->node, &cmd->control_streams);
+   r->zls_first_cs = cs;
+   cs->type = HK_CS_VDM;
+   cs->cr.depth.buffer = 0x10000;
+   cs->cr.stencil.buffer = 0x20000;
+   agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = cfg.z_store = true;
+      cfg.s_load = cfg.s_store = true;
+   }
+   const VkImageAspectFlags elide_store =
+      r->g17p_zls_elide_store_mask & r->g17p_zls_touched & ~r->g17p_zls_written;
+   CHECK(elide_store == (z | s));
+   hk_g17p_zls_elide_store(cmd, elide_store);
+   agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zls);
+   CHECK(zls.z_load && !zls.z_store && zls.s_load && !zls.s_store);
+
+   /* 4. COMPARE_OP_NEVER for depth still touches depth (keeps z_load so the
+    *    test still rejects) but never writes depth and never reaches op.pass. */
+   dyn->ds.depth.test_enable = true;
+   dyn->ds.depth.write_enable = true;
+   dyn->ds.depth.compare_op = VK_COMPARE_OP_NEVER;
+   dyn->ds.stencil.front.op.compare = VK_COMPARE_OP_ALWAYS;
+   dyn->ds.stencil.front.op.fail = VK_STENCIL_OP_REPLACE;
+   dyn->ds.stencil.front.op.depth_fail = VK_STENCIL_OP_KEEP;
+   dyn->ds.stencil.front.op.pass = VK_STENCIL_OP_REPLACE;
+   dyn->ds.stencil.back = dyn->ds.stencil.front;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == z && r->g17p_zls_written == 0);
+
+   /* With depth test disabled, op.depth_fail is unreachable. */
+   dyn->ds.depth.test_enable = false;
+   dyn->ds.stencil.front.op.depth_fail = VK_STENCIL_OP_REPLACE;
+   dyn->ds.stencil.front.op.pass = VK_STENCIL_OP_KEEP;
+   dyn->ds.stencil.back = dyn->ds.stencil.front;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == 0 && r->g17p_zls_written == 0);
+
+   free(cs);
+   free(cmd);
+}
+
+static void
 check_chip(enum agx_chip chip, unsigned clusters)
 {
    struct hk_instance *instance = calloc(1, sizeof(*instance));
@@ -2386,6 +2681,7 @@ check_chip(enum agx_chip chip, unsigned clusters)
    cmd->vk.base.device = &dev->vk;
    check_later_stream_draw(cmd);
    check_identity_depth_bounds(dev);
+   check_stencil_depth_store_elision(dev);
    if (agx_chip_agx3_path(chip)) {
       for (unsigned mode = FIXED_1X; mode <= FORCE_SAMPLE; ++mode) {
          check_depth_only_variant(dev, cmd, mode);

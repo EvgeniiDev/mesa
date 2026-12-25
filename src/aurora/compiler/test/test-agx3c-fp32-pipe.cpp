@@ -442,6 +442,153 @@ TEST_F(LinearSums, Precise)
    check(agx_nir_share_linear_sums, false, 0);
 }
 
+TEST_F(LinearSums, Fp16Luminance)
+{
+   const float k[3] = {0.0722f, 0.7152f, 0.2126f};
+   nir_def *sum[4] = {};
+   for (unsigned t = 0; t < 5; ++t) {
+      nir_def *w = nir_load_shared(&b, 1, 16, id, .base = (int)(4 * nr_inputs++),
+                                   .align_mul = 4);
+      nir_def *c[3];
+      for (auto &x : c)
+         x = nir_load_shared(&b, 1, 16, id, .base = (int)(4 * nr_inputs++),
+                             .align_mul = 4);
+      nir_def *lum = nir_fmul(&b, c[0], nir_imm_floatN_t(&b, k[0], 16));
+      lum = nir_ffma(&b, c[1], nir_imm_floatN_t(&b, k[1], 16), lum);
+      lum = nir_ffma(&b, c[2], nir_imm_floatN_t(&b, k[2], 16), lum);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *x = i < 3 ? c[i] : lum;
+         sum[i] = t ? nir_ffma(&b, w, x, sum[i]) : nir_fmul(&b, w, x);
+      }
+   }
+   for (nir_def *s : sum)
+      output(nir_f2f32(&b, s));
+   check(agx_nir_share_linear_sums, true, 2e-2);
+   EXPECT_EQ(fp32(b.shader), 5u * 3 + 3);
+   EXPECT_FALSE(agx_nir_share_linear_sums(b.shader));
+}
+
+TEST_F(LinearSums, UnweightedChain)
+{
+   const float k[3] = {0.0722f, 0.7152f, 0.2126f};
+   nir_def *sum[4] = {};
+   for (unsigned t = 0; t < 4; ++t) {
+      nir_def *c[3];
+      for (auto &x : c)
+         x = input();
+      nir_def *lum = nir_fmul_imm(&b, c[0], k[0]);
+      lum = nir_ffma(&b, c[1], nir_imm_float(&b, k[1]), lum);
+      lum = nir_ffma(&b, c[2], nir_imm_float(&b, k[2]), lum);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *x = i < 3 ? c[i] : lum;
+         sum[i] = t ? nir_fadd(&b, sum[i], x) : x;
+      }
+   }
+   for (nir_def *s : sum)
+      output(s);
+   check(agx_nir_share_linear_sums, true, 2e-6);
+   EXPECT_EQ(fp32(b.shader), 3u * 3 + 3);
+   EXPECT_FALSE(agx_nir_share_linear_sums(b.shader));
+}
+
+TEST_F(LinearSums, UnweightedBinaryTree)
+{
+   const float k[3] = {0.0722f, 0.7152f, 0.2126f};
+   nir_def *tap[4][4];
+   for (unsigned t = 0; t < 4; ++t) {
+      for (unsigned i = 0; i < 3; ++i)
+         tap[t][i] = input();
+      nir_def *lum = nir_fmul_imm(&b, tap[t][0], k[0]);
+      lum = nir_ffma(&b, tap[t][1], nir_imm_float(&b, k[1]), lum);
+      lum = nir_ffma(&b, tap[t][2], nir_imm_float(&b, k[2]), lum);
+      tap[t][3] = lum;
+   }
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *lo = nir_fadd(&b, tap[0][i], tap[1][i]);
+      nir_def *hi = nir_fadd(&b, tap[2][i], tap[3][i]);
+      output(nir_fadd(&b, lo, hi));
+   }
+   check(agx_nir_share_linear_sums, true, 2e-6);
+   EXPECT_EQ(fp32(b.shader), 3u * 3 + 3);
+   EXPECT_FALSE(agx_nir_share_linear_sums(b.shader));
+}
+
+TEST_F(LinearSums, UnweightedPreciseAndMismatchNegative)
+{
+   const float k[3] = {0.0722f, 0.7152f, 0.2126f};
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_def *sum[4] = {};
+      for (unsigned t = 0; t < 2; ++t) {
+         nir_def *c[3];
+         for (auto &x : c)
+            x = input();
+         nir_def *lum = nir_fmul_imm(&b, c[0], k[0]);
+         lum = nir_ffma(&b, c[1], nir_imm_float(&b, k[1]), lum);
+         lum = nir_ffma(&b, c[2],
+                        nir_imm_float(&b, mode == 1 && t == 1 ? 0.5f : k[2]),
+                        lum);
+         if (mode == 0)
+            b.fp_math_ctrl = nir_fp_exact;
+         for (unsigned i = 0; i < 4; ++i) {
+            nir_def *x = i < 3 ? c[i] : lum;
+            sum[i] = t ? nir_fadd(&b, sum[i], x) : x;
+         }
+         b.fp_math_ctrl = nir_fp_fast_math;
+      }
+      for (nir_def *s : sum)
+         output(s);
+   }
+   check(agx_nir_share_linear_sums, false, 0);
+}
+
+TEST_F(LinearSums, PushConstantAndUboCoefficients)
+{
+   for (bool divergent_offset : {false, true}) {
+      SCOPED_TRACE(divergent_offset);
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "linear-uniform-coefs");
+      nir_def *lid = nir_load_local_invocation_index(&nb);
+      nir_def *k[3];
+      k[0] = nir_load_push_constant(
+         &nb, 1, 32, divergent_offset ? lid : nir_imm_int(&nb, 0), .range = 16);
+      k[1] = nir_load_push_constant(
+         &nb, 1, 32, divergent_offset ? lid : nir_imm_int(&nb, 4), .range = 16);
+      k[2] = nir_load_ubo(&nb, 1, 32, nir_imm_int(&nb, 0),
+                          divergent_offset ? lid : nir_imm_int(&nb, 8),
+                          .align_mul = 4, .range = 16);
+
+      nir_def *sum[4] = {};
+      unsigned slot = 0;
+      for (unsigned t = 0; t < 4; ++t) {
+         nir_def *w = nir_load_shared(&nb, 1, 32, lid, .base = (int)(4 * slot++),
+                                      .align_mul = 4);
+         nir_def *c[3];
+         for (auto &x : c)
+            x = nir_load_shared(&nb, 1, 32, lid, .base = (int)(4 * slot++),
+                                .align_mul = 4);
+         nir_def *lum = nir_fmul(&nb, c[0], k[0]);
+         lum = nir_ffma(&nb, c[1], k[1], lum);
+         lum = nir_ffma(&nb, c[2], k[2], lum);
+         for (unsigned i = 0; i < 4; ++i) {
+            nir_def *x = i < 3 ? c[i] : lum;
+            sum[i] = t ? nir_ffma(&nb, w, x, sum[i]) : nir_fmul(&nb, w, x);
+         }
+      }
+      for (nir_def *s : sum)
+         nir_store_shared(&nb, s, lid, .base = 128, .write_mask = 1,
+                          .align_mul = 4);
+
+      nir_validate_shader(nb.shader, "before uniform coefs");
+      EXPECT_EQ(agx_nir_share_linear_sums(nb.shader), !divergent_offset);
+      nir_validate_shader(nb.shader, "after uniform coefs");
+      nir_opt_copy_prop(nb.shader);
+      nir_opt_dce(nb.shader);
+      if (!divergent_offset)
+         EXPECT_EQ(fp32(nb.shader), 4u * 3 + 3);
+      ralloc_free(nb.shader);
+   }
+}
+
 /* position = mode ? row * z + (a + b) : (row + a + b) * z */
 class UniformMode : public Fp32Pipe {
  protected:
@@ -1120,6 +1267,76 @@ TEST_F(Fp32Pipe, PixelCenter)
    check(agx_nir_fold_pixel_center, true, 1e-6);
    EXPECT_EQ(count(b.shader, nir_op_fadd), 2u);
    EXPECT_FALSE(agx_nir_fold_pixel_center(b.shader));
+}
+
+/* fma(K, a2*b2, fma(K, a1*b1, fma(K, a0*b0, c))) -> fma(K, dot, c) */
+TEST_F(Fp32Pipe, FactorCommonFmaOuterMultiplier)
+{
+   nir_def *k = input();
+   nir_def *c = input();
+   nir_def *acc = c;
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *prod = nir_fmul(&b, input(), input());
+      if (i == 1)
+         prod = nir_fneg(&b, prod);
+      acc = nir_ffma(&b, k, prod, acc);
+   }
+   output(acc);
+   check_fuse(true, 1e-5);
+   EXPECT_EQ(fp32(b.shader), 4u);
+   EXPECT_FALSE(fuse_sum_addend_m5(b.shader));
+   EXPECT_FALSE(fuse_sum_addend_agx3b(b.shader));
+}
+
+/* fma(K*a2, b2, fma(K*a1, b1, fma(K*a0, b0, c))) -> fma(K, dot, c) */
+TEST_F(Fp32Pipe, FactorCommonFmaInnerMultiplierAndLeafMul)
+{
+   nir_def *k = input();
+   nir_def *acc = nir_fmul(&b, nir_fmul(&b, k, input()), input());
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_def *ka = nir_fmul(&b, input(), k);
+      if (i == 0)
+         ka = nir_fneg(&b, ka);
+      acc = nir_ffma(&b, ka, input(), acc);
+   }
+   output(acc);
+   check_fuse(true, 1e-5);
+   EXPECT_EQ(fp32(b.shader), 4u);
+   EXPECT_FALSE(fuse_sum_addend_m5(b.shader));
+}
+
+/* Unrelated outer FMA using the chain as its addend must not hide the chain. */
+TEST_F(Fp32Pipe, FactorCommonFmaUnderUnrelatedOuterFma)
+{
+   nir_def *k = input();
+   nir_def *c = input();
+   nir_def *acc = nir_ffma(&b, k, nir_fmul(&b, input(), input()), c);
+   acc = nir_ffma(&b, k, nir_fmul(&b, input(), input()), acc);
+   acc = nir_ffma(&b, input(), input(), acc);
+   output(acc);
+   check_fuse(true, 1e-5);
+   EXPECT_EQ(fp32(b.shader), 4u);
+}
+
+TEST_F(Fp32Pipe, FactorCommonFmaKeepsSharedAndPrecise)
+{
+   for (unsigned trial = 0; trial < 3; ++trial) {
+      nir_def *k = input();
+      nir_def *c = input();
+      if (trial == 1)
+         b.fp_math_ctrl = nir_fp_exact;
+      nir_def *p0 = nir_fmul(&b, input(), input());
+      nir_def *p1 = nir_fmul(&b, input(), input());
+      if (trial == 2)
+         b.fp_math_ctrl = nir_fp_no_reassoc | nir_fp_no_transform;
+      nir_def *acc = nir_ffma(&b, k, p0, c);
+      acc = nir_ffma(&b, k, p1, acc);
+      output(acc);
+      b.fp_math_ctrl = nir_fp_fast_math;
+      if (trial == 0)
+         output(p0);
+   }
+   check_fuse(false, 0);
 }
 
 } // namespace
