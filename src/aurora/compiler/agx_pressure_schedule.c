@@ -260,6 +260,9 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
    struct sched_node *coverage = NULL;
    struct sched_node *preload = NULL;
 
+   /* Last discard or depth/stencil emit */
+   struct sched_node *test = NULL;
+
    /* Last memory load/store per disjoint address space (device, threadgroup
     * local, private stack).  Global device memory, on-chip local memory, and
     * per-thread stack cannot alias each other, so a local_store must not
@@ -411,6 +414,15 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
       /* Make sure externally visible side effects happen before a discard */
       if (discards)
          add_dep(node, memory_store[SCHED_MEM_DEVICE]);
+
+      /* Keep texture reads below the discard or depth/stencil emit they follow:
+       * fragments that end there must not pay for them. choose_instr() hoists
+       * these above the reads, but the ILP schedule would then issue the reads
+       * early and undo that. */
+      if (discards)
+         test = node;
+      else if (is_pressure_tex_read(I))
+         add_dep(node, test);
 
       if (order_vary_stores && I->op == AGX_OPCODE_ST_VARY)
          serialize(node, &vary_store);
@@ -3509,6 +3521,44 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
       }
    }
 
+   /* Defer colour tile reads (WAIT_PIX(0x8/0xC) -> LD_TILE) and everything
+    * reachable from them until independent work in the block has issued.
+    *
+    * WAIT_PIX(0x8) acquires the per-pixel colour read interlock, stalling the
+    * warp behind any older overlapping fragment at the same pixel until that
+    * fragment completes ST_TILE. Because LD_TILE has no shading SSA inputs and
+    * WAIT_PIX has only non-data ordering edges from prior samples, with
+    * order_edges_free the list scheduler otherwise makes WAIT_PIX(0x8) and
+    * LD_TILE ready immediately after the last texture sample, pulling texture
+    * scoreboard waits and post-sample shading inside the pixel lock.
+    *
+    * Depth/stencil waits (writeout == 1), pure-store MRT blocks without
+    * LD_TILE, and pin_tile_loads are unaffected. */
+   bool *tile_read_tail = NULL;
+   if (!pin_tile_loads) {
+      bool *after_read_wait = NULL;
+      bool has_guarded_tile_read = false;
+      for (unsigned i = 0; i < n; ++i) {
+         const agx_instr *I = nodes[i]->instr;
+         if (I->op == AGX_OPCODE_WAIT_PIX && (I->writeout & 0x8)) {
+            if (!after_read_wait) {
+               after_read_wait = rzalloc_array(memctx, bool, n);
+               if (!after_read_wait)
+                  return false;
+            }
+            after_read_wait[i] = true;
+         }
+         if (after_read_wait && after_read_wait[i]) {
+            if (I->op == AGX_OPCODE_LD_TILE)
+               has_guarded_tile_read = true;
+            util_dynarray_foreach(&dependents[i], unsigned, d)
+               after_read_wait[*d] = true;
+         }
+      }
+      if (has_guarded_tile_read)
+         tile_read_tail = after_read_wait;
+   }
+
    /* Dependents always follow their dependencies in the original order, so
     * a reverse sweep computes the critical-path height. */
    for (unsigned i = n; i-- > 0;) {
@@ -3916,9 +3966,13 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
          }
          const bool fits =
             fwd_cap <= 0 || grow <= 0 || live + grow <= eff_fwd_cap;
+         const bool tail_i = tile_read_tail && tile_read_tail[i];
+         const bool tail_b = best >= 0 && tile_read_tail && tile_read_tail[best];
          bool better;
          if (best < 0)
             better = true;
+         else if (tail_i != tail_b)
+            better = !tail_i;
          else if (fits != best_fits)
             better = fits;
          else if (!fits && grow != best_grow)
