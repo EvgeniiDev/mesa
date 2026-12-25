@@ -3009,23 +3009,17 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
    const bool fs_has_derivs = fs_uses_implicit_derivs(fs);
    const bool fs_reads_helper =
       BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_HELPER_INVOCATION);
-   const bool block_full_mip_fast = block_store && !fs_reads_helper;
-   if (block_full_mip_fast) {
-      /* On AGX3B compressed block-store, IMGWBLK clips out-of-mip pixels in
-       * hardware. When the dispatch rectangle covers the entire mip (and, for
-       * dst-reading passes, loadOp is not CLEAR), every in-mip pixel in the
-       * 4x-unrolled fast path is covered and inside renderArea, eliminating
-       * per-quadrant bounds checks, clear-color live registers, and 16
-       * coverage selects. Partial viewports/scissors or CLEAR+blend passes
-       * fall cleanly into the exact rolled slow path. */
-      nir_def *full_mip = nir_iand(
-         &b,
-         nir_iand(&b, nir_ieq_imm(&b, disp_x0, 0), nir_ieq(&b, disp_x1, mip_w)),
-         nir_iand(&b, nir_ieq_imm(&b, disp_y0, 0), nir_ieq(&b, disp_y1, mip_h)));
-      if (key->needs_dst_read)
-         full_mip = nir_iand(&b, full_mip, nir_ieq_imm(&b, load_clear_mask, 0));
-      full_cover = nir_iand(&b, full_cover, full_mip);
-   }
+   /* On AGX3B compressed block-store, IMGWBLK clips out-of-mip pixels in
+    * hardware. When the pass key guarantees the dispatch rectangle and
+    * renderArea cover the entire mip (and, for dst-reading passes, loadOp is
+    * not CLEAR) and the FS does not read gl_HelperInvocation, every in-mip
+    * pixel in the 4x-unrolled fast path is covered and inside renderArea,
+    * eliminating per-quadrant bounds checks, clear-color live registers, and
+    * 16 coverage selects. Partial viewports (e.g. dynamic resolution) and
+    * CLEAR+blend passes select key->block_full_mip = 0 and keep the original
+    * 4x-unrolled fast path unchanged. */
+   const bool block_full_mip_fast =
+      block_store && key->block_full_mip && !fs_reads_helper;
 
    /* Split cleanly on dispatch-uniform full_cover for BOTH 1-tri and 2-tri:
     * - Fast branch (full_cover): ZERO per-pixel raster/clip ops, strictly affine

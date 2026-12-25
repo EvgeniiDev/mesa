@@ -4331,6 +4331,7 @@ check_block_store_full_mip_fast_path(void)
       .topology = HK_FS2CS_TOPO_TRI_LIST,
       .rt_count = 1,
       .block_fmt = HK_FS2CS_BLOCK_F16_4,
+      .block_full_mip = 1,
       .needs_dst_read = 1,
       .pbe_set = 2,
    };
@@ -4347,10 +4348,10 @@ check_block_store_full_mip_fast_path(void)
       .dst_alpha = VK_BLEND_FACTOR_ONE,
    };
 
-   /* Full-mip non-helper blended block-store: fast-path loop emits dst fetch
-    * unconditionally (only the loop-exit break if remains inside fast_loop),
-    * while the slow-path loop keeps the guarded dst fetch for partial-mip and
-    * CLEAR+blend draws. */
+   /* Full-mip non-helper blended block-store (key.block_full_mip = 1):
+    * fast-path loop emits dst fetch unconditionally (only the loop-exit break
+    * if remains inside fast_loop), while the slow-path loop keeps the guarded
+    * dst fetch for non-fullscreen triangles. */
    nir_shader *cs = hk_nir_build_fs2cs(vs, fs, &key, vbo_rs, NULL);
    CHECK(cs != NULL);
    nir_function_impl *impl = nir_shader_get_entrypoint(cs);
@@ -4376,6 +4377,40 @@ check_block_store_full_mip_fast_path(void)
    CHECK(fast_ifs == 1);
    CHECK(slow_ifs == 2);
    ralloc_free(cs);
+
+   /* Partial-viewport / CLEAR+blend variant (key.block_full_mip = 0): keeps
+    * the guarded fast-path loop so dynamic-resolution partial-viewport passes
+    * still take the 4x-unrolled fast path instead of falling back to the
+    * rolled slow path. */
+   struct hk_fs2cs_key partial_key = key;
+   partial_key.block_full_mip = 0;
+   nir_shader *cs_p = hk_nir_build_fs2cs(vs, fs, &partial_key, vbo_rs, NULL);
+   CHECK(cs_p != NULL);
+   nir_function_impl *impl_p = nir_shader_get_entrypoint(cs_p);
+   fast_ifs = 0;
+   slow_ifs = 0;
+   found = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl_p->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            fast_ifs = count_ifs_in_loop(nir_cf_node_as_loop(tn));
+            found++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            slow_ifs = count_ifs_in_loop(nir_cf_node_as_loop(en));
+            found++;
+         }
+      }
+   }
+   CHECK(found == 2);
+   CHECK(fast_ifs == 2);
+   CHECK(slow_ifs == 2);
+   ralloc_free(cs_p);
 
    /* When FS reads gl_HelperInvocation, keep the guarded dst fetch and
     * per-pixel coverage in the fast path. */
