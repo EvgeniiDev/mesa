@@ -812,7 +812,9 @@ hk_cmd_resolve_compute_emulation_slow(struct hk_cmd_buffer *cmd,
       }
    }
 
-   if (shader->border_source && p_atomic_read(&phys->border_emulation)) {
+   if (shader->border_source && p_atomic_read(&phys->border_emulation) &&
+       (hk_descriptor_state_border_mask(phys, &cmd->state.cs.descriptors) &
+        shader->border_set_mask)) {
       struct hk_api_shader *twin = hk_border_twin(dev, shader);
       if (twin) {
          cmd->state.cs.shader = twin;
@@ -828,6 +830,18 @@ hk_cmd_resolve_compute_emulation_slow(struct hk_cmd_buffer *cmd,
 /* A compute shader compiled without sparse-buffer guards, image-view minLod
  * emulation, or custom-border emulation dispatches as its guarded / emulating
  * twin once the device needs it. */
+static inline bool
+hk_cs_needs_border_twin_relaxed(const struct hk_physical_device *phys,
+                                const struct hk_compute_state *cs,
+                                const struct hk_api_shader *shader)
+{
+   if (likely(!shader->border_source ||
+              !p_atomic_read_relaxed(&phys->border_emulation)))
+      return false;
+   return (hk_descriptor_state_border_mask(phys, &cs->descriptors) &
+           shader->border_set_mask) != 0;
+}
+
 static inline bool
 hk_cs_needs_minmax_twin_relaxed(const struct hk_physical_device *phys,
                                 const struct hk_compute_state *cs,
@@ -864,8 +878,7 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
              (shader->min_lod_source &&
               hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)) ||
              hk_cs_needs_minmax_twin_relaxed(phys, &cmd->state.cs, shader) ||
-             (shader->border_source &&
-              p_atomic_read_relaxed(&phys->border_emulation)))) {
+             hk_cs_needs_border_twin_relaxed(phys, &cmd->state.cs, shader))) {
          shader = hk_cmd_resolve_compute_emulation_slow(cmd, shader);
       }
    }
@@ -4179,6 +4192,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                .local_size = {local[0], local[1], local[2]},
             },
          };
+         hk_cmd_lazy_twin_site_init_border(
+            cmd, &site, &cmd->state.cs.descriptors, api->border_set_mask);
          hk_cmd_lazy_twin_site_init_minmax(
             cmd, &site, &cmd->state.cs.descriptors, api->minmax_set_mask);
          hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
@@ -4290,6 +4305,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .in_threads = cmd->state.cs.lazy_in_threads,
          },
       };
+      hk_cmd_lazy_twin_site_init_border(cmd, &site, &cmd->state.cs.descriptors,
+                                        api->border_set_mask);
       hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &cmd->state.cs.descriptors,
                                         api->minmax_set_mask);
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
@@ -5177,6 +5194,7 @@ hk_g17p_indirect_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             agx_dev_g15_spill_launch(&hk_cmd_buffer_device(cmd)->dev),
       },
    };
+   hk_cmd_lazy_twin_site_init_border(cmd, &site, desc, api->border_set_mask);
    hk_cmd_lazy_twin_site_init_minmax(cmd, &site, desc, api->minmax_set_mask);
    return site;
 }
@@ -5634,7 +5652,10 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool late_lazy =
       !internal_graphics && !cmd->in_meta && cmd->state.cs.shader &&
       cmd->state.cs.shader->late_desc_lazy_twin &&
-      (cmd->state.cs.shader->border_source ||
+      ((cmd->state.cs.shader->border_source &&
+        hk_descriptor_state_may_need_late_border(
+           &cmd->state.cs.descriptors,
+           cmd->state.cs.shader->border_set_mask)) ||
        (cmd->state.cs.shader->minmax_source &&
         hk_descriptor_state_may_need_late_minmax(
            &cmd->state.cs.descriptors,
@@ -5817,6 +5838,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                .g15_hal200_launch = agx_dev_g15_spill_launch(&dev->dev),
             },
          };
+         hk_cmd_lazy_twin_site_init_border(
+            cmd, &site, &cmd->state.cs.descriptors, api->border_set_mask);
          hk_cmd_lazy_twin_site_init_minmax(
             cmd, &site, &cmd->state.cs.descriptors, api->minmax_set_mask);
          hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
@@ -5973,6 +5996,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                .g15_hal200_launch = agx_dev_g15_spill_launch(&dev->dev),
             },
          };
+         hk_cmd_lazy_twin_site_init_border(cmd, &site, &cmd->state.cs.descriptors,
+                                           api->border_set_mask);
          hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &cmd->state.cs.descriptors,
                                            api->minmax_set_mask);
          hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
@@ -6815,6 +6840,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                .in_threads = cmd->state.cs.lazy_in_threads,
             },
          };
+         hk_cmd_lazy_twin_site_init_border(
+            cmd, &site, &cmd->state.cs.descriptors, api->border_set_mask);
          hk_cmd_lazy_twin_site_init_minmax(
             cmd, &site, &cmd->state.cs.descriptors, api->minmax_set_mask);
          hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
@@ -7013,6 +7040,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                .in_threads = cmd->state.cs.lazy_in_threads,
             },
          };
+         hk_cmd_lazy_twin_site_init_border(
+            cmd, &site, &cmd->state.cs.descriptors, api->border_set_mask);
          hk_cmd_lazy_twin_site_init_minmax(
             cmd, &site, &cmd->state.cs.descriptors, api->minmax_set_mask);
          hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
@@ -9476,7 +9505,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_api_shader *api = cmd->state.cs.shader;
    const bool late_lazy =
       !cmd->in_meta && api && api->late_desc_lazy_twin &&
-      (api->border_source ||
+      ((api->border_source &&
+        hk_descriptor_state_may_need_late_border(&cmd->state.cs.descriptors,
+                                                 api->border_set_mask)) ||
        (api->minmax_source &&
         hk_descriptor_state_may_need_late_minmax(&cmd->state.cs.descriptors,
                                                  api->minmax_set_mask)) ||
@@ -9722,6 +9753,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             .in_threads = in_threads,
          },
       };
+      hk_cmd_lazy_twin_site_init_border(cmd, &site, &cmd->state.cs.descriptors,
+                                        api->border_set_mask);
       hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &cmd->state.cs.descriptors,
                                         api->minmax_set_mask);
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
@@ -9805,6 +9838,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          cmd->state.anatomy_as_mode);
    }
    cs->stats.calls++;
+   if (unlikely(!cmd->in_meta && (!api || !api->no_physical_access)))
+      hk_cs_note_bda_access(cmd, cs, !api || !api->cover_no_physical_writes);
    if (cmd->in_meta)
       cs->render_pack_compute_internal = true;
 
@@ -10834,8 +10869,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
            hk_api_shader_needs_long_texel_twin_relaxed(pdev, api)) ||
           hk_api_shader_needs_min_lod_twin_relaxed(pdev, api) ||
           hk_cs_needs_minmax_twin_relaxed(pdev, &cmd->state.cs, api) ||
-          (api->border_source &&
-           p_atomic_read_relaxed(&pdev->border_emulation)))
+          hk_cs_needs_border_twin_relaxed(pdev, &cmd->state.cs, api))
          return false;
    }
 
@@ -11040,6 +11074,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
             .g15_hal200_launch = true,
          },
       };
+      hk_cmd_lazy_twin_site_init_border(cmd, &site, &cmd->state.cs.descriptors,
+                                        api->border_set_mask);
       hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &cmd->state.cs.descriptors,
                                         api->minmax_set_mask);
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
@@ -11089,6 +11125,11 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    cs->pack_dispatches++;
    cs->stats.cmds++;
    cs->stats.calls++;
+   if (unlikely(!fast->api_shader || !fast->api_shader->no_physical_access)) {
+      hk_cs_note_bda_access(cmd, cs,
+                            !fast->api_shader ||
+                               !fast->api_shader->cover_no_physical_writes);
+   }
    return true;
 }
 
@@ -11129,7 +11170,9 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
     * switches to a twin on the ordinary path. */
    if (!cmd->in_meta && cmd->state.cs.shader &&
        !(cmd->state.cs.shader->late_desc_lazy_twin &&
-         (cmd->state.cs.shader->border_source ||
+         ((cmd->state.cs.shader->border_source &&
+           hk_descriptor_state_may_need_late_border(
+              desc, cmd->state.cs.shader->border_set_mask)) ||
           (cmd->state.cs.shader->minmax_source &&
            hk_descriptor_state_may_need_late_minmax(
               desc, cmd->state.cs.shader->minmax_set_mask)) ||
@@ -11290,6 +11333,8 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
       cmd->state.cs.cdm_stream_has_images = true;
    }
    dispatch(cmd, grid);
+   if (!cmd->m5_rt_capture && cmd->current_cs.cs)
+      hk_cs_note_bda_access(cmd, cmd->current_cs.cs, true);
 
    cmd->state.conditional.active = conditional_active;
 
@@ -11433,6 +11478,7 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   hk_buffer_note_qcopy_gpu_bound(dev, buffer);
 
    uint64_t sparse_map_addr;
    const uint64_t addr =
@@ -11448,6 +11494,7 @@ hk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    hk_copy_pending_drain(cmd);
    hk_cmd_split_query_access_cs(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   hk_device_memory_note_qcopy_gpu_bound_addr(dev, pInfo->addressRange.address);
 
    /* Arguments in a sparse buffer are read as its buffer command reads them;
     * any other address is bound memory, read directly. */
