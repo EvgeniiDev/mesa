@@ -78,16 +78,37 @@ hk_zclear_write(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi)
 
    if (z->wrote_unknown)
       return;
+
+   /* Coalesce overlapping and adjacent half-open ranges [lo, hi) in place so
+    * repeated layer/mip/subresource writes do not exhaust HK_ZCLEAR_RANGES and
+    * force wrote_unknown. Stored ranges remain pairwise strictly separated, so
+    * a single pass finds every touching interval without order dependence. */
+   unsigned range_kept = 0;
+   bool merged = false;
    for (unsigned i = 0; i < z->range_count; ++i) {
-      if (z->ranges[i].lo <= lo && hi <= z->ranges[i].hi)
+      const struct hk_zclear_range r = z->ranges[i];
+      if (!merged && r.lo <= lo && hi <= r.hi)
          return;
+      if (r.lo <= hi && lo <= r.hi) {
+         if (r.lo < lo)
+            lo = r.lo;
+         if (r.hi > hi)
+            hi = r.hi;
+         merged = true;
+         continue;
+      }
+      if (range_kept != i)
+         z->ranges[range_kept] = r;
+      range_kept++;
    }
-   if (z->range_count == HK_ZCLEAR_RANGES) {
+
+   if (range_kept == HK_ZCLEAR_RANGES) {
       hk_zclear_stat_inc(HK_ZCLEAR_STAT_ALL_RANGES);
       z->wrote_unknown = true;
       return;
    }
-   z->ranges[z->range_count++] = (struct hk_zclear_range){lo, hi};
+   z->ranges[range_kept++] = (struct hk_zclear_range){lo, hi};
+   z->range_count = range_kept;
 }
 
 void

@@ -510,6 +510,110 @@ test_non_qualifying_render_passes_rejected(void)
    assert(cb.zclear.pending.use == HK_ZCLEAR_USE_NONE);
 }
 
+static void
+test_range_coalescing_and_overflow_guard(void)
+{
+   struct test_fixture f;
+   init_fixture(&f);
+
+   /* Place scratch writes well past the shadow array's 256 MiB BO. */
+   const uint64_t scratch = UINT64_C(0x200000000);
+   struct hk_cmd_buffer cb0, cb1, cb2;
+   struct hk_cs pass;
+   init_cmd(&cb0, &f.dev, true);
+   init_cmd(&cb1, &f.dev, true);
+   init_cmd(&cb2, &f.dev, true);
+
+   record_fast_clear(&cb0, &f.img, 0, 1, 0xabcd);
+
+   /* 1. More than HK_ZCLEAR_RANGES contiguous adjacent writes coalesce into a
+    *    single interval without forcing wrote_unknown, preserving cross-CB
+    *    fast-clear inheritance across CB1 into CB2. */
+   const unsigned n_chunks = HK_ZCLEAR_RANGES + 16;
+   for (unsigned i = 0; i < n_chunks; ++i) {
+      hk_zclear_write(&cb1, scratch + (uint64_t)i * 0x1000,
+                      scratch + (uint64_t)(i + 1) * 0x1000);
+   }
+   assert(!cb1.zclear.wrote_unknown);
+   assert(cb1.zclear.range_count == 1);
+   assert(cb1.zclear.ranges[0].lo == scratch);
+   assert(cb1.zclear.ranges[0].hi == scratch + (uint64_t)n_chunks * 0x1000);
+
+   VkRenderingAttachmentInfo z_att;
+   VkRenderingInfo info =
+      make_depth_rendering_info(&z_att, &f.views[0], 4096, 4096);
+   hk_zclear_begin_rendering(&cb2, &info);
+   assert(cb2.zclear.pending.use == HK_ZCLEAR_USE_ENTRY);
+   attach_vdm_pass(&cb2, &pass, &f, 0);
+   cb2.zclear.pass_depth--;
+
+   struct vk_command_buffer *submit[3] = {&cb0.vk, &cb1.vk, &cb2.vk};
+   hk_zclear_resolve_mode(&f.dev, submit, 3, true);
+   assert(pass.zclear.start_from_value);
+   assert(pass.zclear.value == 0xabcd);
+
+   /* 2. Unsorted bridging and superset writes coalesce in place. */
+   struct hk_cmd_buffer cb_merge;
+   init_cmd(&cb_merge, &f.dev, true);
+   hk_zclear_write(&cb_merge, scratch + 0x2000, scratch + 0x3000);
+   hk_zclear_write(&cb_merge, scratch + 0x0000, scratch + 0x1000);
+   assert(cb_merge.zclear.range_count == 2);
+   /* Contained sub-range is a no-op. */
+   hk_zclear_write(&cb_merge, scratch + 0x2200, scratch + 0x2800);
+   assert(cb_merge.zclear.range_count == 2);
+   /* Bridging range merges both into [0x0000, 0x3000). */
+   hk_zclear_write(&cb_merge, scratch + 0x1000, scratch + 0x2000);
+   assert(cb_merge.zclear.range_count == 1);
+   assert(cb_merge.zclear.ranges[0].lo == scratch);
+   assert(cb_merge.zclear.ranges[0].hi == scratch + 0x3000);
+   /* Superset subsumes multiple disjoint ranges into one. */
+   hk_zclear_write(&cb_merge, scratch + 0x5000, scratch + 0x6000);
+   hk_zclear_write(&cb_merge, scratch + 0x8000, scratch + 0x9000);
+   assert(cb_merge.zclear.range_count == 3);
+   hk_zclear_write(&cb_merge, scratch, scratch + 0xa000);
+   assert(cb_merge.zclear.range_count == 1);
+   assert(cb_merge.zclear.ranges[0].lo == scratch);
+   assert(cb_merge.zclear.ranges[0].hi == scratch + 0xa000);
+
+   /* 3. Full table (HK_ZCLEAR_RANGES disjoint intervals): an adjacent write
+    *    merges cleanly without overflow, while one more truly disjoint write
+    *    still overflows to wrote_unknown and disables cross-CB inheritance. */
+   init_cmd(&cb1, &f.dev, true);
+   for (unsigned i = 0; i < HK_ZCLEAR_RANGES; ++i) {
+      hk_zclear_write(&cb1, scratch + (uint64_t)i * 0x2000,
+                      scratch + (uint64_t)i * 0x2000 + 0x1000);
+   }
+   assert(!cb1.zclear.wrote_unknown);
+   assert(cb1.zclear.range_count == HK_ZCLEAR_RANGES);
+
+   /* Extending an existing range at full capacity must not overflow. */
+   hk_zclear_write(&cb1, scratch + 0x1000, scratch + 0x1800);
+   assert(!cb1.zclear.wrote_unknown);
+   assert(cb1.zclear.range_count == HK_ZCLEAR_RANGES);
+
+   /* One more strictly disjoint range overflows to wrote_unknown. */
+   hk_zclear_write(&cb1, scratch + (uint64_t)HK_ZCLEAR_RANGES * 0x2000,
+                   scratch + (uint64_t)HK_ZCLEAR_RANGES * 0x2000 + 0x1000);
+   assert(cb1.zclear.wrote_unknown);
+
+   hk_zclear_resolve_mode(&f.dev, submit, 3, true);
+   assert(!pass.zclear.start_from_value);
+
+   /* 4. Negative safety: a coalesced range that extends into layer 0's VA
+    *    range still invalidates layer 0 across CBs. */
+   init_cmd(&cb1, &f.dev, true);
+   const uint64_t l0_lo = f.img.planes[0].addr;
+   hk_zclear_write(&cb1, l0_lo - 0x2000, l0_lo);
+   hk_zclear_write(&cb1, l0_lo, l0_lo + 0x1000);
+   assert(!cb1.zclear.wrote_unknown);
+   assert(cb1.zclear.range_count == 1);
+   assert(cb1.zclear.ranges[0].lo == l0_lo - 0x2000);
+   assert(cb1.zclear.ranges[0].hi == l0_lo + 0x1000);
+
+   hk_zclear_resolve_mode(&f.dev, submit, 3, true);
+   assert(!pass.zclear.start_from_value);
+}
+
 int
 main(void)
 {
@@ -519,6 +623,7 @@ main(void)
    test_pre_gfx_and_stream_starts_guards();
    test_set_guards_events_duplicates_and_sparse();
    test_non_qualifying_render_passes_rejected();
+   test_range_coalescing_and_overflow_guard();
    printf("test-hk-zclear: PASS\n");
    return 0;
 }
