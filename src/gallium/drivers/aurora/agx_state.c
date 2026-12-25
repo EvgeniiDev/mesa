@@ -4494,14 +4494,18 @@ agx_compile_variant(struct agx_device *dev,
             NIR_PASS(_, nir, nir_opt_constant_folding);
             /* Kills go into the one testing update where they can: a
              * kill-only update of part of a multisampled pixel loses the
-             * killed samples' previous contents. Depth/stencil exports and
-             * memory writes keep the kills where they happen. */
+             * killed samples' previous contents. Memory writes keep the
+             * kills where they happen. Depth/stencil exports leave nothing to
+             * lower: the epilog gets the discards as a sample mask, and its
+             * depth/stencil writes run the tests. */
             const uint64_t zs = BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
                                 BITFIELD64_BIT(FRAG_RESULT_STENCIL);
-            if (!(nir->info.outputs_written & zs) && !nir->info.writes_memory)
-               NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update);
-            else
-               NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred);
+            if (!(nir->info.outputs_written & zs)) {
+               if (!nir->info.writes_memory)
+                  NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update);
+               else
+                  NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred);
+            }
          }
       } else if (nir->info.fs.uses_sample_shading) {
          /* Ensure the sample ID is preserved in register */
@@ -24913,7 +24917,7 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
          layout->layer_stride_B, layout->compression_layer_stride_B / 8,
          align(level_width_px, tile.width_el), level_width_px, level_height_px,
          width_tl, height_tl, tile.width_el, tile.height_el,
-         ail_metadata_tile(layout).height_el, 0, pack_mode, samples_log2,
+         ail_metadata_tile(layout).height_el, 0, pack_mode, 0, samples_log2,
          layered ? 1 : 0);
       if (agx_resource_decompresses_in_place(rsrc) && batch->seq &&
           !batch->native_rejected && rsrc->base.b.last_level == 0 &&

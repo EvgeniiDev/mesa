@@ -12130,6 +12130,237 @@ TEST_F(AGX3PackBinary, FloatCompareAbsNegativeGuardsMaterializeCleanly)
    }
 }
 
+/* AGX3B compares words in a branch and widens a half first. The half may carry
+ * abs, neg or both, beside a word, another half or a constant. Compute what the
+ * legalized branch decides and compare it with the source, on zeros,
+ * denormals, infinities and NaN. */
+TEST_F(AGX3PackBinary, Agx3bBranchOnHalfKeepsComparandSigns)
+{
+   static const uint32_t words[] = {
+      0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x3f801000, 0xbf801000,
+      0x33800000, 0xb3800000, 0x7f800000, 0xff800000, 0x7fc00000,
+   };
+   static const uint16_t halves[] = {
+      0x0000, 0x8000, 0x3c00, 0xbc00, 0x3e00, 0xbe00,
+      0x0001, 0x8001, 0x7c00, 0xfc00, 0x7e00,
+   };
+   static const enum agx_opcode ops[] = {
+      AGX_OPCODE_IF_FCMP, AGX_OPCODE_WHILE_FCMP, AGX_OPCODE_BREAK_IF_FCMP};
+   static const enum agx_fcond conds[] = {
+      AGX_FCOND_EQ, AGX_FCOND_LT,  AGX_FCOND_GT,  AGX_FCOND_GE,
+      AGX_FCOND_LE, AGX_FCOND_LTN, AGX_FCOND_GTN,
+   };
+   static const char *const signs[] = {"", "-", "abs ", "-abs "};
+   enum { WORD, HALF, ZERO, ONE };
+   static const char *const others[] = {"word", "half", "0.0", "1.0"};
+
+   auto holds = [](enum agx_fcond cond, float a, float b) {
+      switch (cond) {
+      case AGX_FCOND_EQ:  return a == b;
+      case AGX_FCOND_LT:  return a < b;
+      case AGX_FCOND_GT:  return a > b;
+      case AGX_FCOND_GE:  return a >= b;
+      case AGX_FCOND_LE:  return a <= b;
+      case AGX_FCOND_LTN: return !(a >= b);
+      case AGX_FCOND_GTN: return !(a <= b);
+      default:            return false;
+      }
+   };
+
+   /* Bits: the half comes first, invert, two of the half, two of the other
+    * comparand, two for its kind. */
+   for (unsigned i = 0; i < 256 * ARRAY_SIZE(ops) * ARRAY_SIZE(conds); ++i) {
+      const bool half_first = i & 1, invert = i & 2;
+      const unsigned half_sign = (i >> 2) & 3, other_sign = (i >> 4) & 3;
+      const unsigned other_kind = (i >> 6) & 3;
+      const enum agx_opcode op = ops[(i >> 8) % ARRAY_SIZE(ops)];
+      const enum agx_fcond cond = conds[(i >> 8) / ARRAY_SIZE(ops)];
+      if (other_kind >= ZERO && other_sign)
+         continue;
+      SCOPED_TRACE(testing::Message()
+                   << agx_opcodes_info[op].name << " " << signs[half_sign]
+                   << "half, " << signs[other_sign] << others[other_kind]
+                   << ", condition " << cond << (invert ? " inverted" : "")
+                   << (half_first ? ", half first" : ""));
+
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      agx_context *ctx = b->shader;
+      key.dev.chip = AGX_CHIP_G17P;
+      ctx->stage = MESA_SHADER_COMPUTE;
+      ctx->nir = rzalloc(mem_ctx, nir_shader);
+      ctx->nir->info.stage = MESA_SHADER_COMPUTE;
+
+      agx_index half = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index other = agx_preload(
+         b, agx_register(2, other_kind == HALF ? AGX_SIZE_16 : AGX_SIZE_32));
+      const agx_index half_reg = half, other_reg = other;
+      half.neg = half_sign & 1;
+      half.abs = half_sign & 2;
+      other.neg = other_sign & 1;
+      other.abs = other_sign & 2;
+      if (other_kind >= ZERO)
+         other = agx_immediate_f(other_kind == ONE ? 1.0f : 0.0f);
+
+      /* The blocks of `if (c) {}` or `do { if (c) break; } while (c)` */
+      agx_block *first = agx_start_block(ctx), *body = agx_test_block(ctx);
+      agx_block *next = agx_test_block(ctx), *last = agx_test_block(ctx);
+      const bool loop = op != AGX_OPCODE_IF_FCMP;
+      agx_block_add_successor(first, body);
+      if (loop) {
+         body->loop_header = true;
+         agx_block_add_successor(body, next);
+         agx_block_add_successor(body, last);
+         agx_block_add_successor(next, body);
+         agx_push_exec(b, 1);
+         b->cursor = agx_after_block(body);
+      } else {
+         agx_block_add_successor(first, next);
+         agx_block_add_successor(body, last);
+         agx_block_add_successor(next, last);
+      }
+      agx_index x = half_first ? half : other, y = half_first ? other : half;
+      agx_instr *cmp = op == AGX_OPCODE_IF_FCMP
+                          ? agx_if_fcmp(b, x, y, 1, cond, invert, next)
+                       : op == AGX_OPCODE_WHILE_FCMP
+                          ? agx_while_fcmp(b, x, y, 1, cond, invert, body)
+                          : agx_break_if_fcmp(b, x, y, 1, invert, cond, last);
+      if (loop) {
+         b->cursor = agx_after_block(next);
+         agx_jmp_exec_any(b, body);
+      }
+      b->cursor = agx_after_block(last);
+      agx_pop_exec(b, 1);
+      agx_stop(b);
+
+      agx_lower_agx3_cf_constants(ctx);
+
+      /* The first pair of values that branches the wrong way */
+      std::string wrong;
+      for (uint16_t h : halves) {
+         for (uint32_t w : words) {
+            std::vector<uint32_t> value(ctx->alloc);
+            value[half_reg.value] = h;
+            value[other_reg.value] =
+               other_kind == HALF ? _mesa_float_to_half(uif(w)) : w;
+            auto read = [&](agx_index src) {
+               float v = src.type == AGX_INDEX_IMMEDIATE
+                            ? agx_minifloat_decode(src.value)
+                         : src.size == AGX_SIZE_16
+                            ? _mesa_half_to_float(value[src.value])
+                            : uif(value[src.value]);
+               v = src.abs ? fabsf(v) : v;
+               return src.neg ? -v : v;
+            };
+            const bool want = holds(cond, read(x), read(y));
+
+            agx_foreach_instr_global(ctx, I) {
+               if (I->op == AGX_OPCODE_MOV_IMM) {
+                  value[I->dest[0].value] = I->imm;
+               } else if (I->op == AGX_OPCODE_FADD) {
+                  value[I->dest[0].value] =
+                     fui(read(I->src[0]) + read(I->src[1]));
+               } else if (I->op == AGX_OPCODE_BITOP) {
+                  const uint32_t l = value[I->src[0].value];
+                  const uint32_t r = value[I->src[1].value];
+                  ASSERT_TRUE(I->truth_table == UTIL_LUT2(a & b) ||
+                              I->truth_table == UTIL_LUT2(a ^ b));
+                  value[I->dest[0].value] =
+                     I->truth_table == UTIL_LUT2(a & b) ? l & r : l ^ r;
+               }
+            }
+            if ((holds(cmp->fcond, read(cmp->src[0]), read(cmp->src[1])) !=
+                 cmp->invert_cond) != (want != invert) &&
+                wrong.empty())
+               wrong =
+                  std::to_string(read(x)) + " and " + std::to_string(read(y));
+         }
+      }
+      EXPECT_EQ(wrong, "");
+
+      agx_ra(ctx);
+      agx_lower_pseudo(ctx);
+      agx_opt_register_cache(ctx);
+      EXPECT_FALSE(pack(b).empty()) << agx3_last_pack_refusal();
+   }
+}
+
+/* The same from NIR, on every AGX3 chip: an `if` and a loop exit. */
+TEST_F(AGX3PackBinary, Agx3BranchOnSignedHalfCompiles)
+{
+   static const char *const signs[] = {"h", "-h", "|h|", "-|h|"};
+   static const char *const others[] = {"word", "half", "-half", "0.25"};
+   static const char *const relations[] = {"<", ">=", "=="};
+
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      /* Bits: a loop, the half comes first, two of its sign, two of the other
+       * comparand. */
+      for (unsigned i = 0; i < 64 * ARRAY_SIZE(relations); ++i) {
+         const bool in_loop = i & 1, half_first = i & 2;
+         const unsigned sign = (i >> 2) & 3, other = (i >> 4) & 3;
+         const unsigned relation = i / 64;
+         SCOPED_TRACE(testing::Message()
+                      << agx_chip_name(chip) << (in_loop ? " loop " : " if ")
+                      << (half_first ? signs[sign] : others[other]) << " "
+                      << relations[relation] << " "
+                      << (half_first ? others[other] : signs[sign]));
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "agx3 half branch");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *buf = agx_test_load_preamble(&b, 1, 64, 0);
+         nir_def *tid = nir_load_local_invocation_index(&b);
+         nir_def *addr =
+            nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, tid, 4)));
+         if (in_loop)
+            nir_push_loop(&b);
+
+         nir_def *w = nir_load_global(&b, 1, 32, addr, .align_mul = 16);
+         nir_def *h = nir_load_global(&b, 2, 16, nir_iadd_imm(&b, addr, 4),
+                                      .align_mul = 4);
+         nir_def *x = nir_channel(&b, h, 0), *y = nir_channel(&b, h, 1);
+         x = sign & 2 ? nir_fabs(&b, x) : x;
+         x = sign & 1 ? nir_fneg(&b, x) : x;
+         if (other == 0 || other == 3) {
+            x = nir_f2f32(&b, x);
+            y = other ? nir_imm_float(&b, 0.25f) : w;
+         } else if (other == 2) {
+            y = nir_fneg(&b, y);
+         }
+         nir_def *l = half_first ? x : y, *r = half_first ? y : x;
+         nir_def *c = relation == 0   ? nir_flt(&b, l, r)
+                      : relation == 1 ? nir_fge(&b, l, r)
+                                      : nir_feq(&b, l, r);
+         if (in_loop)
+            nir_break_if(&b, c);
+         else
+            nir_push_if(&b, c);
+         nir_store_global(&b, nir_fmul(&b, w, w), addr, .align_mul = 16);
+         if (in_loop)
+            nir_pop_loop(&b, NULL);
+         else
+            nir_pop_if(&b, NULL);
+
+         agx_shader_key k = {};
+         agx_device_key_set_target(&k.dev, chip);
+         k.no_preamble = true;
+         k.reserved_preamble = 16;
+         if (k.dev.encoding == AGX_ISA_ENCODING_AGX3B)
+            agx_preprocess_nir_native(b.shader, chip);
+         else
+            agx_preprocess_nir_m5_chip(b.shader, chip);
+
+         agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &k, &part))
+            << agx_last_compile_refusal();
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, AGX3CPreserveUnarySourceClearsLastUseBit)
 {
    for (enum agx3_sel_op op :
@@ -13857,6 +14088,143 @@ TEST_F(AGX3PackBinary, VertexStoreBeforeTerminalOutputs)
       }
    }
    EXPECT_EQ(next, 5u);
+}
+
+/* A storage image write likewise cannot touch UVS. Vertex shaders that store
+ * to an image between their outputs and STOP had no encoding for the point
+ * size unless the sink moved the outputs behind the image write, which must
+ * keep its place after the image it follows. */
+TEST_F(AGX3PackBinary, VertexImageWriteBeforeTerminalOutputs)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   b->shader->stage = MESA_SHADER_VERTEX;
+   b->shader->nir = rzalloc(mem_ctx, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_VERTEX;
+
+   agx_index zero = agx_mov_imm(b, 32, 0);
+   agx_index one = agx_mov_imm(b, 32, 0x3f800000);
+   for (unsigned i = 0; i < 5; ++i)
+      agx_st_vary(b, agx_immediate(i), i < 3 ? zero : one);
+
+   agx_instr *writes[2];
+   for (unsigned w = 0; w < ARRAY_SIZE(writes); ++w) {
+      agx_index channels[4], xy[2];
+      for (unsigned c = 0; c < 4; ++c)
+         channels[c] = agx_mov_imm(b, 32, 0x100 * (w + 1) + c);
+      for (unsigned c = 0; c < 2; ++c)
+         xy[c] = agx_mov_imm(b, 32, 7 + w + c);
+      agx_index data = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *collect = agx_collect_to(b, data, 4);
+      for (unsigned c = 0; c < 4; ++c)
+         collect->src[c] = channels[c];
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      collect = agx_collect_to(b, coords, 2);
+      for (unsigned c = 0; c < 2; ++c)
+         collect->src[c] = xy[c];
+      writes[w] = agx_image_write(b, data, coords, agx_immediate(0),
+                                  agx_uniform(0, AGX_SIZE_64),
+                                  agx_mov_imm(b, 32, w), AGX_DIM_2D, false);
+      writes[w]->format = AGX_FORMAT_I8;
+   }
+   agx_stop(b);
+
+   ASSERT_TRUE(agx3_sink_vertex_outputs(b->shader));
+   unsigned next = 0, written = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_IMAGE_WRITE) {
+         ASSERT_LT(written, ARRAY_SIZE(writes));
+         EXPECT_EQ(I, writes[written++]);
+         EXPECT_EQ(next, 0u);
+      } else if (I->op == AGX_OPCODE_ST_VARY) {
+         EXPECT_EQ(written, ARRAY_SIZE(writes));
+         EXPECT_EQ(I->src[0].value, next++);
+      } else if (next) {
+         EXPECT_EQ(I->op, AGX_OPCODE_STOP);
+      }
+   }
+   EXPECT_EQ(next, 5u);
+
+   agx_ra(b->shader);
+   EXPECT_FALSE(pack(b).empty());
+}
+
+/* A write to an image that the shader also reads has a texture fence behind it.
+ * The fence does not order UVS either. A vertex shader with a default layer has
+ * the point size at index 5, stored as an immediate. AGX3B has no encoding for
+ * it ahead of an image write, so the sink has to move it past the fences. */
+TEST_F(AGX3PackBinary, VertexImageFenceBeforeTerminalOutputs)
+{
+   for (auto chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+                     AGX_CHIP_G18G}) {
+      for (bool sink : {false, true}) {
+         SCOPED_TRACE(agx_chip_info(chip)->name);
+         SCOPED_TRACE(sink);
+         agx_device_key_set_target(&key.dev, chip);
+         const bool agx3b = key.dev.encoding == AGX_ISA_ENCODING_AGX3B;
+         if (!sink && !agx3b)
+            continue;
+
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_VERTEX;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_VERTEX;
+         b->shader->out = rzalloc(mem_ctx, struct agx_shader_info);
+
+         /* Position, layer varying, point size, packed layer and viewport. */
+         const float outputs[] = {0, 0, 0, 1, 0, 1, 0};
+         for (unsigned i = 0; i < ARRAY_SIZE(outputs); ++i) {
+            const uint32_t bits = fui(outputs[i]);
+            agx_st_vary(b, agx_immediate(i),
+                        agx3b ? agx_immediate32(bits) : agx_mov_imm(b, 32, bits));
+         }
+
+         auto vec = [&](unsigned n, uint32_t first) {
+            agx_index comps[4];
+            for (unsigned c = 0; c < n; ++c)
+               comps[c] = agx_mov_imm(b, 32, first + c);
+            agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, n);
+            agx_instr *collect = agx_collect_to(b, v, n);
+            for (unsigned c = 0; c < n; ++c)
+               collect->src[c] = comps[c];
+            return v;
+         };
+         for (unsigned w = 0; w < 2; ++w) {
+            agx_index data = vec(4, 0x100 * (w + 1)), coords = vec(2, 7 + w);
+            agx_instr *write = agx_image_write(
+               b, data, coords, agx_immediate(0), agx_uniform(0, AGX_SIZE_64),
+               agx_mov_imm(b, 32, w), AGX_DIM_2D, false);
+            write->format = AGX_FORMAT_I8;
+            agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT);
+         }
+         agx_stop(b);
+
+         if (sink) {
+            ASSERT_TRUE(agx3_sink_vertex_outputs(b->shader));
+
+            /* Every write keeps its fence, and the outputs come last. */
+            std::vector<unsigned> effects, indices;
+            agx_foreach_instr_global(b->shader, I) {
+               if (!agx_opcodes_info[I->op].can_eliminate)
+                  effects.push_back(I->op);
+               if (I->op == AGX_OPCODE_ST_VARY)
+                  indices.push_back(I->src[0].value);
+            }
+            const std::vector<unsigned> want = {
+               AGX_OPCODE_IMAGE_WRITE, AGX_OPCODE_SCOPED_BARRIER_AGX3,
+               AGX_OPCODE_IMAGE_WRITE, AGX_OPCODE_SCOPED_BARRIER_AGX3,
+               AGX_OPCODE_ST_VARY, AGX_OPCODE_ST_VARY, AGX_OPCODE_ST_VARY,
+               AGX_OPCODE_ST_VARY, AGX_OPCODE_ST_VARY, AGX_OPCODE_ST_VARY,
+               AGX_OPCODE_ST_VARY, AGX_OPCODE_STOP,
+            };
+            EXPECT_EQ(effects, want);
+            EXPECT_EQ(indices, (std::vector<unsigned>{0, 1, 2, 3, 4, 5, 6}));
+         }
+
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+         EXPECT_EQ(pack(b, sink).empty(), !sink) << agx3_last_pack_refusal();
+      }
+   }
 }
 
 TEST_F(AGX3PackBinary, SixOutputTailSinkingPreservesValuesThroughRA)
@@ -25471,6 +25839,58 @@ TEST_F(AGX3PackBinary, G17PComputeDeviceStoreSetsCoherentPolicy)
       } else {
          EXPECT_EQ(got, want);
       }
+   }
+}
+
+/* On an AGX3C GPU of more than one die, the plain device stores of a fragment
+ * shader are coherent. The multi-die property (needs_g13x_coherency) decides,
+ * not chip identity; other stages, single-die targets, and emit_agx3d keep
+ * the plain form. */
+TEST_F(AGX3PackBinary, MultiDieFragmentDeviceStoreIsCoherent)
+{
+   const struct {
+      enum agx_chip chip;
+      enum u_tristate multi_die;
+      mesa_shader_stage stage;
+      bool emit_agx3d;
+      bool coherent;
+   } cases[] = {
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_FRAGMENT, false, true},
+      {AGX_CHIP_G17C, U_TRISTATE_YES, MESA_SHADER_FRAGMENT, false, true},
+      {AGX_CHIP_G17D, U_TRISTATE_NO, MESA_SHADER_FRAGMENT, false, false},
+      {AGX_CHIP_G17C, U_TRISTATE_NO, MESA_SHADER_FRAGMENT, false, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_VERTEX, false, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_COMPUTE, false, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_FRAGMENT, true, false},
+   };
+   const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3C;
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE((int)c.chip * 1000 + (int)c.multi_die * 100 +
+                   (int)c.stage * 10 + (int)c.emit_agx3d);
+      agx_builder *b = builder(enc);
+      key.dev.chip = c.chip;
+      key.dev.needs_g13x_coherency = c.multi_die;
+      key.dev.emit_agx3d = c.emit_agx3d;
+      b->shader->stage = c.stage;
+      agx_device_store(b, agx_register(0, AGX_SIZE_32),
+                       agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      struct agx3_mem_desc d = {};
+      d.width = AGX3_MEM_W32;
+      d.mask = 1;
+      d.base_is_uniform = true;
+      d.idx_kind = AGX3_MEM_IDX_IMM;
+      d.coherent = c.coherent;
+
+      uint8_t st[AGX3_MEM_MAX_LENGTH], st_len = 0;
+      ASSERT_TRUE(agx3_mem_encode_store(enc, &d, st, &st_len));
+      const std::vector<uint8_t> want(st, st + st_len);
+      const auto got = pack(b);
+      EXPECT_NE(std::search(got.begin(), got.end(), want.begin(), want.end()),
+                got.end());
    }
 }
 

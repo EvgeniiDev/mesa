@@ -23,6 +23,7 @@
 #include "hk_nir_fold_passthrough_gs.h"
 #include "hk_nir_vertex_preamble.h"
 #include "hk_nir_root_size.h"
+#include "hk_nir_single_instance.h"
 #include "hk_nir_lower_tes_rq.h"
 #include "hk_native_write_class.h"
 #include "aurora/compiler/agx3_compute_program.h"
@@ -228,11 +229,20 @@ struct hk_shader_binary_cache_entry {
 
 static_assert(sizeof(struct hk_fs_key) == 8, "packed");
 
+/* What a pipeline tells about drawing points with its vertex shader. */
+enum hk_vs_points {
+   HK_VS_POINTS_UNKNOWN,
+   HK_VS_POINTS_NEVER,
+
+   /* Made for points, although a dynamic topology can also be another one. */
+   HK_VS_POINTS_EXPECTED,
+};
+
 struct hk_vs_key {
    struct agx_velem_key attribs[32];
    bool skip_prolog;
    bool static_strides;
-   bool kill_psiz;
+   uint8_t points; /* enum hk_vs_points */
 
    /* Layer is unused or the independent fragment shader supplies zero. */
    bool no_default_layer;
@@ -915,6 +925,16 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
     * which would otherwise unroll them into up to 10 copies of each FP64 op. */
    NIR_PASS(_, nir, hk_nir_lower_fp64_subgroups);
 
+   /* Preserve the source evaluation order of gl_Position before
+    * agx_preprocess_nir_*() runs nir_opt_algebraic() and nir_lower_flrp():
+    * use-count-gated reassociations would otherwise evaluate the same
+    * position expression differently between a depth/G-buffer VS and a
+    * forward VS that also exports intermediates as varyings.  Must run
+    * after agx_nir_opt_matrix_chain(), which requires fast-math flags. */
+   if (nir->info.stage == MESA_SHADER_VERTEX &&
+       agx_chip_agx3_path(pre_chip))
+      NIR_PASS(_, nir, agx_nir_preserve_position_order);
+
    /* Optimize but allow copies because we haven't lowered them yet. */
    if (agx_chip_native_agx3(pre_chip) &&
        nir->info.stage != MESA_SHADER_MESH) {
@@ -984,10 +1004,12 @@ hk_populate_vs_key(struct hk_vs_key *key,
 {
    memset(key, 0, sizeof(*key));
 
-   if (state && state->ia &&
-       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY)) {
-
-      key->kill_psiz = state->ia->primitive_topology != MESA_PRIM_POINTS;
+   if (state && state->ia) {
+      if (state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST)
+         key->points = HK_VS_POINTS_EXPECTED;
+      else if (!BITSET_TEST(state->dynamic,
+                            MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY))
+         key->points = HK_VS_POINTS_NEVER;
    }
 
    if (state && state->vi && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI) &&
@@ -1360,6 +1382,11 @@ enum hk_feature_key {
    /* The last pre-rasterization stage moves its positions as the root table says
     * (agx_nir_lower_viewport_remap()). */
    HK_FEAT_VIEWPORT_REMAP = BITFIELD_BIT(16),
+
+   /* Only for hk_compile_nir(), never saved: a vertex or evaluation shader that
+    * writes no point size gets no default one, because hk_viewport_twin() has
+    * it and draws the points. */
+   HK_FEAT_POINT_TWIN = BITFIELD_BIT(17),
 };
 
 /* What a dynamic-sample-count G17P fragment shader needs to compile its
@@ -12929,7 +12956,12 @@ lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
 }
 
 /* An absent ViewportIndex or Layer reads as zero. The draw root already
- * records a zero UVS index for outputs missing from the bound producer. */
+ * records a zero UVS index for outputs missing from the bound producer.
+ *
+ * Only a fragment shader that is not linked with the stage before it needs
+ * this. nir_opt_varyings() replaces an absent input with zero itself, and can
+ * supply a present one in another way, such as a constant. The output then has
+ * no UVS index either, but the input must not read as zero. */
 static bool
 lower_default_input_fs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -12961,62 +12993,6 @@ lower_subpass_dim(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
       return false;
 
    return true;
-}
-
-static bool
-should_lower_robust(const nir_intrinsic_instr *intr, const void *data)
-{
-   /* The hardware is robust, but our software image atomics are not. Unlike the
-    * GL driver, we don't use the common buffer image lowering, using the
-    * agx_nir_lower_texture lowering for robustImageAccess2 semantics.
-    */
-   if (nir_intrinsic_has_access(intr) &&
-       (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
-      return false;
-
-   if (data && *(const bool *)data &&
-       (intr->intrinsic == nir_intrinsic_image_deref_load ||
-        intr->intrinsic == nir_intrinsic_image_deref_store))
-      return true;
-
-   if ((intr->intrinsic == nir_intrinsic_image_deref_load &&
-        intr->def.bit_size == 64 &&
-        (nir_intrinsic_access(intr) & ACCESS_ATOMIC)) ||
-       (intr->intrinsic == nir_intrinsic_image_deref_store &&
-        nir_src_bit_size(intr->src[3]) == 64 &&
-        (nir_intrinsic_access(intr) & ACCESS_ATOMIC)))
-      return true;
-
-   return intr->intrinsic == nir_intrinsic_image_deref_atomic ||
-          intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
-}
-
-/* robustImageAccess2 returns (0,0,0,1) out of bounds for a view whose format
- * has no alpha channel and (0,0,0,0) otherwise. A load without a format
- * qualifier reads that from the native texture descriptor: hk packs the
- * format's swizzle into it, so the alpha swizzle is the constant one exactly
- * for alpha-less formats, and the null descriptor swizzles alpha to zero. */
-static nir_def *
-hk_native_robust_oob_alpha(nir_builder *b, nir_intrinsic_instr *load,
-                           const void *data)
-{
-   const nir_alu_type type = nir_intrinsic_dest_type(load);
-   const unsigned bit_size = load->def.bit_size;
-   nir_def *zero = nir_imm_zero(b, 1, bit_size);
-   nir_def *one = nir_alu_type_get_base_type(type) == nir_type_float
-                     ? nir_imm_floatN_t(b, 1, bit_size)
-                     : nir_imm_intN_t(b, 1, bit_size);
-
-   /* The descriptor read is resolved by hk_nir_lower_descriptors, which runs
-    * after this pass; the wrap itself must precede descriptor lowering so
-    * the native read path's own coordinate clamp applies inside the branch. */
-   if (!(data && *(const bool *)data) ||
-       load->intrinsic != nir_intrinsic_image_deref_load)
-      return one;
-
-   nir_def *word0 = nir_load_image_descriptor_word_agx(b, load->src[0].ssa);
-   nir_def *swizzle_a = nir_ubitfield_extract_imm(b, word0, 25, 3);
-   return nir_bcsel(b, nir_ieq_imm(b, swizzle_a, AGX_CHANNEL_1), one, zero);
 }
 
 /*
@@ -14407,13 +14383,6 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    const bool hw_txf_bounds =
       agx_chip_hw_texel_fetch_bounds(dev->dev.chip) &&
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
-   const bool native_robust_images =
-      agx_chip_explicit_robust_image_bounds(dev->dev.chip) &&
-      rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
-   const bool lower_agx3_robust_fetches =
-      agx_chip_agx3_path(dev->dev.chip) &&
-      !native_robust_images &&
-      rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
 
    if (agx_chip_descriptor_generation(dev->dev.chip) == 9) {
       NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
@@ -14433,8 +14402,6 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       BITSET_SET(nir->info.texture_buffers, 0);
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
-      /* hk_nir_lower_robust_image_access() leaves formatless loads to this
-       * pass. */
       unsigned tex_gen = agx_chip_descriptor_generation(dev->dev.chip);
       if (agx_chip_is_agx3d(dev->dev.chip))
          tex_gen |= AGX_NIR_TEXTURE_GENERATION_G18G |
@@ -14449,8 +14416,9 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       const bool sparse_texel_residency =
          lower_sparse_texel && dev->vk.enabled_features.sparseResidencyBuffer;
       NIR_PASS(_, nir, agx_nir_lower_texture_with_buffer_metadata,
-               tex_gen, lower_agx3_robust_fetches, dev->dev.sparse_ro_offset,
-               sparse_texel_residency);
+               tex_gen,
+               rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+               dev->dev.sparse_ro_offset, sparse_texel_residency);
    } else {
       if (dev->physical_sparse_map &&
           hk_sparse_texel_residency_from_map(&dev->dev)) {
@@ -14625,7 +14593,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                 struct vk_descriptor_set_layout *const *set_layouts,
                 enum hk_feature_key features, bool defer_min_lod,
                 bool defer_minmax, bool defer_sparse_bda, bool defer_lod_bias,
-                bool defer_long_texel, bool allow_late_twin,
+                bool defer_long_texel, bool allow_late_twin, bool linked,
                 struct hk_pack_loop_bound *pack_loop_bound,
                 bool *can_post_lower_out,
                 uint16_t *minmax_set_mask_out)
@@ -14775,35 +14743,26 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * while derefs are still present. */
    NIR_PASS(_, nir, nir_lower_memory_model);
 
-   /* G17P's texture/PBE accesses stay inside mapped memory, but native 2D
-    * image accesses outside the Vulkan view can alias another texel in the
-    * same image. Use the common NIR image-size predicate when the selected
-    * pipeline robustness mode requires view-bounds semantics. G15 and G16G
-    * need the same bounds and take them from native_robust_images below. AGX2
-    * and the Gen10 units (M5, G18G) return the specified value in hardware. */
-   const bool lower_g17p_robust_images =
-      agx_chip_view_bounds_robust_images(dev->dev.chip) &&
+   /* The hardware bounds storage images to the view. It drops a store outside
+    * and returns the specified value for a load, as for texel fetches
+    * (agx_chip_hw_texel_fetch_bounds()), which are the same instruction on the
+    * same descriptor. Gen9 (G15, G16, G17P) differs in two ways. It clamps a
+    * multisampled coordinate to the edge texel, so those loads take the
+    * image-size predicate. It clamps the array layer of a load to the last one,
+    * which agx_nir_lower_texture checks for every array load. */
+   const bool robust_images =
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
-   const bool native_robust_images =
-      agx_chip_explicit_robust_image_bounds(dev->dev.chip) &&
-      rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
+   const bool gen9_robust_images =
+      robust_images && agx_chip_descriptor_generation(dev->dev.chip) ==
+                          AGX_DESCRIPTOR_GENERATION_9;
 
    /* A G17P image load does not see a store made earlier in the same
     * invocation; forward the stored value. Run it before the robust lowering
     * so the loads and stores it tracks are still unconditional. */
    if (agx_chip_image_load_misses_own_store(dev->dev.chip))
       NIR_PASS(_, nir, hk_nir_forward_image_stores,
-               lower_g17p_robust_images || native_robust_images ||
-                  (features & HK_FEAT_NULL_DESCRIPTOR));
-   NIR_PASS(_, nir, hk_nir_lower_robust_image_access,
-            lower_g17p_robust_images);
-   if (native_robust_images) {
-      NIR_PASS(_, nir, nir_lower_robust_access_cb,
-               should_lower_robust, hk_native_robust_oob_alpha,
-               &native_robust_images);
-   }
-   assert(!native_robust_images ||
-          agx_chip_hw_texel_fetch_bounds(dev->dev.chip));
+               robust_images || (features & HK_FEAT_NULL_DESCRIPTOR));
+   NIR_PASS(_, nir, hk_nir_lower_robust_image_access, gen9_robust_images);
 
    /* We must do early lowering before hk_nir_lower_descriptors, since this will
     * create lod_bias instructions.
@@ -15027,8 +14986,13 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * agx_optimize_nir while the native path is still available.
     * Only a profitability hint, later promotion remains unconditional.
     */
+   const bool border_removable =
+      !hk_layouts_have_late_sampled_descriptors(set_layout_count, set_layouts) ||
+      (allow_late_twin &&
+       hk_late_desc_lazy_twins_enabled(dev, nir->info.stage, next_stage_mask));
    const bool defer_border_merge =
-      lowered_border && nir->info.stage == MESA_SHADER_FRAGMENT &&
+      lowered_border && hk_lazy_border_min_lod_supported(dev->dev.chip) &&
+      border_removable &&
       !p_atomic_read(&hk_device_physical(dev)->border_emulation);
    if (!defer_border_merge && !nir->info.internal &&
        agx_isa_is_agx3(agx_chip_isa_encoding(dev->dev.chip))) {
@@ -15294,7 +15258,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                nir_lower_io_use_interpolated_input_intrinsics);
 
    bool lowered_viewport = false;
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !linked) {
       gl_varying_slot viewport = VARYING_SLOT_VIEWPORT;
       NIR_PASS(lowered_viewport, nir, nir_shader_intrinsics_pass,
                lower_default_input_fs, nir_metadata_control_flow, &viewport);
@@ -15341,7 +15305,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
 {
    hk_lower_nir_ex(dev, nir, rs, is_multiview, next_stage_mask,
                    set_layout_count, set_layouts, features, false, false, false,
-                   false, false, true, NULL, NULL, NULL);
+                   false, false, true, false, NULL, NULL, NULL);
 }
 
 static bool
@@ -18968,7 +18932,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    if (sw_stage == MESA_SHADER_VERTEX) {
       nr_vbos = DIV_ROUND_UP(
          BITSET_LAST_BIT(shader->info.vs.attrib_components_read), 4);
-      kill_psiz = key->vs.kill_psiz;
+      kill_psiz = key->vs.points == HK_VS_POINTS_NEVER;
       default_layer = !key->vs.no_default_layer;
    } else if (sw_stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs.writes_memory = nir->info.writes_memory;
@@ -19125,14 +19089,18 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
             NIR_PASS(_, nir, nir_opt_constant_folding);
             /* Kills go into the one testing update where they can: a
              * kill-only update of part of a multisampled pixel loses the
-             * killed samples' previous contents. Depth/stencil exports and
-             * memory writes keep the kills where they happen. */
+             * killed samples' previous contents. Memory writes keep the
+             * kills where they happen. Depth/stencil exports leave nothing to
+             * lower: the epilog gets the discards as a sample mask, and its
+             * depth/stencil writes run the tests. */
             const uint64_t zs = BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
                                 BITFIELD64_BIT(FRAG_RESULT_STENCIL);
-            if (!(nir->info.outputs_written & zs) && !nir->info.writes_memory)
-               NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update);
-            else
-               NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_g17p, NULL);
+            if (!(nir->info.outputs_written & zs)) {
+               if (!nir->info.writes_memory)
+                  NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update);
+               else
+                  NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_g17p, NULL);
+            }
             if (fold_tests) {
                bool folded = false;
                NIR_PASS(folded, nir, nir_shader_intrinsics_pass,
@@ -19182,7 +19150,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          NIR_PASS(_, nir, agx_nir_specialize_sample_count, native_samples);
 
       /* Borealis offers programmable locations only for multisampling. */
-      if (agx_chip_g17_m5(dev->dev.chip) && native_samples == 1)
+      if (hk_chip_shares_center_w(dev->dev.chip, native_samples))
          NIR_PASS(_, nir, agx_nir_share_center_w, native_samples);
 
       if (!shader->info.fs.m5_inline_sample_shading)
@@ -19199,6 +19167,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          hk_fs_lower_first_fan(dev, nir, hk_fs_folds_first_fan(dev, key));
       shader->info.fs.needs_first_fan_variant =
          folded_first_fan && !key->fs.static_non_first_fan;
+      shader->info.fs.flat_inputs = hk_nir_flat_inputs(nir);
    } else if (sw_stage == MESA_SHADER_TESS_EVAL ||
               sw_stage == MESA_SHADER_TESS_CTRL) {
 
@@ -19235,10 +19204,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
 
    /* Normally, vertex shaders need to write a default point size. However, if
     * we have a geometry/tessellation shader, the hardware vertex (software
-    * GS/TES) will handle this itself instead.
+    * GS/TES) will handle this itself instead. Nor is there one if points are
+    * drawn with the twin.
     */
    if ((sw_stage == MESA_SHADER_VERTEX || sw_stage == MESA_SHADER_TESS_EVAL) &&
-       hw && !kill_psiz) {
+       hw && !kill_psiz && !(features & HK_FEAT_POINT_TWIN)) {
       /* An evaluation shader is the hardware vertex shader too, and with
        * shader objects point mode may come from the control shader alone;
        * HLSL domain shaders write no point size
@@ -19257,6 +19227,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          if (sw_stage == MESA_SHADER_VERTEX &&
              agx_chip_agx3_path(dev->dev.chip))
             NIR_PASS(_, nir, agx_nir_preserve_position_order);
+         if (sw_stage == MESA_SHADER_VERTEX)
+            shader->info.single_instance_zero =
+               hk_nir_single_instance_zero_outputs(nir);
          hk_lower_hw_vs(dev, nir, shader, kill_psiz,
                         agx_chip_agx3_path(dev->dev.chip),
                         default_layer, hk_clip_m1_1(dev, features),
@@ -21005,6 +20978,9 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, agx_nir_apply_api_mask_to_force_early, dev->dev.chip);
    if (lr_samples)
       NIR_PASS(_, nir, agx_nir_specialize_sample_count, lr_samples);
+
+   if (hk_chip_shares_center_w(dev->dev.chip, native_samples))
+      NIR_PASS(_, nir, agx_nir_share_center_w, native_samples);
 
    if (!nir->info.fs.uses_sample_shading)
       NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
@@ -24363,7 +24339,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                                info->set_layouts, features, deferred_min_lod,
                                deferred_minmax, deferred_sparse_bda,
                                deferred_lod_bias, deferred_long_texel,
-                               allow_late_twin, NULL, &lr_can_post_lower, NULL);
+                               allow_late_twin, false, NULL, &lr_can_post_lower,
+                               NULL);
                if (deferred_sparse_bda)
                   hk_lower_nir_post_sparse(dev, lr_nir, info->robustness, false);
                if (deferred_min_lod || deferred_minmax || deferred_sparse_bda ||
@@ -24394,7 +24371,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                       info->set_layout_count, info->set_layouts, features,
                       deferred_min_lod, deferred_minmax, deferred_sparse_bda,
                       deferred_lod_bias, deferred_long_texel, allow_late_twin,
-                      &local_pack_lb, &can_post_lower, &minmax_set_mask);
+                      false, &local_pack_lb, &can_post_lower,
+                      &minmax_set_mask);
    }
 
    /* On M5, defer physical sparse-BDA, sparse SSBO store/atomic, and sparse
@@ -25114,7 +25092,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    }
 
    /* Likewise a stage that the hardware can rasterize, for the draws with a
-    * viewport that the hardware cannot take. The NIR is the one of sw_vs_nir.
+    * viewport that the hardware cannot take, and for points if the topology is
+    * not known either (point_twin). The NIR is the one of sw_vs_nir.
     * With transform feedback, a geometry shader draws instead, but only if
     * something is captured (hk_needs_passthrough_gs()). */
    const bool viewport_lazy =
@@ -25124,6 +25103,16 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       !(nir->xfb_info && nir->xfb_info->output_count) &&
       (info->next_stage_mask == 0 ||
        (info->next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT));
+
+   /* The size of a point takes a word of every vertex, which only points use.
+    * Few shaders that write none draw any, so leave the default size to the
+    * twin (hk_draws_points_with_twin()). With shader objects, the point mode of
+    * an evaluation shader can come from the control shader. */
+   const bool point_twin =
+      viewport_lazy &&
+      (info->stage == MESA_SHADER_VERTEX
+          ? key_tmp.vs.points == HK_VS_POINTS_UNKNOWN
+          : !nir->info.tess.point_mode);
    void *viewport_nir = NULL;
    size_t viewport_nir_size = 0;
    if (viewport_lazy && !sw_vs_nir) {
@@ -26401,9 +26390,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          /* hk_compile_nir takes ownership of the clone */
          result =
             hk_compile_nir(dev, pAllocator, clone, info->flags,
-                           info->robustness, key, features, shader, sw_stage,
-                           hw, nir->xfb_info, info->set_layout_count,
-                           static_set_mask);
+                           info->robustness, key,
+                           features | (point_twin ? HK_FEAT_POINT_TWIN : 0),
+                           shader, sw_stage, hw, nir->xfb_info,
+                           info->set_layout_count, static_set_mask);
          if (result != VK_SUCCESS) {
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
             if (!last)
@@ -26691,7 +26681,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             hk_lower_nir_ex(dev, tiled_nir, info->robustness, false,
                             info->next_stage_mask, info->set_layout_count,
                             info->set_layouts, features, false, false, false,
-                            false, false, true, &bs->shader.pack_loop_bound, NULL, NULL);
+                            false, false, true, false,
+                            &bs->shader.pack_loop_bound, NULL, NULL);
             VkResult bs_res = hk_compile_nir(
                dev, pAllocator, tiled_nir, info->flags, info->robustness, key,
                features, &bs->shader, sw_stage, true, NULL,
@@ -26719,7 +26710,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             hk_lower_nir_ex(dev, tiled_nir, info->robustness, false,
                             info->next_stage_mask, info->set_layout_count,
                             info->set_layouts, features, false, false, false,
-                            false, false, true, &s2d->shader.pack_loop_bound, NULL, NULL);
+                            false, false, true, false,
+                            &s2d->shader.pack_loop_bound, NULL, NULL);
             VkResult s2d_res = hk_compile_nir(
                dev, pAllocator, tiled_nir, info->flags, info->robustness, key,
                features, &s2d->shader, sw_stage, true, NULL,
@@ -26764,7 +26756,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             hk_lower_nir_ex(dev, opt_nir, info->robustness, false,
                             info->next_stage_mask, info->set_layout_count,
                             info->set_layouts, features, false, false, false,
-                            false, false, true, &co->shader.pack_loop_bound, NULL, NULL);
+                            false, false, true, false,
+                            &co->shader.pack_loop_bound, NULL, NULL);
             VkResult co_res = hk_compile_nir(
                dev, pAllocator, opt_nir, info->flags, info->robustness, key,
                features, &co->shader, sw_stage, true, NULL,
@@ -29391,8 +29384,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                info->set_layouts, hk_features,
                                deferred_min_lod[i], deferred_minmax[i],
                                deferred_sparse_bda[i], deferred_lod_bias[i],
-                               deferred_long_texel[i], allow_late_twin, NULL,
-                               &lr_can_post_lower, NULL);
+                               deferred_long_texel[i], allow_late_twin, false,
+                               NULL, &lr_can_post_lower, NULL);
                if (deferred_sparse_bda[i])
                   hk_lower_nir_post_sparse(dev, lr_nirs[i], info->robustness,
                                            false);
@@ -29500,12 +29493,16 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          }
       }
 
+      /* Stages that are compiled together are linked, but not if the fragment
+       * shader has local reads. */
+      const bool linked = shader_count > 1 && !lr_nirs[i];
+
       hk_lower_nir_ex(dev, nir, info->robustness, is_multiview,
                       info->next_stage_mask, info->set_layout_count,
                       info->set_layouts, hk_features, deferred_min_lod[i],
                       deferred_minmax[i], deferred_sparse_bda[i],
                       deferred_lod_bias[i], deferred_long_texel[i],
-                      allow_late_twin, &pack_loop_bounds[i],
+                      allow_late_twin, linked, &pack_loop_bounds[i],
                       &can_post_lower[i], &minmax_set_mask[i]);
       if (mesh_sw_nirs[i]) {
          if (!(info->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT))

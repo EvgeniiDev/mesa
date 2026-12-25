@@ -249,6 +249,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A point size only in the vertices of points.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-point-twin',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_point_twin_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # The line width of lines and of triangles drawn as lines. Only the chips whose
   # draw record hk_cs.m5_ppp_emitted_state keeps.
   foreach chip : ['g17s', 'g17d', 'g18g']
@@ -442,6 +457,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # On M5 and M6 renders make the clears of compressed images.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p',
+                  'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-clear-image',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_clear_image_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Buffer markers between render passes neither split renders nor get lost.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p',
                   'g17s', 'g18g']
@@ -577,7 +607,8 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   endif
 
   # Descriptors written on the GPU are flushed before a dispatch fetches them,
-  # also when the barriers in between go through graphics stages.
+  # also when the barriers in between go through graphics stages, and also where
+  # ordering records have memory scope (g17d).
   foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g17d']
     test(
       'hk-' + chip + '-descriptor-chain',
@@ -607,6 +638,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         'MESA_SHADER_CACHE_DISABLE=true',
       ],
       suite : ['asahi'],
+    )
+  endforeach
+
+  # Generated commands record the draws and dispatches they stand for, with the
+  # state their tokens set.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-generated-commands',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_generated_commands_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+      timeout : 120,
     )
   endforeach
 
@@ -679,6 +726,25 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         libasahi_noop_drm_shim, hk_query_final_device_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Draws of one and of several instances in a pass that changes nothing else:
+  # each links a fragment program for its instance count.
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-single-instance-flat',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, brl_vulkan_single_instance_flat, '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
       suite : ['asahi'],
     )
   endforeach
@@ -861,6 +927,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       ],
       depends : [_dev_icd, libvulkan_aurora],
       suite : ['asahi'],
+    )
+  endforeach
+
+  # Vertex shaders that store to and load from an image and write the point size.
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-vertex-storage-image',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_vertex_storage_image,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+      timeout : 120,
     )
   endforeach
 
@@ -2194,6 +2282,25 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         libasahi_noop_drm_shim, hk_zls_none_resolve_device_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Remapped superset->subset and subset->superset intra-CB pass merge plus
+  # cross-CB depth/stencil STORE->NONE packing.
+  foreach chip : ['g13g', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-pass-merge-subset-remap',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_pass_merge_subset_remap_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G18_GRAPHICS_SCRATCH=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
       suite : ['asahi'],
     )
   endforeach

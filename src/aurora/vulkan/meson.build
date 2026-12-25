@@ -33,6 +33,8 @@ hk_files = files(
   'hk_fs2cs.c',
   'hk_fs2cs.h',
   'hk_nir_fs2cs.c',
+  'hk_nir_single_instance.c',
+  'hk_nir_single_instance.h',
   'hk_g16_host_use.c',
   'hk_cmd_meta.c',
   'hk_cmd_trace_rays.c',
@@ -164,6 +166,8 @@ hk_files = files(
   'hk_frame_anatomy.h',
   'hk_fs_pixel_copy.c',
   'hk_fs_pixel_copy.h',
+  'hk_generated_commands.c',
+  'hk_generated_commands_core.h',
   'hk_sampler.c',
   'hk_sampler.h',
   'hk_shader.c',
@@ -298,6 +302,20 @@ if with_tests
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout]),
     suite : ['asahi'])
 
+  test('hk_generated_commands',
+    executable('hk_generated_commands_test',
+      files('tests/test-hk-generated-commands.c'),
+      include_directories : [
+        include_directories('.'), inc_gallium, inc_gallium_aux, inc_include,
+        inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      ],
+      dependencies : [
+        idep_nir, idep_mesautil, idep_libagx,
+        idep_libagx_shaders_h, idep_agx_pack, idep_vulkan_runtime,
+      ],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout]),
+    suite : ['asahi'])
+
   test('hk_spilled_blend_order',
     executable('hk_spilled_blend_order_test',
       files('tests/test-hk-spilled-blend-order.c'),
@@ -373,6 +391,11 @@ if with_tests
     files('tests/test-hk-image-store-forward.c', 'hk_nir_forward_image_stores.c'),
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
+
+  test('hk_robust_image', executable('hk_robust_image_test',
+    files('tests/test-hk-robust-image.c', 'hk_nir_lower_robust_image.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil, idep_agx_pack]), suite : ['asahi'])
 
   test('hk_g16_host_use', executable('hk_g16_host_use_test',
     files('tests/test-hk-g16-host-use.c', 'hk_g16_host_use.c'),
@@ -505,6 +528,28 @@ if with_tests
       executable(
         'hk_sync_chain_test',
         files('tests/test-hk-sync-chain.c', 'hk_sync.c'),
+        include_directories : [
+          include_directories('.'),
+          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+          inc_virtio_gpu, inc_virtio_vdrm,
+        ],
+        dependencies : [
+          idep_nir_headers, idep_mesautil, idep_libagx,
+          idep_libagx_shaders_h, idep_agx_pack,
+          idep_vulkan_runtime_headers, idep_vulkan_util,
+        ],
+        link_args : [hk_test_ld_args],
+        gnu_symbol_visibility : 'hidden',
+      ),
+      suite : ['asahi'],
+    )
+
+    # Stage-scoped same-queue semaphore wait lowering.
+    test(
+      'hk_queue_wait_stages',
+      executable(
+        'hk_queue_wait_stages_test',
+        files('tests/test-hk-queue-wait-stages.c', 'hk_sync.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -1474,6 +1519,18 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_point_twin_device_test = executable('hk_point_twin_device_test',
+    [files('tests/test-hk-point-twin-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_line_width_device_test = executable('hk_line_width_device_test',
     [files('tests/test-hk-line-width-device.c'), libagx[1],
       libagx_shaders[0]],
@@ -1598,6 +1655,18 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_clear_image_device_test = executable('hk_clear_image_device_test',
+    [files('tests/test-hk-clear-image-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args, '-Wl,--wrap=hk_dispatch_precomp'])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_marker_batch_device_test = executable('hk_marker_batch_device_test',
     [files('tests/test-hk-marker-batch-device.c'), libagx[1],
@@ -2153,6 +2222,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args]), suite : ['asahi'])
+  test('hk_position_order', executable('hk_position_order_test',
+    files('tests/test-hk-position-order.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps, dep_m], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'])
   test('hk_constant_data_store', executable('hk_constant_data_store_test',
     files('tests/test-hk-constant-data-store.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2213,6 +2288,14 @@ if with_tests
       '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
   test('hk_fs_mono_prelink', executable('hk_fs_mono_prelink_test',
     files('tests/test-hk-fs-mono-prelink.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
+  test('hk_single_instance_flat', executable('hk_single_instance_flat_test',
+    files('tests/test-hk-single-instance-flat.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -2565,6 +2648,17 @@ if with_tests and ld_args_gc_sections.length() > 0
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args, '-Wl,--wrap=hk_meta_begin',
       '-Wl,--wrap=hk_meta_end']), suite : ['asahi'])
+  test('hk_rt_as_barriers', executable('hk_rt_as_barriers_test',
+    files('tests/test-hk-rt-as-barriers.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_bind',
+      '-Wl,--wrap=agx_va_alloc', '-Wl,--wrap=agx_va_free',
+      '-Wl,--wrap=hk_dispatch_precomp', '-Wl,--wrap=hk_meta_begin',
+      '-Wl,--wrap=hk_meta_end']),
+    timeout : 30, suite : ['asahi'])
   test('hk_native_feature_defaults', executable('hk_native_feature_defaults_test',
     files('tests/test-native-feature-defaults.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -3039,6 +3133,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  brl_vulkan_single_instance_flat = executable(
+    'brl-vulkan-single-instance-flat',
+    files('tests/brl_vulkan_single_instance_flat.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), cc.find_library('m')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   brl_vulkan_inline_blend_mrt_effects = executable(
     'brl-vulkan-inline-blend-mrt-effects',
     files('tests/brl_vulkan_inline_blend_mrt_effects.c'),
@@ -3397,6 +3500,36 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_vertex_storage_image_spv = []
+  foreach type, args : {
+    '1d' : ['-DIMAGE=image1D', '-DAXES=1', '-DHEIGHT=11'],
+    '1d_array' : ['-DIMAGE=image1DArray', '-DAXES=2', '-DHEIGHT=11'],
+    '2d' : ['-DIMAGE=image2D', '-DAXES=2', '-DHEIGHT=11'],
+    '2d_array' : ['-DIMAGE=image2DArray', '-DAXES=3', '-DHEIGHT=11'],
+    '3d' : ['-DIMAGE=image3D', '-DAXES=3', '-DHEIGHT=11'],
+    'cube' : ['-DIMAGE=imageCube', '-DAXES=3', '-DHEIGHT=5'],
+  }
+    foreach suffix, format : {'' : [], '_format' : ['-DFORMAT=1']}
+      name = type + suffix
+      hk_vulkan_vertex_storage_image_spv += custom_target(
+        'hk_vulkan_vertex_storage_image_' + name + '.spv.h',
+        input : 'tests/hk_vulkan_vertex_storage_image.glsl',
+        output : 'hk_vulkan_vertex_storage_image_' + name + '.spv.h',
+        command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', '-S', 'vert',
+                   args, format, '--vn', 'image_' + name + '_spv',
+                   '-o', '@OUTPUT@', '@INPUT@'] + glslang_quiet)
+    endforeach
+  endforeach
+  hk_vulkan_vertex_storage_image = executable(
+    'hk-vulkan-vertex-storage-image',
+    files('tests/hk_vulkan_vertex_storage_image.c'),
+    hk_vulkan_vertex_storage_image_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_leftover_vertices_spv = []
   foreach name, args : {
     'vert' : ['-S', 'vert', '-DVERT=1'],
@@ -3687,6 +3820,15 @@ if with_tests
   g17p_vulkan_clear_pass_load = executable(
     'g17p-vulkan-clear-pass-load',
     files('tests/agx3b_vulkan_clear_pass_load.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_clear_then_sample = executable(
+    'hk-vulkan-clear-then-sample',
+    files('tests/hk_vulkan_clear_then_sample.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -4040,7 +4182,8 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
-      '-Wl,--wrap=hk_dispatch_precomp']),
+      '-Wl,--wrap=hk_dispatch_precomp',
+      '-Wl,--wrap=hk_clear_deferred_batch_with_render']),
     suite : ['asahi'])
   test('hk_xfb_offsets', executable('hk_xfb_offsets_test',
     files('tests/test-hk-xfb-offsets.c'),
@@ -4153,7 +4296,7 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
-      '-Wl,-u,hk_CmdTraceRaysKHR',
+      '-Wl,-u,hk_CmdTraceRaysKHR', '-Wl,-u,hk_CmdTraceRaysIndirect2KHR',
       '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference']),
     timeout : 30, suite : ['asahi'])
 
@@ -4197,6 +4340,29 @@ if with_tests
   hk_zls_none_resolve_device_test = executable(
     'hk_zls_none_resolve_device_test',
     [files('tests/test-hk-zls-none-resolve-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  hk_generated_commands_device_test = executable(
+    'hk_generated_commands_device_test',
+    files('tests/test-hk-generated-commands-device.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args,
+      '-Wl,--wrap=hk_cmd_buffer_upload_root',
+      '-Wl,--wrap=hk_cmd_buffer_upload_compute_root',
+      '-Wl,-u,hk_CmdExecuteGeneratedCommandsEXT'])
+
+  hk_pass_merge_subset_remap_device_test = executable(
+    'hk_pass_merge_subset_remap_device_test',
+    [files('tests/test-hk-pass-merge-subset-remap-device.c'), libagx[1],
       libagx_shaders[0]],
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
@@ -4418,6 +4584,14 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args]),
     timeout : 30, suite : ['asahi'])
+  test('hk_draw_cpu_wave2', executable('hk_draw_cpu_wave2_test',
+    files('tests/test-hk-draw-cpu-wave2.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
   test('hk_cmd_publish_bounds', executable('hk_cmd_publish_bounds_test',
     files('tests/test-hk-cmd-publish-bounds.c'),
     hk_entrypoints[0],
@@ -4622,6 +4796,19 @@ if with_tests
       '-Wl,--wrap=hk_device_ensure_geometry_heap'])
   foreach chip : ['g13g', 'g14g', 'g15g', 'g16g', 'g17p', 'g17g', 'g18g']
     test('hk_vertex_output_width_' + chip, hk_vertex_output_width_test,
+      args : [chip], timeout : 120, suite : ['asahi'])
+  endforeach
+  hk_viewport_index_link_test = executable('hk_viewport_index_link_test',
+    files('tests/test-hk-viewport-index-link.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_lower_uvs_index',
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap'])
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g16g', 'g17p', 'g17g', 'g18g']
+    test('hk_viewport_index_link_' + chip, hk_viewport_index_link_test,
       args : [chip], timeout : 120, suite : ['asahi'])
   endforeach
   test('hk_tess_adj_direct_overflow', executable('hk_tess_adj_direct_overflow_test',
