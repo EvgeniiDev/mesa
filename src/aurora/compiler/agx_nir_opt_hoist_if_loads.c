@@ -684,8 +684,8 @@ find_killed_pre(struct hoist_state *s, nir_if *nif, nir_block *pre)
    util_dynarray_clear(&s->killed);
    nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
    if (nir_block_is_unreachable(after) ||
-       cf_list_may_stop_lanes(&nif->then_list) ||
-       cf_list_may_stop_lanes(&nif->else_list))
+       cf_list_may_stop_lanes_ex(&nif->then_list, false) ||
+       cf_list_may_stop_lanes_ex(&nif->else_list, false))
       return;
 
    struct collect_killed_ctx ctx = {
@@ -2117,10 +2117,10 @@ try_hoist_leading_if(nir_if *nif, struct cf_hoist_ctx *ctx,
          return false;
    }
 
-   if (cf_list_may_stop_lanes(&ift->then_list) ||
-       cf_list_may_stop_lanes(&ift->else_list) ||
-       cf_list_may_stop_lanes(&ife->then_list) ||
-       cf_list_may_stop_lanes(&ife->else_list))
+   if (cf_list_may_stop_lanes_ex(&ift->then_list, true) ||
+       cf_list_may_stop_lanes_ex(&ift->else_list, true) ||
+       cf_list_may_stop_lanes_ex(&ife->then_list, true) ||
+       cf_list_may_stop_lanes_ex(&ife->else_list, true))
       return false;
 
    void *mem_ctx = ralloc_context(NULL);
