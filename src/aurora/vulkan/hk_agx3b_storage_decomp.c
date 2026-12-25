@@ -470,34 +470,6 @@ entry_va_overlaps_image(const struct hk_g17p_storage_dirty_entry *e,
 }
 
 static bool
-hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image)
-{
-   if (!image)
-      return false;
-   const struct hk_device_memory *mem = image->planes[0].mem;
-   if (!mem)
-      return false;
-   if (mem->alias_import || mem->alias_fd ||
-       mem->vk.export_handle_types != 0 ||
-       __atomic_load_n(&mem->sparse_buffer_bound, __ATOMIC_ACQUIRE))
-      return true;
-   if (!p_atomic_read(&mem->has_buffer_binding))
-      return false;
-   /* When both this image and buffer bindings on `mem` are interval-tracked by
-    * hk_sync, disjoint-offset buffers in a shared placed heap (e.g. D3D12
-    * Tier-2 heaps) do not alias this image's byte range. Fall back to the
-    * conservative whole-BO flag whenever interval tracking is inactive,
-    * poisoned, or bypassed (e.g. untracked sparse/external bindings or unit
-    * tests that set mem->has_buffer_binding directly). */
-   if (image->va_bind_tracked && p_atomic_read(&mem->has_buffer_va_binds) &&
-       !__atomic_load_n(&mem->image_va_binds_all_aliased, __ATOMIC_ACQUIRE)) {
-      return __atomic_load_n(&image->has_buffer_va_alias, __ATOMIC_ACQUIRE) !=
-             0;
-   }
-   return true;
-}
-
-static bool
 entry_has_buf_alias(const struct hk_g17p_storage_dirty_entry *entry)
 {
    return hk_g17p_storage_image_may_alias_buffer(entry->image);
