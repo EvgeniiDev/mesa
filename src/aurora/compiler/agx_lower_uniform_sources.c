@@ -277,11 +277,12 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
              size == AGX_SIZE_32 && value < 512 && !(value & 1);
    case AGX_OPCODE_IMAGE_LOAD:
    case AGX_OPCODE_TEXTURE_LOAD:
-      /* AGX3B and AGX3C texel fetches read texture handles directly from
-       * aligned low-file 64-bit uniforms (SMP kind 3), without per-lane copies. */
+      /* AGX3B and AGX3C texel fetches and image loads read texture handles
+       * directly from aligned low-file 64-bit uniforms (SMP kind 3), without
+       * per-lane copies. */
       if ((encoding == AGX_ISA_ENCODING_AGX3B ||
            encoding == AGX_ISA_ENCODING_AGX3C) &&
-          op == AGX_OPCODE_TEXTURE_LOAD && src_index == 3)
+          src_index == 3)
          return !high && !(value & 3) && value <= 252 && size == AGX_SIZE_64;
       /* G17P publishes a dynamic integer LOD through PACK_SMPIR from a GPR;
        * there is no witnessed uniform-file source for that operand.  Keep
@@ -654,6 +655,20 @@ agx3c_exact_lod_immediate(float value, bool explicit_lod, uint8_t *immediate)
    return true;
 }
 
+/* A 2D or 3D sample without extras, whose level or bias is a value, packed or
+ * not. */
+static bool
+is_plain_lod_sample(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs == 6 &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
+          !I->shadow && !I->offset && !I->sparse && !I->query_lod &&
+          I->gather == AGX_GATHER_NONE &&
+          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+          I->src[1].type == AGX_INDEX_NORMAL;
+}
+
 /* Recover an exactly representable immediate before live-parameter
  * legalization gives a constant a register lifetime. */
 static void
@@ -665,13 +680,7 @@ agx3c_fold_constant_lods(agx_context *ctx)
 
    bool has_candidate = false;
    agx_foreach_instr_global(ctx, I) {
-      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs == 6 &&
-          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
-          !I->shadow && !I->offset && !I->sparse && !I->query_lod &&
-          I->gather == AGX_GATHER_NONE &&
-          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
-          I->src[1].type == AGX_INDEX_NORMAL) {
+      if (is_plain_lod_sample(I)) {
          has_candidate = true;
          break;
       }
@@ -693,17 +702,11 @@ agx3c_fold_constant_lods(agx_context *ctx)
    }
 
    agx_foreach_instr_global(ctx, I) {
-      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs != 6 ||
-          (I->dim != AGX_DIM_2D && I->dim != AGX_DIM_3D) ||
-          I->shadow || I->offset || I->sparse || I->query_lod ||
-          I->gather != AGX_GATHER_NONE ||
-          (I->lod_mode != AGX_LOD_MODE_LOD_MIN &&
-           I->lod_mode != AGX_LOD_MODE_AUTO_LOD_BIAS))
+      if (!is_plain_lod_sample(I))
          continue;
 
       agx_index lod = I->src[1];
-      if (lod.type != AGX_INDEX_NORMAL || lod.abs || lod.neg || lod.memory ||
-          agx_channels(lod) != 1)
+      if (lod.abs || lod.neg || lod.memory || agx_channels(lod) != 1)
          continue;
       agx_instr *def = defs[lod.value];
       if (I->memory_is_packed) {
@@ -741,16 +744,8 @@ agx3_lower_m5_live_scalar_lods(agx_context *ctx)
       return;
 
    bool needed = false;
-   agx_foreach_instr_global(ctx, I) {
-      needed |= I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-                (I->nr_srcs == 6 || I->agx3_split_coords) &&
-                !I->memory_is_packed &&
-                (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
-                (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-                 I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
-                I->src[1].type == AGX_INDEX_NORMAL &&
-                I->src[1].size == AGX_SIZE_16;
-   }
+   agx_foreach_instr_global(ctx, I)
+      needed |= agx3c_unpacked_scalar_lod(ctx, I);
    if (!needed)
       return;
 
@@ -777,17 +772,11 @@ agx3_lower_m5_live_scalar_lods(agx_context *ctx)
    agx_index *packed = NULL;
    agx_block **owner = NULL;
    agx_foreach_instr_global_safe(ctx, I) {
-      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE ||
-          (I->nr_srcs != 6 && !I->agx3_split_coords) ||
-          I->memory_is_packed ||
-          (I->dim != AGX_DIM_2D && I->dim != AGX_DIM_3D) ||
-          (I->lod_mode != AGX_LOD_MODE_LOD_MIN &&
-           I->lod_mode != AGX_LOD_MODE_AUTO_LOD_BIAS))
+      if (!agx3c_unpacked_scalar_lod(ctx, I))
          continue;
 
       const agx_index lod = I->src[1];
-      if (lod.type != AGX_INDEX_NORMAL || lod.size != AGX_SIZE_16 ||
-          agx_channels(lod) != 1 ||
+      if (agx_channels(lod) != 1 ||
           (!v_block->cf_divergent && !ctx->any_quad_divergent_shuffle &&
            uses[lod.value] == 1 && lod.kill))
          continue;
@@ -2479,8 +2468,9 @@ agx_lower_uniform_sources(agx_context *ctx)
        * grounded on AGX3 only while its compared and selected sources stay the
        * same register. Materialize a uniform once per instruction and reuse
        * the copy for every source that named the same uniform. */
-      agx_index materialized_from[8] = {0};
-      agx_index materialized_to[8] = {0};
+      agx_index materialized_from[16] = {0};
+      agx_index materialized_to[16] = {0};
+      bool materialized_sibling[16] = {0};
       unsigned materialized = 0;
 
       agx_foreach_src(I, s) {
@@ -2494,8 +2484,10 @@ agx_lower_uniform_sources(agx_context *ctx)
             idx.abs = idx.neg = false;
             bool reused = false;
             for (unsigned m = 0; m < materialized; ++m) {
-               if (agx_is_equiv(materialized_from[m], idx) &&
-                   materialized_from[m].size == idx.size) {
+               if (!materialized_sibling[m] &&
+                   agx_is_equiv(materialized_from[m], idx) &&
+                   materialized_from[m].size == idx.size &&
+                   agx_channels(materialized_from[m]) == agx_channels(idx)) {
                   agx_replace_src(I, s, materialized_to[m]);
                   reused = true;
                   break;
@@ -2730,7 +2722,8 @@ agx_lower_uniform_sources(agx_context *ctx)
             bool reused = false;
             for (unsigned m = 0; m < materialized; ++m) {
                if (agx_is_equiv(materialized_from[m], idx) &&
-                   materialized_from[m].size == idx.size) {
+                   materialized_from[m].size == idx.size &&
+                   agx_channels(materialized_from[m]) == agx_channels(idx)) {
                   agx_index src_val = materialized_to[m];
                   if (widen_agx3b_half_uniform) {
                      agx_index wide = agx_temp(ctx, AGX_SIZE_32);
@@ -2738,6 +2731,7 @@ agx_lower_uniform_sources(agx_context *ctx)
                      src_val = wide;
                   }
                   agx_replace_src(I, s, src_val);
+                  materialized_sibling[m] = false;
                   reused = true;
                   break;
                }
@@ -2759,7 +2753,20 @@ agx_lower_uniform_sources(agx_context *ctx)
                agx_index extracted = split->dest[idx.value & 1];
                if (materialized < ARRAY_SIZE(materialized_from)) {
                   materialized_from[materialized] = idx;
-                  materialized_to[materialized++] = extracted;
+                  materialized_to[materialized] = extracted;
+                  materialized_sibling[materialized++] = false;
+               }
+               /* Cache the sibling half from the same 32-bit uniform word so
+                * another source on this instruction reading the adjacent half
+                * reuses the split directly instead of duplicating mov+split. */
+               if (agx_channels(idx) == 1 &&
+                   materialized < ARRAY_SIZE(materialized_from)) {
+                  agx_index sibling = idx;
+                  sibling.value ^= 1u;
+                  materialized_from[materialized] = sibling;
+                  materialized_to[materialized] =
+                     split->dest[sibling.value & 1];
+                  materialized_sibling[materialized++] = true;
                }
                if (widen_agx3b_half_uniform) {
                   agx_index wide = agx_temp(ctx, AGX_SIZE_32);
@@ -2773,7 +2780,8 @@ agx_lower_uniform_sources(agx_context *ctx)
                agx_replace_src(I, s, copy);
                if (materialized < ARRAY_SIZE(materialized_from)) {
                   materialized_from[materialized] = idx;
-                  materialized_to[materialized++] = copy;
+                  materialized_to[materialized] = copy;
+                  materialized_sibling[materialized++] = false;
                }
             }
          }

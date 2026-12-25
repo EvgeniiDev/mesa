@@ -14,9 +14,10 @@ hk_upload_caches_enabled(enum agx_chip chip)
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
 
-/* Root BOs are CPU write-back on M3 and later, and nothing cleans them: only
- * shaders and the uniform loader read a root, as they read a uniform buffer
- * that the application puts in HOST_COHERENT | HOST_CACHED memory. */
+/* Root BOs are CPU write-back on M3 and later so recording can compare
+ * uploaded roots directly from CPU L1/L2 for deduplication, then cleaned and
+ * invalidated (dc civac) at command-buffer publication so GPU loads do not
+ * snoop CPU L2. */
 static struct agx_ptr
 hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)
@@ -40,6 +41,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    struct hk_descriptor_state *desc = hk_get_descriptors_state(cmd, bind_point);
    struct hk_root_descriptor_table *root = &desc->root;
    const bool verify = unlikely(dev->dev.debug & AGX_DBG_VERIFY);
+   const bool generated = hk_cmd_generates_roots(cmd, bind_point);
 
    /* A compute shader's measured root prefix (hk_compile_nir()), or an
     * AGX2/AGX3 graphics pipeline's measured prefix; zero for an unmeasured
@@ -65,24 +67,13 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          hk_root_descriptor_offset(shared_atomic64_locks) >=
             hk_root_descriptor_offset(printf_buffer_address),
       "cold device-constant root fields must sit at or past printf_buffer_address");
-   if (unlikely(root_size > hk_root_descriptor_offset(printf_buffer_address))) {
-      root->printf_buffer_address = dev->dev.printf_buffer_address;
-      root->sampler_heap_address =
-         dev->samplers.table.bo && dev->samplers.table.bo->va
-            ? dev->samplers.table.bo->va->addr
-            : 0;
-      root->physical_sparse_map = dev->physical_sparse_map
-         ? dev->physical_sparse_map->va->addr : 0;
-      root->physical_sparse_base = dev->dev.main_heap_base;
-      root->physical_sparse_size = dev->dev.main_heap_size;
-      root->shared_atomic64_locks =
-         dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
-   }
+   if (unlikely(root_size > hk_root_descriptor_offset(printf_buffer_address)))
+      hk_root_set_device_constants(root, dev);
 
    /* Dynamic buffers past the highest one ever bound are read by no bound
     * layout. Never read the uninitialized hole in an earlier upload.
-    * Likewise, trimmed compute roots that reach push constants do not read
-    * the larger graphics-only union.draw padding between cs and push, and
+    * Likewise, compute roots that reach push constants do not read the
+    * larger graphics-only union.draw padding between cs and push, and
     * dynamic_buffer_sizes[] past dynamic_buffer_end is unread too. */
    const size_t head_B = MIN2(root_size,
       hk_root_descriptor_offset(dynamic_buffers) +
@@ -105,8 +96,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          hk_root_descriptor_offset(push),
       "compute root arm precedes push constants");
    const bool skip_draw_gap =
-      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && tail_B >= root_size &&
-      head_B > push_off_B;
+      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && head_B > push_off_B;
    const size_t head_copy_B =
       (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && !skip_draw_gap &&
        head_B > cs_end_B && head_B <= push_off_B)
@@ -114,8 +104,10 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          : head_B;
    /* CPU-decoded descriptor programs use a new root identity to invalidate
     * their native program caches, even when only set memory changed. Reuse
-    * compares directly only against CPU write-back (AGX_BO_WRITEBACK) roots. */
-   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
+    * compares directly only against CPU write-back (AGX_BO_WRITEBACK) roots.
+    * Generated commands need a table per sequence: the GPU makes equal ones
+    * differ. */
+   if (!generated && desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
        desc->uploaded_root_size >= root_size &&
        desc->generation == desc->uploaded_root_generation &&
        desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end) {
@@ -181,6 +173,8 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
        cmd->state.gfx.root && root_ptr.gpu != cmd->state.gfx.root)
       cmd->state.gfx.g17p_bind_tail.valid = false;
    root->root_desc_addr = root_ptr.gpu;
+   if (generated && !hk_cmd_note_generated_root(cmd, root_ptr.gpu, root_size))
+      return 0;
    /* Capture a shadow snapshot only when the GPU-mapped root is uncached (or
     * AGX_DBG_VERIFY validates shadow parity). CPU write-back roots compare
     * directly from L1-cached root_cpu in hk_agx3_fragment_root_select(). */
@@ -219,9 +213,9 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
               (g16_off_B < root_size ? root_size - g16_off_B : 0)
          : 0;
    hk_upload_stat(cmd, root_bytes,
-                  skip_draw_gap
-                     ? cs_end_B + (head_B - push_off_B)
-                     : head_copy_B + tail_bytes);
+                  (skip_draw_gap ? cs_end_B + (head_B - push_off_B)
+                                 : head_copy_B) +
+                     tail_bytes);
    return root_ptr.gpu;
 }
 

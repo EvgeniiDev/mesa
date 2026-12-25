@@ -38,6 +38,7 @@ libasahi_lib_files = files(
   'agx_linker.c',
   'agx_bg_eot.c',
   'agx_bg_eot_key.c',
+  'agx_inflight_cache_core.h',
   'agx_tile_mip.h',
   'agx_tilebuffer.c',
   'agx_nir_lower_msaa.c',
@@ -874,6 +875,7 @@ if with_tests
         'tests/test-primitive-varyings.cpp',
         '../vulkan/hk_nir_widen_16bit_varyings.c',
         'tests/test-dual-source-epilog.cpp',
+        'tests/test-viewport-cut.cpp',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],
       cpp_args : [

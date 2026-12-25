@@ -42,11 +42,12 @@ class HoistLoads : public testing::Test {
 };
 
 static agx_index
-load(agx_builder *b, agx_index off, bool coherent)
+load(agx_builder *b, agx_index off, bool coherent, bool can_reorder = false)
 {
    agx_index v = agx_temp(b->shader, AGX_SIZE_32);
-   agx_device_load_to(b, v, agx_uniform(0, AGX_SIZE_64), off, AGX_FORMAT_I32, 1,
-                      0, coherent);
+   agx_instr *I = agx_device_load_to(b, v, agx_uniform(0, AGX_SIZE_64), off,
+                                     AGX_FORMAT_I32, 1, 0, coherent);
+   I->memory_can_reorder = can_reorder;
    return v;
 }
 
@@ -58,13 +59,13 @@ TEST_F(HoistLoads, AboveAluAndThreadgroupBarrier)
          agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_unit_test(b, v);
          agx_unit_test(b, y);
       },
       {
          agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
@@ -82,14 +83,14 @@ TEST_F(HoistLoads, HoistsPureAddrProducerChain)
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_unit_test(b, v);
          agx_unit_test(b, y);
       },
       {
          agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
@@ -221,30 +222,39 @@ TEST_F(HoistLoads, CoherentLoadStays)
    });
 }
 
-TEST_F(HoistLoads, ComputeSyncCrossesThreadgroupBarrierStopsAtMemoryBarrier)
+TEST_F(HoistLoads, ReadOnlyLoadCrossesThreadgroupBarrierStopsAtMemoryBarrier)
 {
-   /* In compute shaders, threadgroup_barrier synchronizes threadgroup/shared
-    * execution only (not global device memory), so an independent non-coherent
-    * device_load may hoist across it. A preceding memory_barrier orders global
-    * memory and must stop the load from crossing past the memory boundary.
-    */
+   /* Nothing writes this memory, so the rendezvous does not order the load. */
    CASE(
       {
          agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
          agx_memory_barrier(b);
          agx_threadgroup_barrier(b);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_unit_test(b, v);
       },
       {
          agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
          agx_memory_barrier(b);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_threadgroup_barrier(b);
          agx_unit_test(b, v);
       });
+}
+
+TEST_F(HoistLoads, WritableLoadStaysBehindThreadgroupBarrier)
+{
+   /* Another invocation may store this memory before it arrives at the
+    * threadgroup_barrier, so the load must not be issued before it. */
+   NEGCASE({
+      agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
+      agx_memory_barrier(b);
+      agx_threadgroup_barrier(b);
+      agx_index v = load(b, off, false);
+      agx_unit_test(b, v);
+   });
 }
 
 /* M5 vertex and fragment programs run the hoist with an AGX3 key. */
@@ -2603,6 +2613,78 @@ TEST_F(HoistLoads, Agx3CPerBlockRaCapPreservesNonPeakHoistingAboveCap)
    agx_validate(cb->shader, "agx3c uncapped hoist control");
 }
 
+TEST_F(HoistLoads, FragSinkRetryBetter)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 192;
+   base.scratch_size = 40;
+   base.stats.spills = base.stats.fills = 10;
+   base.stats.native = 2400;
+
+   EXPECT_FALSE(agx_frag_sink_retry_better(&base, &base));
+
+   /* Ten spills and fills less may cost four instructions each */
+   agx_shader_info cand = base;
+   cand.stats.spills = cand.stats.fills = 5;
+   cand.scratch_size = 20;
+   cand.stats.native = 2440;
+   EXPECT_TRUE(agx_frag_sink_retry_better(&base, &cand));
+   cand.stats.native = 2441;
+   EXPECT_FALSE(agx_frag_sink_retry_better(&base, &cand));
+
+   /* More threads win at any length, and fewer never do */
+   cand.nr_gprs = 160;
+   EXPECT_TRUE(agx_frag_sink_retry_better(&base, &cand));
+   cand.nr_gprs = 256;
+   cand.stats.native = 2000;
+   EXPECT_FALSE(agx_frag_sink_retry_better(&base, &cand));
+
+   /* The same spills in a smaller frame */
+   cand = base;
+   cand.scratch_size = 36;
+   EXPECT_TRUE(agx_frag_sink_retry_better(&base, &cand));
+}
+
+TEST_F(HoistLoads, SameSpillsButShorter)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 192;
+   base.device_loads = 20;
+   base.scratch_size = 8;
+   base.stats.spills = base.stats.fills = 2;
+   base.stats.carriers = 1;
+   base.stats.cf_drains = 1;
+   base.stats.instrs = 2300;
+   base.stats.native = 2400;
+
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &base));
+
+   agx_shader_info shorter = base;
+   shorter.stats.instrs = 2290;
+   shorter.stats.native = 2390;
+   EXPECT_TRUE(agx_same_spills_but_shorter(&base, &shorter));
+
+   /* A wait costs four instructions */
+   agx_shader_info cand = shorter;
+   cand.stats.carriers += 2;
+   EXPECT_TRUE(agx_same_spills_but_shorter(&base, &cand));
+   cand.stats.carriers++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+
+   cand = shorter;
+   cand.stats.fills++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+   cand = shorter;
+   cand.nr_gprs++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+   cand = shorter;
+   cand.device_loads++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+   cand = shorter;
+   cand.stats.loop_cf_drains++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+}
+
 TEST_F(HoistLoads, Agx3CFragSinkRescuedTieBetter)
 {
    agx_shader_info base = {};
@@ -3190,13 +3272,18 @@ TEST_F(HoistLoads, Agx2NonSpillingComputeOccupancyLiftWithPressureSchedule)
       nir_intrinsic_set_align(nir_def_as_intrinsic(acc[a]), 16, 0);
    }
 
-   for (unsigned step = 0; step < 12; ++step) {
-      nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)(A + step) * 16);
-      nir_def *ld = nir_load_global(&b, 4, 32, addr);
-      nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
-      nir_def *t =
-         nir_fexp2(&b, nir_fmul(&b, ld, nir_imm_float(&b, 1.0f + 0.03f * step)));
-      for (unsigned r = 0; r < 2; ++r) {
+   for (unsigned step = 0; step < 6; ++step) {
+      nir_def *t = NULL;
+      for (unsigned k = 0; k < 4; ++k) {
+         unsigned idx = step * 4 + k;
+         nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)(A + idx) * 16);
+         nir_def *ld = nir_load_global(&b, 4, 32, addr);
+         nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
+         nir_def *u = nir_fexp2(
+            &b, nir_fmul(&b, ld, nir_imm_float(&b, 1.0f + 0.03f * idx)));
+         t = t ? nir_fadd(&b, t, u) : u;
+      }
+      for (unsigned r = 0; r < 4; ++r) {
          for (unsigned a = 0; a < A; ++a) {
             acc[a] = nir_ffma(&b, t, nir_imm_float(&b, 0.5f + 0.05f * a), acc[a]);
          }
@@ -3204,10 +3291,10 @@ TEST_F(HoistLoads, Agx2NonSpillingComputeOccupancyLiftWithPressureSchedule)
       }
    }
 
+   nir_def *out_row = nir_imul_imm(&b, gid, A * 16);
    for (unsigned a = 0; a < A; ++a) {
-      nir_def *dst = nir_iadd(
-         &b, out_base,
-         nir_u2u64(&b, nir_iadd_imm(&b, nir_imul_imm(&b, gid, A * 16), a * 16)));
+      nir_def *dst =
+         nir_iadd(&b, out_base, nir_u2u64(&b, nir_iadd_imm(&b, out_row, a * 16)));
       nir_intrinsic_instr *store = nir_store_global(&b, acc[a], dst);
       nir_intrinsic_set_align(store, 16, 0);
    }
@@ -3270,9 +3357,11 @@ TEST_F(HoistLoads, Agx2NonSpillingLoadBoundComputeSkipsPressureRetry)
    nir_def *row_base =
       nir_iadd(&b, in_base, nir_u2u64(&b, nir_imul_imm(&b, gid, 4096)));
 
-   /* Hold 11 vec4 accumulators (88 halves) while streaming 16 independent vec4
-    * loads with just 1 fadd per load (low ALU-to-load ratio). */
-   constexpr unsigned A = 11;
+   /* Hold 17 vec4 accumulators (136 halves) while streaming 6 independent vec4
+    * loads with just 1 fadd per load (low ALU-to-load ratio) so pressure-first
+    * yields only a single-tier (+128 thread) jump below the +256 big_occ_jump
+    * override and the gate keeps the baseline hoisted schedule. */
+   constexpr unsigned A = 17;
    nir_def *acc[A];
    for (unsigned a = 0; a < A; ++a) {
       nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)a * 16);
@@ -3280,17 +3369,17 @@ TEST_F(HoistLoads, Agx2NonSpillingLoadBoundComputeSkipsPressureRetry)
       nir_intrinsic_set_align(nir_def_as_intrinsic(acc[a]), 16, 0);
    }
 
-   for (unsigned step = 0; step < 16; ++step) {
+   for (unsigned step = 0; step < 6; ++step) {
       nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)(A + step) * 16);
       nir_def *ld = nir_load_global(&b, 4, 32, addr);
       nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
       acc[step % A] = nir_fadd(&b, acc[step % A], ld);
    }
 
+   nir_def *out_row = nir_imul_imm(&b, gid, A * 16);
    for (unsigned a = 0; a < A; ++a) {
-      nir_def *dst = nir_iadd(
-         &b, out_base,
-         nir_u2u64(&b, nir_iadd_imm(&b, nir_imul_imm(&b, gid, A * 16), a * 16)));
+      nir_def *dst =
+         nir_iadd(&b, out_base, nir_u2u64(&b, nir_iadd_imm(&b, out_row, a * 16)));
       nir_intrinsic_instr *store = nir_store_global(&b, acc[a], dst);
       nir_intrinsic_set_align(store, 16, 0);
    }
